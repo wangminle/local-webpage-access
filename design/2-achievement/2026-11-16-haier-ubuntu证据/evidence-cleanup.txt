@@ -1,0 +1,68 @@
+# 清理与生产复核（haier-ubuntu，2026-11-16）
+
+## 1. 测试资源清理（lwa remove --purge / gateway off / docker image rm / rm -rf）
+== remove alpine:3.19
+Untagged: alpine:3.19
+Deleted: sha256:6baf43584bcb78f2e5847d1de515f23499913ac9f12bdf834811a3145eb11ca1
+== containers lwa-acc
+(end)
+== images
+(no test images)
+== caddy processes
+(no ws154 caddy)
+== remove scratch dirs
+(scratch dir removed)
+== ports 23xxx
+(no 23xxx listeners)
+== stray procs
+(no stray)
+
+## 2. 生产工作区快照（清理前，20:0x）
+5680b8869787c0646bcd67a921e0fc7923437edc2e37dc5f00f73fab9a752ccb  local-web.yml
+952436015005ad7e6eb0375132e8be6363d1617609c063dd0470425273be669b  registry/local-web.db
+be3de7fec5b0993218bf1485542c226689048e7a199c9f860b98ea0981af3713  static-gateway/Caddyfile
+8e92eca0207f39eee86885ba169905d80519949b61b328c6fe3d8dffad6b3b1c  apps/distributed-wake-demo-portable/local-web.json
+4dc8aaf4f5eb64c958f220ade39ddc55647c1b12b0c8ad013bd4b2132ca49db4  apps/prd-draft-review-workflow-v1/local-web.json
+a3815c6183cd3693e08d61dba5063e1f41600363fc3bbc96de91819821113924  apps/prd-review-flow-v0-2-7/local-web.json
+9e99fa97c843641d050311a1ab70f970b27155593b1bc9ddc22683a1f50b9c28  apps/prd-draft-review-workflow-v1/docker/.env
+49be4f83e482c58eaf60732b25b7794dab13dba2079dd0e7ab129c85ed57a037  apps/prd-review-flow-v0-2-7/docker/.env
+1505bfe2e90e2f71c3978fafc470de1ca5ec47cc50d34a33f284ede703c67bae  apps/prd-draft-review-workflow-v1/docker/.env.local
+4c93e22d7a1976c3b39baf45285c363d01da1eb38caea6cafbacece52b7ad33b  apps/prd-review-flow-v0-2-7/docker/.env.local
+f016bba1b5867ce7c61566190b662d1c23c5b81b5c3bcd66567a2e4c640deb6d  apps/prd-draft-review-workflow-v1/docker/compose.yaml
+57ccd20b97c4a7afc36655311155979097d45b8e4477bd79430cc75cb0b8fe6b  apps/prd-review-flow-v0-2-7/docker/compose.yaml
+1505bfe2e90e2f71c3978fafc470de1ca5ec47cc50d34a33f284ede703c67bae  apps/prd-draft-review-workflow-v1/docker/.env-good/.env.local
+4c93e22d7a1976c3b39baf45285c363d01da1eb38caea6cafbacece52b7ad33b  apps/prd-review-flow-v0-2-7/docker/.env-good/.env.local
+2026-11-07 23:10:05.497638825 +0800 local-web.yml
+2026-11-16 18:11:11.051357756 +0800 registry/local-web.db
+2026-11-10 19:23:11.186412264 +0800 static-gateway/Caddyfile
+/lwa-prd-draft-review-workflow-v1 69b0491885f8de5b44b4476f8396e39b910647bce7c542613bd2d1dd2238a85b started=2026-11-10T14:35:27.130799882Z restarts=0
+/lwa-prd-review-flow-v0-2-7 f340cfdede613fd5f36dffb5f4dc97d956fe859acb08178e294f1d03a7bbd951 started=2026-11-08T05:01:28.659366205Z restarts=0
+3813081
+
+## 3. 生产工作区快照（清理后）
+5680b8869787c0646bcd67a921e0fc7923437edc2e37dc5f00f73fab9a752ccb  local-web.yml
+952436015005ad7e6eb0375132e8be6363d1617609c063dd0470425273be669b  registry/local-web.db
+be3de7fec5b0993218bf1485542c226689048e7a199c9f860b98ea0981af3713  static-gateway/Caddyfile
+8e92eca0207f39eee86885ba169905d80519949b61b328c6fe3d8dffad6b3b1c  apps/distributed-wake-demo-portable/local-web.json
+4dc8aaf4f5eb64c958f220ade39ddc55647c1b12b0c8ad013bd4b2132ca49db4  apps/prd-draft-review-workflow-v1/local-web.json
+a3815c6183cd3693e08d61dba5063e1f41600363fc3bbc96de91819821113924  apps/prd-review-flow-v0-2-7/local-web.json
+9e99fa97c843641d050311a1ab70f970b27155593b1bc9ddc22683a1f50b9c28  apps/prd-draft-review-workflow-v1/docker/.env
+49be4f83e482c58eaf60732b25b7794dab13dba2079dd0e7ab129c85ed57a037  apps/prd-review-flow-v0-2-7/docker/.env
+1505bfe2e90e2f71c3978fafc470de1ca5ec47cc50d34a33f284ede703c67bae  apps/prd-draft-review-workflow-v1/docker/.env.local
+4c93e22d7a1976c3b39baf45285c363d01da1eb38caea6cafbacece52b7ad33b  apps/prd-review-flow-v0-2-7/docker/.env.local
+f016bba1b5867ce7c61566190b662d1c23c5b81b5c3bcd66567a2e4c640deb6d  apps/prd-draft-review-workflow-v1/docker/compose.yaml
+57ccd20b97c4a7afc36655311155979097d45b8e4477bd79430cc75cb0b8fe6b  apps/prd-review-flow-v0-2-7/docker/compose.yaml
+1505bfe2e90e2f71c3978fafc470de1ca5ec47cc50d34a33f284ede703c67bae  apps/prd-draft-review-workflow-v1/docker/.env-good/.env.local
+4c93e22d7a1976c3b39baf45285c363d01da1eb38caea6cafbacece52b7ad33b  apps/prd-review-flow-v0-2-7/docker/.env-good/.env.local
+2026-11-07 23:10:05.497638825 +0800 local-web.yml
+2026-11-16 18:11:11.051357756 +0800 registry/local-web.db
+2026-11-10 19:23:11.186412264 +0800 static-gateway/Caddyfile
+/lwa-prd-draft-review-workflow-v1 69b0491885f8de5b44b4476f8396e39b910647bce7c542613bd2d1dd2238a85b started=2026-11-10T14:35:27.130799882Z restarts=0
+/lwa-prd-review-flow-v0-2-7 f340cfdede613fd5f36dffb5f4dc97d956fe859acb08178e294f1d03a7bbd951 started=2026-11-08T05:01:28.659366205Z restarts=0
+3813081
+
+## 4. 快照 diff
+(无差异：local-web.yml / registry/local-web.db / Caddyfile / 三份 local-web.json / compose / .env / .env.local / .env-good 校验和、mtime、容器 ID 与 StartedAt、Caddy pid 全部一致)
+
+## 5. 清理后生产监听与容器
+(见 §3 容器行；监听：17800/18000/18001/8080 仅生产，23xxx 无监听，见 §1 最后两项)

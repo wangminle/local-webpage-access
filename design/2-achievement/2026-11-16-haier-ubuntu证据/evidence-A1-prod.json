@@ -1,0 +1,254 @@
+{
+  "lanIp": "10.181.224.39",
+  "backend": "caddy",
+  "staticGatewayPort": 8080,
+  "overall": "ok",
+  "needsRebuild": [],
+  "instances": [
+    {
+      "instanceId": "prd-draft-review-workflow-v1",
+      "runtime": "docker-compose",
+      "hostPort": 18000,
+      "pathAlias": "prd-workflow-v3",
+      "lanUrl": "http://10.181.224.39:18000",
+      "routeUrl": "http://10.181.224.39:8080/prd-workflow-v3/",
+      "status": "ok",
+      "findings": [],
+      "notes": [],
+      "portDirectBlank": false,
+      "lanUrlStale": false,
+      "needsRebuild": false,
+      "localhostProbe": {
+        "url": "http://127.0.0.1:18000/",
+        "statusCode": 200,
+        "contentLength": 78665,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "lanProbe": {
+        "url": "http://10.181.224.39:18000",
+        "statusCode": 200,
+        "contentLength": 78665,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "routeProbe": {
+        "url": "http://10.181.224.39:8080/prd-workflow-v3/",
+        "statusCode": 200,
+        "contentLength": 78665,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "apiFindings": [
+        {
+          "path": "/api/",
+          "absolute": {
+            "url": "http://127.0.0.1:8080/api/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "http://127.0.0.1:8080/prd-workflow-v3/api/",
+            "statusCode": 404,
+            "contentLength": 22,
+            "ok": false,
+            "contentType": "application/json",
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        },
+        {
+          "path": "/api/v1/",
+          "absolute": {
+            "url": "http://127.0.0.1:8080/api/v1/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "http://127.0.0.1:8080/prd-workflow-v3/api/v1/",
+            "statusCode": 404,
+            "contentLength": 22,
+            "ok": false,
+            "contentType": "application/json",
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        }
+      ]
+    },
+    {
+      "instanceId": "distributed-wake-demo-portable",
+      "runtime": "shared-static",
+      "hostPort": 18003,
+      "pathAlias": "wakeup-3d-demo-v1",
+      "lanUrl": "http://10.181.224.39:18003",
+      "routeUrl": "http://10.181.224.39:8080/wakeup-3d-demo-v1/",
+      "status": "ok",
+      "findings": [],
+      "notes": [],
+      "portDirectBlank": false,
+      "lanUrlStale": false,
+      "needsRebuild": false,
+      "localhostProbe": {
+        "url": "http://127.0.0.1:18003/",
+        "statusCode": 200,
+        "contentLength": 2972,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "lanProbe": {
+        "url": "http://10.181.224.39:18003",
+        "statusCode": 200,
+        "contentLength": 2972,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "routeProbe": {
+        "url": "http://10.181.224.39:8080/wakeup-3d-demo-v1/",
+        "statusCode": 200,
+        "contentLength": 2972,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "apiFindings": [
+        {
+          "path": "/api/",
+          "absolute": {
+            "url": "http://127.0.0.1:8080/api/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "http://127.0.0.1:8080/wakeup-3d-demo-v1/api/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        },
+        {
+          "path": "/api/v1/",
+          "absolute": {
+            "url": "http://127.0.0.1:8080/api/v1/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "http://127.0.0.1:8080/wakeup-3d-demo-v1/api/v1/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        }
+      ],
+      "portListener": {
+        "port": 18003,
+        "pids": [
+          "3813081"
+        ],
+        "names": [
+          "caddy"
+        ],
+        "ok": true
+      }
+    },
+    {
+      "instanceId": "prd-review-flow-v0-2-7",
+      "runtime": "docker-compose",
+      "hostPort": 18001,
+      "pathAlias": "prd-review-v2",
+      "lanUrl": "http://10.181.224.39:18001",
+      "routeUrl": "http://10.181.224.39:8080/prd-review-v2/",
+      "status": "ok",
+      "findings": [],
+      "notes": [],
+      "portDirectBlank": false,
+      "lanUrlStale": false,
+      "needsRebuild": false,
+      "localhostProbe": {
+        "url": "http://127.0.0.1:18001/",
+        "statusCode": 200,
+        "contentLength": 52560,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "lanProbe": {
+        "url": "http://10.181.224.39:18001",
+        "statusCode": 200,
+        "contentLength": 52560,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "routeProbe": {
+        "url": "http://10.181.224.39:8080/prd-review-v2/",
+        "statusCode": 200,
+        "contentLength": 52560,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "apiFindings": [
+        {
+          "path": "/api/",
+          "absolute": {
+            "url": "http://127.0.0.1:8080/api/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "http://127.0.0.1:8080/prd-review-v2/api/",
+            "statusCode": 404,
+            "contentLength": 22,
+            "ok": false,
+            "contentType": "application/json",
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        },
+        {
+          "path": "/api/v1/",
+          "absolute": {
+            "url": "http://127.0.0.1:8080/api/v1/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "http://127.0.0.1:8080/prd-review-v2/api/v1/",
+            "statusCode": 404,
+            "contentLength": 22,
+            "ok": false,
+            "contentType": "application/json",
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        }
+      ]
+    }
+  ],
+  "rebuild": {
+    "candidates": [],
+    "skipped": true,
+    "results": [],
+    "allOk": true
+  }
+}

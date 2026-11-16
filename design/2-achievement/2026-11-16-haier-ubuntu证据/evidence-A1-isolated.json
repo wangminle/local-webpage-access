@@ -1,0 +1,250 @@
+{
+  "lanIp": "10.181.224.39",
+  "backend": "caddy",
+  "staticGatewayPort": 23080,
+  "overall": "warn",
+  "needsRebuild": [],
+  "instances": [
+    {
+      "instanceId": "acc154-flaskr",
+      "runtime": "docker-compose",
+      "hostPort": 23100,
+      "pathAlias": null,
+      "lanUrl": "http://10.181.224.39:23100",
+      "routeUrl": null,
+      "status": "ok",
+      "findings": [],
+      "notes": [],
+      "portDirectBlank": false,
+      "lanUrlStale": false,
+      "needsRebuild": false,
+      "localhostProbe": {
+        "url": "http://127.0.0.1:23100/",
+        "statusCode": 200,
+        "contentLength": 353,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "lanProbe": {
+        "url": "http://10.181.224.39:23100",
+        "statusCode": 200,
+        "contentLength": 353,
+        "ok": true,
+        "contentType": "text/html"
+      }
+    },
+    {
+      "instanceId": "acc155-a",
+      "runtime": "docker-compose",
+      "hostPort": 23101,
+      "pathAlias": "acc155-a",
+      "lanUrl": "http://10.181.224.39:23101",
+      "routeUrl": "http://10.181.224.39:23080/acc155-a/",
+      "status": "ok",
+      "findings": [],
+      "notes": [
+        "端口直达 :23101 的入口 HTML 引用 /acc155-a/ 前缀资源（应用按别名构建），直接打开端口会白屏；请使用别名入口 http://10.181.224.39:23080/acc155-a/。如需端口直达与别名入口同时可用，应用应使用相对 base（Vite: base: './'）",
+        "IMP-055 API 路径仅以 GET 探测无法判定（入口根与带前缀均 404，可能为仅接受非 GET 的端点）：/api/v2/items——不确定，不计错位"
+      ],
+      "portDirectBlank": true,
+      "lanUrlStale": false,
+      "needsRebuild": false,
+      "localhostProbe": {
+        "url": "http://127.0.0.1:23101/",
+        "statusCode": 200,
+        "contentLength": 138,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "lanProbe": {
+        "url": "http://10.181.224.39:23101",
+        "statusCode": 200,
+        "contentLength": 138,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "routeProbe": {
+        "url": "http://10.181.224.39:23080/acc155-a/",
+        "statusCode": 200,
+        "contentLength": 138,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "subresources": [
+        {
+          "path": "/acc155-a/style.css",
+          "absolute": {
+            "url": "http://127.0.0.1:23080/acc155-a/style.css",
+            "statusCode": 404,
+            "contentLength": 207,
+            "ok": false,
+            "contentType": "text/html",
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "http://127.0.0.1:23080/acc155-a/acc155-a/style.css",
+            "statusCode": 404,
+            "contentLength": 207,
+            "ok": false,
+            "contentType": "text/html",
+            "note": "HTTP 404"
+          },
+          "empty200": false,
+          "aliasResourceMismatch": false
+        },
+        {
+          "path": "/api/v2/items",
+          "absolute": {
+            "url": "http://127.0.0.1:23080/api/v2/items",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "http://127.0.0.1:23080/acc155-a/api/v2/items",
+            "statusCode": 404,
+            "contentLength": 207,
+            "ok": false,
+            "contentType": "text/html",
+            "note": "HTTP 404"
+          },
+          "empty200": false,
+          "aliasResourceMismatch": false
+        }
+      ],
+      "apiFindings": [
+        {
+          "path": "/api/v2/items",
+          "absolute": {
+            "url": "http://127.0.0.1:23080/api/v2/items",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "http://127.0.0.1:23080/acc155-a/api/v2/items",
+            "statusCode": 404,
+            "contentLength": 207,
+            "ok": false,
+            "contentType": "text/html",
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        }
+      ]
+    },
+    {
+      "instanceId": "acc155-b",
+      "runtime": "docker-compose",
+      "hostPort": 23102,
+      "pathAlias": "acc155-b",
+      "lanUrl": "http://10.181.224.39:23102",
+      "routeUrl": "http://10.181.224.39:23080/acc155-b/",
+      "status": "warn",
+      "findings": [
+        "IMP-055 API 路径错位：绝对 API 路径 /api/items 在别名入口根返回 404，带前缀 /acc155-b/api/items 路由存在（返回 405，153 字节）--前端 API 客户端需从 BASE_URL 派生请求路径（如 /acc155-b/api/v1），而非绝对 /api/v1"
+      ],
+      "notes": [
+        "端口直达 :23102 的入口 HTML 引用 /acc155-b/ 前缀资源（应用按别名构建），直接打开端口会白屏；请使用别名入口 http://10.181.224.39:23080/acc155-b/。如需端口直达与别名入口同时可用，应用应使用相对 base（Vite: base: './'）"
+      ],
+      "portDirectBlank": true,
+      "lanUrlStale": false,
+      "needsRebuild": false,
+      "localhostProbe": {
+        "url": "http://127.0.0.1:23102/",
+        "statusCode": 200,
+        "contentLength": 130,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "lanProbe": {
+        "url": "http://10.181.224.39:23102",
+        "statusCode": 200,
+        "contentLength": 130,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "routeProbe": {
+        "url": "http://10.181.224.39:23080/acc155-b/",
+        "statusCode": 200,
+        "contentLength": 130,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "subresources": [
+        {
+          "path": "/acc155-b/style.css",
+          "absolute": {
+            "url": "http://127.0.0.1:23080/acc155-b/style.css",
+            "statusCode": 404,
+            "contentLength": 207,
+            "ok": false,
+            "contentType": "text/html",
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "http://127.0.0.1:23080/acc155-b/acc155-b/style.css",
+            "statusCode": 404,
+            "contentLength": 207,
+            "ok": false,
+            "contentType": "text/html",
+            "note": "HTTP 404"
+          },
+          "empty200": false,
+          "aliasResourceMismatch": false
+        },
+        {
+          "path": "/api/items",
+          "absolute": {
+            "url": "http://127.0.0.1:23080/api/items",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "http://127.0.0.1:23080/acc155-b/api/items",
+            "statusCode": 405,
+            "contentLength": 153,
+            "ok": false,
+            "contentType": "text/html",
+            "note": "HTTP 405"
+          },
+          "empty200": false,
+          "aliasResourceMismatch": false
+        }
+      ],
+      "apiFindings": [
+        {
+          "path": "/api/items",
+          "absolute": {
+            "url": "http://127.0.0.1:23080/api/items",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "http://127.0.0.1:23080/acc155-b/api/items",
+            "statusCode": 405,
+            "contentLength": 153,
+            "ok": false,
+            "contentType": "text/html",
+            "note": "HTTP 405"
+          },
+          "mismatch": true,
+          "uncertain": false
+        }
+      ]
+    }
+  ],
+  "rebuild": {
+    "candidates": [],
+    "skipped": true,
+    "results": [],
+    "allOk": true
+  }
+}

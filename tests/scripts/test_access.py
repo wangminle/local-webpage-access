@@ -1758,7 +1758,11 @@ def test_review_probable_json_404_now_uncertain(
     assert finding.mismatch is False
     assert finding.uncertain is True
     assert not any("路径错位" in f for f in rep.findings)
-    assert any("不确定" in f for f in rep.findings)
+    # #155：不确定项只进 notes，不进 findings，不升 WARN
+    assert not any("不确定" in f for f in rep.findings)
+    assert any("不确定" in n for n in rep.notes)
+    assert rep.status == "ok"
+    assert report.overall == "ok"
 
 
 class _CompatiblePrefixedHandler(http.server.BaseHTTPRequestHandler):
@@ -1841,6 +1845,74 @@ def test_review_compatible_prefixed_app_overall_ok(
     assert rep.has_api_mismatch is False
     assert rep.status == "ok"
     assert report.overall == "ok"
+
+
+class _AliasBuiltPortDirectHandler(_CompatiblePrefixedHandler):
+    """#156：按别名绝对前缀构建——端口直达根也返回带 /home-bookshelf/ 前缀资源的 HTML。"""
+
+    def do_GET(self):  # noqa: N802
+        path = self.path.split("?", 1)[0]
+        if path == "/":
+            self._send(200, self.HTML, "text/html")
+            return
+        super().do_GET()
+
+
+def test_review_notes_port_direct_blank_page_for_alias_built_app(
+    workspace, registry, config, monkeypatch
+):
+    """#156：端口直达入口的 HTML 引用 /<alias>/ 前缀资源 → 端口直达会白屏。
+
+    只给 INFO 提示（notes）和正确入口，不升 WARN（按别名构建是受支持的方案 B）。
+    """
+    port = _free_port()
+    httpd = socketserver.TCPServer(("127.0.0.1", port), _AliasBuiltPortDirectHandler)
+    httpd.allow_reuse_address = True
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        config.staticGatewayPort = port
+        _seed_static(
+            workspace,
+            registry,
+            "backend",
+            host_port=port,
+            lan_url=f"http://127.0.0.1:{port}",
+            route_host="home-bookshelf",
+            route_url=f"http://127.0.0.1:{port}/home-bookshelf/",
+        )
+        monkeypatch.setattr("local_webpage_access.access.resolve_lan_ip", lambda cfg: "127.0.0.1")
+        report = review_access(workspace, config, registry)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    rep = report.instances[0]
+    assert rep.status == "ok" and report.overall == "ok"
+    note = next((n for n in rep.notes if "端口直达" in n), "")
+    assert "白屏" in note and "/home-bookshelf/" in note
+    assert f"http://127.0.0.1:{port}/home-bookshelf/" in note  # 给出正确入口
+    assert rep.port_direct_blank is True
+    assert rep.to_dict()["portDirectBlank"] is True
+
+
+def test_review_no_port_direct_note_for_relative_or_root_base(
+    workspace, registry, config, compatible_prefixed_server, monkeypatch
+):
+    """端口根不引用别名前缀资源（相对 base / 根 base）时不提示。"""
+    port = compatible_prefixed_server
+    config.staticGatewayPort = port
+    _seed_static(
+        workspace,
+        registry,
+        "backend",
+        host_port=port,
+        lan_url=f"http://127.0.0.1:{port}",
+        route_host="home-bookshelf",
+        route_url=f"http://127.0.0.1:{port}/home-bookshelf/",
+    )
+    monkeypatch.setattr("local_webpage_access.access.resolve_lan_ip", lambda cfg: "127.0.0.1")
+    rep = review_access(workspace, config, registry).instances[0]
+    assert not any("端口直达" in n for n in rep.notes)
+    assert rep.port_direct_blank is False
 
 
 class _NoApiHandler(http.server.BaseHTTPRequestHandler):

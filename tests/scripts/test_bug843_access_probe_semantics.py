@@ -66,7 +66,10 @@ def test_post_only_endpoints_are_uncertain_not_mismatch(monkeypatch) -> None:
     assert rep.api_findings and not any(f.mismatch for f in rep.api_findings)
     assert all(f.uncertain for f in rep.api_findings)
     assert rep.status != "warn"
-    assert any("不确定" in f for f in rep.findings)
+    # #155：不确定说明走 notes（info），不进 findings
+    assert not any("不确定" in f for f in rep.findings)
+    assert any("不确定" in n for n in rep.notes)
+    assert rep.findings == []
 
 
 def test_old_probable_branch_removed(monkeypatch) -> None:
@@ -78,7 +81,7 @@ def test_old_probable_branch_removed(monkeypatch) -> None:
         prefixed=_probe(status=404, length=64, ctype="application/json"),
     )
     assert not any(f.mismatch for f in rep.api_findings)
-    assert rep.findings and all("路径错位：" not in f for f in rep.findings)
+    assert all("路径错位：" not in f for f in rep.findings)
 
 
 def test_real_mismatch_still_detected(monkeypatch) -> None:
@@ -139,3 +142,49 @@ def test_empty_200_root_still_counts_missing(monkeypatch) -> None:
         prefixed=_probe(status=200, length=256, ctype="application/json"),
     )
     assert rep.api_findings[0].mismatch is True
+
+
+def test_issue155_uncertain_only_instance_stays_ok_in_review_and_text(monkeypatch) -> None:
+    """#155：只有不确定项时实例/总体为 OK，文本以 ℹ 标示，JSON 暴露 notes。"""
+    from local_webpage_access.access import AccessReviewReport, format_review_report
+
+    rep = _run_check(
+        monkeypatch,
+        'axios.get("/api/v1/")',
+        absolute=_probe(status=404, length=22, ctype="application/json"),
+        prefixed=_probe(status=404, length=22, ctype="application/json"),
+    )
+    # 模拟 review_access 末尾的状态计算口径：只看 findings
+    rep.status = "warn" if rep.findings else "ok"
+    assert rep.status == "ok"
+    assert rep.to_dict()["notes"] == rep.notes and rep.notes
+
+    report = AccessReviewReport(lan_ip="127.0.0.1", backend="caddy", static_gateway_port=8080)
+    report.instances.append(rep)
+    text = format_review_report(report)
+    assert "ℹ" in text
+    assert "总体：OK" in text
+
+
+def test_issue155_real_mismatch_still_warns_alongside_uncertain(monkeypatch) -> None:
+    """#155：真实错位与不确定并存时仍因错位升 WARN，不确定不被吞掉。"""
+    calls = {"n": 0}
+
+    def fake_get(url, **kwargs):
+        calls["n"] += 1
+        prefixed = "/demo/" in url
+        if "/api/a" in url:  # 真错位：根 404、前缀 200 有实体
+            return _probe(404, 0) if not prefixed else _probe(200, 64, "application/json")
+        return _probe(404, 22, "application/json")  # /api/b：两侧 404 → 不确定
+
+    monkeypatch.setattr(access, "_http_get", fake_get)
+    rep = InstanceAccessReport(instance_id="demo", path_alias="demo")
+    _check_api_paths(
+        rep,
+        Config(staticGateway="caddy", staticGatewayPort=8080),
+        "demo",
+        'fetch("/api/a");fetch("/api/b");',
+    )
+    assert rep.status == "warn"
+    assert any("路径错位" in f for f in rep.findings)
+    assert any("/api/b" in n and "不确定" in n for n in rep.notes)

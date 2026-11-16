@@ -1,0 +1,315 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1694" width="1600" height="1694" role="img" aria-labelledby="svg-title svg-desc">
+<title id="svg-title">Local Webpage Access (lwa) 软件架构分层示意图</title>
+<desc id="svg-desc">自上而下展示 LWA 的五层架构：使用方，接入层（CLI、Web 管理页后端、Agent HTTP API、MCP），编排层，领域能力层，基础设施层，以及外部环境；依赖方向为上层调用下层。</desc>
+<defs>
+<marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#64748b"/></marker>
+<style>
+text{font-family:"PingFang SC","Microsoft YaHei","Noto Sans CJK SC","Hiragino Sans GB",sans-serif;fill:#1e293b}
+.title{font-size:28px;font-weight:700}
+.subtitle{font-size:14px;fill:#475569}
+.ltitle{font-size:17px;font-weight:700;fill:#fff}
+.lsub{font-size:12px;fill:#fff;opacity:.92}
+.ctitle{font-size:14.5px;font-weight:700}
+.csub{font-size:11.5px;fill:#64748b}
+.mod{font-size:12px}
+.mn{font-family:"SF Mono",Menlo,Consolas,"DejaVu Sans Mono",monospace;font-size:12px;font-weight:600;fill:#0f172a}
+.md{font-size:12px;fill:#475569}
+.alabel{font-size:12px;fill:#475569}
+.note{font-size:12.5px;fill:#334155}
+.notet{font-size:14px;font-weight:700}
+</style>
+</defs>
+<rect width="1600" height="1694" fill="#f8fafc"/>
+<text x="40" y="44" class="title">Local Webpage Access (lwa) 软件架构分层示意图</text>
+<text x="40" y="70" class="subtitle">基线 V0.10.1-Build6574 · 源码 src/local_webpage_access（约 8 万行 Python，86 个顶层模块）· 依赖方向：上层 → 下层，横向模块通过 registry / manifest 协同</text>
+<rect x="30" y="90" width="1540" height="96" rx="14" fill="#f1f5f9" stroke="#475569" stroke-width="1.5"/>
+<rect x="30" y="90" width="150" height="96" rx="14" fill="#475569"/>
+<rect x="166" y="90" width="14" height="96" fill="#475569"/>
+<text x="105" y="130.0" text-anchor="middle" class="ltitle">使用方</text>
+<text x="105" y="152.0" text-anchor="middle" class="lsub">人 / 工具 / 文件</text>
+<rect x="200.0" y="104" width="253.6" height="68" rx="9" fill="#fff" stroke="#475569" stroke-width="1.4"/>
+<rect x="200.0" y="104" width="253.6" height="30" rx="9" fill="#475569" opacity="0.14"/>
+<text x="212.0" y="124" class="ctitle" fill="#475569">终端访问者</text>
+<text x="212.0" y="152" class="mod"><tspan class="mn">浏览器 / 手机</tspan><tspan class="md" dx="6">LAN URL / 别名</tspan></text>
+<rect x="471.6" y="104" width="253.6" height="68" rx="9" fill="#fff" stroke="#475569" stroke-width="1.4"/>
+<rect x="471.6" y="104" width="253.6" height="30" rx="9" fill="#475569" opacity="0.14"/>
+<text x="483.6" y="124" class="ctitle" fill="#475569">管理员终端</text>
+<text x="483.6" y="152" class="mod"><tspan class="mn">lwa CLI</tspan><tspan class="md" dx="6">命令行运维与部署</tspan></text>
+<rect x="743.2" y="104" width="253.6" height="68" rx="9" fill="#fff" stroke="#475569" stroke-width="1.4"/>
+<rect x="743.2" y="104" width="253.6" height="30" rx="9" fill="#475569" opacity="0.14"/>
+<text x="755.2" y="124" class="ctitle" fill="#475569">管理员浏览器</text>
+<text x="755.2" y="152" class="mod"><tspan class="mn">Web 管理页</tspan><tspan class="md" dx="6">默认端口 17800</tspan></text>
+<rect x="1014.8" y="104" width="253.6" height="68" rx="9" fill="#fff" stroke="#475569" stroke-width="1.4"/>
+<rect x="1014.8" y="104" width="253.6" height="30" rx="9" fill="#475569" opacity="0.14"/>
+<text x="1026.8" y="124" class="ctitle" fill="#475569">本机 AI 助手</text>
+<text x="1026.8" y="152" class="mod"><tspan class="mn">HTTP API / MCP</tspan><tspan class="md" dx="6">回环 + token</tspan></text>
+<rect x="1286.4" y="104" width="253.6" height="68" rx="9" fill="#fff" stroke="#475569" stroke-width="1.4"/>
+<rect x="1286.4" y="104" width="253.6" height="30" rx="9" fill="#475569" opacity="0.14"/>
+<text x="1298.4" y="124" class="ctitle" fill="#475569">文件投放</text>
+<text x="1298.4" y="152" class="mod"><tspan class="mn">inbox/*.zip</tspan><tspan class="md" dx="6">daemon 监听自动导入</tspan></text>
+<line x1="900" y1="186" x2="900" y2="212" stroke="#64748b" stroke-width="2" marker-end="url(#ah)"/>
+<text x="908" y="203" class="alabel">命令 / HTTP / MCP / 文件事件</text>
+<rect x="30" y="220" width="1540" height="194" rx="14" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+<rect x="30" y="220" width="150" height="194" rx="14" fill="#2563eb"/>
+<rect x="166" y="220" width="14" height="194" fill="#2563eb"/>
+<text x="105" y="309.0" text-anchor="middle" class="ltitle">① 接入层</text>
+<text x="105" y="331.0" text-anchor="middle" class="lsub">Interface</text>
+<text x="105" y="348.0" text-anchor="middle" class="lsub">协议适配 · 参数校验</text>
+<text x="105" y="365.0" text-anchor="middle" class="lsub">不含业务规则</text>
+<rect x="200.0" y="234" width="321.5" height="166" rx="9" fill="#fff" stroke="#2563eb" stroke-width="1.4"/>
+<rect x="200.0" y="234" width="321.5" height="30" rx="9" fill="#2563eb" opacity="0.14"/>
+<text x="212.0" y="254" class="ctitle" fill="#2563eb">CLI（Typer）</text>
+<text x="212.0" y="282" class="csub">cli/ · 20 个子命令模块（仅列常用）</text>
+<text x="212.0" y="302" class="mod"><tspan class="mn">cli/lifecycle</tspan><tspan class="md" dx="6">启停 / 重建 / 导入</tspan></text>
+<text x="212.0" y="321" class="mod"><tspan class="mn">cli/status · access</tspan><tspan class="md" dx="6">状态 / 访问地址</tspan></text>
+<text x="212.0" y="340" class="mod"><tspan class="mn">cli/gateway · manager</tspan><tspan class="md" dx="6">网关 / 管理页</tspan></text>
+<text x="212.0" y="359" class="mod"><tspan class="mn">cli/daemon · autostart</tspan><tspan class="md" dx="6">后台与自启动</tspan></text>
+<text x="212.0" y="378" class="mod"><tspan class="mn">cli/agent · mcp</tspan><tspan class="md" dx="6">Agent / MCP</tspan></text>
+<rect x="539.5" y="234" width="321.5" height="166" rx="9" fill="#fff" stroke="#2563eb" stroke-width="1.4"/>
+<rect x="539.5" y="234" width="321.5" height="30" rx="9" fill="#2563eb" opacity="0.14"/>
+<text x="551.5" y="254" class="ctitle" fill="#2563eb">Web 管理页后端</text>
+<text x="551.5" y="282" class="csub">FastAPI + 原生前端</text>
+<text x="551.5" y="302" class="mod"><tspan class="mn">manager_api</tspan><tspan class="md" dx="6">REST 路由与鉴权</tspan></text>
+<text x="551.5" y="321" class="mod"><tspan class="mn">manager_history_routes</tspan><tspan class="md" dx="6">操作历史路由</tspan></text>
+<text x="551.5" y="340" class="mod"><tspan class="mn">manager_static/</tspan><tspan class="md" dx="6">index.html · app.js</tspan></text>
+<rect x="879.0" y="234" width="321.5" height="166" rx="9" fill="#fff" stroke="#2563eb" stroke-width="1.4"/>
+<rect x="879.0" y="234" width="321.5" height="30" rx="9" fill="#2563eb" opacity="0.14"/>
+<text x="891.0" y="254" class="ctitle" fill="#2563eb">Agent HTTP API</text>
+<text x="891.0" y="282" class="csub">/api/agent/v1/*</text>
+<text x="891.0" y="302" class="mod"><tspan class="mn">agent/http_api</tspan><tspan class="md" dx="6">严格新路由</tspan></text>
+<text x="891.0" y="321" class="mod"><tspan class="mn">agent/auth</tspan><tspan class="md" dx="6">token + 回环限制</tspan></text>
+<text x="891.0" y="340" class="mod"><tspan class="mn">agent/service</tspan><tspan class="md" dx="6">查询 / 部署计划</tspan></text>
+<text x="891.0" y="359" class="mod"><tspan class="mn">agent/operations</tspan><tspan class="md" dx="6">长操作跟踪</tspan></text>
+<text x="891.0" y="378" class="mod"><tspan class="mn">agent/contracts · discovery</tspan><tspan class="md" dx="6">契约与发现</tspan></text>
+<rect x="1218.5" y="234" width="321.5" height="166" rx="9" fill="#fff" stroke="#2563eb" stroke-width="1.4"/>
+<rect x="1218.5" y="234" width="321.5" height="30" rx="9" fill="#2563eb" opacity="0.14"/>
+<text x="1230.5" y="254" class="ctitle" fill="#2563eb">MCP Server</text>
+<text x="1230.5" y="282" class="csub">stdio · 经回环 HTTP 转发</text>
+<text x="1230.5" y="302" class="mod"><tspan class="mn">mcp/server</tspan><tspan class="md" dx="6">13 工具 + 3 指南资源</tspan></text>
+<text x="1230.5" y="321" class="mod"><tspan class="mn">mcp/client_bridge</tspan><tspan class="md" dx="6">回环 HTTP + token 转发</tspan></text>
+<text x="1230.5" y="340" class="mod"><tspan class="mn">skills/ · agent/guides/</tspan><tspan class="md" dx="6">大模型 Skill 与指南</tspan></text>
+<line x1="900" y1="414" x2="900" y2="440" stroke="#64748b" stroke-width="2" marker-end="url(#ah)"/>
+<text x="908" y="431" class="alabel">编排调用：CLI / 管理页同进程函数调用；MCP 经回环 HTTP 转发到 Agent API</text>
+<rect x="30" y="448" width="1540" height="213" rx="14" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+<rect x="30" y="448" width="150" height="213" rx="14" fill="#7c3aed"/>
+<rect x="166" y="448" width="14" height="213" fill="#7c3aed"/>
+<text x="105" y="546.5" text-anchor="middle" class="ltitle">② 编排层</text>
+<text x="105" y="568.5" text-anchor="middle" class="lsub">Orchestration</text>
+<text x="105" y="585.5" text-anchor="middle" class="lsub">业务用例编排</text>
+<text x="105" y="602.5" text-anchor="middle" class="lsub">实例级加锁 · 事务</text>
+<rect x="200.0" y="462" width="253.6" height="185" rx="9" fill="#fff" stroke="#7c3aed" stroke-width="1.4"/>
+<rect x="200.0" y="462" width="253.6" height="30" rx="9" fill="#7c3aed" opacity="0.14"/>
+<text x="212.0" y="482" class="ctitle" fill="#7c3aed">实例生命周期</text>
+<text x="212.0" y="510" class="csub">start / stop / rebuild</text>
+<text x="212.0" y="530" class="mod"><tspan class="mn">lifecycle</tspan><tspan class="md" dx="6">状态机与实例锁</tspan></text>
+<text x="212.0" y="549" class="mod"><tspan class="mn">rollback</tspan><tspan class="md" dx="6">回滚到留档版本</tspan></text>
+<text x="212.0" y="568" class="mod"><tspan class="mn">instance_settings</tspan><tspan class="md" dx="6">持锁更新配置</tspan></text>
+<text x="212.0" y="587" class="mod"><tspan class="mn">path_alias</tspan><tspan class="md" dx="6">路径别名设置</tspan></text>
+<text x="212.0" y="606" class="mod"><tspan class="mn">reconcile_circuit</tspan><tspan class="md" dx="6">自愈构建熔断</tspan></text>
+<rect x="471.6" y="462" width="253.6" height="185" rx="9" fill="#fff" stroke="#7c3aed" stroke-width="1.4"/>
+<rect x="471.6" y="462" width="253.6" height="30" rx="9" fill="#7c3aed" opacity="0.14"/>
+<text x="483.6" y="482" class="ctitle" fill="#7c3aed">导入与升级</text>
+<text x="483.6" y="510" class="csub">来源 → 实例 / 版本升级</text>
+<text x="483.6" y="530" class="mod"><tspan class="mn">importer</tspan><tspan class="md" dx="6">zip / 目录 / Git 导入</tspan></text>
+<text x="483.6" y="549" class="mod"><tspan class="mn">updater</tspan><tspan class="md" dx="6">lwa update 热重载</tspan></text>
+<text x="483.6" y="568" class="mod"><tspan class="mn">update_flow</tspan><tspan class="md" dx="6">两阶段升级接力</tspan></text>
+<text x="483.6" y="587" class="mod"><tspan class="mn">update_source</tspan><tspan class="md" dx="6">源码阶段：git 快进</tspan></text>
+<text x="483.6" y="606" class="mod"><tspan class="mn">update_continuation</tspan><tspan class="md" dx="6">升级续跑</tspan></text>
+<text x="483.6" y="625" class="mod"><tspan class="mn">workspace_migrate</tspan><tspan class="md" dx="6">工作区迁移</tspan></text>
+<rect x="743.2" y="462" width="253.6" height="185" rx="9" fill="#fff" stroke="#7c3aed" stroke-width="1.4"/>
+<rect x="743.2" y="462" width="253.6" height="30" rx="9" fill="#7c3aed" opacity="0.14"/>
+<text x="755.2" y="482" class="ctitle" fill="#7c3aed">后台守护</text>
+<text x="755.2" y="510" class="csub">daemon 双模式</text>
+<text x="755.2" y="530" class="mod"><tspan class="mn">daemon</tspan><tspan class="md" dx="6">inbox 监听 + reconcile</tspan></text>
+<text x="755.2" y="549" class="mod"><tspan class="mn">autostart</tspan><tspan class="md" dx="6">systemd / launchd</tspan></text>
+<text x="755.2" y="568" class="mod"><tspan class="mn">service_intent</tspan><tspan class="md" dx="6">服务期望态</tspan></text>
+<text x="755.2" y="587" class="mod"><tspan class="mn">service_failures</tspan><tspan class="md" dx="6">启动失败熔断</tspan></text>
+<text x="755.2" y="606" class="mod"><tspan class="mn">manager_service</tspan><tspan class="md" dx="6">管理页进程托管</tspan></text>
+<rect x="1014.8" y="462" width="253.6" height="185" rx="9" fill="#fff" stroke="#7c3aed" stroke-width="1.4"/>
+<rect x="1014.8" y="462" width="253.6" height="30" rx="9" fill="#7c3aed" opacity="0.14"/>
+<text x="1026.8" y="482" class="ctitle" fill="#7c3aed">访问与状态</text>
+<text x="1026.8" y="510" class="csub">地址刷新与复核</text>
+<text x="1026.8" y="530" class="mod"><tspan class="mn">access</tspan><tspan class="md" dx="6">地址刷新 / 可用性复核</tspan></text>
+<text x="1026.8" y="549" class="mod"><tspan class="mn">access_workflow</tspan><tspan class="md" dx="6">共享编排与缓存</tspan></text>
+<text x="1026.8" y="568" class="mod"><tspan class="mn">status</tspan><tspan class="md" dx="6">读时合成 lanUrl</tspan></text>
+<text x="1026.8" y="587" class="mod"><tspan class="mn">gateway_switch</tspan><tspan class="md" dx="6">网关后端原子切换</tspan></text>
+<rect x="1286.4" y="462" width="253.6" height="185" rx="9" fill="#fff" stroke="#7c3aed" stroke-width="1.4"/>
+<rect x="1286.4" y="462" width="253.6" height="30" rx="9" fill="#7c3aed" opacity="0.14"/>
+<text x="1298.4" y="482" class="ctitle" fill="#7c3aed">诊断与环境</text>
+<text x="1298.4" y="510" class="csub">体检 · 安装 · 一致性</text>
+<text x="1298.4" y="530" class="mod"><tspan class="mn">doctor</tspan><tspan class="md" dx="6">环境与实例诊断</tspan></text>
+<text x="1298.4" y="549" class="mod"><tspan class="mn">host_bootstrap</tspan><tspan class="md" dx="6">宿主组件安装</tspan></text>
+<text x="1298.4" y="568" class="mod"><tspan class="mn">setup</tspan><tspan class="md" dx="6">环境检测与安装指引</tspan></text>
+<text x="1298.4" y="587" class="mod"><tspan class="mn">init_workspace</tspan><tspan class="md" dx="6">工作区初始化</tspan></text>
+<text x="1298.4" y="606" class="mod"><tspan class="mn">capability</tspan><tspan class="md" dx="6">能力探测报告</tspan></text>
+<text x="1298.4" y="625" class="mod"><tspan class="mn">consistency</tspan><tspan class="md" dx="6">副本一致性巡检（只读）</tspan></text>
+<line x1="900" y1="661" x2="900" y2="687" stroke="#64748b" stroke-width="2" marker-end="url(#ah)"/>
+<text x="908" y="678" class="alabel">调用领域能力</text>
+<rect x="30" y="695" width="1540" height="308" rx="14" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+<rect x="30" y="695" width="150" height="308" rx="14" fill="#059669"/>
+<rect x="166" y="695" width="14" height="308" fill="#059669"/>
+<text x="105" y="841.0" text-anchor="middle" class="ltitle">③ 领域能力层</text>
+<text x="105" y="863.0" text-anchor="middle" class="lsub">Domain Services</text>
+<text x="105" y="880.0" text-anchor="middle" class="lsub">识别 · 构建 · 托管</text>
+<text x="105" y="897.0" text-anchor="middle" class="lsub">网络 · 观测</text>
+<rect x="200.0" y="709" width="253.6" height="280" rx="9" fill="#fff" stroke="#059669" stroke-width="1.4"/>
+<rect x="200.0" y="709" width="253.6" height="30" rx="9" fill="#059669" opacity="0.14"/>
+<text x="212.0" y="729" class="ctitle" fill="#059669">项目识别与预检</text>
+<text x="212.0" y="757" class="csub">Layer 0/1/2 分层判定</text>
+<text x="212.0" y="777" class="mod"><tspan class="mn">evidence_collector</tspan><tspan class="md" dx="6">证据收集</tspan></text>
+<text x="212.0" y="796" class="mod"><tspan class="mn">candidate_generator</tspan><tspan class="md" dx="6">候选形态</tspan></text>
+<text x="212.0" y="815" class="mod"><tspan class="mn">preflight</tspan><tspan class="md" dx="6">静态预检 Gate-A</tspan></text>
+<text x="212.0" y="834" class="mod"><tspan class="mn">scanner</tspan><tspan class="md" dx="6">项目扫描与形态识别</tspan></text>
+<text x="212.0" y="853" class="mod"><tspan class="mn">package_classifier</tspan><tspan class="md" dx="6">包类型分类</tspan></text>
+<text x="212.0" y="872" class="mod"><tspan class="mn">compatibility_checker</tspan><tspan class="md" dx="6">兼容检查</tspan></text>
+<text x="212.0" y="891" class="mod"><tspan class="mn">node_toolchain</tspan><tspan class="md" dx="6">Node 工具链</tspan></text>
+<text x="212.0" y="910" class="mod"><tspan class="mn">zip_processor</tspan><tspan class="md" dx="6">zip 校验与解压</tspan></text>
+<text x="212.0" y="929" class="mod"><tspan class="mn">folder_source</tspan><tspan class="md" dx="6">本机目录来源</tspan></text>
+<text x="212.0" y="948" class="mod"><tspan class="mn">git_source</tspan><tspan class="md" dx="6">GitHub 源浅克隆</tspan></text>
+<rect x="471.6" y="709" width="253.6" height="280" rx="9" fill="#fff" stroke="#059669" stroke-width="1.4"/>
+<rect x="471.6" y="709" width="253.6" height="30" rx="9" fill="#059669" opacity="0.14"/>
+<text x="483.6" y="729" class="ctitle" fill="#059669">构建与托管</text>
+<text x="483.6" y="757" class="csub">静态 / 前端构建 / 容器</text>
+<text x="483.6" y="777" class="mod"><tspan class="mn">hosting</tspan><tspan class="md" dx="6">静态托管与前端构建</tspan></text>
+<text x="483.6" y="796" class="mod"><tspan class="mn">host_build</tspan><tspan class="md" dx="6">宿主预构建</tspan></text>
+<text x="483.6" y="815" class="mod"><tspan class="mn">build_queue</tspan><tspan class="md" dx="6">构建队列与并发</tspan></text>
+<text x="483.6" y="834" class="mod"><tspan class="mn">build_process</tspan><tspan class="md" dx="6">可取消构建进程</tspan></text>
+<text x="483.6" y="853" class="mod"><tspan class="mn">build_sources</tspan><tspan class="md" dx="6">下载源与缓存</tspan></text>
+<text x="483.6" y="872" class="mod"><tspan class="mn">build_proxy</tspan><tspan class="md" dx="6">构建代理配置</tspan></text>
+<text x="483.6" y="891" class="mod"><tspan class="mn">dockerfile_templates</tspan><tspan class="md" dx="6">镜像模板</tspan></text>
+<text x="483.6" y="910" class="mod"><tspan class="mn">compose</tspan><tspan class="md" dx="6">Compose / .env 生成</tspan></text>
+<text x="483.6" y="929" class="mod"><tspan class="mn">rebuild_txn</tspan><tspan class="md" dx="6">先建后换事务</tspan></text>
+<text x="483.6" y="948" class="mod"><tspan class="mn">versions</tspan><tspan class="md" dx="6">镜像版本留档与 GC</tspan></text>
+<text x="483.6" y="967" class="mod"><tspan class="mn">generated_convergence</tspan><tspan class="md" dx="6">生成物收敛</tspan></text>
+<rect x="743.2" y="709" width="253.6" height="280" rx="9" fill="#fff" stroke="#059669" stroke-width="1.4"/>
+<rect x="743.2" y="709" width="253.6" height="30" rx="9" fill="#059669" opacity="0.14"/>
+<text x="755.2" y="729" class="ctitle" fill="#059669">运行时与网关</text>
+<text x="755.2" y="757" class="csub">容器 + 静态入口</text>
+<text x="755.2" y="777" class="mod"><tspan class="mn">docker_runtime</tspan><tspan class="md" dx="6">Docker 封装</tspan></text>
+<text x="755.2" y="796" class="mod"><tspan class="mn">container_identity</tspan><tspan class="md" dx="6">容器运行身份</tspan></text>
+<text x="755.2" y="815" class="mod"><tspan class="mn">resource_profiles</tspan><tspan class="md" dx="6">资源档位 → 限额</tspan></text>
+<text x="755.2" y="834" class="mod"><tspan class="mn">static_gateway</tspan><tspan class="md" dx="6">静态网关</tspan></text>
+<text x="755.2" y="853" class="mod"><tspan class="mn">gateway_service</tspan><tspan class="md" dx="6">Caddy 后台服务</tspan></text>
+<text x="755.2" y="872" class="mod"><tspan class="mn">admin_port</tspan><tspan class="md" dx="6">Caddy admin 端口</tspan></text>
+<text x="755.2" y="891" class="mod"><tspan class="mn">health</tspan><tspan class="md" dx="6">实例健康检查</tspan></text>
+<text x="755.2" y="910" class="mod"><tspan class="mn">route_prefix</tspan><tspan class="md" dx="6">健康端点路由前缀</tspan></text>
+<text x="755.2" y="929" class="mod"><tspan class="mn">probe</tspan><tspan class="md" dx="6">内部探针标记</tspan></text>
+<rect x="1014.8" y="709" width="253.6" height="280" rx="9" fill="#fff" stroke="#059669" stroke-width="1.4"/>
+<rect x="1014.8" y="709" width="253.6" height="30" rx="9" fill="#059669" opacity="0.14"/>
+<text x="1026.8" y="729" class="ctitle" fill="#059669">网络与访问地址</text>
+<text x="1026.8" y="757" class="csub">端口 · LAN · Tailnet</text>
+<text x="1026.8" y="777" class="mod"><tspan class="mn">ports</tspan><tspan class="md" dx="6">端口池 / 探测 / LAN IP</tspan></text>
+<text x="1026.8" y="796" class="mod"><tspan class="mn">lan_network</tspan><tspan class="md" dx="6">按网卡选择 LAN 地址</tspan></text>
+<text x="1026.8" y="815" class="mod"><tspan class="mn">lan_policy</tspan><tspan class="md" dx="6">LAN 地址策略</tspan></text>
+<text x="1026.8" y="834" class="mod"><tspan class="mn">tailscale_network</tspan><tspan class="md" dx="6">Tailscale 探测</tspan></text>
+<text x="1026.8" y="853" class="mod"><tspan class="mn">wsl_network</tspan><tspan class="md" dx="6">WSL 网络模式与暴露</tspan></text>
+<text x="1026.8" y="872" class="mod"><tspan class="mn">ownership</tspan><tspan class="md" dx="6">端口资源归属判定</tspan></text>
+<rect x="1286.4" y="709" width="253.6" height="280" rx="9" fill="#fff" stroke="#059669" stroke-width="1.4"/>
+<rect x="1286.4" y="709" width="253.6" height="30" rx="9" fill="#059669" opacity="0.14"/>
+<text x="1298.4" y="729" class="ctitle" fill="#059669">观测与统计</text>
+<text x="1298.4" y="757" class="csub">日志 · 资源 · 浏览量</text>
+<text x="1298.4" y="777" class="mod"><tspan class="mn">logs</tspan><tspan class="md" dx="6">实例日志读取与滚动</tspan></text>
+<text x="1298.4" y="796" class="mod"><tspan class="mn">stats</tspan><tspan class="md" dx="6">资源监控与统计</tspan></text>
+<text x="1298.4" y="815" class="mod"><tspan class="mn">pageviews</tspan><tspan class="md" dx="6">浏览量统计</tspan></text>
+<text x="1298.4" y="834" class="mod"><tspan class="mn">timeline</tspan><tspan class="md" dx="6">实例操作时间线</tspan></text>
+<text x="1298.4" y="853" class="mod"><tspan class="mn">build_diagnostics</tspan><tspan class="md" dx="6">构建失败分类</tspan></text>
+<text x="1298.4" y="872" class="mod"><tspan class="mn">frontend_staleness</tspan><tspan class="md" dx="6">前端产物时效</tspan></text>
+<text x="1298.4" y="891" class="mod"><tspan class="mn">verification_config</tspan><tspan class="md" dx="6">验证探针覆盖</tspan></text>
+<line x1="900" y1="1003" x2="900" y2="1029" stroke="#64748b" stroke-width="2" marker-end="url(#ah)"/>
+<text x="908" y="1020" class="alabel">读写配置 / 元数据 / 平台适配</text>
+<rect x="30" y="1037" width="1540" height="213" rx="14" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
+<rect x="30" y="1037" width="150" height="213" rx="14" fill="#d97706"/>
+<rect x="166" y="1037" width="14" height="213" fill="#d97706"/>
+<text x="105" y="1135.5" text-anchor="middle" class="ltitle">④ 基础设施层</text>
+<text x="105" y="1157.5" text-anchor="middle" class="lsub">Foundation</text>
+<text x="105" y="1174.5" text-anchor="middle" class="lsub">被引用最多的底座</text>
+<text x="105" y="1191.5" text-anchor="middle" class="lsub">供上层共同引用</text>
+<rect x="200.0" y="1051" width="253.6" height="185" rx="9" fill="#fff" stroke="#d97706" stroke-width="1.4"/>
+<rect x="200.0" y="1051" width="253.6" height="30" rx="9" fill="#d97706" opacity="0.14"/>
+<text x="212.0" y="1071" class="ctitle" fill="#d97706">配置与模型</text>
+<text x="212.0" y="1099" class="csub">被 30+ 个模块引用</text>
+<text x="212.0" y="1119" class="mod"><tspan class="mn">config</tspan><tspan class="md" dx="6">local-web.yml 全局配置</tspan></text>
+<text x="212.0" y="1138" class="mod"><tspan class="mn">models</tspan><tspan class="md" dx="6">local-web.json 实例清单</tspan></text>
+<text x="212.0" y="1157" class="mod"><tspan class="mn">paths</tspan><tspan class="md" dx="6">工作区 / 实例路径</tspan></text>
+<text x="212.0" y="1176" class="mod"><tspan class="mn">config_edit</tspan><tspan class="md" dx="6">配置文件共享写锁</tspan></text>
+<text x="212.0" y="1195" class="mod"><tspan class="mn">version_info</tspan><tspan class="md" dx="6">版本与 Build 号</tspan></text>
+<text x="212.0" y="1214" class="mod"><tspan class="mn">version_requirements</tspan><tspan class="md" dx="6">版本下限</tspan></text>
+<rect x="471.6" y="1051" width="253.6" height="185" rx="9" fill="#fff" stroke="#d97706" stroke-width="1.4"/>
+<rect x="471.6" y="1051" width="253.6" height="30" rx="9" fill="#d97706" opacity="0.14"/>
+<text x="483.6" y="1071" class="ctitle" fill="#d97706">持久化与并发</text>
+<text x="483.6" y="1099" class="csub">数据真相 + 互斥</text>
+<text x="483.6" y="1119" class="mod"><tspan class="mn">registry/connection</tspan><tspan class="md" dx="6">SQLite · 迁移</tspan></text>
+<text x="483.6" y="1138" class="mod"><tspan class="mn">registry/dao</tspan><tspan class="md" dx="6">实例/端口/事件 DAO</tspan></text>
+<text x="483.6" y="1157" class="mod"><tspan class="mn">file_lock</tspan><tspan class="md" dx="6">跨平台文件锁</tspan></text>
+<text x="483.6" y="1176" class="mod"><tspan class="mn">atomic_io</tspan><tspan class="md" dx="6">原子写文件</tspan></text>
+<text x="483.6" y="1195" class="mod"><tspan class="mn">import_activity</tspan><tspan class="md" dx="6">导入活动互斥</tspan></text>
+<rect x="743.2" y="1051" width="253.6" height="185" rx="9" fill="#fff" stroke="#d97706" stroke-width="1.4"/>
+<rect x="743.2" y="1051" width="253.6" height="30" rx="9" fill="#d97706" opacity="0.14"/>
+<text x="755.2" y="1071" class="ctitle" fill="#d97706">安全与权限</text>
+<text x="755.2" y="1099" class="csub">默认保护</text>
+<text x="755.2" y="1119" class="mod"><tspan class="mn">security</tspan><tspan class="md" dx="6">权限 · token · 默认保护</tspan></text>
+<text x="755.2" y="1138" class="csub">Agent 鉴权见 ① 的 agent/auth</text>
+<rect x="1014.8" y="1051" width="253.6" height="185" rx="9" fill="#fff" stroke="#d97706" stroke-width="1.4"/>
+<rect x="1014.8" y="1051" width="253.6" height="30" rx="9" fill="#d97706" opacity="0.14"/>
+<text x="1026.8" y="1071" class="ctitle" fill="#d97706">平台适配</text>
+<text x="1026.8" y="1099" class="csub">Linux / macOS / WSL2</text>
+<text x="1026.8" y="1119" class="mod"><tspan class="mn">platform_detect</tspan><tspan class="md" dx="6">平台与进程参数</tspan></text>
+<text x="1026.8" y="1138" class="mod"><tspan class="mn">platform_support</tspan><tspan class="md" dx="6">支持矩阵与门禁</tspan></text>
+<text x="1026.8" y="1157" class="mod"><tspan class="mn">directory_picker</tspan><tspan class="md" dx="6">原生目录选择</tspan></text>
+<rect x="1286.4" y="1051" width="253.6" height="185" rx="9" fill="#fff" stroke="#d97706" stroke-width="1.4"/>
+<rect x="1286.4" y="1051" width="253.6" height="30" rx="9" fill="#d97706" opacity="0.14"/>
+<text x="1298.4" y="1071" class="ctitle" fill="#d97706">通用设施</text>
+<text x="1298.4" y="1099" class="csub">全局引用（30+ 个模块）</text>
+<text x="1298.4" y="1119" class="mod"><tspan class="mn">errors</tspan><tspan class="md" dx="6">统一异常与错误码</tspan></text>
+<text x="1298.4" y="1138" class="mod"><tspan class="mn">logging</tspan><tspan class="md" dx="6">全局 / 实例日志</tspan></text>
+<line x1="900" y1="1250" x2="900" y2="1276" stroke="#64748b" stroke-width="2" marker-end="url(#ah)"/>
+<text x="908" y="1267" class="alabel">调用外部程序 / 读写磁盘</text>
+<rect x="30" y="1284" width="1540" height="130" rx="14" fill="#f1f5f9" stroke="#475569" stroke-width="1.5"/>
+<rect x="30" y="1284" width="150" height="130" rx="14" fill="#475569"/>
+<rect x="166" y="1284" width="14" height="130" fill="#475569"/>
+<text x="105" y="1341.0" text-anchor="middle" class="ltitle">⑤ 外部环境</text>
+<text x="105" y="1363.0" text-anchor="middle" class="lsub">宿主机真实环境</text>
+<text x="105" y="1380.0" text-anchor="middle" class="lsub">LWA 不替代，仅编排</text>
+<rect x="200.0" y="1298" width="213.3" height="102" rx="9" fill="#fff" stroke="#475569" stroke-width="1.4"/>
+<rect x="200.0" y="1298" width="213.3" height="30" rx="9" fill="#475569" opacity="0.14"/>
+<text x="212.0" y="1318" class="ctitle" fill="#475569">Docker / Compose</text>
+<text x="212.0" y="1346" class="mod"><tspan class="mn">Docker 29.0+</tspan><tspan class="md" dx="6">后端容器运行</tspan></text>
+<text x="212.0" y="1365" class="mod"><tspan class="mn">Compose 2.40.2+</tspan><tspan class="md" dx="6">多服务编排</tspan></text>
+<rect x="425.3" y="1298" width="213.3" height="102" rx="9" fill="#fff" stroke="#475569" stroke-width="1.4"/>
+<rect x="425.3" y="1298" width="213.3" height="30" rx="9" fill="#475569" opacity="0.14"/>
+<text x="437.3" y="1318" class="ctitle" fill="#475569">Caddy</text>
+<text x="437.3" y="1346" class="mod"><tspan class="mn">2.10.0+</tspan><tspan class="md" dx="6">路径别名 · 反代</tspan></text>
+<text x="437.3" y="1365" class="mod"><tspan class="mn">internal CA</tspan><tspan class="md" dx="6">HTTPS 证书</tspan></text>
+<rect x="650.7" y="1298" width="213.3" height="102" rx="9" fill="#fff" stroke="#475569" stroke-width="1.4"/>
+<rect x="650.7" y="1298" width="213.3" height="30" rx="9" fill="#475569" opacity="0.14"/>
+<text x="662.7" y="1318" class="ctitle" fill="#475569">构建工具链</text>
+<text x="662.7" y="1346" class="mod"><tspan class="mn">Node / pnpm</tspan><tspan class="md" dx="6">前端依赖与构建</tspan></text>
+<text x="662.7" y="1365" class="mod"><tspan class="mn">Git / GitHub</tspan><tspan class="md" dx="6">源码导入与升级</tspan></text>
+<rect x="876.0" y="1298" width="213.3" height="102" rx="9" fill="#fff" stroke="#475569" stroke-width="1.4"/>
+<rect x="876.0" y="1298" width="213.3" height="30" rx="9" fill="#475569" opacity="0.14"/>
+<text x="888.0" y="1318" class="ctitle" fill="#475569">系统服务</text>
+<text x="888.0" y="1346" class="mod"><tspan class="mn">systemd / launchd</tspan><tspan class="md" dx="6">开机自启动</tspan></text>
+<text x="888.0" y="1365" class="mod"><tspan class="mn">宿主 OS</tspan><tspan class="md" dx="6">Linux · macOS · WSL2</tspan></text>
+<rect x="1101.3" y="1298" width="213.3" height="102" rx="9" fill="#fff" stroke="#475569" stroke-width="1.4"/>
+<rect x="1101.3" y="1298" width="213.3" height="30" rx="9" fill="#475569" opacity="0.14"/>
+<text x="1113.3" y="1318" class="ctitle" fill="#475569">网络</text>
+<text x="1113.3" y="1346" class="mod"><tspan class="mn">LAN / Tailscale</tspan><tspan class="md" dx="6">对外访问入口</tspan></text>
+<text x="1113.3" y="1365" class="mod"><tspan class="mn">防火墙</tspan><tspan class="md" dx="6">LWA 不自动修改</tspan></text>
+<rect x="1326.7" y="1298" width="213.3" height="102" rx="9" fill="#fff" stroke="#475569" stroke-width="1.4"/>
+<rect x="1326.7" y="1298" width="213.3" height="30" rx="9" fill="#475569" opacity="0.14"/>
+<text x="1338.7" y="1318" class="ctitle" fill="#475569">Runtime 工作区</text>
+<text x="1338.7" y="1346" class="csub">磁盘存储</text>
+<text x="1338.7" y="1366" class="mod"><tspan class="mn">local-web.yml</tspan><tspan class="md" dx="6">全局配置</tspan></text>
+<text x="1338.7" y="1385" class="mod"><tspan class="mn">apps/ · inbox/</tspan><tspan class="md" dx="6">实例 · 投放</tspan></text>
+<rect x="30" y="1440" width="1540" height="226" rx="12" fill="#fff" stroke="#cbd5e1" stroke-width="1.2"/>
+<text x="48" y="1466" class="notet">阅读说明与分层约定</text>
+<text x="48" y="1490" class="note" xml:space="preserve">1. 依赖方向：接入层 → 编排层 → 领域能力层 → 基础设施层；CLI、管理页、Agent、MCP 四个入口共用同一套编排与领域代码，不各自实现业务规则（MCP 经回环 HTTP 调用 Agent API，最终落到同一套代码）。</text>
+<text x="48" y="1509" class="note" xml:space="preserve">2. 数据真相：实例目录内的 local-web.json 是单实例真相文件；registry/local-web.db（SQLite）是管理页与 lwa list 使用的全局查询索引；local-web.yml 是全局配置。</text>
+<text x="48" y="1528" class="note" xml:space="preserve">3. 实例交付流水线：导入（importer）→ 识别预检（evidence → candidate → preflight）→ 构建（hosting / docker）→ 托管运行（docker_runtime / static_gateway）→ 访问地址（ports / access）→ 健康与观测。</text>
+<text x="48" y="1547" class="note" xml:space="preserve">4. 已知的历史例外（按全部 import 静态核对，共 19 条下层引用上层，其中 16 条是函数内延迟导入）：</text>
+<text x="48" y="1566" class="note" xml:space="preserve">    · 领域层 → 编排层（16 条）：hosting → lifecycle / rollback / daemon / instance_settings；rebuild_txn、generated_convergence → lifecycle；compose、dockerfile_templates、host_build → instance_settings；</text>
+<text x="48" y="1585" class="note" xml:space="preserve">       static_gateway → access / capability / daemon；gateway_service → access_workflow / capability / service_failures；build_process → daemon。</text>
+<text x="48" y="1604" class="note" xml:space="preserve">    · 其他 3 条：logging → logs（基础设施 → 领域，延迟导入）；manager_service → manager_api（进程入口）、updater → cli（均为编排 → 接入，延迟导入）。</text>
+<text x="48" y="1623" class="note" xml:space="preserve">    · 仅 gateway_service → service_failures、host_build → instance_settings、static_gateway → daemon 为模块级导入，后续重构时优先收敛。</text>
+<text x="48" y="1642" class="note" xml:space="preserve">5. 横向模块（如 ports、lan_network、wsl_network）被 status / access / doctor / static_gateway 等同时使用（manager_api 另直接使用 wsl_network），改动其行为会同时影响多个自检与展示入口。</text>
+</svg>

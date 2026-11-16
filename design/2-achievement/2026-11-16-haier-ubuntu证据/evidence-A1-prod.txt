@@ -1,0 +1,19 @@
+[11/16/26 19:57:32] INFO     文件日志：/home/user/local-webpage-access/logs/lwa.
+                             log                                                
+── 访问地址可用性复核 ──
+  当前 LAN IP：10.181.224.39  后端：caddy  别名入口端口：8080
+  [OK  ] prd-draft-review-workflow-v1（runtime=docker-compose）
+           回环 :18000 → 200（78665B）
+           lanUrl http://10.181.224.39:18000 → 200（78665B）
+           routeUrl http://10.181.224.39:8080/prd-workflow-v3/ → 200（78665B）
+  [OK  ] distributed-wake-demo-portable（runtime=shared-static）
+           回环 :18003 → 200（2972B）
+           lanUrl http://10.181.224.39:18003 → 200（2972B）
+           routeUrl http://10.181.224.39:8080/wakeup-3d-demo-v1/ → 200（2972B）
+           监听进程：caddy
+  [OK  ] prd-review-flow-v0-2-7（runtime=docker-compose）
+           回环 :18001 → 200（52560B）
+           lanUrl http://10.181.224.39:18001 → 200（52560B）
+           routeUrl http://10.181.224.39:8080/prd-review-v2/ → 200（52560B）
+
+总体：OK（0 失败，0 警告）

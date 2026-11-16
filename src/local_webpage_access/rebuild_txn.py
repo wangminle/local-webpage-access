@@ -14,8 +14,10 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from local_webpage_access.errors import DockerError, HostingError
@@ -217,12 +219,114 @@ def ensure_env_rollback_ready(
     if env_local.exists() or references_env:
         raise HostingError(
             f"实例 {iid} 缺少可恢复的旧业务环境记录，已中止替换并保留旧容器；"
-            "请先将 .env.local 恢复到上次成功部署的内容后重试。"
-            "旧版指纹无法校验时，请在维护窗口备份并迁移旧容器的运行环境",
+            f"若现场 .env.local 就是上次成功部署的内容（旧版 v2 指纹无法自动证明），"
+            f"请执行 `lwa env record {iid}`：它会把运行中容器的环境与 .env.local 逐键比对，"
+            "全部一致才补记 last-good（不一致只列键名，需核对后加 --force 显式确认）。"
+            f"记录完成后重试本操作；详见 docs/runtime-workspace.md「旧实例升级到 v3」",
             instance_id=iid,
         )
     # 旧生成物没有业务环境引用，现场也没有文件：可确定旧环境为「无文件」。
     save_last_good_env(workspace, iid)
+
+
+@dataclass
+class EnvDiff:
+    """``.env.local`` 与运行容器环境的逐键比对结果。只含键名，绝不含取值（可能是密钥）。"""
+
+    changed: list[str] = field(default_factory=list)  # 容器里有该键但取值不同
+    missing: list[str] = field(default_factory=list)  # 容器里没有该键
+    unverifiable: list[str] = field(default_factory=list)  # 插值 / 继承宿主，无法逐键证明
+
+    @property
+    def matches(self) -> bool:
+        return not (self.changed or self.missing or self.unverifiable)
+
+
+_DOUBLE_QUOTE_ESCAPES = {"\\": "\\", '"': '"', "n": "\n", "r": "\r", "t": "\t"}
+_DOUBLE_QUOTE_ESCAPE_RE = re.compile(r'\\([\\"nrt])')
+_INLINE_COMMENT_RE = re.compile(r"\s+#")
+
+
+def _extract_quoted_env_value(value: str) -> tuple[str, str] | None:
+    """提取引号包裹的 env 值（允许闭合引号后跟空白与 ``#`` 行内注释）。"""
+    if not value or value[0] not in ("'", '"'):
+        return None
+    quote = value[0]
+    idx = 1
+    while idx < len(value):
+        ch = value[idx]
+        if quote == '"' and ch == "\\" and idx + 1 < len(value):
+            idx += 2
+            continue
+        if ch == quote:
+            rest = value[idx + 1 :].lstrip()
+            if not rest or rest.startswith("#"):
+                return quote, value[1:idx]
+            return None
+        idx += 1
+    return None
+
+
+def parse_env_file(path: Path) -> tuple[dict[str, str], list[str]]:
+    """解析 compose ``env_file`` 风格文件，返回 ``(可确定的键值, 无法确定的键)``。
+
+    支持注释、``export`` 前缀、单引号字面量、双引号转义与行内 `` #`` 注释。
+    含 ``$`` 插值的值（单引号除外）和无 ``=`` 的键（继承宿主环境）无法与容器环境逐键
+    证明，归入第二个列表，调用方须按「不一致」对待。
+    """
+    values: dict[str, str] = {}
+    unverifiable: list[str] = []
+    for raw in path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        key, sep, raw_value = line.partition("=")
+        key = key.strip()
+        if not key:
+            continue
+        if not sep:
+            unverifiable.append(key)
+            continue
+        if raw_value[:1] in (" ", "\t") and raw_value.lstrip().startswith("#"):
+            values[key] = ""
+            continue
+        value = raw_value.strip()
+        quoted = _extract_quoted_env_value(value)
+        if quoted is not None:
+            quote, body = quoted
+            if quote == "'":
+                values[key] = body
+                continue
+            if "$" in body:
+                unverifiable.append(key)
+                continue
+            values[key] = _DOUBLE_QUOTE_ESCAPE_RE.sub(
+                lambda m: _DOUBLE_QUOTE_ESCAPES[m.group(1)], body
+            )
+            continue
+        comment_match = _INLINE_COMMENT_RE.search(value)
+        if comment_match:
+            value = value[: comment_match.start()].rstrip()
+        if "$" in value:
+            unverifiable.append(key)
+            continue
+        values[key] = value
+    return values, unverifiable
+
+
+def compare_env_to_container(
+    values: dict[str, str], unverifiable: list[str], container_env: dict[str, str]
+) -> EnvDiff:
+    """``.env.local`` 的每个键必须在容器环境里存在且取值相同；容器多出的键（镜像/compose 提供）忽略。"""
+    diff = EnvDiff(unverifiable=sorted(set(unverifiable)))
+    for key, expected in sorted(values.items()):
+        if key not in container_env:
+            diff.missing.append(key)
+        elif container_env[key] != expected:
+            diff.changed.append(key)
+    return diff
 
 
 def save_last_good_env(workspace: Workspace, instance_id: str) -> None:

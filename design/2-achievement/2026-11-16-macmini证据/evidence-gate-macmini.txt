@@ -1,0 +1,40 @@
+# bash tests/gate.sh  （2026-11-16 19:46-19:49, Python 3.13.13, caddy v2.11.4, pytest -n 3 --dist loadgroup）
+
+=========================== short test summary info ============================
+SKIPPED [1] tests/scripts/test_agent_m1_acceptance.py:219: 设置 LWA_RUN_DOCKER_TESTS=1（且需 docker 命令）以启用真实 Docker 耗时用例
+SKIPPED [1] tests/scripts/test_bug944_tls_multi_san.py:483: 真实 Caddy TLS 握手端到端：设置 LWA_RUN_CADDY_TLS_E2E=1 启用
+SKIPPED [1] tests/scripts/test_bug944_tls_multi_san.py:529: 真实 Caddy TLS 握手端到端：设置 LWA_RUN_CADDY_TLS_E2E=1 启用
+SKIPPED [1] tests/scripts/test_docker_integration.py:59: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_integration.py:64: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_integration.py:69: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_integration.py:79: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_integration.py:144: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_integration.py:207: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_integration.py:301: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_integration.py:339: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_integration.py:403: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_integration.py:455: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_integration.py:506: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_integration.py:573: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_s3_01_docker_versions_integration.py:120: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_s3_01_docker_versions_integration.py:134: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_s3_01_docker_versions_integration.py:146: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_s3_01_docker_versions_integration.py:225: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_rebuild_txn_integration.py:99: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_rebuild_txn_integration.py:110: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_rebuild_txn_integration.py:128: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_apt_budget_integration.py:81: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+4974 passed, 23 skipped in 135.03s (0:02:15)
+
+==> [diff-check(工作区)] git diff --check
+
+==> [diff-check(暂存区)] git diff --cached --check
+
+==== gate 汇总 ====
+  PASS  ruff (0s)
+  PASS  pytest (136s)
+  PASS  diff-check(工作区) (0s)
+  PASS  diff-check(暂存区) (0s)
+gate: 全绿
+
+[exited with code 0]

@@ -221,6 +221,12 @@
       });
     }
     var primary = [];
+    // #156：设置了路径别名的实例，应用常按别名绝对前缀构建（VITE_BASE=/<alias>/），
+    // 端口直达会白屏。别名入口标「推荐」，端口链接 tooltip 说明并指向别名入口。
+    var hasAlias = !!(i.routeUrl && i.routeHost);
+    var portAliasHint = hasAlias
+      ? "；若应用按别名 /" + i.routeHost + "/ 构建，端口直达会白屏，请改用别名入口"
+      : "";
     if (i.lanUrl) {
       var hostOnly = i.lanReachability === "windows-host";
       primary.push(
@@ -230,6 +236,7 @@
           (hostOnly
             ? "WSL 内部地址，仅 Windows 宿主可达，不是局域网"
             : (mode === "tailscale" ? "Tailscale 端口访问" : "宿主端口访问（LAN IP）")) +
+          LWA.esc(portAliasHint) +
           '">' +
           (hostOnly ? "宿主" : "端口") +
           "</a>"
@@ -243,12 +250,27 @@
         : staleObs
           ? "观测已失效：网络或入口不匹配，或缺少有效 URL"
           : "Windows 局域网候选，尚未从其他设备验证";
+      var hostLanIsDirectPort = false;
+      if (hasAlias) {
+        try {
+          var hostLanPath = new URL(i.hostLanUrl).pathname || "/";
+          var aliasSeg = "/" + i.routeHost + "/";
+          hostLanIsDirectPort =
+            hostLanPath !== "/" + i.routeHost &&
+            hostLanPath.indexOf(aliasSeg) === -1;
+        } catch (_) {
+          hostLanIsDirectPort = false;
+        }
+      }
+      if (hostLanIsDirectPort) {
+        lanTitle += portAliasHint;
+      }
       var lanLabel = verified ? "局域网" : "局域网候选";
       primary.push(
         '<a href="' +
           LWA.esc(i.hostLanUrl) +
           '" target="_blank" rel="noopener" title="' +
-          lanTitle +
+          LWA.esc(lanTitle) +
           '">' +
           lanLabel +
           "</a>"
@@ -260,7 +282,8 @@
       primary.push(
         '<a href="' +
           LWA.esc(i.localhostUrl) +
-          '" target="_blank" rel="noopener" title="本机回环访问（127.0.0.1，LAN IP 漂移时兜底）">本机</a>'
+          '" target="_blank" rel="noopener" title="本机回环访问（127.0.0.1，LAN IP 漂移时兜底）' +
+          LWA.esc(portAliasHint) + '">本机</a>'
       );
     }
     var aliasHtml = "";
@@ -286,9 +309,12 @@
       aliasHtml =
         '<a href="' +
         LWA.esc(i.routeUrl) +
-        '" target="_blank" rel="noopener" title="路径别名入口">/' +
+        '" target="_blank" rel="noopener" title="路径别名入口（推荐：按别名构建的应用只有此入口可用）">/' +
         LWA.esc(i.routeHost || "") +
         "/</a>" +
+        (hasAlias
+          ? ' <em class="alias-preferred" title="按别名构建的应用端口直达会白屏，请优先使用此入口">推荐</em>'
+          : "") +
         guardBadge;
     }
     if (!primary.length && !aliasHtml) return '<span class="cell-muted">—</span>';

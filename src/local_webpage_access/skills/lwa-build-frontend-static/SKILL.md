@@ -95,8 +95,9 @@ Vite + React 项目：
 
 按框架设置（构建产物里资源引用变为相对路径或带 `/<alias>/` 前缀）：
 
-- **Vite**：`vite build --base=/<alias>/`（显式绑定别名，推荐），或
-  `base: './'`（相对，可消除绝对路径但不推荐作为最终方案，Router/API 仍需跟 `BASE_URL`）。
+- **Vite**：
+  - `base: './'`（**双入口兼容，推荐**）：端口直达与别名入口同时可用。hash 路由通常直接可用；history 路由还需运行时 `<base href>` 或 `BASE_URL` 推导路由/API 基址，防止深链接刷新时相对路径错层。
+  - `vite build --base=/<alias>/`（显式绑定别名）：仅别名入口可用，端口直达会白屏（受支持形态）。
 - **CRA**：不支持相对 base，需 `PUBLIC_URL=/<alias>` 构建。
 - **Next 静态导出**：`next.config.js` 设 `assetPrefix: '/<alias>/'` +
   `trailingSlash: true`。

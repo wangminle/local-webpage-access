@@ -15,6 +15,7 @@ from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import urljoin
 
+from local_webpage_access.atomic_io import atomic_write_bytes
 from local_webpage_access.config import Config
 from local_webpage_access.errors import GatewayError, LifecycleError, RecognitionError
 from local_webpage_access.file_lock import (
@@ -1311,9 +1312,52 @@ def _rollback_deferred_alias_after_failed_live_verify(
     """BUG-586：deferred 活验证失败后收敛三处状态（Caddy 片段 + manifest + registry）。
 
     deferred 别名是实例未 running 时设置的，失败后没有「上一个别名」可回退，
-    统一收敛为清除别名：删除别名片段并 best-effort reload、manifest 别名清空、
-    registry 对应子表同步。
+    统一收敛为清除别名：manifest 别名清空、registry 对应子表同步、删除别名片段
+    并 best-effort reload。
+
+    BUG-1031 / #157 C4：**先持久化、后动网关**。旧顺序先删片段并 reload，再写
+    manifest/registry，写盘失败（磁盘满/权限/SQLite 错误）会留下「片段已删、落盘仍是
+    旧别名」的撕裂状态。现在落盘（manifest → registry）任一步失败都会把已写入的
+    manifest 恢复为原字节并保持片段不动——三处同为「别名仍在」的一致状态，回滚失败
+    只告警（调用方随后照常抛出原活验证错误），下次启动会重新验证。
     """
+    manifest_path = workspace.app_manifest_path(instance_id)
+    desired = (getattr(manifest, "desiredAlias", None) or "").strip() or _current_alias(manifest)
+    cleared = manifest.model_copy(deep=True)
+    _apply_manifest_alias(cleared, config, None)
+    if desired:
+        cleared.desiredAlias = desired
+
+    original_bytes = manifest_path.read_bytes() if manifest_path.is_file() else None
+    try:
+        cleared.save(manifest_path)
+        if cleared.runtime == Runtime.DOCKER_COMPOSE and cleared.container is not None:
+            registry.upsert_container(instance_id, cleared.container.model_dump())
+        else:
+            static_dump = cleared.static.model_dump() if cleared.static else {}
+            registry.upsert_static_site(instance_id, static_dump)
+    except Exception as exc:  # noqa: BLE001 — 落盘类故障统一收敛为「保持原状」
+        if original_bytes is not None:
+            with contextlib.suppress(OSError):
+                atomic_write_bytes(manifest_path, original_bytes)
+        log.warning(
+            "实例 %s 别名 deferred 活验证失败后的回滚落盘失败（%s）；"
+            "已保持别名片段与 manifest/registry 原状，下次启动会重新验证",
+            instance_id,
+            exc,
+        )
+        with contextlib.suppress(Exception):
+            registry.add_event(
+                instance_id,
+                "path-alias",
+                f"别名 deferred 活验证失败，但回滚落盘失败（{str(exc)[:120]}），已保持原状",
+            )
+        return
+
+    # 持久化成功后才清理网关；内存中的 manifest 同步到已落盘的状态。
+    _apply_manifest_alias(manifest, config, None)
+    if desired:
+        manifest.desiredAlias = desired
     gateway = StaticGateway(workspace, config)
     try:
         _rollback_alias_config(
@@ -1326,23 +1370,14 @@ def _rollback_deferred_alias_after_failed_live_verify(
             runtime=manifest.runtime.value,
         )
         gateway.reload_all()
-    except GatewayError as exc:
-        log.warning("别名 deferred 活验证失败后回滚 reload 失败：%s", exc)
-    desired = (getattr(manifest, "desiredAlias", None) or "").strip() or _current_alias(manifest)
-    _apply_manifest_alias(manifest, config, None)
-    if desired:
-        manifest.desiredAlias = desired
-    manifest.save(workspace.app_manifest_path(instance_id))
-    if manifest.runtime == Runtime.DOCKER_COMPOSE and manifest.container is not None:
-        registry.upsert_container(instance_id, manifest.container.model_dump())
-    else:
-        static_dump = manifest.static.model_dump() if manifest.static else {}
-        registry.upsert_static_site(instance_id, static_dump)
-    registry.add_event(
-        instance_id,
-        "path-alias",
-        "别名 deferred 活验证失败，已回滚别名设置（片段/manifest/registry）",
-    )
+    except (GatewayError, OSError) as exc:
+        log.warning("别名 deferred 活验证失败后清理网关片段/reload 失败：%s", exc)
+    with contextlib.suppress(Exception):
+        registry.add_event(
+            instance_id,
+            "path-alias",
+            "别名 deferred 活验证失败，已回滚别名设置（片段/manifest/registry）",
+        )
 
 
 def maybe_restore_desired_alias_after_start(

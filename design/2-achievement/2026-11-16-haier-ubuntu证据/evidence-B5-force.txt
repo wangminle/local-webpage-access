@@ -1,0 +1,4 @@
+[11/16/26 19:58:57] INFO     文件日志：/home/user/lwa-accept-20261116/ws154/logs
+                             /lwa.log                                           
+已按 --force 记录 last-good 业务环境：acc154-flaskr（存在差异，已写审计事件）
+现在可以重试 lwa rebuild / restart / recover acc154-flaskr。

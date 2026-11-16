@@ -94,7 +94,7 @@ def main_callback(
 
 @app.command()
 def version() -> None:
-    """显示版本号（与 Git commit 主题 ``V0.10.1-Build...`` 对齐）。"""
+    """显示版本号（与 Git commit 主题 ``V0.10.2-Build...`` 对齐）。"""
     from local_webpage_access.version_info import display_version
 
     typer.echo(display_version())
@@ -275,6 +275,7 @@ def _register_all() -> None:
         autostart,
         ca,
         daemon,
+        env,
         gateway,
         manager,
         probe,
@@ -293,6 +294,7 @@ def _register_all() -> None:
     app.add_typer(access.app, name="access")
     app.add_typer(autostart.app, name="autostart")
     app.add_typer(daemon.app, name="daemon")
+    app.add_typer(env.app, name="env")
     app.add_typer(manager.app, name="manager")
     app.add_typer(gateway.app, name="gateway")
     app.add_typer(registry.app, name="registry")

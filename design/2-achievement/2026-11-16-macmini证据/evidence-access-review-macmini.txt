@@ -1,0 +1,118 @@
+── 访问地址可用性复核 ──
+  当前 LAN IP：10.180.106.155  后端：caddy  别名入口端口：8080
+  [WARN] voiceprint-v3-demo（runtime=shared-static）
+           回环 :18005 → 200（549B）
+           lanUrl http://10.180.106.155:18005 → 200（549B）
+           routeUrl https://10.180.106.155:8443/vp-app-demo-v3/ → 200（549B）
+           ⚠ /api/：根路径 404，带前缀 549 字节（IMP-055 API 错位）
+           ⚠ /api/v1/：根路径 404，带前缀 549 字节（IMP-055 API 错位）
+           监听进程：caddy
+           · IMP-055 API 路径错位：绝对 API 路径 /api/ 在别名入口根返回 404，带前缀 /vp-app-demo-v3/api/ 路由存在（返回 200，549 字节）--前端 API 客户端需从 BASE_URL 派生请求路径（如 /vp-app-demo-v3/api/v1），而非绝对 /api/v1
+           · IMP-055 API 路径错位：绝对 API 路径 /api/v1/ 在别名入口根返回 404，带前缀 /vp-app-demo-v3/api/v1/ 路由存在（返回 200，549 字节）--前端 API 客户端需从 BASE_URL 派生请求路径（如 /vp-app-demo-v3/api/v1），而非绝对 /api/v1
+  [OK  ] 3d-demo-family-wakeup（runtime=shared-static）
+           回环 :18000 → 200（2972B）
+           lanUrl http://10.180.106.155:18000 → 200（2972B）
+           routeUrl https://10.180.106.155:8443/3d-demo-family-wakeup/ → 200（2972B）
+           监听进程：caddy
+  [WARN] prd-review-v035（runtime=docker-compose）
+           回环 :18004 → 200（49976B）
+           lanUrl http://10.180.106.155:18004 → 200（49976B）
+           routeUrl https://10.180.106.155:8443/prd-review/ → 200（49976B）
+           ⚠ /api/auth/me：根路径 404，带前缀 34 字节（IMP-055 API 错位）
+           ⚠ /api/chat/models：根路径 404，带前缀 34 字节（IMP-055 API 错位）
+           监听进程：com.docke
+           · IMP-055 API 路径错位：绝对 API 路径 /api/auth/me 在别名入口根返回 404，带前缀 /prd-review/api/auth/me 路由存在（返回 401，34 字节）--前端 API 客户端需从 BASE_URL 派生请求路径（如 /prd-review/api/v1），而非绝对 /api/v1
+           · IMP-055 API 路径错位：绝对 API 路径 /api/chat/models 在别名入口根返回 404，带前缀 /prd-review/api/chat/models 路由存在（返回 401，34 字节）--前端 API 客户端需从 BASE_URL 派生请求路径（如 /prd-review/api/v1），而非绝对 /api/v1
+           ℹ IMP-055 API 路径仅以 GET 探测无法判定（入口根与带前缀均 404，可能为仅接受非 GET 的端点）：/api/auth/login, /api/auth/register, /api/auth/password——不确定，不计错位
+  [OK  ] 3（runtime=shared-static）
+           回环 :18008 → 200（739922B）
+           lanUrl http://10.180.106.155:18008 → 200（739922B）
+           routeUrl https://10.180.106.155:8443/3d-kakeya-animation/ → 200（739922B）
+           监听进程：caddy
+  [WARN] multidevices-arbitration-simulator（runtime=shared-static）
+           回环 :18013 → 200（1369B）
+           lanUrl http://10.180.106.155:18013 → 200（1369B）
+           routeUrl https://10.180.106.155:8443/multi-devices-online-arbitration/ → 200（1369B）
+           ⚠ /api/：根路径 404，带前缀 1369 字节（IMP-055 API 错位）
+           ⚠ /api/v1/：根路径 404，带前缀 1369 字节（IMP-055 API 错位）
+           监听进程：caddy
+           · IMP-055 API 路径错位：绝对 API 路径 /api/ 在别名入口根返回 404，带前缀 /multi-devices-online-arbitration/api/ 路由存在（返回 200，1369 字节）--前端 API 客户端需从 BASE_URL 派生请求路径（如 /multi-devices-online-arbitration/api/v1），而非绝对 /api/v1
+           · IMP-055 API 路径错位：绝对 API 路径 /api/v1/ 在别名入口根返回 404，带前缀 /multi-devices-online-arbitration/api/v1/ 路由存在（返回 200，1369 字节）--前端 API 客户端需从 BASE_URL 派生请求路径（如 /multi-devices-online-arbitration/api/v1），而非绝对 /api/v1
+           ℹ 端口直达 :18013 的入口 HTML 引用 /multi-devices-online-arbitration/ 前缀资源（应用按别名构建），直接打开端口会白屏；请使用别名入口 https://10.180.106.155:8443/multi-devices-online-arbitration/。如需端口直达与别名入口同时可用，应用应使用相对 base（Vite: base: './'）
+  [OK  ] backend（runtime=docker-compose）
+           回环 :18009 → 200（495B）
+           lanUrl http://10.180.106.155:18009 → 200（495B）
+           routeUrl https://10.180.106.155:8443/home-bookshelf/ → 200（495B）
+           监听进程：com.docke
+           ℹ 端口直达 :18009 的入口 HTML 引用 /home-bookshelf/ 前缀资源（应用按别名构建），直接打开端口会白屏；请使用别名入口 https://10.180.106.155:8443/home-bookshelf/。如需端口直达与别名入口同时可用，应用应使用相对 base（Vite: base: './'）
+           ℹ IMP-055 API 路径仅以 GET 探测无法判定（入口根与带前缀均 404，可能为仅接受非 GET 的端点）：/api/v1/——不确定，不计错位
+  [OK  ] patent-disclosure-workflow-v1（runtime=docker-compose）
+           回环 :18002 → 200（91801B）
+           lanUrl http://10.180.106.155:18002 → 200（91801B）
+           routeUrl https://10.180.106.155:8443/patent-disclosure/ → 200（91801B）
+           监听进程：com.docke
+  [OK  ] prototype（runtime=shared-static）
+           回环 :18007 → 200（22584B）
+           lanUrl http://10.180.106.155:18007 → 200（22584B）
+           routeUrl https://10.180.106.155:8443/command-intent-link/ → 200（22584B）
+           监听进程：caddy
+  [OK  ] lwa-site-diswakeup-analysis（runtime=shared-static）
+           回环 :18003 → 200（75934B）
+           lanUrl http://10.180.106.155:18003 → 200（75934B）
+           routeUrl https://10.180.106.155:8443/sync-wakeup-stats/ → 200（75934B）
+           监听进程：caddy
+  [OK  ] translation-pipeline-animation（runtime=shared-static）
+           回环 :18012 → 200（79237B）
+           lanUrl http://10.180.106.155:18012 → 200（79237B）
+           routeUrl https://10.180.106.155:8443/translation-pipeline/ → 200（79237B）
+           监听进程：caddy
+  [WARN] v2（runtime=shared-static）
+           回环 :18014 → 200（2015B）
+           lanUrl http://10.180.106.155:18014 → 200（2015B）
+           routeUrl https://10.180.106.155:8443/new-wakeup-3d-multi-steps/ → 200（2015B）
+           ⚠ /api/：根路径 404，带前缀 2015 字节（IMP-055 API 错位）
+           ⚠ /api/v1/：根路径 404，带前缀 2015 字节（IMP-055 API 错位）
+           监听进程：caddy
+           · IMP-055 API 路径错位：绝对 API 路径 /api/ 在别名入口根返回 404，带前缀 /new-wakeup-3d-multi-steps/api/ 路由存在（返回 200，2015 字节）--前端 API 客户端需从 BASE_URL 派生请求路径（如 /new-wakeup-3d-multi-steps/api/v1），而非绝对 /api/v1
+           · IMP-055 API 路径错位：绝对 API 路径 /api/v1/ 在别名入口根返回 404，带前缀 /new-wakeup-3d-multi-steps/api/v1/ 路由存在（返回 200，2015 字节）--前端 API 客户端需从 BASE_URL 派生请求路径（如 /new-wakeup-3d-multi-steps/api/v1），而非绝对 /api/v1
+           ℹ 端口直达 :18014 的入口 HTML 引用 /new-wakeup-3d-multi-steps/ 前缀资源（应用按别名构建），直接打开端口会白屏；请使用别名入口 https://10.180.106.155:8443/new-wakeup-3d-multi-steps/。如需端口直达与别名入口同时可用，应用应使用相对 base（Vite: base: './'）
+  [OK  ] 500ms（runtime=shared-static）
+           回环 :18001 → 200（320311B）
+           lanUrl http://10.180.106.155:18001 → 200（320311B）
+           routeUrl https://10.180.106.155:8443/wakeup-500ms-analysis/ → 200（320311B）
+           监听进程：caddy
+  [WARN] funasr-workbench（runtime=docker-compose）
+           回环 :18006 → 200（437B）
+           lanUrl http://10.180.106.155:18006 → 200（437B）
+           routeUrl https://10.180.106.155:8443/funasr-workbench/ → 200（437B）
+           ⚠ /api/auth/me：根路径 404，带前缀 34 字节（IMP-055 API 错位）
+           ⚠ /api/projects：根路径 404，带前缀 34 字节（IMP-055 API 错位）
+           监听进程：com.docke
+           · IMP-055 API 路径错位：绝对 API 路径 /api/auth/me 在别名入口根返回 404，带前缀 /funasr-workbench/api/auth/me 路由存在（返回 401，34 字节）--前端 API 客户端需从 BASE_URL 派生请求路径（如 /funasr-workbench/api/v1），而非绝对 /api/v1
+           · IMP-055 API 路径错位：绝对 API 路径 /api/projects 在别名入口根返回 404，带前缀 /funasr-workbench/api/projects 路由存在（返回 401，34 字节）--前端 API 客户端需从 BASE_URL 派生请求路径（如 /funasr-workbench/api/v1），而非绝对 /api/v1
+           ℹ 端口直达 :18006 的入口 HTML 引用 /funasr-workbench/ 前缀资源（应用按别名构建），直接打开端口会白屏；请使用别名入口 https://10.180.106.155:8443/funasr-workbench/。如需端口直达与别名入口同时可用，应用应使用相对 base（Vite: base: './'）
+           ℹ IMP-055 API 路径仅以 GET 探测无法判定（入口根与带前缀均 404，可能为仅接受非 GET 的端点）：/api/auth/login, /api/auth/logout——不确定，不计错位
+  [OK  ] 3d（runtime=shared-static）
+           回环 :18010 → 200（7043B）
+           lanUrl http://10.180.106.155:18010 → 200（7043B）
+           routeUrl https://10.180.106.155:8443/lipid-atlas/ → 200（7043B）
+           监听进程：caddy
+  [OK  ] vllm-gguf（runtime=shared-static）
+           回环 :18011 → 200（57108B）
+           lanUrl http://10.180.106.155:18011 → 200（57108B）
+           routeUrl https://10.180.106.155:8443/vllm-gguf/ → 200（57108B）
+           监听进程：caddy
+
+总体：WARN（0 失败，5 警告）
+
+── 构建兼容（G6 / IMP-023）──
+  无静态资源重建候选（未检出 IMP-023 绝对路径资源错位）
+
+── API 路径错位（IMP-055）──
+  以下实例的绝对 API 路径（/api/...）在别名入口根返回空 200 或失败，带别名前缀时有响应。前端 API 客户端需从 BASE_URL 派生请求路径：
+    · voiceprint-v3-demo
+    · prd-review-v035
+    · multidevices-arbitration-simulator
+    · v2
+    · funasr-workbench
+  方案 B：构建时设 --base=/<alias>/，API 客户端从 import.meta.env.BASE_URL 派生

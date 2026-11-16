@@ -166,6 +166,12 @@ class InstanceAccessReport:
     port_listener: PortListener | None = None
     status: str = "ok"  # ok / warn / fail / skip
     findings: list[str] = field(default_factory=list)
+    # #155：证据不足的“不确定”说明（INFO）。只展示，不参与 status 计算，
+    # 与 findings（真问题，非空即 WARN）严格区分。
+    notes: list[str] = field(default_factory=list)
+    # #156：端口直达入口 HTML 引用 /<alias>/ 前缀资源——按别名（方案 B）构建，
+    # 端口直达会白屏。是受支持的设计，只作 INFO 提示，不影响 status。
+    port_direct_blank: bool = False
 
     @property
     def needs_rebuild(self) -> bool:
@@ -192,6 +198,8 @@ class InstanceAccessReport:
             "routeUrl": self.route_url,
             "status": self.status,
             "findings": self.findings,
+            "notes": self.notes,
+            "portDirectBlank": self.port_direct_blank,
             "lanUrlStale": self.lan_url_stale,
             "needsRebuild": self.needs_rebuild,
         }
@@ -1334,7 +1342,8 @@ def _check_api_paths(
             uncertain_paths.append(api_path)
 
     if uncertain_paths:
-        rep.findings.append(
+        # #155：证据不足不计错位，也不升 WARN——记入 notes（INFO），不进 findings。
+        rep.notes.append(
             "IMP-055 API 路径仅以 GET 探测无法判定（入口根与带前缀均 404，"
             "可能为仅接受非 GET 的端点）："
             + ", ".join(uncertain_paths[:5])
@@ -1537,6 +1546,7 @@ def _review_instance(
             )
         elif route_probe.content_length and route_probe.content_length > 0:
             _check_subresources(rep, config, path_alias, ssl_context=entry_ctx)
+            _check_port_direct_alias(rep, host_port, path_alias, route_target)
             # IMP-055：对照绝对 API 路径在别名入口根 vs 带前缀
             # 评审-组8：staticGatewayPort=None 时不再拼 :None URL（死路径）
             entry_html = (
@@ -1578,6 +1588,29 @@ def _fill_port_listener(rep: InstanceAccessReport, host_port: int) -> None:
             )
             if rep.status == "ok":
                 rep.status = "warn"
+
+
+def _check_port_direct_alias(
+    rep: InstanceAccessReport, host_port: int, path_alias: str, route_target: str
+) -> None:
+    """#156：端口直达入口的 HTML 若引用 ``/<alias>/`` 前缀资源，端口直达会白屏。
+
+    这是按别名（方案 B，``VITE_BASE=/<alias>/``）构建的受支持形态，所以只写 INFO
+    （``notes``）并给出正确入口，不升 WARN（与 #155 同口径：设计内行为不制造噪声）。
+    相对 base（``base: './'``）或根 base 的产物端口根不引用别名前缀，不提示。
+    """
+    html = _fetch_text(f"http://127.0.0.1:{host_port}/")
+    if not html:
+        return
+    prefix = f"/{path_alias}/"
+    if not any(p.startswith(prefix) for p in _extract_absolute_resources(html)):
+        return
+    rep.port_direct_blank = True
+    rep.notes.append(
+        f"端口直达 :{host_port} 的入口 HTML 引用 {prefix} 前缀资源（应用按别名构建），"
+        f"直接打开端口会白屏；请使用别名入口 {route_target}。"
+        "如需端口直达与别名入口同时可用，应用应使用相对 base（Vite: base: './'）"
+    )
 
 
 def _check_subresources(
@@ -1885,6 +1918,8 @@ def format_review_report(
             lines.append(f"           监听进程：{', '.join(sorted(set(rep.port_listener.names)))}")
         for f in rep.findings:
             lines.append(f"           · {f}")
+        for n in rep.notes:
+            lines.append(f"           ℹ {n}")
     lines.append("")
     n_fail = sum(1 for r in report.instances if r.status == "fail")
     n_warn = sum(1 for r in report.instances if r.status == "warn")

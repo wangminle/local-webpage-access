@@ -1,0 +1,15 @@
+[11/16/26 19:58:51] INFO     文件日志：/home/user/lwa-accept-20261116/ws154/logs
+                             /lwa.log                                           
+                    ERROR    [LIFECYCLE_ERROR] 实例 acc154-flaskr 的 .env.local 
+                             与运行中容器环境不一致，未记录                     
+                             last-good（只列键名）：                            
+                               - 取值不同：API_TOKEN                            
+                               - 容器中缺失：EXTRA_KEY                          
+                             请先把 .env.local                                  
+                             恢复为上次成功部署的内容；确认现场文件确实可信且接 
+                             受风险时，可加 --force 显式记录：lwa env record    
+                             acc154-flaskr --force                              
+[LIFECYCLE_ERROR] 实例 acc154-flaskr 的 .env.local 与运行中容器环境不一致，未记录 last-good（只列键名）：
+  - 取值不同：API_TOKEN
+  - 容器中缺失：EXTRA_KEY
+请先把 .env.local 恢复为上次成功部署的内容；确认现场文件确实可信且接受风险时，可加 --force 显式记录：lwa env record acc154-flaskr --force

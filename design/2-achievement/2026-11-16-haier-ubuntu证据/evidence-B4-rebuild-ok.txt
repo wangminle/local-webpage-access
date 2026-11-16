@@ -1,0 +1,35 @@
+[11/16/26 19:59:20] INFO     文件日志：/home/user/lwa-accept-20261116/ws154/logs
+                             /lwa.log                                           
+[11/16/26 19:59:21] INFO     lifecycle_stage instance=acc154-flaskr             
+                             stage=host_start                                   
+                    INFO     实例 acc154-flaskr：容器将以非 root 身份 1000:1000 
+                             运行（对齐宿主 data/ 属主）                        
+                    INFO     已生成                                             
+                             Dockerfile：/home/user/lwa-accept-20261116/ws154/ap
+                             ps/acc154-flaskr/docker/Dockerfile                 
+                    INFO     lifecycle_stage instance=acc154-flaskr             
+                             stage=dockerfile_ready                             
+                    INFO     复用容器实例 acc154-flaskr 的端口 23100            
+                    INFO     已生成                                             
+                             compose.yaml：/home/user/lwa-accept-20261116/ws154/
+                             apps/acc154-flaskr/docker/compose.yaml             
+                    WARNING  A.R01：未确认应用消费                              
+                             DATABASE_URL，跳过自动注入（实例 acc154-flaskr）   
+                    INFO     已生成                                             
+                             .env：/home/user/lwa-accept-20261116/ws154/apps/acc
+                             154-flaskr/docker/.env                             
+                    INFO     lifecycle_stage instance=acc154-flaskr             
+                             stage=compose_ready                                
+                    INFO     lifecycle_stage instance=acc154-flaskr             
+                             stage=compose_build_start                          
+                    INFO     lifecycle_stage instance=acc154-flaskr             
+                             stage=compose_build_done                           
+[11/16/26 19:59:22] WARNING  实例 acc154-flaskr 从容器 /app/instance            
+                             救援时保留宿主已有文件：flaskr.sqlite              
+[11/16/26 19:59:23] INFO     lifecycle_stage instance=acc154-flaskr             
+                             stage=compose_up_start                             
+                    INFO     lifecycle_stage instance=acc154-flaskr             
+                             stage=compose_up_done                              
+[11/16/26 19:59:25] INFO     容器实例 acc154-flaskr                             
+                             已启动（RUNNING（验证有警告）），端口 23100        
+已重建实例：acc154-flaskr

@@ -20,6 +20,7 @@ import shutil
 import sys
 import threading
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -2121,6 +2122,118 @@ def stop_instance_op(
     with instance_lock(workspace, instance_id):
         _ensure_revision_locked(registry, instance_id, expected_revision)
         return stop_instance(workspace, config, registry, instance_id)
+
+
+@dataclass
+class EnvRecordResult:
+    """``lwa env record`` 结果。只含键名，不含任何环境取值。"""
+
+    instance_id: str
+    recorded: bool = False
+    already_recorded: bool = False
+    matches: bool = True
+    changed: list[str] = field(default_factory=list)
+    missing: list[str] = field(default_factory=list)
+    unverifiable: list[str] = field(default_factory=list)
+    env_file_absent: bool = False
+
+
+def record_instance_env(
+    workspace: Workspace,
+    registry: Registry,
+    instance_id: str,
+    *,
+    force: bool = False,
+) -> EnvRecordResult:
+    """issue #154：为 v2 基线旧实例补记 last-good 业务环境（官方迁移路径）。
+
+    读取运行容器 ``Config.Env``，与 ``docker/.env.local`` 逐键比对：全部一致才写
+    ``.env-good``（0600 + ``recorded``）。任何差异/无法证明的键默认拒绝并只列键名；
+    ``force=True`` 表示用户已核对并显式确认，仍记审计事件（含键名，不含取值）。
+    已有记录时不覆盖（幂等 no-op）。持实例锁，与生命周期操作互斥。
+    """
+    from local_webpage_access import rebuild_txn
+    from local_webpage_access.docker_runtime import DockerRuntime
+    from local_webpage_access.errors import DockerError
+
+    with instance_lock(workspace, instance_id):
+        manifest_path = workspace.app_manifest_path(instance_id)
+        if not manifest_path.is_file():
+            raise LifecycleError(f"实例 {instance_id} 不存在", instance_id=instance_id)
+        manifest = InstanceManifest.load(manifest_path)
+        if manifest.container is None:
+            raise LifecycleError(
+                f"实例 {instance_id} 不是容器实例，没有需要记录的容器业务环境",
+                instance_id=instance_id,
+            )
+        result = EnvRecordResult(instance_id=instance_id)
+        good_dir = workspace.app_docker(instance_id) / rebuild_txn.LAST_GOOD_DIRNAME
+        if (good_dir / "recorded").is_file():
+            result.already_recorded = True
+            return result
+
+        try:
+            container_env = DockerRuntime(workspace, registry).container_env(instance_id)
+        except DockerError as exc:
+            raise LifecycleError(
+                f"无法读取实例 {instance_id} 的容器环境，未记录：{exc}", instance_id=instance_id
+            ) from exc
+        if container_env is None:
+            raise LifecycleError(
+                f"实例 {instance_id} 没有可比对的容器（需要已创建的旧容器；"
+                "容器不存在时无需迁移，直接 lwa start / rebuild 即可）",
+                instance_id=instance_id,
+            )
+
+        env_local = workspace.app_env_local_path(instance_id)
+        if env_local.is_file():
+            values, unverifiable = rebuild_txn.parse_env_file(env_local)
+            diff = rebuild_txn.compare_env_to_container(values, unverifiable, container_env)
+            result.changed, result.missing = diff.changed, diff.missing
+            result.unverifiable = diff.unverifiable
+            result.matches = diff.matches
+        else:
+            compose = workspace.app_compose_path(instance_id)
+            references = compose.is_file() and ".env.local" in compose.read_text(encoding="utf-8")
+            result.env_file_absent = True
+            result.matches = not references  # 引用却缺文件：容器可能带有值，无法证明
+        if not result.matches and not force:
+            raise LifecycleError(_env_record_refusal(instance_id, result), instance_id=instance_id)
+
+        rebuild_txn.save_last_good_env(workspace, instance_id)
+        result.recorded = True
+        if result.matches:
+            message = "last-good 业务环境已由 lwa env record 补记（运行容器环境与 .env.local 逐键一致）"
+        else:
+            parts = [
+                f"取值不同：{', '.join(result.changed)}" if result.changed else "",
+                f"容器缺失：{', '.join(result.missing)}" if result.missing else "",
+                f"无法验证：{', '.join(result.unverifiable)}" if result.unverifiable else "",
+                "引用 .env.local 但文件缺失" if result.env_file_absent else "",
+            ]
+            message = (
+                "last-good 业务环境由 lwa env record --force 在用户确认下补记，"
+                "与运行容器存在差异（" + "；".join(p for p in parts if p) + "）"
+            )
+        registry.add_event(instance_id, "env_record", message)
+        return result
+
+
+def _env_record_refusal(instance_id: str, result: EnvRecordResult) -> str:
+    lines = [f"实例 {instance_id} 的 .env.local 与运行中容器环境不一致，未记录 last-good（只列键名）："]
+    if result.env_file_absent:
+        lines.append("  - compose 引用 .env.local 但文件缺失，无法证明容器环境")
+    if result.changed:
+        lines.append(f"  - 取值不同：{', '.join(result.changed)}")
+    if result.missing:
+        lines.append(f"  - 容器中缺失：{', '.join(result.missing)}")
+    if result.unverifiable:
+        lines.append(f"  - 无法验证（含 $ 插值或继承宿主环境）：{', '.join(result.unverifiable)}")
+    lines.append(
+        "请先把 .env.local 恢复为上次成功部署的内容；确认现场文件确实可信且接受风险时，"
+        f"可加 --force 显式记录：lwa env record {instance_id} --force"
+    )
+    return "\n".join(lines)
 
 
 def restart_instance(

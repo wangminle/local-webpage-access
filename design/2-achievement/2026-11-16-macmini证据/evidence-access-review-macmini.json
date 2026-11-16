@@ -1,0 +1,1548 @@
+{
+  "lanIp": "10.180.106.155",
+  "backend": "caddy",
+  "staticGatewayPort": 8080,
+  "overall": "warn",
+  "needsRebuild": [],
+  "instances": [
+    {
+      "instanceId": "voiceprint-v3-demo",
+      "runtime": "shared-static",
+      "hostPort": 18005,
+      "pathAlias": "vp-app-demo-v3",
+      "lanUrl": "http://10.180.106.155:18005",
+      "routeUrl": "https://10.180.106.155:8443/vp-app-demo-v3/",
+      "status": "warn",
+      "findings": [
+        "IMP-055 API 路径错位：绝对 API 路径 /api/ 在别名入口根返回 404，带前缀 /vp-app-demo-v3/api/ 路由存在（返回 200，549 字节）--前端 API 客户端需从 BASE_URL 派生请求路径（如 /vp-app-demo-v3/api/v1），而非绝对 /api/v1",
+        "IMP-055 API 路径错位：绝对 API 路径 /api/v1/ 在别名入口根返回 404，带前缀 /vp-app-demo-v3/api/v1/ 路由存在（返回 200，549 字节）--前端 API 客户端需从 BASE_URL 派生请求路径（如 /vp-app-demo-v3/api/v1），而非绝对 /api/v1"
+      ],
+      "notes": [],
+      "portDirectBlank": false,
+      "lanUrlStale": false,
+      "needsRebuild": false,
+      "localhostProbe": {
+        "url": "http://127.0.0.1:18005/",
+        "statusCode": 200,
+        "contentLength": 549,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "lanProbe": {
+        "url": "http://10.180.106.155:18005",
+        "statusCode": 200,
+        "contentLength": 549,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "routeProbe": {
+        "url": "https://10.180.106.155:8443/vp-app-demo-v3/",
+        "statusCode": 200,
+        "contentLength": 549,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "apiFindings": [
+        {
+          "path": "/api/",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/vp-app-demo-v3/api/",
+            "statusCode": 200,
+            "contentLength": 549,
+            "ok": true,
+            "contentType": "text/html"
+          },
+          "mismatch": true,
+          "uncertain": false
+        },
+        {
+          "path": "/api/v1/",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/v1/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/vp-app-demo-v3/api/v1/",
+            "statusCode": 200,
+            "contentLength": 549,
+            "ok": true,
+            "contentType": "text/html"
+          },
+          "mismatch": true,
+          "uncertain": false
+        }
+      ],
+      "portListener": {
+        "port": 18005,
+        "pids": [
+          "9378"
+        ],
+        "names": [
+          "caddy"
+        ],
+        "ok": true
+      }
+    },
+    {
+      "instanceId": "3d-demo-family-wakeup",
+      "runtime": "shared-static",
+      "hostPort": 18000,
+      "pathAlias": "3d-demo-family-wakeup",
+      "lanUrl": "http://10.180.106.155:18000",
+      "routeUrl": "https://10.180.106.155:8443/3d-demo-family-wakeup/",
+      "status": "ok",
+      "findings": [],
+      "notes": [],
+      "portDirectBlank": false,
+      "lanUrlStale": false,
+      "needsRebuild": false,
+      "localhostProbe": {
+        "url": "http://127.0.0.1:18000/",
+        "statusCode": 200,
+        "contentLength": 2972,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "lanProbe": {
+        "url": "http://10.180.106.155:18000",
+        "statusCode": 200,
+        "contentLength": 2972,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "routeProbe": {
+        "url": "https://10.180.106.155:8443/3d-demo-family-wakeup/",
+        "statusCode": 200,
+        "contentLength": 2972,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "apiFindings": [
+        {
+          "path": "/api/",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/3d-demo-family-wakeup/api/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        },
+        {
+          "path": "/api/v1/",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/v1/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/3d-demo-family-wakeup/api/v1/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        }
+      ],
+      "portListener": {
+        "port": 18000,
+        "pids": [
+          "9378"
+        ],
+        "names": [
+          "caddy"
+        ],
+        "ok": true
+      }
+    },
+    {
+      "instanceId": "prd-review-v035",
+      "runtime": "docker-compose",
+      "hostPort": 18004,
+      "pathAlias": "prd-review",
+      "lanUrl": "http://10.180.106.155:18004",
+      "routeUrl": "https://10.180.106.155:8443/prd-review/",
+      "status": "warn",
+      "findings": [
+        "IMP-055 API 路径错位：绝对 API 路径 /api/auth/me 在别名入口根返回 404，带前缀 /prd-review/api/auth/me 路由存在（返回 401，34 字节）--前端 API 客户端需从 BASE_URL 派生请求路径（如 /prd-review/api/v1），而非绝对 /api/v1",
+        "IMP-055 API 路径错位：绝对 API 路径 /api/chat/models 在别名入口根返回 404，带前缀 /prd-review/api/chat/models 路由存在（返回 401，34 字节）--前端 API 客户端需从 BASE_URL 派生请求路径（如 /prd-review/api/v1），而非绝对 /api/v1"
+      ],
+      "notes": [
+        "IMP-055 API 路径仅以 GET 探测无法判定（入口根与带前缀均 404，可能为仅接受非 GET 的端点）：/api/auth/login, /api/auth/register, /api/auth/password——不确定，不计错位"
+      ],
+      "portDirectBlank": false,
+      "lanUrlStale": false,
+      "needsRebuild": false,
+      "localhostProbe": {
+        "url": "http://127.0.0.1:18004/",
+        "statusCode": 200,
+        "contentLength": 49976,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "lanProbe": {
+        "url": "http://10.180.106.155:18004",
+        "statusCode": 200,
+        "contentLength": 49976,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "routeProbe": {
+        "url": "https://10.180.106.155:8443/prd-review/",
+        "statusCode": 200,
+        "contentLength": 49976,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "apiFindings": [
+        {
+          "path": "/api/auth/login",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/auth/login",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/prd-review/api/auth/login",
+            "statusCode": 404,
+            "contentLength": 22,
+            "ok": false,
+            "contentType": "application/json",
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        },
+        {
+          "path": "/api/auth/register",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/auth/register",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/prd-review/api/auth/register",
+            "statusCode": 404,
+            "contentLength": 22,
+            "ok": false,
+            "contentType": "application/json",
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        },
+        {
+          "path": "/api/auth/me",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/auth/me",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/prd-review/api/auth/me",
+            "statusCode": 401,
+            "contentLength": 34,
+            "ok": false,
+            "contentType": "application/json",
+            "note": "HTTP 401"
+          },
+          "mismatch": true,
+          "uncertain": false
+        },
+        {
+          "path": "/api/auth/password",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/auth/password",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/prd-review/api/auth/password",
+            "statusCode": 404,
+            "contentLength": 22,
+            "ok": false,
+            "contentType": "application/json",
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        },
+        {
+          "path": "/api/chat/models",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/chat/models",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/prd-review/api/chat/models",
+            "statusCode": 401,
+            "contentLength": 34,
+            "ok": false,
+            "contentType": "application/json",
+            "note": "HTTP 401"
+          },
+          "mismatch": true,
+          "uncertain": false
+        }
+      ],
+      "portListener": {
+        "port": 18004,
+        "pids": [
+          "1931"
+        ],
+        "names": [
+          "com.docke"
+        ],
+        "ok": true
+      }
+    },
+    {
+      "instanceId": "3",
+      "runtime": "shared-static",
+      "hostPort": 18008,
+      "pathAlias": "3d-kakeya-animation",
+      "lanUrl": "http://10.180.106.155:18008",
+      "routeUrl": "https://10.180.106.155:8443/3d-kakeya-animation/",
+      "status": "ok",
+      "findings": [],
+      "notes": [],
+      "portDirectBlank": false,
+      "lanUrlStale": false,
+      "needsRebuild": false,
+      "localhostProbe": {
+        "url": "http://127.0.0.1:18008/",
+        "statusCode": 200,
+        "contentLength": 739922,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "lanProbe": {
+        "url": "http://10.180.106.155:18008",
+        "statusCode": 200,
+        "contentLength": 739922,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "routeProbe": {
+        "url": "https://10.180.106.155:8443/3d-kakeya-animation/",
+        "statusCode": 200,
+        "contentLength": 739922,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "apiFindings": [
+        {
+          "path": "/api/",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/3d-kakeya-animation/api/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        },
+        {
+          "path": "/api/v1/",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/v1/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/3d-kakeya-animation/api/v1/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        }
+      ],
+      "portListener": {
+        "port": 18008,
+        "pids": [
+          "9378"
+        ],
+        "names": [
+          "caddy"
+        ],
+        "ok": true
+      }
+    },
+    {
+      "instanceId": "multidevices-arbitration-simulator",
+      "runtime": "shared-static",
+      "hostPort": 18013,
+      "pathAlias": "multi-devices-online-arbitration",
+      "lanUrl": "http://10.180.106.155:18013",
+      "routeUrl": "https://10.180.106.155:8443/multi-devices-online-arbitration/",
+      "status": "warn",
+      "findings": [
+        "IMP-055 API 路径错位：绝对 API 路径 /api/ 在别名入口根返回 404，带前缀 /multi-devices-online-arbitration/api/ 路由存在（返回 200，1369 字节）--前端 API 客户端需从 BASE_URL 派生请求路径（如 /multi-devices-online-arbitration/api/v1），而非绝对 /api/v1",
+        "IMP-055 API 路径错位：绝对 API 路径 /api/v1/ 在别名入口根返回 404，带前缀 /multi-devices-online-arbitration/api/v1/ 路由存在（返回 200，1369 字节）--前端 API 客户端需从 BASE_URL 派生请求路径（如 /multi-devices-online-arbitration/api/v1），而非绝对 /api/v1"
+      ],
+      "notes": [
+        "端口直达 :18013 的入口 HTML 引用 /multi-devices-online-arbitration/ 前缀资源（应用按别名构建），直接打开端口会白屏；请使用别名入口 https://10.180.106.155:8443/multi-devices-online-arbitration/。如需端口直达与别名入口同时可用，应用应使用相对 base（Vite: base: './'）"
+      ],
+      "portDirectBlank": true,
+      "lanUrlStale": false,
+      "needsRebuild": false,
+      "localhostProbe": {
+        "url": "http://127.0.0.1:18013/",
+        "statusCode": 200,
+        "contentLength": 1369,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "lanProbe": {
+        "url": "http://10.180.106.155:18013",
+        "statusCode": 200,
+        "contentLength": 1369,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "routeProbe": {
+        "url": "https://10.180.106.155:8443/multi-devices-online-arbitration/",
+        "statusCode": 200,
+        "contentLength": 1369,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "subresources": [
+        {
+          "path": "/multi-devices-online-arbitration/assets/index-CIBlP1KZ.js",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/multi-devices-online-arbitration/assets/index-CIBlP1KZ.js",
+            "statusCode": 200,
+            "contentLength": 216972,
+            "ok": true,
+            "contentType": "text/javascript"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/multi-devices-online-arbitration/multi-devices-online-arbitration/assets/index-CIBlP1KZ.js",
+            "statusCode": 200,
+            "contentLength": 1369,
+            "ok": true,
+            "contentType": "text/html"
+          },
+          "empty200": false,
+          "aliasResourceMismatch": false
+        }
+      ],
+      "apiFindings": [
+        {
+          "path": "/api/",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/multi-devices-online-arbitration/api/",
+            "statusCode": 200,
+            "contentLength": 1369,
+            "ok": true,
+            "contentType": "text/html"
+          },
+          "mismatch": true,
+          "uncertain": false
+        },
+        {
+          "path": "/api/v1/",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/v1/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/multi-devices-online-arbitration/api/v1/",
+            "statusCode": 200,
+            "contentLength": 1369,
+            "ok": true,
+            "contentType": "text/html"
+          },
+          "mismatch": true,
+          "uncertain": false
+        }
+      ],
+      "portListener": {
+        "port": 18013,
+        "pids": [
+          "9378"
+        ],
+        "names": [
+          "caddy"
+        ],
+        "ok": true
+      }
+    },
+    {
+      "instanceId": "backend",
+      "runtime": "docker-compose",
+      "hostPort": 18009,
+      "pathAlias": "home-bookshelf",
+      "lanUrl": "http://10.180.106.155:18009",
+      "routeUrl": "https://10.180.106.155:8443/home-bookshelf/",
+      "status": "ok",
+      "findings": [],
+      "notes": [
+        "端口直达 :18009 的入口 HTML 引用 /home-bookshelf/ 前缀资源（应用按别名构建），直接打开端口会白屏；请使用别名入口 https://10.180.106.155:8443/home-bookshelf/。如需端口直达与别名入口同时可用，应用应使用相对 base（Vite: base: './'）",
+        "IMP-055 API 路径仅以 GET 探测无法判定（入口根与带前缀均 404，可能为仅接受非 GET 的端点）：/api/v1/——不确定，不计错位"
+      ],
+      "portDirectBlank": true,
+      "lanUrlStale": false,
+      "needsRebuild": false,
+      "localhostProbe": {
+        "url": "http://127.0.0.1:18009/",
+        "statusCode": 200,
+        "contentLength": 495,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "lanProbe": {
+        "url": "http://10.180.106.155:18009",
+        "statusCode": 200,
+        "contentLength": 495,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "routeProbe": {
+        "url": "https://10.180.106.155:8443/home-bookshelf/",
+        "statusCode": 200,
+        "contentLength": 495,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "subresources": [
+        {
+          "path": "/home-bookshelf/assets/index-Be2eTphz.js",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/home-bookshelf/assets/index-Be2eTphz.js",
+            "statusCode": 200,
+            "contentLength": 117061,
+            "ok": true,
+            "contentType": "text/javascript"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/home-bookshelf/home-bookshelf/assets/index-Be2eTphz.js",
+            "statusCode": 200,
+            "contentLength": 495,
+            "ok": true,
+            "contentType": "text/html"
+          },
+          "empty200": false,
+          "aliasResourceMismatch": false
+        },
+        {
+          "path": "/home-bookshelf/assets/index-BHuWh6hy.css",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/home-bookshelf/assets/index-BHuWh6hy.css",
+            "statusCode": 200,
+            "contentLength": 15024,
+            "ok": true,
+            "contentType": "text/css"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/home-bookshelf/home-bookshelf/assets/index-BHuWh6hy.css",
+            "statusCode": 200,
+            "contentLength": 495,
+            "ok": true,
+            "contentType": "text/html"
+          },
+          "empty200": false,
+          "aliasResourceMismatch": false
+        }
+      ],
+      "apiFindings": [
+        {
+          "path": "/api/v1/",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/v1/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/home-bookshelf/api/v1/",
+            "statusCode": 404,
+            "contentLength": 22,
+            "ok": false,
+            "contentType": "application/json",
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        }
+      ],
+      "portListener": {
+        "port": 18009,
+        "pids": [
+          "1931"
+        ],
+        "names": [
+          "com.docke"
+        ],
+        "ok": true
+      }
+    },
+    {
+      "instanceId": "patent-disclosure-workflow-v1",
+      "runtime": "docker-compose",
+      "hostPort": 18002,
+      "pathAlias": "patent-disclosure",
+      "lanUrl": "http://10.180.106.155:18002",
+      "routeUrl": "https://10.180.106.155:8443/patent-disclosure/",
+      "status": "ok",
+      "findings": [],
+      "notes": [],
+      "portDirectBlank": false,
+      "lanUrlStale": false,
+      "needsRebuild": false,
+      "localhostProbe": {
+        "url": "http://127.0.0.1:18002/",
+        "statusCode": 200,
+        "contentLength": 91801,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "lanProbe": {
+        "url": "http://10.180.106.155:18002",
+        "statusCode": 200,
+        "contentLength": 91801,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "routeProbe": {
+        "url": "https://10.180.106.155:8443/patent-disclosure/",
+        "statusCode": 200,
+        "contentLength": 91801,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "apiFindings": [
+        {
+          "path": "/api/",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/patent-disclosure/api/",
+            "statusCode": 404,
+            "contentLength": 26,
+            "ok": false,
+            "contentType": "application/json",
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        },
+        {
+          "path": "/api/v1/",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/v1/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/patent-disclosure/api/v1/",
+            "statusCode": 404,
+            "contentLength": 26,
+            "ok": false,
+            "contentType": "application/json",
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        }
+      ],
+      "portListener": {
+        "port": 18002,
+        "pids": [
+          "1931"
+        ],
+        "names": [
+          "com.docke"
+        ],
+        "ok": true
+      }
+    },
+    {
+      "instanceId": "prototype",
+      "runtime": "shared-static",
+      "hostPort": 18007,
+      "pathAlias": "command-intent-link",
+      "lanUrl": "http://10.180.106.155:18007",
+      "routeUrl": "https://10.180.106.155:8443/command-intent-link/",
+      "status": "ok",
+      "findings": [],
+      "notes": [],
+      "portDirectBlank": false,
+      "lanUrlStale": false,
+      "needsRebuild": false,
+      "localhostProbe": {
+        "url": "http://127.0.0.1:18007/",
+        "statusCode": 200,
+        "contentLength": 22584,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "lanProbe": {
+        "url": "http://10.180.106.155:18007",
+        "statusCode": 200,
+        "contentLength": 22584,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "routeProbe": {
+        "url": "https://10.180.106.155:8443/command-intent-link/",
+        "statusCode": 200,
+        "contentLength": 22584,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "apiFindings": [
+        {
+          "path": "/api/",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/command-intent-link/api/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        },
+        {
+          "path": "/api/v1/",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/v1/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/command-intent-link/api/v1/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        }
+      ],
+      "portListener": {
+        "port": 18007,
+        "pids": [
+          "9378"
+        ],
+        "names": [
+          "caddy"
+        ],
+        "ok": true
+      }
+    },
+    {
+      "instanceId": "lwa-site-diswakeup-analysis",
+      "runtime": "shared-static",
+      "hostPort": 18003,
+      "pathAlias": "sync-wakeup-stats",
+      "lanUrl": "http://10.180.106.155:18003",
+      "routeUrl": "https://10.180.106.155:8443/sync-wakeup-stats/",
+      "status": "ok",
+      "findings": [],
+      "notes": [],
+      "portDirectBlank": false,
+      "lanUrlStale": false,
+      "needsRebuild": false,
+      "localhostProbe": {
+        "url": "http://127.0.0.1:18003/",
+        "statusCode": 200,
+        "contentLength": 75934,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "lanProbe": {
+        "url": "http://10.180.106.155:18003",
+        "statusCode": 200,
+        "contentLength": 75934,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "routeProbe": {
+        "url": "https://10.180.106.155:8443/sync-wakeup-stats/",
+        "statusCode": 200,
+        "contentLength": 75934,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "apiFindings": [
+        {
+          "path": "/api/",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/sync-wakeup-stats/api/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        },
+        {
+          "path": "/api/v1/",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/v1/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/sync-wakeup-stats/api/v1/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        }
+      ],
+      "portListener": {
+        "port": 18003,
+        "pids": [
+          "9378"
+        ],
+        "names": [
+          "caddy"
+        ],
+        "ok": true
+      }
+    },
+    {
+      "instanceId": "translation-pipeline-animation",
+      "runtime": "shared-static",
+      "hostPort": 18012,
+      "pathAlias": "translation-pipeline",
+      "lanUrl": "http://10.180.106.155:18012",
+      "routeUrl": "https://10.180.106.155:8443/translation-pipeline/",
+      "status": "ok",
+      "findings": [],
+      "notes": [],
+      "portDirectBlank": false,
+      "lanUrlStale": false,
+      "needsRebuild": false,
+      "localhostProbe": {
+        "url": "http://127.0.0.1:18012/",
+        "statusCode": 200,
+        "contentLength": 79237,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "lanProbe": {
+        "url": "http://10.180.106.155:18012",
+        "statusCode": 200,
+        "contentLength": 79237,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "routeProbe": {
+        "url": "https://10.180.106.155:8443/translation-pipeline/",
+        "statusCode": 200,
+        "contentLength": 79237,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "apiFindings": [
+        {
+          "path": "/api/",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/translation-pipeline/api/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        },
+        {
+          "path": "/api/v1/",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/v1/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/translation-pipeline/api/v1/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        }
+      ],
+      "portListener": {
+        "port": 18012,
+        "pids": [
+          "9378"
+        ],
+        "names": [
+          "caddy"
+        ],
+        "ok": true
+      }
+    },
+    {
+      "instanceId": "v2",
+      "runtime": "shared-static",
+      "hostPort": 18014,
+      "pathAlias": "new-wakeup-3d-multi-steps",
+      "lanUrl": "http://10.180.106.155:18014",
+      "routeUrl": "https://10.180.106.155:8443/new-wakeup-3d-multi-steps/",
+      "status": "warn",
+      "findings": [
+        "IMP-055 API 路径错位：绝对 API 路径 /api/ 在别名入口根返回 404，带前缀 /new-wakeup-3d-multi-steps/api/ 路由存在（返回 200，2015 字节）--前端 API 客户端需从 BASE_URL 派生请求路径（如 /new-wakeup-3d-multi-steps/api/v1），而非绝对 /api/v1",
+        "IMP-055 API 路径错位：绝对 API 路径 /api/v1/ 在别名入口根返回 404，带前缀 /new-wakeup-3d-multi-steps/api/v1/ 路由存在（返回 200，2015 字节）--前端 API 客户端需从 BASE_URL 派生请求路径（如 /new-wakeup-3d-multi-steps/api/v1），而非绝对 /api/v1"
+      ],
+      "notes": [
+        "端口直达 :18014 的入口 HTML 引用 /new-wakeup-3d-multi-steps/ 前缀资源（应用按别名构建），直接打开端口会白屏；请使用别名入口 https://10.180.106.155:8443/new-wakeup-3d-multi-steps/。如需端口直达与别名入口同时可用，应用应使用相对 base（Vite: base: './'）"
+      ],
+      "portDirectBlank": true,
+      "lanUrlStale": false,
+      "needsRebuild": false,
+      "localhostProbe": {
+        "url": "http://127.0.0.1:18014/",
+        "statusCode": 200,
+        "contentLength": 2015,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "lanProbe": {
+        "url": "http://10.180.106.155:18014",
+        "statusCode": 200,
+        "contentLength": 2015,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "routeProbe": {
+        "url": "https://10.180.106.155:8443/new-wakeup-3d-multi-steps/",
+        "statusCode": 200,
+        "contentLength": 2015,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "subresources": [
+        {
+          "path": "/new-wakeup-3d-multi-steps/assets/index-BWinxMoT.js",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/new-wakeup-3d-multi-steps/assets/index-BWinxMoT.js",
+            "statusCode": 200,
+            "contentLength": 836089,
+            "ok": true,
+            "contentType": "text/javascript"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/new-wakeup-3d-multi-steps/new-wakeup-3d-multi-steps/assets/index-BWinxMoT.js",
+            "statusCode": 200,
+            "contentLength": 2015,
+            "ok": true,
+            "contentType": "text/html"
+          },
+          "empty200": false,
+          "aliasResourceMismatch": false
+        },
+        {
+          "path": "/new-wakeup-3d-multi-steps/assets/index-BRWdqZlr.css",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/new-wakeup-3d-multi-steps/assets/index-BRWdqZlr.css",
+            "statusCode": 200,
+            "contentLength": 15558,
+            "ok": true,
+            "contentType": "text/css"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/new-wakeup-3d-multi-steps/new-wakeup-3d-multi-steps/assets/index-BRWdqZlr.css",
+            "statusCode": 200,
+            "contentLength": 2015,
+            "ok": true,
+            "contentType": "text/html"
+          },
+          "empty200": false,
+          "aliasResourceMismatch": false
+        }
+      ],
+      "apiFindings": [
+        {
+          "path": "/api/",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/new-wakeup-3d-multi-steps/api/",
+            "statusCode": 200,
+            "contentLength": 2015,
+            "ok": true,
+            "contentType": "text/html"
+          },
+          "mismatch": true,
+          "uncertain": false
+        },
+        {
+          "path": "/api/v1/",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/v1/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/new-wakeup-3d-multi-steps/api/v1/",
+            "statusCode": 200,
+            "contentLength": 2015,
+            "ok": true,
+            "contentType": "text/html"
+          },
+          "mismatch": true,
+          "uncertain": false
+        }
+      ],
+      "portListener": {
+        "port": 18014,
+        "pids": [
+          "9378"
+        ],
+        "names": [
+          "caddy"
+        ],
+        "ok": true
+      }
+    },
+    {
+      "instanceId": "500ms",
+      "runtime": "shared-static",
+      "hostPort": 18001,
+      "pathAlias": "wakeup-500ms-analysis",
+      "lanUrl": "http://10.180.106.155:18001",
+      "routeUrl": "https://10.180.106.155:8443/wakeup-500ms-analysis/",
+      "status": "ok",
+      "findings": [],
+      "notes": [],
+      "portDirectBlank": false,
+      "lanUrlStale": false,
+      "needsRebuild": false,
+      "localhostProbe": {
+        "url": "http://127.0.0.1:18001/",
+        "statusCode": 200,
+        "contentLength": 320311,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "lanProbe": {
+        "url": "http://10.180.106.155:18001",
+        "statusCode": 200,
+        "contentLength": 320311,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "routeProbe": {
+        "url": "https://10.180.106.155:8443/wakeup-500ms-analysis/",
+        "statusCode": 200,
+        "contentLength": 320311,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "apiFindings": [
+        {
+          "path": "/api/",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/wakeup-500ms-analysis/api/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        },
+        {
+          "path": "/api/v1/",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/v1/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/wakeup-500ms-analysis/api/v1/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        }
+      ],
+      "portListener": {
+        "port": 18001,
+        "pids": [
+          "9378"
+        ],
+        "names": [
+          "caddy"
+        ],
+        "ok": true
+      }
+    },
+    {
+      "instanceId": "funasr-workbench",
+      "runtime": "docker-compose",
+      "hostPort": 18006,
+      "pathAlias": "funasr-workbench",
+      "lanUrl": "http://10.180.106.155:18006",
+      "routeUrl": "https://10.180.106.155:8443/funasr-workbench/",
+      "status": "warn",
+      "findings": [
+        "IMP-055 API 路径错位：绝对 API 路径 /api/auth/me 在别名入口根返回 404，带前缀 /funasr-workbench/api/auth/me 路由存在（返回 401，34 字节）--前端 API 客户端需从 BASE_URL 派生请求路径（如 /funasr-workbench/api/v1），而非绝对 /api/v1",
+        "IMP-055 API 路径错位：绝对 API 路径 /api/projects 在别名入口根返回 404，带前缀 /funasr-workbench/api/projects 路由存在（返回 401，34 字节）--前端 API 客户端需从 BASE_URL 派生请求路径（如 /funasr-workbench/api/v1），而非绝对 /api/v1"
+      ],
+      "notes": [
+        "端口直达 :18006 的入口 HTML 引用 /funasr-workbench/ 前缀资源（应用按别名构建），直接打开端口会白屏；请使用别名入口 https://10.180.106.155:8443/funasr-workbench/。如需端口直达与别名入口同时可用，应用应使用相对 base（Vite: base: './'）",
+        "IMP-055 API 路径仅以 GET 探测无法判定（入口根与带前缀均 404，可能为仅接受非 GET 的端点）：/api/auth/login, /api/auth/logout——不确定，不计错位"
+      ],
+      "portDirectBlank": true,
+      "lanUrlStale": false,
+      "needsRebuild": false,
+      "localhostProbe": {
+        "url": "http://127.0.0.1:18006/",
+        "statusCode": 200,
+        "contentLength": 437,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "lanProbe": {
+        "url": "http://10.180.106.155:18006",
+        "statusCode": 200,
+        "contentLength": 437,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "routeProbe": {
+        "url": "https://10.180.106.155:8443/funasr-workbench/",
+        "statusCode": 200,
+        "contentLength": 437,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "subresources": [
+        {
+          "path": "/funasr-workbench/assets/index-WA2BSqay.js",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/funasr-workbench/assets/index-WA2BSqay.js",
+            "statusCode": 200,
+            "contentLength": 104040,
+            "ok": true,
+            "contentType": "text/javascript"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/funasr-workbench/funasr-workbench/assets/index-WA2BSqay.js",
+            "statusCode": 404,
+            "contentLength": 22,
+            "ok": false,
+            "contentType": "application/json",
+            "note": "HTTP 404"
+          },
+          "empty200": false,
+          "aliasResourceMismatch": false
+        },
+        {
+          "path": "/funasr-workbench/assets/index-uYeidPhU.css",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/funasr-workbench/assets/index-uYeidPhU.css",
+            "statusCode": 200,
+            "contentLength": 7628,
+            "ok": true,
+            "contentType": "text/css"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/funasr-workbench/funasr-workbench/assets/index-uYeidPhU.css",
+            "statusCode": 404,
+            "contentLength": 22,
+            "ok": false,
+            "contentType": "application/json",
+            "note": "HTTP 404"
+          },
+          "empty200": false,
+          "aliasResourceMismatch": false
+        }
+      ],
+      "apiFindings": [
+        {
+          "path": "/api/auth/login",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/auth/login",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/funasr-workbench/api/auth/login",
+            "statusCode": 404,
+            "contentLength": 22,
+            "ok": false,
+            "contentType": "application/json",
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        },
+        {
+          "path": "/api/auth/me",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/auth/me",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/funasr-workbench/api/auth/me",
+            "statusCode": 401,
+            "contentLength": 34,
+            "ok": false,
+            "contentType": "application/json",
+            "note": "HTTP 401"
+          },
+          "mismatch": true,
+          "uncertain": false
+        },
+        {
+          "path": "/api/projects",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/projects",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/funasr-workbench/api/projects",
+            "statusCode": 401,
+            "contentLength": 34,
+            "ok": false,
+            "contentType": "application/json",
+            "note": "HTTP 401"
+          },
+          "mismatch": true,
+          "uncertain": false
+        },
+        {
+          "path": "/api/auth/logout",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/auth/logout",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/funasr-workbench/api/auth/logout",
+            "statusCode": 404,
+            "contentLength": 22,
+            "ok": false,
+            "contentType": "application/json",
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        }
+      ],
+      "portListener": {
+        "port": 18006,
+        "pids": [
+          "1931"
+        ],
+        "names": [
+          "com.docke"
+        ],
+        "ok": true
+      }
+    },
+    {
+      "instanceId": "3d",
+      "runtime": "shared-static",
+      "hostPort": 18010,
+      "pathAlias": "lipid-atlas",
+      "lanUrl": "http://10.180.106.155:18010",
+      "routeUrl": "https://10.180.106.155:8443/lipid-atlas/",
+      "status": "ok",
+      "findings": [],
+      "notes": [],
+      "portDirectBlank": false,
+      "lanUrlStale": false,
+      "needsRebuild": false,
+      "localhostProbe": {
+        "url": "http://127.0.0.1:18010/",
+        "statusCode": 200,
+        "contentLength": 7043,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "lanProbe": {
+        "url": "http://10.180.106.155:18010",
+        "statusCode": 200,
+        "contentLength": 7043,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "routeProbe": {
+        "url": "https://10.180.106.155:8443/lipid-atlas/",
+        "statusCode": 200,
+        "contentLength": 7043,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "apiFindings": [
+        {
+          "path": "/api/",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/lipid-atlas/api/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        },
+        {
+          "path": "/api/v1/",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/v1/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/lipid-atlas/api/v1/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        }
+      ],
+      "portListener": {
+        "port": 18010,
+        "pids": [
+          "9378"
+        ],
+        "names": [
+          "caddy"
+        ],
+        "ok": true
+      }
+    },
+    {
+      "instanceId": "vllm-gguf",
+      "runtime": "shared-static",
+      "hostPort": 18011,
+      "pathAlias": "vllm-gguf",
+      "lanUrl": "http://10.180.106.155:18011",
+      "routeUrl": "https://10.180.106.155:8443/vllm-gguf/",
+      "status": "ok",
+      "findings": [],
+      "notes": [],
+      "portDirectBlank": false,
+      "lanUrlStale": false,
+      "needsRebuild": false,
+      "localhostProbe": {
+        "url": "http://127.0.0.1:18011/",
+        "statusCode": 200,
+        "contentLength": 57108,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "lanProbe": {
+        "url": "http://10.180.106.155:18011",
+        "statusCode": 200,
+        "contentLength": 57108,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "routeProbe": {
+        "url": "https://10.180.106.155:8443/vllm-gguf/",
+        "statusCode": 200,
+        "contentLength": 57108,
+        "ok": true,
+        "contentType": "text/html"
+      },
+      "apiFindings": [
+        {
+          "path": "/api/",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/vllm-gguf/api/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        },
+        {
+          "path": "/api/v1/",
+          "absolute": {
+            "url": "https://127.0.0.1:8443/api/v1/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "prefixed": {
+            "url": "https://127.0.0.1:8443/vllm-gguf/api/v1/",
+            "statusCode": 404,
+            "contentLength": 0,
+            "ok": false,
+            "note": "HTTP 404"
+          },
+          "mismatch": false,
+          "uncertain": true
+        }
+      ],
+      "portListener": {
+        "port": 18011,
+        "pids": [
+          "9378"
+        ],
+        "names": [
+          "caddy"
+        ],
+        "ok": true
+      }
+    }
+  ],
+  "rebuild": {
+    "candidates": [],
+    "skipped": true,
+    "results": [],
+    "allOk": true
+  }
+}

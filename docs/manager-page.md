@@ -311,6 +311,10 @@ Content-Type: application/json
 * 写入 manifest `static.routeMode` / `routeHost`（或容器侧 network 字段）与 `network.routeMode` / `routeHost` / `routeUrl`；同步 registry。
 * 实例 **running** 且后端为 **Caddy** 时，regenerate `static-gateway/aliases/<id>.conf` 并 `reload_all`。
 * **SPA 限制（IMP-023）**：构建产物若使用绝对路径资源（如 `/assets/app.js`），在 `/<alias>/` 下可能空 200 / 404 / 错误 MIME 白屏；相对路径或 Vite `base: './'` 等配置可正常使用。`lwa access review` 会检出 `aliasResourceMismatch`。
+* **双入口兼容（issue #156）**：应用有两种受支持的构建形态——
+  * **相对 base（推荐）**（Vite `base: './'`）：端口直达（`:18000/`）与别名入口（`:8080/<alias>/`）**同时可用**。注意不能笼统只改 `base: './'`：hash 路由通常直接可用；**history 路由**还需运行时 `<base href>`（或 `BASE_URL` 推导等机制）为深链接提供路由与 API 解析基址，否则在 `/<alias>/books/1` 刷新时相对 API 会错解析到 `/<alias>/books/api/...`。
+  * **别名绝对前缀**（`VITE_BASE=/<alias>/`）：只有别名入口可用，端口直达会 JS/CSS 404 或回退成 HTML 而**白屏**。这是受支持的设计，LWA 不会恢复网关自动剥前缀兜底。
+  管理页「访问地址」列对设置了别名的实例，在别名入口旁标「推荐」，端口 / 本机链接（及回退到端口直达的局域网候选）悬浮提示说明按别名构建的应用端口直达会白屏。`lwa access review` 检测到端口直达入口 HTML 引用 `/<alias>/` 前缀资源时，输出一条 `ℹ` 提示和正确入口（JSON：实例 `portDirectBlank: true` 与 `notes`）；这是 INFO，不升 WARN，实例仍为 OK。
 
 列表与详情 API 额外返回（IMP-007 / IMP-006 / IMP-019 / IMP-043）：
 

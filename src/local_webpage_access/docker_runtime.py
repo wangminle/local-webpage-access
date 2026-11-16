@@ -1292,6 +1292,43 @@ class DockerRuntime:
             return ir.stdout.strip()
         return None
 
+    def container_env(self, instance_id: str) -> dict[str, str] | None:
+        """读取实例容器的 ``Config.Env``（issue #154，只读观测；含已停止容器）。
+
+        返回 ``{键: 值}``；"查询成功但无容器"返回 None；查询/inspect/解析失败抛
+        :class:`DockerError`——调用方须 fail-safe，不得把失败当作环境一致。
+        取值可能是密钥，调用方禁止写入日志/事件/错误信息。
+        """
+        cid = self.container_id_strict(instance_id, all_containers=True)
+        if not cid:
+            return None
+        result = _execute(
+            ["docker", "inspect", cid, "--format", "{{json .Config.Env}}"],
+            cwd=self.workspace.app_dir(instance_id),
+            timeout=_QUERY_TIMEOUT,
+        )
+        if not result.ok:
+            summary = (result.stderr or result.stdout or "").strip()[:300]
+            raise DockerError(
+                f"读取容器环境失败（实例 {instance_id}，exit {result.returncode}）："
+                f"{summary or '无详细输出'}",
+                instance_id=instance_id,
+                action="inspect",
+            )
+        try:
+            raw = json.loads(result.stdout or "null")
+        except json.JSONDecodeError as exc:
+            raise DockerError(
+                f"读取容器环境失败（实例 {instance_id}）：inspect 输出不是合法 JSON",
+                instance_id=instance_id,
+                action="inspect",
+            ) from exc
+        env: dict[str, str] = {}
+        for item in raw or []:
+            key, _, value = str(item).partition("=")
+            env[key] = value
+        return env
+
     def bind_mounts(self, instance_id: str, *, all_containers: bool = True) -> list[BindMount]:
         """读取容器 bind mount 列表（BUG-421，只读观测）。
 

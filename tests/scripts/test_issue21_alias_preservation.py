@@ -248,6 +248,100 @@ def test_deferred_alias_without_marker_still_rolls_back(
     assert reloaded.desiredAlias == "prd-review"
 
 
+def _alias_state(ws, reg, iid, mpath) -> tuple[str | None, bool, str | None]:
+    """(manifest 落盘 routeHost, 片段是否在盘, registry containers.routeHost)。"""
+    on_disk = InstanceManifest.load(mpath)
+    assert on_disk.container is not None
+    row = reg.get_container(iid)
+    reg_host = row.get("route_host") if row else None
+    return on_disk.container.routeHost, ws.app_alias_config(iid).is_file(), reg_host
+
+
+def test_bug1031_deferred_rollback_manifest_save_failure_keeps_state_consistent(
+    ws, cfg, reg, container_instance, monkeypatch
+) -> None:
+    """BUG-1031 / #157 C4：deferred 回滚时 manifest 落盘失败，不得留下「片段已删、落盘仍是旧别名」。
+
+    持久化先于网关清理：落盘失败时片段保持在盘，与 manifest/registry 同为「别名仍在」；
+    原活验证错误照常抛出，回滚失败只告警，不吞掉真正的失败原因。
+    """
+    from local_webpage_access import path_alias as pa
+
+    iid, mpath = container_instance
+    manifest = InstanceManifest.load(mpath)
+    before = _alias_state(ws, reg, iid, mpath)
+    assert before[0] == "prd-review" and before[1] is True
+
+    _fail_verify(monkeypatch)
+
+    def save_boom(self, *a, **kw):
+        raise OSError("disk full (injected)")
+
+    monkeypatch.setattr(InstanceManifest, "save", save_boom)
+
+    with pytest.raises(RecognitionError, match="活验证失败"):
+        pa.maybe_verify_alias_after_start(
+            ws, cfg, reg, iid, manifest, alias_fragment_preexisting=False
+        )
+
+    monkeypatch.undo()
+    after = _alias_state(ws, reg, iid, mpath)
+    assert after[0] == before[0], "落盘别名被半途改动"
+    assert after[1] is True, "manifest 保存失败时不应已删除别名片段"
+    assert after[2] == before[2], "registry 与落盘状态不一致"
+
+
+def test_bug1031_deferred_rollback_registry_failure_restores_manifest_and_fragment(
+    ws, cfg, reg, container_instance, monkeypatch
+) -> None:
+    """registry 写入失败时，已落盘的 manifest 被恢复为原样，片段仍在盘。"""
+    from local_webpage_access import path_alias as pa
+
+    iid, mpath = container_instance
+    manifest = InstanceManifest.load(mpath)
+    before = _alias_state(ws, reg, iid, mpath)
+
+    _fail_verify(monkeypatch)
+
+    def reg_boom(*a, **kw):
+        raise RuntimeError("registry write failed (injected)")
+
+    monkeypatch.setattr(reg, "upsert_container", reg_boom)
+
+    with pytest.raises(RecognitionError, match="活验证失败"):
+        pa.maybe_verify_alias_after_start(
+            ws, cfg, reg, iid, manifest, alias_fragment_preexisting=False
+        )
+
+    monkeypatch.undo()
+    after = _alias_state(ws, reg, iid, mpath)
+    assert after == before
+
+
+def test_bug1031_deferred_rollback_event_write_failure_keeps_original_error(
+    ws, cfg, reg, container_instance, monkeypatch
+) -> None:
+    """回滚成功后写审计事件失败，不得吞掉原本的活验证 RecognitionError。"""
+    from local_webpage_access import path_alias as pa
+
+    iid, mpath = container_instance
+    manifest = InstanceManifest.load(mpath)
+    _fail_verify(monkeypatch)
+
+    def event_boom(*a, **kw):
+        raise RuntimeError("sqlite locked (injected)")
+
+    monkeypatch.setattr(reg, "add_event", event_boom)
+
+    with pytest.raises(RecognitionError, match="活验证失败"):
+        pa.maybe_verify_alias_after_start(
+            ws, cfg, reg, iid, manifest, alias_fragment_preexisting=False
+        )
+
+    monkeypatch.undo()
+    assert _alias_state(ws, reg, iid, mpath) == (None, False, None)
+
+
 def test_maybe_restore_desired_alias_after_start(
     ws, cfg, reg, container_instance, monkeypatch
 ) -> None:

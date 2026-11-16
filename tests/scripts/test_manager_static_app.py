@@ -360,6 +360,65 @@ assert.ok(htmlVerified.indexOf("已从其他局域网设备验证") !== -1, html
     )
 
 
+def test_helpers_urlhtml_recommends_alias_entry_for_alias_instances() -> None:
+    """#156：设置了别名的实例，别名入口标「推荐」，端口链接 tooltip 提示按别名构建会白屏。"""
+    _run(
+        f"""
+const assert = require("node:assert");
+const context = {{ window: {{ __LWA_TEST_HOOKS__: {{}} }}, console: console, URL }};
+vm.runInNewContext({_load_helpers_body()}, context);
+const urlHtml = context.window.__LWA_TEST_HOOKS__.urlHtml;
+
+var withAlias = urlHtml({{
+  lanUrl: "http://192.168.1.10:18000/", localhostUrl: "http://127.0.0.1:18000/",
+  routeUrl: "http://192.168.1.10:8080/funasr/", routeHost: "funasr"
+}});
+var aliasAt = withAlias.indexOf('class="url-line url-alias"');
+assert.ok(aliasAt > 0, withAlias);
+var portLine = withAlias.slice(0, aliasAt), aliasLine = withAlias.slice(aliasAt);
+assert.ok(aliasLine.indexOf("alias-preferred") !== -1, aliasLine);
+assert.ok(aliasLine.indexOf("推荐") !== -1, aliasLine);
+assert.ok(portLine.indexOf("白屏") !== -1, portLine);          // 端口链接 tooltip 提示
+assert.ok(portLine.indexOf("/funasr/") !== -1, portLine);       // 指向正确别名入口
+assert.ok(aliasLine.indexOf(">/funasr/</a>") !== -1, aliasLine); // 既有结构不变
+
+// 无别名：不出现推荐徽标与白屏提示
+var noAlias = urlHtml({{ lanUrl: "http://192.168.1.10:18000/", localhostUrl: "http://127.0.0.1:18000/" }});
+assert.ok(noAlias.indexOf("alias-preferred") === -1, noAlias);
+assert.ok(noAlias.indexOf("白屏") === -1, noAlias);
+
+// tailscale 模式同样推荐别名入口
+var ts = urlHtml({{
+  lanUrl: "http://192.168.1.10:18000/", routeUrl: "http://192.168.1.10:8080/funasr/", routeHost: "funasr"
+}}, "tailscale", "100.1.2.3");
+assert.ok(ts.indexOf("alias-preferred") !== -1, ts);
+
+// Windows 局域网候选：指向别名路径时不标白屏；回退到端口直达时标白屏提示
+function tagFor(html, href) {{
+  var start = html.indexOf('<a href="' + href + '"');
+  assert.ok(start !== -1, html);
+  var end = html.indexOf(">", start);
+  return html.slice(start, end + 1);
+}}
+var wslAlias = urlHtml({{
+  lanUrl: "http://172.22.0.2:18000/",
+  hostLanUrl: "http://192.168.1.20:8080/funasr/",
+  routeUrl: "http://172.22.0.2:8080/funasr/",
+  routeHost: "funasr"
+}});
+assert.ok(tagFor(wslAlias, "http://192.168.1.20:8080/funasr/").indexOf("白屏") === -1, wslAlias);
+
+var wslDirect = urlHtml({{
+  lanUrl: "http://172.22.0.2:18000/",
+  hostLanUrl: "http://192.168.1.20:18000/",
+  routeUrl: "http://172.22.0.2:8080/funasr/",
+  routeHost: "funasr"
+}});
+assert.ok(tagFor(wslDirect, "http://192.168.1.20:18000/").indexOf("白屏") !== -1, wslDirect);
+"""
+    )
+
+
 def test_helpers_rowhtml_detail_entry_is_keyboard_accessible() -> None:
     """BUG-170：详情入口须为可聚焦按钮（非仅 click 的 td）。"""
     _run(

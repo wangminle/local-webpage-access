@@ -1,0 +1,30 @@
+[11/16/26 19:58:38] INFO     文件日志：/home/user/lwa-accept-20261116/ws154/logs
+                             /lwa.log                                           
+── 访问地址可用性复核 ──
+  当前 LAN IP：10.181.224.39  后端：caddy  别名入口端口：23080
+  [OK  ] acc154-flaskr（runtime=docker-compose）
+           回环 :23100 → 200（353B）
+           lanUrl http://10.181.224.39:23100 → 200（353B）
+  [OK  ] acc155-a（runtime=docker-compose）
+           回环 :23101 → 200（138B）
+           lanUrl http://10.181.224.39:23101 → 200（138B）
+           routeUrl http://10.181.224.39:23080/acc155-a/ → 200（138B）
+           ℹ 端口直达 :23101 的入口 HTML 引用 /acc155-a/ 前缀资源（应用按别名构建），直接打开端口会白屏；请使用别名入口 http://10.181.224.39:23080/acc155-a/。如需端口直达与别名入口同时可用，应用应使用相对 base（Vite: base: './'）
+           ℹ IMP-055 API 路径仅以 GET 探测无法判定（入口根与带前缀均 404，可能为仅接受非 GET 的端点）：/api/v2/items——不确定，不计错位
+  [WARN] acc155-b（runtime=docker-compose）
+           回环 :23102 → 200（130B）
+           lanUrl http://10.181.224.39:23102 → 200（130B）
+           routeUrl http://10.181.224.39:23080/acc155-b/ → 200（130B）
+           ⚠ /api/items：根路径 404，带前缀 153 字节（IMP-055 API 错位）
+           · IMP-055 API 路径错位：绝对 API 路径 /api/items 在别名入口根返回 404，带前缀 /acc155-b/api/items 路由存在（返回 405，153 字节）--前端 API 客户端需从 BASE_URL 派生请求路径（如 /acc155-b/api/v1），而非绝对 /api/v1
+           ℹ 端口直达 :23102 的入口 HTML 引用 /acc155-b/ 前缀资源（应用按别名构建），直接打开端口会白屏；请使用别名入口 http://10.181.224.39:23080/acc155-b/。如需端口直达与别名入口同时可用，应用应使用相对 base（Vite: base: './'）
+
+总体：WARN（0 失败，1 警告）
+
+── 构建兼容（G6 / IMP-023）──
+  无静态资源重建候选（未检出 IMP-023 绝对路径资源错位）
+
+── API 路径错位（IMP-055）──
+  以下实例的绝对 API 路径（/api/...）在别名入口根返回空 200 或失败，带别名前缀时有响应。前端 API 客户端需从 BASE_URL 派生请求路径：
+    · acc155-b
+  方案 B：构建时设 --base=/<alias>/，API 客户端从 import.meta.env.BASE_URL 派生

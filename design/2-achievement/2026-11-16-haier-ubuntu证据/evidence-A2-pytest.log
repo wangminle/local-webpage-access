@@ -1,0 +1,694 @@
+bringing up nodes...
+bringing up nodes...
+
+........................................................................ [  1%]
+........................................................................ [  2%]
+....s................................................................... [  4%]
+....................F................................................... [  5%]
+........................................................................ [  7%]
+........................................................................ [  8%]
+........................................................................ [ 10%]
+......................F................................................. [ 11%]
+........................................................................ [ 12%]
+........................................................................ [ 14%]
+........................................................................ [ 15%]
+........................................................................ [ 17%]
+...................................................................ss... [ 18%]
+........................................................................ [ 20%]
+........................................................................ [ 21%]
+........................................................................ [ 23%]
+........................................................................ [ 24%]
+........................................................................ [ 25%]
+........................................................................ [ 27%]
+........................................................................ [ 28%]
+........................................................................ [ 30%]
+........................................................................ [ 31%]
+........................................................................ [ 33%]
+.............................................................ssssssss.ss [ 34%]
+ss.ssss................................................................. [ 36%]
+........................................................................ [ 37%]
+........................................................................ [ 38%]
+........................................................................ [ 40%]
+........................................................s....ss..ss..... [ 41%]
+................................s....................................... [ 43%]
+........................................................................ [ 44%]
+........................................................................ [ 46%]
+........................................................................ [ 47%]
+........................................................................ [ 48%]
+........................................................................ [ 50%]
+........................................................................ [ 51%]
+........................................................................ [ 53%]
+........................................................................ [ 54%]
+........................................................................ [ 56%]
+........................................................................ [ 57%]
+........................................................................ [ 59%]
+........................................................................ [ 60%]
+........................................................................ [ 61%]
+..........................................................F............. [ 63%]
+........................................................................ [ 64%]
+........................................................................ [ 66%]
+........................................................................ [ 67%]
+........................................................................ [ 69%]
+........................................................................ [ 70%]
+............................................FF............F............. [ 72%]
+...................................................FF................... [ 73%]
+........................................................................ [ 74%]
+........................................................................ [ 76%]
+........................................................................ [ 77%]
+........................................................................ [ 79%]
+............................................................ss.ss....... [ 80%]
+........................................................................ [ 82%]
+........................................................................ [ 83%]
+........................................................................ [ 85%]
+........................................................................ [ 86%]
+........................................................................ [ 87%]
+........................................................................ [ 89%]
+........................................................................ [ 90%]
+........................................................................ [ 92%]
+........................................................................ [ 93%]
+....................................FFF.F....F...........F.............. [ 95%]
+.......................................F................................ [ 96%]
+........................................................................ [ 97%]
+........................................................................ [ 99%]
+.............................                                            [100%]
+=================================== FAILURES ===================================
+_________ test_worker_deploy_folder_source_writes_back_folder_identity _________
+[gw2] linux -- Python 3.13.15 /home/user/lwa-accept-20261116/repo/.venv/bin/python
+
+workspace = Workspace(root=/tmp/pytest-of-user/pytest-32/popen-gw2/test_worker_deploy_folder_sour0/ws)
+registry = <local_webpage_access.registry.dao.Registry object at 0x72908593e810>
+tmp_path = PosixPath('/tmp/pytest-of-user/pytest-32/popen-gw2/test_worker_deploy_folder_sour0')
+
+    def test_worker_deploy_folder_source_writes_back_folder_identity(
+        workspace: Workspace, registry, tmp_path: Path
+    ) -> None:
+        """BUG-690：folder 源 create 部署后写回 folder 身份，不再是 zip。"""
+        from local_webpage_access.models import InstanceManifest
+    
+        config = _config(tmp_path)
+        src = _static_src(tmp_path)
+        plan = _plan(workspace, config, registry, src, displayName="site-folder")
+        ops = _ops(workspace, config, registry)
+        accepted = ops.apply_deployment(
+            ApplyDeploymentInput(planId=plan.planId, idempotencyKey="k-1")
+        )
+        worker = AgentWorker(workspace, config, registry)
+        _run_worker_once(worker)
+>       assert ops.get_operation(accepted.operationId).status.value == "succeeded"
+E       AssertionError: assert 'failed' == 'succeeded'
+E         
+E         - succeeded
+E         + failed
+
+tests/scripts/test_agent_operations.py:485: AssertionError
+---------------------------- Captured stderr setup -----------------------------
+                    INFO     已应用 schema 迁移到版本 1                         
+                    INFO     已应用 schema 迁移到版本 2                         
+                    INFO     已应用 schema 迁移到版本 3                         
+                    INFO     已应用 schema 迁移到版本 4                         
+                    INFO     已应用 schema 迁移到版本 5                         
+                    INFO     已应用 schema 迁移到版本 6                         
+                    INFO     已应用 schema 迁移到版本 7                         
+                    INFO     已应用 schema 迁移到版本 8                         
+------------------------------ Captured log setup ------------------------------
+INFO     local_webpage_access.registry:connection.py:347 已应用 schema 迁移到版本 1
+INFO     local_webpage_access.registry:connection.py:347 已应用 schema 迁移到版本 2
+INFO     local_webpage_access.registry:connection.py:347 已应用 schema 迁移到版本 3
+INFO     local_webpage_access.registry:connection.py:347 已应用 schema 迁移到版本 4
+INFO     local_webpage_access.registry:connection.py:347 已应用 schema 迁移到版本 5
+INFO     local_webpage_access.registry:connection.py:347 已应用 schema 迁移到版本 6
+INFO     local_webpage_access.registry:connection.py:347 已应用 schema 迁移到版本 7
+INFO     local_webpage_access.registry:connection.py:347 已应用 schema 迁移到版本 8
+----------------------------- Captured stderr call -----------------------------
+                    INFO     已生成部署计划                                     
+                             plan_d24663ce4d5b4eb9952f13d5880bf4e3（intent=creat
+                             e，ttl=1800s）                                     
+                    INFO     已受理操作                                         
+                             op_925af00e0aa1492185514094c0a6ad40（action=deploy 
+                             ，target=None）                                    
+                    INFO     源目录                                             
+                             /tmp/pytest-of-user/pytest-32/popen-gw2/test_worker
+                             _deploy_folder_sour0/ws/run/agent-plans/plan_d24663
+                             ce4d5b4eb9952f13d5880bf4e3/snapshot 已打包为       
+                             /tmp/lwa-agent-deploy-z7kk0pq0.zip（1 个文件）     
+                    INFO     开始导入 /tmp/lwa-agent-deploy-z7kk0pq0.zip → 实例 
+                             site-folder（sha256=762095bca454）                 
+                    INFO     导入成功：site-folder（static）                    
+                    INFO     lifecycle_stage instance=site-folder               
+                             stage=host_start                                   
+                    INFO     lifecycle_stage instance=site-folder               
+                             stage=sync_done                                    
+                    INFO     为实例 site-folder 分配端口 21001                  
+                    INFO     已生成站点配置：/tmp/pytest-of-user/pytest-32/popen
+                             -gw2/test_worker_deploy_folder_sour0/ws/static-gate
+                             way/sites/site-folder.conf                         
+[11/16/26 19:58:50] INFO     已终止静态服务进程 pid=2487135                     
+                    INFO     释放端口 21001                                     
+------------------------------ Captured log call -------------------------------
+INFO     local_webpage_access.agent.service:service.py:443 已生成部署计划 plan_d24663ce4d5b4eb9952f13d5880bf4e3（intent=create，ttl=1800s）
+INFO     local_webpage_access.agent.operations:operations.py:477 已受理操作 op_925af00e0aa1492185514094c0a6ad40（action=deploy，target=None）
+INFO     local_webpage_access.folder_source:folder_source.py:183 源目录 /tmp/pytest-of-user/pytest-32/popen-gw2/test_worker_deploy_folder_sour0/ws/run/agent-plans/plan_d24663ce4d5b4eb9952f13d5880bf4e3/snapshot 已打包为 /tmp/lwa-agent-deploy-z7kk0pq0.zip（1 个文件）
+INFO     local_webpage_access.importer:importer.py:488 开始导入 /tmp/lwa-agent-deploy-z7kk0pq0.zip → 实例 site-folder（sha256=762095bca454）
+INFO     local_webpage_access.importer:importer.py:679 导入成功：site-folder（static）
+INFO     local_webpage_access.hosting:hosting.py:1284 lifecycle_stage instance=site-folder stage=host_start
+INFO     local_webpage_access.hosting:hosting.py:1284 lifecycle_stage instance=site-folder stage=sync_done
+INFO     local_webpage_access.ports:ports.py:414 为实例 site-folder 分配端口 21001
+INFO     local_webpage_access.gateway:static_gateway.py:976 已生成站点配置：/tmp/pytest-of-user/pytest-32/popen-gw2/test_worker_deploy_folder_sour0/ws/static-gateway/sites/site-folder.conf
+INFO     local_webpage_access.gateway:static_gateway.py:2786 已终止静态服务进程 pid=2487135
+INFO     local_webpage_access.ports:ports.py:426 释放端口 21001
+_____________________ test_mcp_tools_publish_output_schema _____________________
+[gw1] linux -- Python 3.13.15 /home/user/lwa-accept-20261116/repo/.venv/bin/python
+
+    def test_mcp_tools_publish_output_schema() -> None:
+        """BUG-709（MCP 侧）：tool_to_mcp 发布与 TOOL_SPECS 共源的 output schema。"""
+        from local_webpage_access.agent.contracts import TOOL_SPECS
+>       from local_webpage_access.mcp.server import tool_to_mcp
+
+tests/scripts/test_bug706_709_agent_m1_guards.py:379: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    """MCP lowlevel Server（AGC-W13）：13 个 Agent 工具 + 3 个包内指南资源。
+    
+    - 工具清单与 schema **契约共源**：一律从 :data:`agent.contracts.TOOL_SPECS` 生成
+      （``input_model.model_json_schema()``），禁止手抄漂移；
+    - annotations 按 ToolSpec 真实标注映射（readOnly/destructive/idempotent/openWorld）；
+    - SDK 2.x 对 handler 未捕获异常只回通用错误文本——业务错误一律在
+      ``on_call_tool`` 内捕获并以 ``isError=True`` 的工具结果返回（契约错误 JSON）；
+    - stdio 传输：stdout 只承载 JSON-RPC 帧，任何诊断都走 stderr（由日志层保证）。
+    """
+    
+    from __future__ import annotations
+    
+    import asyncio
+    import importlib.resources
+    import json
+    from typing import Any
+    
+>   from mcp import types
+E   ModuleNotFoundError: No module named 'mcp'
+
+src/local_webpage_access/mcp/server.py:18: ModuleNotFoundError
+______________ test_instance_id_contract_documents_standard_name _______________
+[gw0] linux -- Python 3.13.15 /home/user/lwa-accept-20261116/repo/.venv/bin/python
+
+    def test_instance_id_contract_documents_standard_name() -> None:
+        """问题 3：instanceId 字段 description 说明标准名与取值来源（双通道携带）。"""
+        from local_webpage_access.agent.contracts import (
+            TOOL_SPECS,
+            GetAccessUrlsInput,
+            GetInstanceInput,
+            GetLogsInput,
+            LifecycleInput,
+        )
+>       from local_webpage_access.mcp.server import tool_to_mcp
+
+tests/scripts/test_issue40_mcp_dx.py:109: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    """MCP lowlevel Server（AGC-W13）：13 个 Agent 工具 + 3 个包内指南资源。
+    
+    - 工具清单与 schema **契约共源**：一律从 :data:`agent.contracts.TOOL_SPECS` 生成
+      （``input_model.model_json_schema()``），禁止手抄漂移；
+    - annotations 按 ToolSpec 真实标注映射（readOnly/destructive/idempotent/openWorld）；
+    - SDK 2.x 对 handler 未捕获异常只回通用错误文本——业务错误一律在
+      ``on_call_tool`` 内捕获并以 ``isError=True`` 的工具结果返回（契约错误 JSON）；
+    - stdio 传输：stdout 只承载 JSON-RPC 帧，任何诊断都走 stderr（由日志层保证）。
+    """
+    
+    from __future__ import annotations
+    
+    import asyncio
+    import importlib.resources
+    import json
+    from typing import Any
+    
+>   from mcp import types
+E   ModuleNotFoundError: No module named 'mcp'
+
+src/local_webpage_access/mcp/server.py:18: ModuleNotFoundError
+_____________________ test_stdio_call_tool_manager_offline _____________________
+[gw1] linux -- Python 3.13.15 /home/user/lwa-accept-20261116/repo/.venv/bin/python
+
+mcp_workspace = Workspace(root=/tmp/pytest-of-user/pytest-32/popen-gw1/test_stdio_call_tool_manager_o0/ws)
+
+    def test_stdio_call_tool_manager_offline(mcp_workspace: Workspace) -> None:
+        async def go(session):
+            return await session.call_tool("lwa_get_capabilities", {})
+    
+>       result = asyncio.run(_with_session(mcp_workspace, go))
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/scripts/test_mcp_stdio.py:119: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+../../.local/share/uv/python/cpython-3.13.15-linux-x86_64-gnu/lib/python3.13/asyncio/runners.py:196: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+../../.local/share/uv/python/cpython-3.13.15-linux-x86_64-gnu/lib/python3.13/asyncio/runners.py:119: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+../../.local/share/uv/python/cpython-3.13.15-linux-x86_64-gnu/lib/python3.13/asyncio/base_events.py:726: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+workspace = Workspace(root=/tmp/pytest-of-user/pytest-32/popen-gw1/test_stdio_call_tool_manager_o0/ws)
+fn = <function test_stdio_call_tool_manager_offline.<locals>.go at 0x7e93710a2de0>
+
+    async def _with_session(workspace: Workspace, fn) -> Any:
+>       from mcp import ClientSession
+E       ModuleNotFoundError: No module named 'mcp'
+
+tests/scripts/test_mcp_stdio.py:73: ModuleNotFoundError
+________________ test_stdio_initialize_list_tools_and_resources ________________
+[gw0] linux -- Python 3.13.15 /home/user/lwa-accept-20261116/repo/.venv/bin/python
+
+mcp_workspace = Workspace(root=/tmp/pytest-of-user/pytest-32/popen-gw0/test_stdio_initialize_list_too0/ws)
+
+    def test_stdio_initialize_list_tools_and_resources(mcp_workspace: Workspace) -> None:
+        async def go(session) -> dict[str, Any]:
+            tools = await session.list_tools()
+            resources = await session.list_resources()
+            guide = await session.read_resource("lwa://guide/deploy")
+            return {"tools": tools, "resources": resources, "guide": guide}
+    
+>       out = asyncio.run(_with_session(mcp_workspace, go))
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/scripts/test_mcp_stdio.py:92: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+../../.local/share/uv/python/cpython-3.13.15-linux-x86_64-gnu/lib/python3.13/asyncio/runners.py:196: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+../../.local/share/uv/python/cpython-3.13.15-linux-x86_64-gnu/lib/python3.13/asyncio/runners.py:119: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+../../.local/share/uv/python/cpython-3.13.15-linux-x86_64-gnu/lib/python3.13/asyncio/base_events.py:726: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+workspace = Workspace(root=/tmp/pytest-of-user/pytest-32/popen-gw0/test_stdio_initialize_list_too0/ws)
+fn = <function test_stdio_initialize_list_tools_and_resources.<locals>.go at 0x72cad4e29300>
+
+    async def _with_session(workspace: Workspace, fn) -> Any:
+>       from mcp import ClientSession
+E       ModuleNotFoundError: No module named 'mcp'
+
+tests/scripts/test_mcp_stdio.py:73: ModuleNotFoundError
+____________________ test_stdio_call_tool_invalid_arguments ____________________
+[gw1] linux -- Python 3.13.15 /home/user/lwa-accept-20261116/repo/.venv/bin/python
+
+mcp_workspace = Workspace(root=/tmp/pytest-of-user/pytest-32/popen-gw1/test_stdio_call_tool_invalid_a0/ws)
+
+    def test_stdio_call_tool_invalid_arguments(mcp_workspace: Workspace) -> None:
+        async def go(session):
+            return await session.call_tool("lwa_get_instance", {"instanceId": 5})
+    
+>       result = asyncio.run(_with_session(mcp_workspace, go))
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/scripts/test_mcp_stdio.py:133: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+../../.local/share/uv/python/cpython-3.13.15-linux-x86_64-gnu/lib/python3.13/asyncio/runners.py:196: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+../../.local/share/uv/python/cpython-3.13.15-linux-x86_64-gnu/lib/python3.13/asyncio/runners.py:119: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+../../.local/share/uv/python/cpython-3.13.15-linux-x86_64-gnu/lib/python3.13/asyncio/base_events.py:726: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+workspace = Workspace(root=/tmp/pytest-of-user/pytest-32/popen-gw1/test_stdio_call_tool_invalid_a0/ws)
+fn = <function test_stdio_call_tool_invalid_arguments.<locals>.go at 0x7e93710a2520>
+
+    async def _with_session(workspace: Workspace, fn) -> Any:
+>       from mcp import ClientSession
+E       ModuleNotFoundError: No module named 'mcp'
+
+tests/scripts/test_mcp_stdio.py:73: ModuleNotFoundError
+______________________ test_stdio_stdout_is_pure_jsonrpc _______________________
+[gw0] linux -- Python 3.13.15 /home/user/lwa-accept-20261116/repo/.venv/bin/python
+
+mcp_workspace = Workspace(root=/tmp/pytest-of-user/pytest-32/popen-gw0/test_stdio_stdout_is_pure_json0/ws)
+
+    def test_stdio_stdout_is_pure_jsonrpc(mcp_workspace: Workspace) -> None:
+        """逐行解析子进程 stdout：每行都必须是合法 JSON-RPC（日志只能走 stderr）。"""
+        env = {**os.environ, "PYTHONPATH": str(_SRC)}
+        proc = subprocess.Popen(  # noqa: S603
+            [sys.executable, "-c", _CHILD_SCRIPT, str(mcp_workspace.root)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            init_req = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "purity-test", "version": "0"},
+                },
+            }
+            proc.stdin.write(json.dumps(init_req) + "\n")
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+            proc.stdin.write(
+                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}) + "\n"
+            )
+            proc.stdin.flush()
+            for expected_id in (1, 2):
+                line = proc.stdout.readline()
+>               assert line, f"子进程 stdout 提前 EOF（id={expected_id}）"
+E               AssertionError: 子进程 stdout 提前 EOF（id=1）
+E               assert ''
+
+tests/scripts/test_mcp_stdio.py:171: AssertionError
+_____________ test_uncaught_tool_exception_is_interrupted_not_busy _____________
+[gw0] linux -- Python 3.13.15 /home/user/lwa-accept-20261116/repo/.venv/bin/python
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x72cad4dfec80>
+mcp_workspace = Workspace(root=/tmp/pytest-of-user/pytest-32/popen-gw0/test_uncaught_tool_exception_i0/ws)
+
+    def test_uncaught_tool_exception_is_interrupted_not_busy(
+        monkeypatch: pytest.MonkeyPatch, mcp_workspace: Workspace
+    ) -> None:
+        """CHK-345 P3：适配器内部未捕获异常不得标 busy（retryable），应标 interrupted。"""
+>       from mcp.types import CallToolRequestParams
+E       ModuleNotFoundError: No module named 'mcp'
+
+tests/scripts/test_mcp_stdio.py:293: ModuleNotFoundError
+_________________________ test_flow_up_to_date_inline __________________________
+[gw1] linux -- Python 3.13.15 /home/user/lwa-accept-20261116/repo/.venv/bin/python
+
+git_env = <tests.scripts.test_update_source.GitEnv object at 0x7e9370ebd8b0>
+tmp_path = PosixPath('/tmp/pytest-of-user/pytest-32/popen-gw1/test_flow_up_to_date_inline0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7e9374698830>
+
+    def test_flow_up_to_date_inline(git_env: GitEnv, tmp_path, monkeypatch) -> None:
+        """已是最新：sourceUpdate skipped，Runtime 步骤照旧（HEAD 未变不接力）。"""
+        from local_webpage_access import update_flow
+    
+        ws_root = _make_workspace(tmp_path)
+        calls = []
+        monkeypatch.setattr(
+            update_flow, "run_pip_install", lambda repo: calls.append("pip") or "pip ok"
+        )
+        launched = []
+        monkeypatch.setattr(
+            update_flow,
+            "_launch_continuation",
+            lambda *a, **k: launched.append(1) or (None, "不应接力"),
+        )
+        report = run_update_flow(ws_root, _flow_options(git_env.repo))
+        src = report.step("sourceUpdate")
+        assert src is not None and src.status == "skipped"
+>       assert "已是最新" in src.message
+E       AssertionError: assert '已是最新' in 'pip 预检未通过（当前解释器缺少 pip 模块），未执行源码更新——避免「代码已快进、运行环境没跟上」的中间态'
+E        +  where 'pip 预检未通过（当前解释器缺少 pip 模块），未执行源码更新——避免「代码已快进、运行环境没跟上」的中间态' = StepResult(name='sourceUpdate', status='skipped', message='pip 预检未通过（当前解释器缺少 pip 模块），未执行源码更新——避免「代码已快进、运行环境没跟上」的中间态', extra={}).message
+
+tests/scripts/test_update_source.py:461: AssertionError
+___________________ test_flow_fetch_warning_degrades_offline ___________________
+[gw0] linux -- Python 3.13.15 /home/user/lwa-accept-20261116/repo/.venv/bin/python
+
+git_env = <tests.scripts.test_update_source.GitEnv object at 0x72cad73f1c50>
+tmp_path = PosixPath('/tmp/pytest-of-user/pytest-32/popen-gw0/test_flow_fetch_warning_degrad0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x72cad8f5b070>
+
+    def test_flow_fetch_warning_degrades_offline(git_env: GitEnv, tmp_path, monkeypatch) -> None:
+        """断网/代理失效：sourceUpdate warning，仍以本地代码完成全部步骤。"""
+        from local_webpage_access import update_flow
+    
+        ws_root = _make_workspace(tmp_path)
+        monkeypatch.setattr(update_flow, "run_pip_install", lambda repo: "pip ok")
+        monkeypatch.setattr(
+            update_flow.us,
+            "fetch_candidate",
+            lambda repo, target, **kw: (_ for _ in ()).throw(us.FetchError("网络不可达")),
+        )
+        report = run_update_flow(ws_root, _flow_options(git_env.repo))
+        src = report.step("sourceUpdate")
+>       assert src.status == "warning"
+E       AssertionError: assert 'skipped' == 'warning'
+E         
+E         - warning
+E         + skipped
+
+tests/scripts/test_update_source.py:479: AssertionError
+__________________ test_flow_dirty_rejected_inline_continues ___________________
+[gw1] linux -- Python 3.13.15 /home/user/lwa-accept-20261116/repo/.venv/bin/python
+
+git_env = <tests.scripts.test_update_source.GitEnv object at 0x7e9370fbd010>
+tmp_path = PosixPath('/tmp/pytest-of-user/pytest-32/popen-gw1/test_flow_dirty_rejected_inlin0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7e9370ed47c0>
+
+    def test_flow_dirty_rejected_inline_continues(git_env: GitEnv, tmp_path, monkeypatch) -> None:
+        """tracked 脏：拒绝快进、工作树不变；后续以本地代码继续但整体 failed。"""
+        from local_webpage_access import update_flow
+    
+        ws_root = _make_workspace(tmp_path)
+        git_env.push_commit("a.txt", "1", "V0.7.11")
+        _git(git_env.repo, "reset", "-q", "--hard", "origin/main~1")  # 构造 behind
+        # tracked 修改（勿弄脏 pyproject.toml——locate_repo 依赖其 TOML 可解析）
+        (git_env.repo / "README.md").write_text("dirty", encoding="utf-8")
+        monkeypatch.setattr(update_flow, "run_pip_install", lambda repo: "pip ok")
+        report = run_update_flow(ws_root, _flow_options(git_env.repo))
+        src = report.step("sourceUpdate")
+>       assert src.status == "failed"
+E       AssertionError: assert 'skipped' == 'failed'
+E         
+E         - failed
+E         + skipped
+
+tests/scripts/test_update_source.py:497: AssertionError
+_________________ test_flow_head_changed_launches_continuation _________________
+[gw1] linux -- Python 3.13.15 /home/user/lwa-accept-20261116/repo/.venv/bin/python
+
+git_env = <tests.scripts.test_update_source.GitEnv object at 0x7e9370fbc950>
+tmp_path = PosixPath('/tmp/pytest-of-user/pytest-32/popen-gw1/test_flow_head_changed_launche0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7e9370ed43d0>
+
+    def test_flow_head_changed_launches_continuation(git_env: GitEnv, tmp_path, monkeypatch) -> None:
+        """HEAD 变化：pip 后必须交新解释器接力；旧进程不跑 Runtime 后半段。"""
+        from local_webpage_access import update_flow
+    
+        ws_root = _make_workspace(tmp_path)
+        candidate = git_env.push_commit("a.txt", "1", "V0.7.12-Build3000")
+        _git(git_env.repo, "reset", "-q", "--hard", "origin/main~1")
+    
+        runtime_called = []
+        monkeypatch.setattr(update_flow, "run_pip_install", lambda repo: "pip ok")
+    
+        def fake_runtime_phase(ws, config, registry, options, report):
+            runtime_called.append("parent")
+            report.steps.append(StepResult("syncSkills", "ok", "parent ran (BAD)"))
+    
+        monkeypatch.setattr(update_flow, "_run_runtime_phase", fake_runtime_phase)
+    
+        captured: dict = {}
+    
+        def fake_launch(ws, options, locks, *, old_head, new_head, timeout):
+            captured.update(old_head=old_head, new_head=new_head)
+            child = UpdateReport(
+                workspace=str(ws.root),
+                repo=None,
+                version_before="0.7.11",
+                version_after="0.7.12",
+                steps=[StepResult("syncSkills", "ok", "child ran (GOOD)")],
+            )
+            return child, None
+    
+        monkeypatch.setattr(update_flow, "_launch_continuation", fake_launch)
+        report = run_update_flow(ws_root, _flow_options(git_env.repo))
+        assert runtime_called == []  # 旧进程绝不执行 Runtime 后半段
+>       assert captured.get("new_head") == candidate
+E       AssertionError: assert None == '3a549f486e63c47bec5be8fc279cbc590306f2ec'
+E        +  where None = <built-in method get of dict object at 0x7e9370f0dd80>('new_head')
+E        +    where <built-in method get of dict object at 0x7e9370f0dd80> = {}.get
+
+tests/scripts/test_update_source.py:552: AssertionError
+______________ test_flow_pip_failure_after_ff_blocks_continuation ______________
+[gw0] linux -- Python 3.13.15 /home/user/lwa-accept-20261116/repo/.venv/bin/python
+
+git_env = <tests.scripts.test_update_source.GitEnv object at 0x72cad564d9a0>
+tmp_path = PosixPath('/tmp/pytest-of-user/pytest-32/popen-gw0/test_flow_pip_failure_after_ff0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x72cad41ff540>
+
+    def test_flow_pip_failure_after_ff_blocks_continuation(
+        git_env: GitEnv, tmp_path, monkeypatch
+    ) -> None:
+        """快进后 pip 失败：阻断 continuation，附恢复链。"""
+        from local_webpage_access import update_flow
+    
+        ws_root = _make_workspace(tmp_path)
+        git_env.push_commit("a.txt", "1", "V0.7.12-Build3000")
+        _git(git_env.repo, "reset", "-q", "--hard", "origin/main~1")
+        monkeypatch.setattr(
+            update_flow, "run_pip_install", lambda repo: (_ for _ in ()).throw(RuntimeError("pip boom"))
+        )
+        launched = []
+        monkeypatch.setattr(
+            update_flow,
+            "_launch_continuation",
+            lambda *a, **k: launched.append(1) or (None, "不应接力"),
+        )
+        report = run_update_flow(ws_root, _flow_options(git_env.repo))
+        cont = report.step("continuation")
+>       assert cont is not None and cont.status == "failed"
+E       assert (None is not None)
+
+tests/scripts/test_update_source.py:579: AssertionError
+____________ test_flow_pip_missing_after_ff_targets_ensurepip_chain ____________
+[gw0] linux -- Python 3.13.15 /home/user/lwa-accept-20261116/repo/.venv/bin/python
+
+git_env = <tests.scripts.test_update_source.GitEnv object at 0x72cad492b930>
+tmp_path = PosixPath('/tmp/pytest-of-user/pytest-32/popen-gw0/test_flow_pip_missing_after_ff0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x72cad4c7d6a0>
+
+    def test_flow_pip_missing_after_ff_targets_ensurepip_chain(
+        git_env: GitEnv, tmp_path, monkeypatch
+    ) -> None:
+        """快进后 pip 因模块缺失失败（预检后的竞态窗口）：恢复链走 ensurepip 版。"""
+        from local_webpage_access import update_flow
+        from local_webpage_access.updater import PipMissingError
+    
+        ws_root = _make_workspace(tmp_path)
+        git_env.push_commit("a.txt", "1", "V0.7.12-Build3000")
+        _git(git_env.repo, "reset", "-q", "--hard", "origin/main~1")
+    
+        def raise_missing(repo):
+            raise PipMissingError("当前解释器缺少 pip 模块（No module named pip）。")
+    
+        monkeypatch.setattr(update_flow, "run_pip_install", raise_missing)
+        launched = []
+        monkeypatch.setattr(
+            update_flow,
+            "_launch_continuation",
+            lambda *a, **k: launched.append(1) or (None, "不应接力"),
+        )
+        report = run_update_flow(ws_root, _flow_options(git_env.repo))
+        cont = report.step("continuation")
+>       assert cont is not None and cont.status == "failed"
+E       assert (None is not None)
+
+tests/scripts/test_update_source.py:855: AssertionError
+__________________ test_dry_run_never_writes_or_probes_access __________________
+[gw0] linux -- Python 3.13.15 /home/user/lwa-accept-20261116/repo/.venv/bin/python
+
+workspace = Workspace(root=/tmp/pytest-of-user/pytest-32/popen-gw0/test_dry_run_never_writes_or_p0/ws)
+config = Config(managerPort=17800, managerHost='127.0.0.1', managerEnabled=False, managerTokenRotateHours=168, portPool=PortPoo...ogLevel='INFO', agent=AgentConfig(allowedSourceRoots=[], maxPendingOperations=32), profile='default', serviceUser=None)
+registry = <local_webpage_access.registry.dao.Registry object at 0x72cad71b1f10>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x72cad708b770>
+
+    def test_dry_run_never_writes_or_probes_access(
+        workspace: Workspace, config: Config, registry: Registry, monkeypatch
+    ) -> None:
+        """038.01/验收：dry-run 不调用 refresh/review，也不写盘。"""
+        called = {"refresh": 0, "review": 0}
+    
+        monkeypatch.setattr(
+            "local_webpage_access.access_workflow.refresh_network_entries",
+            lambda *a, **k: called.__setitem__("refresh", called["refresh"] + 1),
+        )
+        monkeypatch.setattr(
+            "local_webpage_access.access_workflow.review_access",
+            lambda *a, **k: called.__setitem__("review", called["review"] + 1),
+        )
+    
+        report = run_update(
+            workspace,
+            config,
+            registry,
+            options=_opts(
+                dry_run=True,
+                skip_pip=False,
+                sync_skills=True,
+                restart_manager=True,
+                restart_daemon=True,
+                run_doctor=True,
+                review_access=True,
+            ),
+        )
+        assert called == {"refresh": 0, "review": 0}
+>       assert all(s.status == "skipped" for s in report.steps)
+E       assert False
+E        +  where False = all(<generator object test_dry_run_never_writes_or_probes_access.<locals>.<genexpr> at 0x72cad4896dc0>)
+
+tests/scripts/test_updater.py:1211: AssertionError
+---------------------------- Captured stderr setup -----------------------------
+                    INFO     已应用 schema 迁移到版本 1                         
+                    INFO     已应用 schema 迁移到版本 2                         
+                    INFO     已应用 schema 迁移到版本 3                         
+                    INFO     已应用 schema 迁移到版本 4                         
+                    INFO     已应用 schema 迁移到版本 5                         
+                    INFO     已应用 schema 迁移到版本 6                         
+                    INFO     已应用 schema 迁移到版本 7                         
+                    INFO     已应用 schema 迁移到版本 8                         
+------------------------------ Captured log setup ------------------------------
+INFO     local_webpage_access.registry:connection.py:347 已应用 schema 迁移到版本 1
+INFO     local_webpage_access.registry:connection.py:347 已应用 schema 迁移到版本 2
+INFO     local_webpage_access.registry:connection.py:347 已应用 schema 迁移到版本 3
+INFO     local_webpage_access.registry:connection.py:347 已应用 schema 迁移到版本 4
+INFO     local_webpage_access.registry:connection.py:347 已应用 schema 迁移到版本 5
+INFO     local_webpage_access.registry:connection.py:347 已应用 schema 迁移到版本 6
+INFO     local_webpage_access.registry:connection.py:347 已应用 schema 迁移到版本 7
+INFO     local_webpage_access.registry:connection.py:347 已应用 schema 迁移到版本 8
+=============================== warnings summary ===============================
+.venv/lib/python3.13/site-packages/fastapi/testclient.py:1
+.venv/lib/python3.13/site-packages/fastapi/testclient.py:1
+.venv/lib/python3.13/site-packages/fastapi/testclient.py:1
+  /home/user/lwa-accept-20261116/repo/.venv/lib/python3.13/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+SKIPPED [1] tests/scripts/test_agent_m1_acceptance.py:219: 设置 LWA_RUN_DOCKER_TESTS=1（且需 docker 命令）以启用真实 Docker 耗时用例
+SKIPPED [1] tests/scripts/test_bug944_tls_multi_san.py:483: 真实 Caddy TLS 握手端到端：设置 LWA_RUN_CADDY_TLS_E2E=1 启用
+SKIPPED [1] tests/scripts/test_bug944_tls_multi_san.py:529: 真实 Caddy TLS 握手端到端：设置 LWA_RUN_CADDY_TLS_E2E=1 启用
+SKIPPED [1] tests/scripts/test_docker_apt_budget_integration.py:81: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_integration.py:59: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_integration.py:64: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_integration.py:69: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_integration.py:79: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_integration.py:144: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_integration.py:207: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_integration.py:301: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_integration.py:339: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_integration.py:403: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_integration.py:455: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_integration.py:573: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_integration.py:506: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_rebuild_txn_integration.py:99: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_rebuild_txn_integration.py:110: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_docker_rebuild_txn_integration.py:128: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_eval_deploy_convergence.py:49: 缺少评测样本 flask/old/examples/tutorial
+SKIPPED [2] tests/scripts/test_eval_deploy_convergence.py:49: 缺少评测样本 linkding/old
+SKIPPED [1] tests/scripts/test_eval_deploy_convergence.py:49: 缺少评测样本 hedgedoc/old
+SKIPPED [1] tests/scripts/test_eval_deploy_convergence.py:49: 缺少评测样本 homarr/old
+SKIPPED [1] tests/scripts/test_eval_deploy_convergence.py:49: 缺少评测样本 astro/old/examples/portfolio
+SKIPPED [1] tests/scripts/test_s3_01_docker_versions_integration.py:120: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_s3_01_docker_versions_integration.py:146: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_s3_01_docker_versions_integration.py:225: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+SKIPPED [1] tests/scripts/test_s3_01_docker_versions_integration.py:134: 设置 LWA_RUN_DOCKER_TESTS=1 以启用真实 Docker 集成测试
+FAILED tests/scripts/test_agent_operations.py::test_worker_deploy_folder_source_writes_back_folder_identity
+FAILED tests/scripts/test_bug706_709_agent_m1_guards.py::test_mcp_tools_publish_output_schema
+FAILED tests/scripts/test_issue40_mcp_dx.py::test_instance_id_contract_documents_standard_name
+FAILED tests/scripts/test_mcp_stdio.py::test_stdio_call_tool_manager_offline
+FAILED tests/scripts/test_mcp_stdio.py::test_stdio_initialize_list_tools_and_resources
+FAILED tests/scripts/test_mcp_stdio.py::test_stdio_call_tool_invalid_arguments
+FAILED tests/scripts/test_mcp_stdio.py::test_stdio_stdout_is_pure_jsonrpc - A...
+FAILED tests/scripts/test_mcp_stdio.py::test_uncaught_tool_exception_is_interrupted_not_busy
+FAILED tests/scripts/test_update_source.py::test_flow_up_to_date_inline - Ass...
+FAILED tests/scripts/test_update_source.py::test_flow_fetch_warning_degrades_offline
+FAILED tests/scripts/test_update_source.py::test_flow_dirty_rejected_inline_continues
+FAILED tests/scripts/test_update_source.py::test_flow_head_changed_launches_continuation
+FAILED tests/scripts/test_update_source.py::test_flow_pip_failure_after_ff_blocks_continuation
+FAILED tests/scripts/test_update_source.py::test_flow_pip_missing_after_ff_targets_ensurepip_chain
+FAILED tests/scripts/test_updater.py::test_dry_run_never_writes_or_probes_access
+15 failed, 4953 passed, 29 skipped, 3 warnings in 177.39s (0:02:57)
+EXIT=1

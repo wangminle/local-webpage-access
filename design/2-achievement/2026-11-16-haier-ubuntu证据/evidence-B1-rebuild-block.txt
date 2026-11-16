@@ -1,0 +1,12 @@
+[11/16/26 19:58:28] INFO     文件日志：/home/user/lwa-accept-20261116/ws154/logs
+                             /lwa.log                                           
+[11/16/26 19:58:29] ERROR    [HOSTING_ERROR] 实例 acc154-flaskr                 
+                             缺少可恢复的旧业务环境记录，已中止替换并保留旧容器 
+                             ；若现场 .env.local 就是上次成功部署的内容（旧版 v2
+                             指纹无法自动证明），请执行 `lwa env record         
+                             acc154-flaskr`：它会把运行中容器的环境与 .env.local
+                             逐键比对，全部一致才补记                           
+                             last-good（不一致只列键名，需核对后加 --force      
+                             显式确认）。记录完成后重试本操作；详见             
+                             docs/runtime-workspace.md「旧实例升级到 v3」       
+[HOSTING_ERROR] 实例 acc154-flaskr 缺少可恢复的旧业务环境记录，已中止替换并保留旧容器；若现场 .env.local 就是上次成功部署的内容（旧版 v2 指纹无法自动证明），请执行 `lwa env record acc154-flaskr`：它会把运行中容器的环境与 .env.local 逐键比对，全部一致才补记 last-good（不一致只列键名，需核对后加 --force 显式确认）。记录完成后重试本操作；详见 docs/runtime-workspace.md「旧实例升级到 v3」

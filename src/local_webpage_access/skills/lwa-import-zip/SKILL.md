@@ -69,7 +69,7 @@ lwa alias clear <id>
 > - **SPA 子路径资源（IMP-023 / IMP-055）**：别名 `handle_path` 会去掉 `/<alias>/` 前缀，
 >   **相对路径资源**（`./assets/...`）正常；但 **绝对路径资源**（`/assets/...`，
 >   Vue/React 默认 `base: '/'`）会绕过别名打到入口根 → 空 200 / 404 / 错误 MIME 白屏。
->   受影响项目应在构建时设显式 base path（Vite `--base=/<alias>/`），并让 Router/API 跟 `BASE_URL`。`base: './'` 可消除绝对路径但不推荐作为最终方案。设别名时若检出绝对路径资源会硬失败（IMP-055）。
+>   受影响项目推荐使用**相对 base**（Vite `base: './'`；hash 路由通常直接可用，history 路由还需运行时 `<base href>` 或 `BASE_URL` 推导，可让端口直达与别名入口同时可用），或按**别名绝对前缀**构建（Vite `--base=/<alias>/` 并让 Router/API 跟 `BASE_URL`，此时仅别名入口可用、端口直达会白屏）。设别名时若检出绝对路径资源会硬失败（IMP-055）。
 >   `lwa access review` 会检出 `aliasResourceMismatch` 及绝对 API 路径错位。纯静态 HTML
 >   （相对路径或无外部资源）不受影响。详见 `lwa-build-frontend-static`。
 

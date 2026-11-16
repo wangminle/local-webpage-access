@@ -1,0 +1,4 @@
+[11/16/26 19:59:06] INFO     文件日志：/home/user/lwa-accept-20261116/ws154/logs
+                             /lwa.log                                           
+已记录 last-good 业务环境：acc154-flaskr（运行容器环境与 .env.local 逐键一致）
+现在可以重试 lwa rebuild / restart / recover acc154-flaskr。

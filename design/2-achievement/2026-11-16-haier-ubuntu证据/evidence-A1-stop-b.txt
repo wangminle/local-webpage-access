@@ -1,0 +1,3 @@
+[11/16/26 20:02:46] INFO     文件日志：/home/user/lwa-accept-20261116/ws154/logs
+                             /lwa.log                                           
+已停止实例：acc155-b
