@@ -119,7 +119,7 @@ python3 -c "from tests.fixtures import build_all, SAMPLES; build_all('acceptance
 
 | 项 | 手工步骤 | 通过标准 |
 | --- | --- | --- |
-| A | Ubuntu 22.04+/Debian 12+ 或 WSL2 Ubuntu（标明 Desktop vs Engine）执行 `lwa setup --full`（可 `--resume`） | 组件安装/接管完成；不得把「仅组件安装成功」写成 Full ready |
+| A | Ubuntu 22.04/24.04/26.04、Debian 12/13、Fedora 43/44 或 WSL2 受支持发行版（标明 Desktop vs Engine）执行 `lwa setup --full`（可 `--resume`） | 组件安装/接管完成；不得把「仅组件安装成功」写成 Full ready |
 | B | 预启系统 `caddy.service` 后再 `setup --full` | LWA 接管 Caddy owner=`lwa_service_user`；系统 unit 被 disable 或明确不再冲突 |
 | C | `systemctl --user enable --now lwa-daemon lwa-manager lwa-gateway`（或等价 autostart） | 三 unit 启动；`lwa doctor --profile full` overall=ready |
 | D | 设别名 → reload → 写 log → 重启三服务 | 别名可达、容器/管理页状态一致 |
@@ -141,12 +141,15 @@ python3 -c "from tests.fixtures import build_all, SAMPLES; build_all('acceptance
 
 ### 036.08 — 正式平台实机矩阵
 
+平台范围以 `platform_support.py` 的正式矩阵为准。Ubuntu 22.04/24.04 与 Debian 12 自带的 python3 低于 3.13，冒烟前先按[运维手册「Python 引导」](operations-playbook.md#python-引导imp-068先于下面所有档位)用 uv 建好 3.13 venv；其余受支持发行版自带版本已达标。
+
 | 平台 | 最低冒烟 | Full / autostart（若宣称） |
 | --- | --- | --- |
 | Ubuntu 22.04 | init → import → start → status | setup --full + doctor --profile full |
 | Ubuntu 24.04 | 同上 | 同上 |
+| Ubuntu 26.04 / Debian 13 / Fedora 43 / 44 | 同上；自带 python3 已 ≥ 3.13，Fedora 为 dnf 源 | 同上 |
 | Debian 12 | 同上；apt 源不为 Ubuntu | 同上 |
-| WSL2 Ubuntu / Debian | 工作区在 Linux 盘；拒绝 `/mnt/<drive>` Full 写路径。记录 Windows Build、WSL 包版本、**实际**网络模式（NAT/mirrored）。NAT 下 guest IP 不得当作局域网已通；`wsl_lan_exposure` 不得假绿。最终 LAN 须另一台设备验收 | systemd user + doctor ready；LAN 暴露按实际模式与已有转发分层记录 |
+| WSL2 Ubuntu / Debian / Fedora | 工作区在 Linux 盘；拒绝 `/mnt/<drive>` Full 写路径。记录 Windows Build、WSL 包版本、**实际**网络模式（NAT/mirrored）。NAT 下 guest IP 不得当作局域网已通；`wsl_lan_exposure` 不得假绿。最终 LAN 须另一台设备验收 | systemd user + doctor ready；LAN 暴露按实际模式与已有转发分层记录 |
 | macOS arm64 | 同上 smoke | Docker Desktop 可用时 Full |
 | macOS Intel（仍承诺时） | smoke 即可 | 不要求与 arm64 同等 Full |
 

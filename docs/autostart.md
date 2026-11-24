@@ -54,7 +54,7 @@ python -m local_webpage_access.<daemon|manager_service|gateway_service> --worksp
 | 平台 | 后端 | 级别 | 说明 |
 | --- | --- | --- | --- |
 | macOS | launchd LaunchAgent | 用户登录触发 | `RunAtLoad` + `KeepAlive`（前台进程）；非无人值守系统服务 |
-| Linux（Ubuntu 22.04/24.04/26.04 LTS · Debian 12/13） | systemd user unit | 用户服务 | `Type=simple` + `Restart=on-failure`；建议 `enable-linger` 登出保活 |
+| Linux（Ubuntu 22.04/24.04/26.04 LTS · Debian 12/13 · Fedora 43/44） | systemd user unit | 用户服务 | `Type=simple` + `Restart=on-failure`；建议 `enable-linger` 登出保活 |
 | WSL 2.1.5+ | systemd user unit | 用户服务 | 同 Linux；发行版不随 Windows 开机自启，需 Windows 登录任务唤醒 |
 | Windows 原生 | — | **不支持** | 仅作 WSL2 宿主；勿在原生进程安装或配置任务计划跑 lwa |
 
@@ -106,8 +106,11 @@ sudo loginctl enable-linger $USER   # 登出后 user 服务仍保活（强烈建
 `After=network-online.target`（manager 额外 `After=lwa-daemon.service`）。WSL 需
 `/etc/wsl.conf` 启用 `[boot] systemd=true`，否则 `lwa autostart` 报 systemd 不可用。
 
-> Python 必须用固定 venv（≥3.13），`install` 固化的是 `sys.executable`。Ubuntu 自带
-> 3.12 不满足门槛——`check` 会报 fail，请用 pyenv/uv/Deadsnakes 的 3.13 venv 后 `repair`。
+> Python 必须用固定 venv（≥3.13），`install` 固化的是 `sys.executable`。Ubuntu 22.04/24.04 与
+> Debian 12 自带的 python3 低于门槛（3.10 / 3.12 / 3.11），仓库里也装不到 `python3.13`——
+> `check` 会报 fail。按[运维手册「Python 引导」](operations-playbook.md#python-引导imp-068先于下面所有档位)
+> 用 uv 建独立的 3.13 venv（`uv venv --seed --python 3.13 .venv`），在其中 `.venv/bin/python -m pip install -e .` 后，
+> 用该解释器重跑 `lwa autostart repair`。Deadsnakes 等第三方源属于额外信任边界，不作推荐。
 
 ### WSL 的 Windows 侧
 

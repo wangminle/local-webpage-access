@@ -49,7 +49,7 @@ description: >-
 - **不支持 Windows 原生自启**；WSL 的 Windows 侧唤醒脚本只给清单让用户自行注册登录任务。
 - **不宣称 macOS 无人值守高可用**（LaunchAgent 是登录触发）。
 - **不建议同时启用发行版 `caddy.service`**（与 LWA gateway 争用 `:2019`）。
-- **不**为绕过 Python ≥3.13 门槛而改用系统旧 Python；指导用 3.13 venv 后 `repair`。
+- **不**为绕过 Python ≥3.13 门槛而改用系统旧 Python。单元解释器低于 3.13 时，先按 [lwa-setup-host-environment](../lwa-setup-host-environment/SKILL.md) 的「首次安装的 Python 引导」建好带 pip 的 venv（低版本发行版用 `uv venv --seed --python 3.13 .venv`），用该 venv 的 `.venv/bin/python -m pip install -e .` 重装后执行 `lwa autostart repair`。
 - **不**在自启仍启用时教用户用 `manager/daemon off && on` 做代码升级——应走 `lwa update`。
 
 ## 处理流程

@@ -53,7 +53,7 @@ def gateway(workspace: Workspace) -> StaticGateway:
 
 def _free_port() -> int:
     s = socket.socket()
-    s.bind(("127.0.0.1", 0))
+    s.bind(("0.0.0.0", 0))
     port = s.getsockname()[1]
     s.close()
     return port
@@ -469,11 +469,15 @@ def test_enable_health_check_rolls_back(
     gateway: StaticGateway, workspace: Workspace, monkeypatch
 ) -> None:
     """健康检查失败时应回滚（停进程 + 删配置）。"""
+    from local_webpage_access import static_gateway as static_gateway_mod
+
     public = workspace.app_public("demo")
     public.mkdir(parents=True)
     (public / "index.html").write_text("<html>hi</html>")
     port = _free_port()
 
+    # 缩短超时等待，避免负向测试耗满 8 秒启动窗口
+    monkeypatch.setattr(static_gateway_mod, "_START_WAIT", 0.3)
     # 让 health_check 恒返回 False
     monkeypatch.setattr(gateway, "health_check", lambda *a, **kw: False)
 
@@ -483,6 +487,24 @@ def test_enable_health_check_rolls_back(
     # 回滚：进程已停、配置已删
     assert gateway._read_pid("demo") is None
     assert not gateway.site_config_path("demo").exists()
+
+
+def test_wait_until_healthy_fails_fast_when_process_exits(
+    gateway: StaticGateway,
+) -> None:
+    """子进程启动后立即退出时，_wait_until_healthy 应提前结束而非耗满等待窗口。"""
+    proc = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(1)"])
+    proc.wait(timeout=5)
+    gateway._procs["dead"] = proc
+    try:
+        port = _free_port()
+        started = time.monotonic()
+        ok = gateway._wait_until_healthy(port, instance_id="dead")
+        elapsed = time.monotonic() - started
+        assert ok is False
+        assert elapsed < 1.5
+    finally:
+        gateway._procs.pop("dead", None)
 
 
 # ---- 健康检查逻辑 ----------------------------------------------------------

@@ -19,10 +19,14 @@ lanUrl host 未过期，才允许对外宣称「可访问」。
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
+import socket
 import subprocess
 import ssl
+import threading
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -38,7 +42,7 @@ from local_webpage_access.paths import Workspace
 from local_webpage_access.ports import entry_scheme as _entry_scheme_of
 from local_webpage_access.lan_network import is_benchmark_ip, lan_url_host, parse_lan_url
 from local_webpage_access.ports import lan_entry_port, resolve_lan_ip
-from local_webpage_access.probe import mark_probe_url, urlopen_direct
+from local_webpage_access.probe import mark_probe_url, urlopen_direct, urlopen_no_redirect
 from local_webpage_access.registry import Registry
 
 log = get_logger("access")
@@ -47,6 +51,8 @@ log = get_logger("access")
 _PROBE_TIMEOUT = 3.0
 # 单实例最多抽样的 SPA 绝对路径资源数量（避免对大型入口做过多请求）。
 _MAX_SUBRESOURCES = 6
+_OPENAPI_MAX_BYTES = 1024 * 1024
+_OPENAPI_READ_CHUNK_BYTES = 64 * 1024
 
 # 匹配 HTML 中 src=/href= 引用的绝对路径资源（以单个 / 开头，非 // 协议相对）。
 _ABS_RESOURCE_RE = re.compile(r"""(?:src|href)\s*=\s*["'](/[^/"'][^"']*)["']""", re.IGNORECASE)
@@ -1000,8 +1006,9 @@ def scan_absolute_spa_resources(html: str, *, alias: str | None = None) -> SpaAb
     )
 
 
-# 匹配 HTML / JS 中出现的绝对 API 路径模式（/api/、/api/v1/、/api/v1/members 等）。
-_API_PATH_RE = re.compile(r"""["\'](/api(?:/[^"\'\s]+)?)["\']""", re.IGNORECASE)
+# 匹配 HTML / JS 中出现的绝对 API 路径模式（/api、/api/、/api/v1/、/api/v1/members 等）。
+# 尾斜杠后允许 0 个字符，这样 fetch("/api/") 仍能识别为页面引用。
+_API_PATH_RE = re.compile(r"""["\'](/api(?:/[^"\'\s]*)?)["\']""", re.IGNORECASE)
 # 匹配 HTML 中 <script src=...> 引用的脚本路径（绝对或相对），用于 fetch bundle
 # 后再抽取其中的 API 路径（BUG-467：home-bookshelf 的 /api/v1/members 在 JS bundle 内）。
 _JS_SRC_RE = re.compile(r"""<script\b[^>]*\bsrc\s*=\s*["']([^"']+\.js)["']""", re.IGNORECASE)
@@ -1178,6 +1185,87 @@ def _fetch_javascript(
         return None
 
 
+def _read_json_body_chunks(resp: Any, *, max_bytes: int) -> bytes | None:
+    read_chunk = getattr(resp, "read1", None) or resp.read
+    chunks: list[bytes] = []
+    size = 0
+    while True:
+        chunk = read_chunk(min(_OPENAPI_READ_CHUNK_BYTES, max_bytes + 1 - size))
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+        size += len(chunk)
+        if size > max_bytes:
+            return None
+
+
+def _abort_response_read(resp: Any) -> None:
+    fp = getattr(resp, "fp", None)
+    raw = getattr(fp, "raw", None)
+    sock = getattr(raw, "_sock", None)
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
+def _read_json_body(resp: Any, *, timeout: float, max_bytes: int) -> bytes | None:
+    """限时限量读取正文；超限返回 None，调用方按 OpenAPI 不可用回退。"""
+    content_length = resp.headers.get("Content-Length")
+    if content_length is not None:
+        try:
+            if int(content_length) > max_bytes:
+                return None
+        except ValueError:
+            pass
+
+    result: list[bytes | None] = []
+
+    def read_body() -> None:
+        try:
+            result.append(_read_json_body_chunks(resp, max_bytes=max_bytes))
+        except Exception:  # noqa: BLE001
+            result.append(None)
+
+    started = time.monotonic()
+    worker = threading.Thread(target=read_body, name="lwa-openapi-read", daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        _abort_response_read(resp)
+        return None
+    if time.monotonic() - started >= timeout:
+        return None
+    return result[0] if result else None
+
+
+def _fetch_json(
+    url: str, *, timeout: float = _PROBE_TIMEOUT, ssl_context: ssl.SSLContext | None = None
+) -> dict[str, Any] | None:
+    """GET url，仅 2xx 且 JSON Content-Type 时解析对象；否则 None。
+
+    IMP-070 二期：OpenAPI 关闭、认证拦截、HTML 回退、非法 JSON 都静默失败。
+    不跟随 3xx：别名入口可能把 /openapi.json 重定向到同网关另一应用。
+    正文限制为 1 MiB，读取共享总时限；超限同样按不可用回退。
+    """
+    req = urllib.request.Request(mark_probe_url(url), headers={"User-Agent": "lwa-access-review"})
+    try:
+        with urlopen_no_redirect(req, timeout=timeout, ssl_context=ssl_context) as resp:
+            if not (200 <= resp.status < 300):
+                return None
+            if not _is_json_content_type(_content_type(resp.headers)):
+                return None
+            body = _read_json_body(resp, timeout=timeout, max_bytes=_OPENAPI_MAX_BYTES)
+            if body is None:
+                return None
+            raw = body.decode("utf-8", "replace")
+        data = json.loads(raw)
+    except Exception:  # noqa: BLE001
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _collect_api_paths(
     entry_html: str | None,
     *,
@@ -1247,6 +1335,115 @@ def _is_json_content_type(content_type: str | None) -> bool:
     return base == "application/json" or base.endswith("+json") or "json" in base
 
 
+def _is_html_content_type(content_type: str | None) -> bool:
+    """IMP-070：识别 2xx 的 SPA 回退 HTML，避免把 index.html 当作 API 路由。"""
+    if not content_type:
+        return False
+    base = content_type.split(";", 1)[0].strip().lower()
+    return base in {"text/html", "application/xhtml+xml"}
+
+
+def _is_empty_200(probe: UrlProbe) -> bool:
+    """空 200 视为无实体响应；204 等成功码即使 0 字节也不算缺失。"""
+    return probe.status_code == 200 and (probe.content_length or 0) == 0
+
+
+def _is_missing_api_response(probe: UrlProbe) -> bool:
+    return probe.status_code == 404 or _is_empty_200(probe)
+
+
+_OPENAPI_HTTP_METHODS = frozenset(
+    {"get", "put", "post", "delete", "patch", "head", "options", "trace"}
+)
+
+
+def _is_openapi_document(doc: Any) -> bool:
+    """只接受三段数值的 OpenAPI 3.x.y 或 Swagger 2.0 版本值。"""
+    if not isinstance(doc, dict):
+        return False
+    if "openapi" in doc:
+        version = doc.get("openapi")
+        return isinstance(version, str) and bool(
+            re.fullmatch(r"3\.\d+\.\d+", version.strip())
+        )
+    version = doc.get("swagger")
+    return isinstance(version, str) and version.strip() == "2.0"
+
+
+def _parse_openapi_methods(doc: Any) -> dict[str, frozenset[str]]:
+    """从 OpenAPI 文档提取具体 path → HTTP method 集合（IMP-070 二期）。
+
+    含 ``{param}`` 的模板路径跳过：不能当作字面量去探测。非法文档返回空表。
+    操作对象必须是 dict：``post: null`` 这类普通 JSON 不得当成规范。
+    """
+    if not _is_openapi_document(doc):
+        return {}
+    paths = doc.get("paths")
+    if not isinstance(paths, dict):
+        return {}
+    base_path = ""
+    if "openapi" not in doc:
+        raw_base_path = doc.get("basePath", "")
+        if not isinstance(raw_base_path, str) or (
+            raw_base_path and not raw_base_path.startswith("/")
+        ):
+            return {}
+        base_path = raw_base_path.rstrip("/")
+    out: dict[str, frozenset[str]] = {}
+    for path, item in paths.items():
+        if not isinstance(path, str) or not path.startswith("/") or "{" in path:
+            continue
+        if not isinstance(item, dict):
+            continue
+        methods: set[str] = set()
+        for key, operation in item.items():
+            if str(key).lower() not in _OPENAPI_HTTP_METHODS:
+                continue
+            if not isinstance(operation, dict):
+                continue
+            methods.add(str(key).lower())
+        if methods:
+            out[f"{base_path}{path}"] = frozenset(methods)
+    return out
+
+
+def _openapi_lookup_path(path: str) -> str:
+    """规范查找用路径：去掉 query/fragment，保留尾斜杠。"""
+    return urlsplit(path).path or path
+
+
+def _openapi_verbs_for(
+    path: str, table: dict[str, frozenset[str]]
+) -> frozenset[str] | None:
+    """按字面路径查找 OpenAPI method；不折叠尾斜杠。"""
+    return table.get(_openapi_lookup_path(path))
+
+
+def _load_openapi_methods(
+    config: Config,
+    path_alias: str,
+    *,
+    host_port: int | None = None,
+    ssl_context: ssl.SSLContext | None = None,
+) -> dict[str, frozenset[str]]:
+    """best-effort 拉取 OpenAPI：别名入口优先，失败再试容器直连口。"""
+    entry_port = lan_entry_port(config)
+    scheme = _entry_scheme_of(config)
+    candidates: list[str] = []
+    if entry_port is not None:
+        candidates.append(f"{scheme}://127.0.0.1:{entry_port}/{path_alias}/openapi.json")
+    if host_port is not None:
+        candidates.append(f"http://127.0.0.1:{host_port}/openapi.json")
+    for url in candidates:
+        doc = _fetch_json(url, ssl_context=ssl_context)
+        if not doc:
+            continue
+        methods = _parse_openapi_methods(doc)
+        if methods:
+            return methods
+    return {}
+
+
 def _check_api_paths(
     rep: InstanceAccessReport,
     config: Config,
@@ -1255,21 +1452,27 @@ def _check_api_paths(
     *,
     host_port: int | None = None,
     ssl_context: ssl.SSLContext | None = None,
+    openapi_methods: dict[str, frozenset[str]] | None = None,
 ) -> None:
     """IMP-055：对照绝对 API 路径在别名入口根 vs 带前缀的可用性。
 
-    从入口 HTML **及其引用的 JS bundle**（BUG-467）抽取 ``/api/...`` 路径；
-    仍无命中时用默认 ``/api/`` ``/api/v1/`` 兜底。分别探测无前缀（入口根）
-    与带 ``/<alias>/api/...`` 前缀。
+    调用方应保证 ``serving_mode == container``（IMP-070）：共享静态站没有
+    同源后端，API 对照没有判定对象。入口 HTML/JS bundle 未发现路径时仍用默认
+    ``/api/`` ``/api/v1/`` 兜底，但默认路径只作 ℹ，不判错位。
 
-    mismatch 判定（BUG-843 收紧）：
+    mismatch 判定（BUG-843 / IMP-070 收紧）：
 
-    * **错位**：入口根 404/空 200，且带前缀**路由存在**（非 404 响应——
-      401/405/422/5xx 都说明路由已到达处理器，GET 2xx 有实体亦然）。
+    * **错位**：路径确实从入口 HTML/JS bundle 发现，入口根 404/空 200，且带前缀
+      到达真实 API 路由（非 404、非空 200、且不是 ``text/html`` SPA 回退；
+      204 等成功码视为路由存在）。
+    * **默认兜底**：未发现路径时探测 ``/api/`` ``/api/v1/``；即使入口根缺失、
+      带前缀可达，也只记 ℹ，不判错位、不升 WARN。页面明确写出的 ``/api/`` 仍对照。
     * **不确定**：入口根与带前缀都 404/空 200——GET 无法区分「路由不存在」
       与「该端点仅接受非 GET」，证据不足不计错位，仅记一条说明（不发 POST、
-      不升 WARN）。
+      不升 WARN）。OpenAPI 标明该 path 不含 GET **且两端实际 404** 时改为「预期」ℹ，
+      不再标不确定。
     * 根返回任何非 404 响应（401/405/422 等）说明绝对路由存在，不判错位。
+    * OpenAPI 只解释已探测路径的 method，不把规范里的其它 path 并入 discovered。
     """
     entry_port = lan_entry_port(config)
     if entry_port is None:
@@ -1287,8 +1490,15 @@ def _check_api_paths(
     )
     from_default = not discovered
     api_paths = discovered if discovered else _DEFAULT_API_PATHS[:]
+    if openapi_methods is None:
+        openapi_methods = _load_openapi_methods(
+            config, path_alias, host_port=host_port, ssl_context=ssl_context
+        )
 
     uncertain_paths: list[str] = []
+    default_evidence_paths: list[str] = []
+    html_fallback_paths: list[str] = []
+    openapi_explained: list[tuple[str, frozenset[str]]] = []
     for api_path in api_paths[:5]:  # 最多探测 5 条（含具体端点）
         absolute = _http_get(
             f"{_entry_scheme}://127.0.0.1:{entry_port}{api_path}", ssl_context=ssl_context
@@ -1298,20 +1508,39 @@ def _check_api_paths(
             ssl_context=ssl_context,
         )
         # BUG-843：GET 的 404 不证明路由不存在（POST-only 端点同样 404）；
-        # 任何非 404 响应都证明路由存在于该位置。
-        abs_missing = absolute.status_code == 404 or (
-            absolute.ok and (absolute.content_length or 0) == 0
+        # 任何非 404 响应都证明路由存在于该位置。空 200 仍视为缺失（网关无实体）；
+        # 204/205 等成功码即使 0 字节也证明路由已到达。
+        abs_missing = _is_missing_api_response(absolute)
+        # IMP-070：SPA/StaticFiles 回退常对未知路径返回 200 text/html，
+        # 不能当作“API 路由存在”。401/403/405/422 等非 2xx 仍证明路由已到达。
+        prefixed_html_fallback = prefixed.ok and _is_html_content_type(
+            prefixed.content_type
         )
         prefixed_route_exists = (
             prefixed.status_code is not None
             and prefixed.status_code != 404
-            and not (prefixed.ok and (prefixed.content_length or 0) == 0)
+            and not _is_empty_200(prefixed)
+            and not prefixed_html_fallback
         )
-        prefixed_missing = prefixed.status_code == 404 or (
-            prefixed.ok and (prefixed.content_length or 0) == 0
-        )
-        mismatch = abs_missing and prefixed_route_exists
+        prefixed_missing = _is_missing_api_response(prefixed)
+        # IMP-070：默认兜底路径证据不足，最多记 ℹ；只有从入口 HTML/JS bundle
+        # 确实发现的绝对 API 路径才允许判错位。
+        mismatch = abs_missing and prefixed_route_exists and not from_default
         uncertain = (not mismatch) and abs_missing and prefixed_missing
+        verbs = _openapi_verbs_for(api_path, openapi_methods)
+        # 「GET 404 为预期」只适用于两端实际 404，不能把 204 成功当缺失。
+        explained = bool(
+            absolute.status_code == 404
+            and prefixed.status_code == 404
+            and verbs is not None
+            and "get" not in verbs
+        )
+        if explained:
+            uncertain = False
+        default_evidence = from_default and abs_missing and prefixed_route_exists
+        html_fallback_evidence = (
+            (not from_default) and abs_missing and prefixed_html_fallback
+        )
 
         finding = ApiPathFinding(
             path=api_path,
@@ -1338,9 +1567,25 @@ def _check_api_paths(
             )
             if rep.status == "ok":
                 rep.status = "warn"
+        elif explained and not from_default:
+            openapi_explained.append((api_path, verbs or frozenset()))
         elif uncertain and not from_default:
             uncertain_paths.append(api_path)
+        elif default_evidence:
+            default_evidence_paths.append(api_path)
+        elif html_fallback_evidence:
+            html_fallback_paths.append(api_path)
 
+    if openapi_explained:
+        bits = []
+        for path, verbs in openapi_explained[:5]:
+            method_text = "/".join(sorted(v.upper() for v in verbs)) or "非 GET"
+            bits.append(f"{path}（仅 {method_text}）")
+        rep.notes.append(
+            "IMP-055 OpenAPI 标明 "
+            + ", ".join(bits)
+            + "——GET 404 为预期，不计错位"
+        )
     if uncertain_paths:
         # #155：证据不足不计错位，也不升 WARN——记入 notes（INFO），不进 findings。
         rep.notes.append(
@@ -1348,6 +1593,20 @@ def _check_api_paths(
             "可能为仅接受非 GET 的端点）："
             + ", ".join(uncertain_paths[:5])
             + "——不确定，不计错位"
+        )
+    if default_evidence_paths:
+        # IMP-070：默认兜底不是页面实际引用，证据不足，只作 INFO。
+        rep.notes.append(
+            "IMP-055 默认兜底路径在入口根缺失、带前缀可达："
+            + ", ".join(default_evidence_paths[:5])
+            + "——未从入口 HTML/JS 发现对应 API 引用，证据不足，仅提示、不计错位"
+        )
+    if html_fallback_paths:
+        # IMP-070：带前缀 200 只是 SPA 回退 HTML，不能证明 API 路由存在。
+        rep.notes.append(
+            "IMP-055 绝对 API 路径的带前缀探测只得到 HTML 回退（非 API 路由）："
+            + ", ".join(html_fallback_paths[:5])
+            + "——未能证明路由存在，不计错位"
         )
 
 
@@ -1557,15 +1816,19 @@ def _review_instance(
                 if entry_port is not None
                 else None
             )
-            # BUG-467：内部从别名入口前缀 fetch JS bundle 抽取 API 路径
-            _check_api_paths(
-                rep,
-                config,
-                path_alias,
-                entry_html,
-                host_port=host_port,
-                ssl_context=entry_ctx,
-            )
+            # IMP-070：shared-static 没有同源后端，API 对照无判定对象；
+            # 仍保留上面的 IMP-023 子资源与端口直达白屏检查。
+            serving_mode = getattr(manifest.servingMode, "value", manifest.servingMode)
+            if serving_mode == "container":
+                # BUG-467：内部从别名入口前缀 fetch JS bundle 抽取 API 路径
+                _check_api_paths(
+                    rep,
+                    config,
+                    path_alias,
+                    entry_html,
+                    host_port=host_port,
+                    ssl_context=entry_ctx,
+                )
 
     _fill_port_listener(rep, host_port)
 

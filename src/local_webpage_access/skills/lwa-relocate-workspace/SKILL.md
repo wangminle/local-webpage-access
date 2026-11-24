@@ -75,7 +75,7 @@ lwa autostart check   # 仅当迁前用了自启
 
 ## editable 安装提示
 
-若 dry-run 出现 `editable_inside_workspace`：迁后在**新路径**重新 `pip install -e .`，或改用独立 venv（生产 CLI 与工作区解耦）。不要假装「只改名、包路径自动跟着变」。
+若 dry-run 出现 `editable_inside_workspace`：迁后在**新路径**用 lwa 所在 venv 的解释器重新安装（`<venv>/bin/python -m pip install -e <新路径>`），或改用独立 venv（生产 CLI 与工作区解耦）。不要假装「只改名、包路径自动跟着变」。
 
 ## 输出
 

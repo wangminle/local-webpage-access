@@ -195,6 +195,19 @@ def _read_os_release() -> dict[str, str]:
     return data
 
 
+def detect_distro_identity() -> tuple[str | None, str | None]:
+    """返回 ``(ID, VERSION_ID)``，供安装指引按发行版给建议（IMP-068）。
+
+    只读 ``/etc/os-release``，不做内核/libc/WSL 探测——``lwa setup`` 的安装
+    指引是轻量路径，不需要完整支持等级判定。读不到时返回 ``(None, None)``，
+    调用方应据此给保守建议而不是假定某种包管理器可用。
+    """
+    data = _read_os_release()
+    distro_id = (data.get("ID") or "").strip().lower() or None
+    version = (data.get("VERSION_ID") or "").strip() or None
+    return distro_id, version
+
+
 def _detect_kernel_version() -> str | None:
     raw = platform.release() or ""
     match = re.match(r"(\d+\.\d+(?:\.\d+)?)", raw)
@@ -846,6 +859,7 @@ __all__ = [
     "PlatformSupportReport",
     "assert_writable_workspace_allowed",
     "collect_platform_support_report",
+    "detect_distro_identity",
     "detect_wsl_docker_backend",
     "detect_wsl_kernel_kind",
     "detect_wsl_package_version",

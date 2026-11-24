@@ -454,7 +454,8 @@ manifest、registry 与生成配置尽可能保存相对工作区根的路径或
 
 ## 8. IMP-068 — Ubuntu 22.04 的 Python 3.13 可执行安装路径
 
-> **状态**：方案 B 已拍板，规划完成（PLN-048），待实施时另开 DEV。来源：安全评审复核第 14 条。Python 3.13 版本基线（OPS-001/IMP-036）保持不变；本项只补齐 Ubuntu 22.04 在首次安装 LWA **之前**的可执行 bootstrap 路径。
+> **状态**：**已完成（2026-11-17）**。产品侧 `068.01–068.05`（`DEV-178`）与实机验收 `068.06`/`068.07`（`CHK-551`）均已落地：amd64 在 `yi14-wsl-u2204`（Ubuntu 22.04.5，系统 Python 3.10.12）验证通过，arm64 与纯默认安装的干净 22.04 **NOT_RUN**。验收记录见 [2026-11-17-IMP068-Ubuntu22.04首次安装验收](../2-achievement/2026-11-17-IMP068-Ubuntu22.04首次安装验收.md)。
+> 历史：方案 B 已拍板，规划完成（PLN-048），待实施时另开 DEV。来源：安全评审复核第 14 条。Python 3.13 版本基线（OPS-001/IMP-036）保持不变；本项只补齐 Ubuntu 22.04 在首次安装 LWA **之前**的可执行 bootstrap 路径。
 
 ### 8.1 需求
 
@@ -680,10 +681,92 @@ manifest、registry 与生成配置尽可能保存相对工作区根的路径或
 
 ---
 
+## 12. IMP-070 — IMP-055 API 对照收敛：范围门控与证据分级（OpenAPI 二期）
+
+> **记录日期**：2026-11-17。**状态**：一期已完成（DEV-176 / CHK-545）；二期已完成（PLN-056 / DEV-177）。
+> **来源**：本机 `lwa access review` 的 5 条 WARN 复核。5 条均为既有 IMP-055，其中 3 条 shared-static 实例由默认兜底路径叠加 SPA 回退 HTML 误报，2 条容器实例为真实 API 路径错位。
+
+### 12.1 现象与根因
+
+| 实例 | serving_mode | 命中路径 | 带前缀响应 | 判定 |
+| --- | --- | --- | --- | --- |
+| voiceprint-v3-demo | shared-static | `/api/`、`/api/v1/` | 200 `text/html`，与 `public/index.html` 同字节数 | 误报 |
+| multidevices-arbitration-simulator | shared-static | `/api/`、`/api/v1/` | 200 `text/html`，与 `public/index.html` 同字节数 | 误报 |
+| v2 | shared-static | `/api/`、`/api/v1/` | 200 `text/html`，与 `public/index.html` 同字节数 | 误报 |
+| prd-review-v035 | container | `/api/auth/me`、`/api/chat/models` | 401 `application/json` | 真实 |
+| funasr-workbench | container | `/api/auth/me`、`/api/projects` | 401 `application/json` | 真实 |
+
+根因有三层：
+
+1. `_check_api_paths` 对所有实例执行，而 `shared-static` 没有同源后端，API 对照没有判定对象。
+2. 没有从 HTML/JS bundle 发现路径时使用默认 `/api/`、`/api/v1/` 兜底；默认路径本身证据不足，却仍可把实例升为 WARN。
+3. `prefixed_route_exists` 只排除 404/空 200，未排除 `text/html`；共享静态服务器的 SPA 回退被当成“API 路由存在”。
+
+### 12.2 已确认决策（2026-11-17）
+
+| 编号 | 决策 | 结论 |
+| --- | --- | --- |
+| **070.a** | 检查范围 | `serving_mode=shared-static` 不跑 API 对照；仍保留 IMP-023 子资源与端口直达白屏检查 |
+| **070.b** | 默认兜底 | 未从页面/JS 发现的路径最多输出 ℹ（`notes`），不判 mismatch、不升 WARN |
+| **070.c** | 证据硬化 | 带前缀返回 `text/html` 不算“路由存在”；与 `_fetch_javascript` 的 Content-Type 纪律一致 |
+| **070.d** | FastAPI / 数据库 | 技术栈与 `hasDatabase` 只作为“值得查”的正信号，不直接决定告警 |
+| **070.e** | OpenAPI | 二期用 `/<alias>/openapi.json` 解释已探测路径的 method（仅 POST 的双 404 改为预期 ℹ）；不把 OpenAPI 独有 path 升 WARN |
+
+### 12.3 一期 WBS（分两步交付）
+
+| 步骤 | ID | 工作包 | 交付物 | 完成标准 |
+| --- | --- | --- | --- | --- |
+| 1 | **070.01** | 范围门控与告警分级 | `access.review_instance` 跳过 shared-static；`_check_api_paths` 将默认兜底命中改记 `notes` | shared-static 不再产生 `apiFindings`；默认兜底不再升 WARN |
+| 2 | **070.02** | 证据硬化与文档 | 新增 HTML Content-Type 判定；带前缀 HTML 回退不计路由；更新 `docs/known-limitations.md` | 3 条静态 WARN 消失、2 条容器 WARN 保留；回归覆盖 HTML 回退与 JSON 真实路由 |
+
+**一期结果（2026-11-17）**：两步均已落地。真实 `lwa access review --json` 由 5 WARN 降为 2 WARN（仅 `prd-review-v035`、`funasr-workbench`），11 个 shared-static 实例均无 `apiFindings`；全量门禁 4979 passed / 23 skipped，ruff 与双 diff-check 全绿。首轮门禁的 `test_hosting` 失败经单独复跑通过，判定为与并行测试的 real-port 争用。证据见 CHK-545。
+
+### 12.4 二期（OpenAPI method 解释，已落地）
+
+| ID | 工作包 | 说明 | 状态 |
+| --- | --- | --- | --- |
+| **070.03** | FastAPI OpenAPI 发现 | 容器实例尝试 `/<alias>/openapi.json`，失败再试直连口 `/openapi.json`；提取具体 path 的 HTTP method（跳过 `{param}` 模板） | 已落地 |
+| **070.04** | 不确定项收敛 | 已探测路径在 OpenAPI 中不含 GET 时，双 GET 404 改为「预期」ℹ，不再标不确定；含 GET 的双 404 仍不确定 | 已落地 |
+| **070.05** | 验收与文档 | 覆盖 OpenAPI 开启、关闭/HTML、401 拦截；文档不承诺所有后端都可枚举 | 已落地 |
+
+二期不改一期 WARN 边界：OpenAPI **只解释 method**，不把规范里未在入口 HTML/JS 出现的 path 并入 `discovered`，因此不会让正确使用 `BASE_URL` 的容器误升 WARN。关闭、401/403、HTML 回退、非法 JSON、非 FastAPI 均静默回退一期逻辑。`hasDatabase` / stack 标签不决定告警（070.d）。实施计划见 `design/3-plans/2026-11-17-IMP-070-二期-OpenAPI发现.md`。
+
+边界修复（2026-11-17，BUG-1032～1036）：页面明确写出的 `/api/` 视为发现路径；OpenAPI 须带 `openapi`/`swagger` 且操作对象为 object；拉取不跟随 3xx；仅两端实际 404 才解释为 GET 预期（204 视为路由存在）；查规范时去掉 query、不折叠尾斜杠。
+
+### 12.5 验收标准
+
+- `lwa access review --json` 在现有 runtime 上：shared-static 实例无 `apiFindings`，原有 3 条 WARN 消失；`prd-review-v035`、`funasr-workbench` 保持 WARN。
+- 带前缀 `text/html` 不构成 mismatch；带前缀非 404 的 JSON（401/405/422 等）仍可判错位。
+- 默认兜底路径最多出现在 `notes`，不进入 `findings`、不改变实例状态。
+- IMP-023 子资源与 `portDirectBlank` 行为不变。
+- 相关回归与全量门禁通过；文档口径与实现一致。
+- 二期：页面发现的仅 POST 路径在 OpenAPI 标明无 GET 时不再标不确定；OpenAPI 不可用时一期 uncertain 不变；OpenAPI 独有 path 不升 WARN。
+
+### 12.6 task-list 映射
+
+| ID | 关系 |
+| --- | --- |
+| `IMP-070` | 本功能规划编号 |
+| `DEV-176` | 一期两步实施 |
+| `CHK-545` | 回归与真实 runtime 复核 |
+| `DOC-246` | 设计文档与 known-limitations 更新 |
+| `PLN-056` | 二期 OpenAPI（已完成） |
+| `DEV-177` | 二期 OpenAPI method 解释实施 |
+| `CHK-546` | 二期回归与 runtime 复核 |
+| `DOC-247` | 二期 known-limitations / FAQ / 技能口径 |
+| `BUG-1032`～`BUG-1036` | 二期边界：`/api/` 漏报、假 OpenAPI、跨别名重定向、204 误解释、路径匹配 |
+| `CHK-548` | 边界修复回归与 runtime 复核 |
+| `DOC-249` | 边界口径同步 known-limitations / FAQ |
+
+---
+
 ## 变更日志
 
 | 日期 | 变更 |
 | --- | --- |
+| 2026-11-17 | IMP-070 二期边界修复：页面 `/api/` 可发现并升 WARN；OpenAPI 须带规范标识且操作对象为 object；拉取不跟随 3xx；仅两端实际 404 才解释 GET 预期；路径去 query、不折叠尾斜杠。台账：BUG-1032～1036 / CHK-548 / DOC-249。 |
+| 2026-11-17 | IMP-070 二期落地：OpenAPI method 解释双 GET 404（仅 POST 改为预期 ℹ），不把 OpenAPI 独有 path 升 WARN；关闭/401/HTML 静默回退。台账：DEV-177 / CHK-546 / DOC-247，PLN-056 完成。 |
+| 2026-11-17 | 新增 IMP-070：IMP-055 API 对照收敛。一期分两步——shared-static 跳过 API 对照、默认兜底降 ℹ、带前缀 text/html 不算路由；二期规划 FastAPI OpenAPI 发现。来源为本机 5 条 WARN 中 3 条静态实例误报复核。台账：DEV-176 / CHK-545 / DOC-246 / PLN-056。 |
 | 2026-10-30 | 用户确认IMP-069初步开发完成；同步ADJ-057～059最终UI：绿/蓝选中态、85px固定宽、统一左对齐、整体右移17px（左边距22px）。补充OPS-227 Mac重启生效及真实切换验证，CHK-520跨节点实机继续待办。 |
 | 2026-10-29 | 用户确认IMP-069方案与WBS并追加Tailscale模式隐藏本机链接。DEV-173代码交付；全门禁4751通过/23跳过、浏览器11类交互通过、独立审查无阻断。跨节点实机验收单独保留CHK-520待办。 |
 | 2026-10-29 | 标题调整为2610期，保留文件名和历史记录；新增IMP-069管理页局域网/Tailscale地址切换，记录用户需求、30秒后台检测建议、缓存/API与交互边界、8项待确认WBS及验收标准；模板和编号约定顺延为§10/§11。 |

@@ -24,6 +24,14 @@ from local_webpage_access.doctor import (
     check_python_packages,
     check_python_version,
 )
+from local_webpage_access.platform_support import detect_distro_identity
+from local_webpage_access.python_bootstrap import (
+    distro_default_python,
+    distro_label,
+    distro_meets_requirement,
+    package_manager_commands,
+    python_install_hint,
+)
 from local_webpage_access.version_requirements import (
     MIN_CADDY_VERSION,
     MIN_COMPOSE_VERSION,
@@ -160,17 +168,26 @@ def run_setup(
     *,
     static_gateway: str = "caddy",
     runner: SubprocessRunner = _default_runner,
+    distro: tuple[str | None, str | None] | None = None,
 ) -> SetupReport:
-    """检测宿主机环境并生成安装指引（不需要已初始化工作区）。"""
+    """检测宿主机环境并生成安装指引（不需要已初始化工作区）。
+
+    ``distro`` 是 ``(ID, VERSION_ID)``；省略时读宿主 ``/etc/os-release``。
+    该信息只用于让 Python 安装指引贴合发行版（IMP-068）——Ubuntu 22.04 没有
+    ``python3.13`` 包，不能给 ``apt install python3.13``。
+    """
     plat = detect_platform()
     hint_plat = _hint_platform(plat)  # WSL 复用 Linux 安装指引
+    distro_id = distro if distro is not None else detect_distro_identity()
     config = Config(staticGateway=static_gateway)
     items: list[SetupItem] = [
         _from_doctor_check(
             check_python_version,
             name="python",
             required="Python ≥ 3.13",
-            install_hint=_python_install_hint(hint_plat),
+            install_hint=_python_install_hint(hint_plat, distro_id),
+            plat=hint_plat,
+            distro=distro_id,
         ),
         _check_lwa_package(),
         _from_doctor_check(
@@ -213,16 +230,14 @@ def run_setup(
 
 
 # ---- 安装指引文案 -----------------------------------------------------------
+# 发行版分流统一放在 python_bootstrap（BUG-1037：Ubuntu 24.04 只带 3.12，
+# 仓库里没有 python3.13）。这里保留一个薄封装，供 setup 与既有测试使用。
 
 
-def _python_install_hint(plat: str) -> str:
-    if plat == "macos":
-        return "推荐：`brew install python@3.13` 或从 https://www.python.org/downloads/ 安装"
-    if plat == "linux":
-        return "推荐：发行版包管理器（apt / dnf）安装 python3.13，或用 pyenv / uv 管理版本"
-    if plat == "windows":
-        return "推荐：从 https://www.python.org/downloads/ 安装 3.13+，并勾选 Add to PATH"
-    return "安装 Python 3.13+ 并确保 `python3` / `pip` 在 PATH 中"
+def _python_install_hint(
+    plat: str, distro: tuple[str | None, str | None] | None = None
+) -> str:
+    return python_install_hint(plat, distro)
 
 
 def _docker_install_hint(plat: str) -> str:
@@ -328,13 +343,21 @@ def format_setup_report(report: SetupReport) -> str:
 # ---- 参考安装脚本 -----------------------------------------------------------
 
 
-def render_setup_script(plat: str | None = None) -> str:
-    """生成当前平台的参考安装脚本（注释为主，需人工审阅后执行）。"""
+def render_setup_script(
+    plat: str | None = None,
+    distro: tuple[str | None, str | None] | None = None,
+) -> str:
+    """生成当前平台的参考安装脚本（注释为主，需人工审阅后执行）。
+
+    ``distro`` 缺省读宿主 ``/etc/os-release``，让 Linux 脚本按发行版给出
+    真正可执行的那条路（IMP-068）。
+    """
     plat = _hint_platform(plat)
     if plat == "macos":
         return _SCRIPT_MACOS
     if plat == "linux":
-        return _SCRIPT_LINUX
+        resolved = distro if distro is not None else detect_distro_identity()
+        return _linux_script(resolved)
     if plat == "windows":
         return _SCRIPT_WINDOWS
     return _SCRIPT_GENERIC
@@ -378,18 +401,73 @@ node --version || true
 lwa setup
 """
 
-_SCRIPT_LINUX = """\
-#!/usr/bin/env bash
-# lwa 宿主机环境参考安装脚本（Ubuntu 22.04+ / Debian 12+ / Fedora 43+）—— 请审阅后逐段执行；需 root/sudo 权限。
-set -euo pipefail
+def _linux_script(distro: tuple[str | None, str | None] | None = None) -> str:
+    """Linux 参考安装脚本：Python 段按发行版分流，其余段落共用。
 
+    三个分支都必须先建好 ``.venv``，后面的安装与验证才用得上
+    ``.venv/bin/*``（BUG-1039）；包名一律与具体小版本无关（BUG-1041）。
+    """
+    label = distro_label(distro)
+    default_py = distro_default_python(distro)
+    meets = distro_meets_requirement(distro)
+    if meets:
+        python_block = f"""\
 echo "==> Python 3.13+"
-# 示例（Debian/Ubuntu）：sudo apt install python3.13 python3.13-venv python3-pip
-# 示例（Fedora）：sudo dnf install python3.13 python3-pip
-# 或使用 pyenv / uv
-
+# {label} 自带的 python3 已是 {default_py}（≥ 3.13），不需要另装 Python。
+# 包名只用与版本无关的元包，发行版换主版本时这条命令依然成立（BUG-1041）：
+#   {package_manager_commands(distro).strip("`")}
+#
+# 想固定到 3.13 也可改用 uv：uv venv --seed --python 3.13 .venv
+#
+# 建 venv（用系统自带的 python3；标准库 venv 自带 pip）：
+#   python3 -V                            # 确认 ≥ 3.13
+#   python3 -m venv .venv
+#   .venv/bin/python --version
+#   .venv/bin/python -m pip --version
+"""
+    elif meets is None:
+        python_block = f"""\
+echo "==> Python 3.13+（未能确认本发行版自带的 python3 版本）"
+# 读不到 /etc/os-release 或发行版未知，先确认自带解释器的版本：
+#   python3 -V
+# 已是 3.13+ 就直接用它建 venv；缺少 venv/pip 支持时：
+#   {package_manager_commands(distro).strip("`")}
+#   python3 -m venv .venv
+#   .venv/bin/python -m pip --version
+# 低于 3.13 就走 uv 管理独立 CPython（Astral 官方 installer，先审阅再执行）：
+#   下载审阅：curl -LsSf https://astral.sh/uv/install.sh -o /tmp/uv-install.sh && less /tmp/uv-install.sh
+#   确认后再执行：sh /tmp/uv-install.sh
+#   installer 默认装到 ~/.local/bin；当前 shell 找不到 uv 时先执行：
+#     source "$HOME/.local/bin/env"      # 或直接用 ~/.local/bin/uv
+#
+#   uv python install 3.13
+#   uv venv --seed --python 3.13 .venv   # --python 钉版本：宿主 .python-version / 更新解释器会抢走选择
+#                                         # --seed 必带：venv 里没有 pip 时 lwa update 会断链
+#   .venv/bin/python -m pip --version
+#   .venv/bin/python -m pip install -e .
+"""
+    else:
+        builtin_note = f"（自带 Python {default_py}）" if default_py else ""
+        python_block = f"""\
+echo "==> Python 3.13+（本发行版自带的 python3 低于 3.13）"
+# {label}{builtin_note}的仓库装不到 Python 3.13，不要照抄旧文档里的 apt / dnf 命令。
+# 用 uv 管理独立 CPython（Astral 官方 installer，先审阅再执行）：
+#   下载审阅：curl -LsSf https://astral.sh/uv/install.sh -o /tmp/uv-install.sh && less /tmp/uv-install.sh
+#   确认后再执行：sh /tmp/uv-install.sh
+#   installer 默认装到 ~/.local/bin；当前 shell 找不到 uv 时先执行：
+#     source "$HOME/.local/bin/env"      # 或直接用 ~/.local/bin/uv
+#
+#   uv python install 3.13
+#   uv venv --seed --python 3.13 .venv   # --python 钉版本：宿主 .python-version / 更新解释器会抢走选择
+#                                         # --seed 必带：venv 里没有 pip 时 lwa update 会断链
+#   .venv/bin/python -m pip --version
+#   .venv/bin/python -m pip install -e .
+"""
+    tail = """\
 echo "==> 安装 lwa（在项目根目录执行）"
-# pip install -e .
+# 使用 venv 内的绝对入口，不依赖 shell 是否已刷新 PATH：
+#   .venv/bin/python -m pip install -e .
+#   .venv/bin/lwa version
 
 echo "==> Docker Engine + Compose 插件"
 # 官方文档：https://docs.docker.com/engine/install/
@@ -405,13 +483,23 @@ echo "==> Node.js（前端 SPA 构建需要，推荐 ≥ 24）"
 # 示例：fnm / nvm / NodeSource
 
 echo "==> 验证"
-python3 --version
+.venv/bin/python --version
+.venv/bin/python -m pip --version
 docker version
 docker compose version --short
 caddy version || true
 node --version || true
-lwa setup
+.venv/bin/lwa setup
 """
+    header = (
+        "#!/usr/bin/env bash\n"
+        f"# lwa 宿主机环境参考安装脚本（{label}）—— 请审阅后逐段执行；"
+        "需要 sudo 的段落已标注。\n"
+        "set -euo pipefail\n\n"
+    )
+    return header + python_block + "\n" + tail
+
+
 
 _SCRIPT_WINDOWS = """# lwa 不支持 Windows 原生进程。
 # 请在 WSL2 中安装 Ubuntu 22.04+ 或 Debian 12+，启用 systemd 后：

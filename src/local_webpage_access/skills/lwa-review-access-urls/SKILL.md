@@ -11,7 +11,7 @@ description: >-
 ## 何时触发
 
 - 刚执行 `lwa update` / `lwa gateway switch` / `lwa gateway on`，或换 Wi-Fi / DHCP 后管理页「端口」打不开。
-- `lwa doctor` 报 `lan_url_stale` WARN，或 `doctor --access` / `access review` 标出 IMP-023。
+- `lwa doctor` 报 `lan_url_stale` WARN，或 `doctor --access` / `access review` 标出 IMP-023，或报告出现「API 路径错位（IMP-055）」与 ℹ 提示。
 - 用户问：「局域网链接失效」「别名白屏但端口正常」「升级后地址对不对」。
 
 ## 输入
@@ -28,7 +28,7 @@ description: >-
 | `lwa access lan show` | **只读** | 查看当前选中的 LAN IP、策略和候选网卡 |
 | `lwa access lan set <IP>` / `lwa access lan auto` | 写盘 | 按用户要求固定工作区 LAN IP 或恢复自动，随后刷新入口 |
 | `lwa access refresh` | 写盘 | 重写 `lanUrl`/`routeUrl`；`gatewayTls: internal` 且 Caddy 已在线时，还会重载仍绑旧 IP 的 8443/9443。不 rebuild、不改业务代码。关掉的网关不会被拉起 |
-| `lwa access review` | **只读** | HTTP 探活 + SPA 别名资源错位检测（空 200 / 404 / 错误 MIME）；不改文件 |
+| `lwa access review` | **只读** | HTTP 探活 + SPA 别名资源错位检测（IMP-023：空 200 / 404 / 错误 MIME）+ container 实例的绝对 API 路径对照（IMP-055）；会对实例入口发不带凭据的 GET 探针（带 `__lwa_probe=1`）；不改文件 |
 | `lwa doctor --access` | 只读复核 | 复用同一套 `review_access()`，不另写探测 |
 | `--rebuild-if-needed` | **显式才写** | 仅对 IMP-023 命中实例 rebuild；**必须**经用户确认 |
 
@@ -42,7 +42,7 @@ description: >-
 # 1. 用当前 LAN IP 刷新落盘地址（换网 / update 后）
 lwa access refresh
 
-# 2. 轻量复核（回环 + lanUrl + routeUrl + SPA 子资源）
+# 2. 轻量复核（回环 + lanUrl + routeUrl + SPA 子资源 + container 实例 API 路径）
 lwa access review --json
 
 # 或与 doctor 合并：
@@ -72,10 +72,12 @@ lwa access record-observation <id> --vantage lan-client --protocol http \
 4. **`[SKIP] desiredState=stopped`**（BUG-301）→ 用户主动停止的实例，属预期，不计入 FAIL；需复核时先 `lwa start`。
 5. **IMP-023 别名资源错位**（空 200 / 404 / 错误 MIME）→ 修前端 `base` 后显式 `--rebuild-if-needed` 或 `lwa rebuild`。
 6. **端口双开 / 后端不一致 / 网关残留** → 优先 `lwa gateway switch <caddy|builtin>`（IMP-037）；仅启停 master 用 `lwa gateway on/off`；并用 `doctor` 的 `backend_handoff` 核对。
+7. **IMP-055 API 路径错位**（仅 container 实例；`apiFindings[].mismatch=true`，文末「API 路径错位（IMP-055）」段列出实例）→ 前端写死了绝对 API 路径，需应用侧改造（API 客户端从 `BASE_URL` 派生）。`--rebuild-if-needed` 只处理 IMP-023，修不了它，不要据此 rebuild。
+8. **ℹ 提示**（实例的 `notes`，不升 WARN、不影响 overall）→「API 路径仅以 GET 探测无法判定…不确定，不计错位」「OpenAPI 标明…GET 404 为预期」「默认兜底路径…仅提示、不计错位」「带前缀探测只得到 HTML 回退」「端口直达…会白屏」等：如实转述，不当故障、不据此 rebuild。
 
 ## 输出
 
-- 向用户返回：当前 LAN IP、漂移实例、复核 overall、是否需要 rebuild。
+- 向用户返回：当前 LAN IP、漂移实例、复核 overall、是否需要 rebuild，以及 API 路径错位（需应用侧改造）与 ℹ 提示的转述。
 - **不**自动删除实例、**不**改 `data/`、**不**在未确认时 rebuild。
 
 ## 禁止事项

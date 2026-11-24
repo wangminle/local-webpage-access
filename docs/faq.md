@@ -6,7 +6,7 @@
 
 ```bash
 lwa setup             # 检测宿主机工具，打印安装指引（default，无需工作区）
-lwa setup --script    # 打印内置 Docker/Caddy 安装脚本路径（需人工审阅后执行）
+lwa setup --script    # 打印内置 Docker 安装脚本路径（--full 时含 Caddy）与按发行版生成的参考安装脚本（注释为主，需人工审阅后执行）
 lwa init              # 初始化工作区
 # Full 二选一：
 lwa init --full --yes              # 初始化并装齐依赖 + 能力闭环（非 TTY 必须 --yes）
@@ -14,6 +14,9 @@ lwa init --full --yes              # 初始化并装齐依赖 + 能力闭环（�
 lwa setup --full --yes             # 装齐依赖并做 Full 能力闭环（需要已 init）
 lwa setup --full --resume          # 重登后继续验收（exit 2 时）
 ```
+
+以上命令都要求 lwa 已装进 Python ≥ 3.13 的 venv。系统自带 `python3` 更低时（Ubuntu 22.04 = 3.10、24.04 = 3.12；Debian 12 = 3.11），先按[运维手册「Python 引导」](operations-playbook.md#python-引导imp-068先于下面所有档位)用 uv 建好 venv 并安装，再执行。
+
 | 档位 | 命令 | 行为 |
 | --- | --- | --- |
 | default（缺省） | `lwa setup` / `lwa init` | 检测+指引；缺 Docker 时 TTY 可询问是否跑内置脚本；`setup` 无需工作区 |
@@ -31,7 +34,7 @@ lwa doctor --json   # 机器可读报告（含 platformSupport；未 init 亦可
 
 `doctor` 有 fail 时退出码为 1，可在脚本/CI 中用作门禁。未初始化工作区时，人类可读模式仍需工作区；`--json` 会尽量输出 `platformSupport` 供平台排障。`workspace_path_consistency`（V0.6.12）会核对派生路径、Caddy 引用是否落在当前工作区、SQLite data mount；**V0.6.13** 起 registry 不可读、Docker 不可用或挂载观测失败时对应子项返回 SKIP（而非假绿 OK）。
 
-`doctor` 是唯一豁免平台门禁的命令（其余命令在平台 unsupported 时会直接 exit 2），所以它的人类可读输出**总会**在末尾追加「平台支持」段——平台不达标时，这里是你唯一能看到原因的地方：
+`doctor` 与 `version` 豁免平台门禁（其余命令在平台 unsupported 时会直接 exit 2），所以 doctor 的人类可读输出**总会**在末尾追加「平台支持」段——平台不达标时，这里是你唯一能看到原因的地方：
 
 ```text
 ── 平台支持 ──
@@ -125,10 +128,17 @@ curl -s http://127.0.0.1:17800/api/health   # 看返回的 workspaceRoot
 ### Python 版本不满足
 
 ```
-[fail] python_version: Python 3.x.y 不满足最低要求 ≥ 3.13
+[fail] python_version: Python 3.10.12 不满足最低要求 ≥ 3.13
+       建议：Ubuntu 22.04 的仓库没有 Python 3.13（自带 Python 3.10，apt/dnf 也装不到 3.13）。推荐用 uv 管理独立 CPython：…
 ```
 
-`lwa` 依赖 Python 3.13+（pydantic v2 / typing 特性）。升级 Python 或用 `pyenv`/`uv` 管理。
+`lwa` 依赖 Python 3.13+（pydantic v2 / typing 特性）。**「建议」行已按当前发行版给出**（`lwa setup` 与 `lwa doctor` 都会读 `/etc/os-release`），照做即可；不要自行执行 `apt/dnf install python3.13`——Ubuntu 22.04/24.04/26.04 与 Debian 12 的仓库里没有这个包：
+
+* **自带 `python3` 低于 3.13**（Ubuntu 22.04 = 3.10、24.04 = 3.12；Debian 12 = 3.11）：用 uv 装独立的 CPython，不改动系统 Python——`uv python install 3.13` → `uv venv --seed --python 3.13 .venv` → `.venv/bin/python -m pip --version` → `.venv/bin/python -m pip install -e .`。`--python 3.13` 必须显式钉住（否则宿主的 `.python-version` 或更新的解释器会抢走选择）；`--seed` 必带，否则 venv 里没有 pip，`lwa update` 会在升级途中断链。
+* **自带 `python3` 已是 3.13 或更高**（Ubuntu 26.04、Debian 13、Fedora 43/44）：`sudo apt install python3-venv python3-pip`（Fedora 用 `sudo dnf install python3-pip`）→ `python3 -V` 确认 → `python3 -m venv .venv`。
+* pyenv 需要编译依赖、耗时更长；PPA / Deadsnakes 等第三方源属于额外信任边界，不作推荐。
+
+完整步骤、uv 的安装与 PATH 说明、代理下 `pip install -e .` 拉不到构建后端时的处理，见[运维手册「Python 引导」](operations-playbook.md#python-引导imp-068先于下面所有档位)。
 
 ### Docker 不可用
 
@@ -482,11 +492,12 @@ lwa rebuild <id>
 
 ### access review 里「不确定，不计错位」是什么意思？（V0.9.6 / BUG-843）
 
-`lwa access review` 的绝对 API 路径对照只用 GET 探测（不会替你发 POST）。当入口根
-与带别名前缀两处都返回 404 时，无法区分「路由不存在」与「该端点只接受 POST/登录
-后才能访问」——证据不足，记为**不确定**，以 `ℹ` 开头的提示行输出（`--json` 里在实例的 `notes` 字段，不在 `findings`），不计错位、不升 WARN：只有不确定项的实例和总体都是 OK（issue #155）。真正
-的错位（入口根 404/空 200、而带前缀处路由确实存在）仍会照常告警。同理，前端里
-`BASE + '/api/...'` 这类拼接形态不再是绝对路径证据。
+`lwa access review` 的绝对 API 路径对照**只对 container 实例**做，而且只用 GET
+探测（不会替你发 POST）。`shared-static` 没有同源后端，不跑这项对照。当页面写出的某条路径在入口根
+与带别名前缀两处都返回 404 或空 200 时，无法区分「路由不存在」与「该端点只接受 POST/登录
+后才能访问」——证据不足，记为**不确定**，以 `ℹ` 开头的提示行输出（`--json` 里在实例的 `notes` 字段，不在 `findings`），不计错位、不升 WARN：只有不确定项的实例和总体都是 OK（issue #155）。若能从 `/<alias>/openapi.json`（读不到再试实例直连口 `/openapi.json`）读到应用的 OpenAPI 规范，且该 path 不含 GET，并且两端实际都是 404，则改为「OpenAPI 标明仅 POST（等），GET 404 为预期」，不再标不确定。OpenAPI 关闭、被 401 拦住、返回 HTML/普通 JSON、或 3xx 到其他应用时保持原来的不确定提示。真正
+的错位（入口根 404/空 200、而带前缀处路由确实存在，含 204）仍会照常告警。页面未引用、只出现在 OpenAPI 里的 path **不会**因此升 WARN。同理，前端里
+`BASE + '/api/...'` 这类拼接形态不再是绝对路径证据。页面没写出任何 `/api/...` 时只探默认兜底 `/api/`、`/api/v1/`：即使入口根缺失、带前缀可达，也只记 `ℹ`（两端都缺失则不出提示）；带前缀只返回 `text/html` 的 SPA 回退时同样不判错位——页面写出的路径记 `ℹ`，默认兜底路径则不出提示。页面明确写出的 `/api/` 仍会对照。
 
 ### 不 cd 进工作区能执行 lwa 命令吗？多工作区怎么切换？（V0.9.7）
 
@@ -797,7 +808,7 @@ status: failed, lastError: 容器退出码 1
 
 **三层探针语义（第二批 CHK-252）**：① 可达性——收到任意 HTTP 状态码（含 401/404/5xx）即算进程和端口活着；② 就绪性——只有用户显式声明的探针（`lwa probe set`，或项目 declared 门槛）按期望状态通过才算业务就绪，失败判 FAILED；③ 能力证据——契约探针与能力覆盖只产生告警/备注，不构成失败条件。
 
-**关于猜测探针**：Flask/Django/Express 不保证提供 `/health` 端点。`source="guessed"` 的探针 404 视为中性（猜测落空，不产生告警）；401/403 视为「端点存在但受保护」（记录备注，不算成功也不降级）；5xx 才告警。**第二批 CHK-252 起 `source="discovered"` 的探针同样降为可选证据**——静态路由扫描无法判断鉴权与返回语义（受保护的 `/health` 返回 401 不应回滚容器），mandatory 门槛只来自用户显式声明（`lwa probe set` / `lwa probe auto off` 关闭自动探针）。**V0.7.9**：源码扫描只采纳可确认的 GET/HEAD 健康路径（`/health`、`/healthz`、`/ping`、`/ready` 等），忽略 POST 与注释文本；探针对 2xx/3xx（含 204）一律通过。无声明/发现探针时 `servesApi` 产生「API 无法实证」告警（验证降级），不再因 guessed `/health` 假红或假绿。`frontend/` 子目录的 npm 构建在 `current/<subdir>` 执行；`sourceSubdir` 不得越出 `current/`。
+**关于猜测探针**：Flask/Django/Express 不保证提供 `/health` 端点。`source="guessed"` 的探针 404 视为中性（猜测落空，不产生告警）；401/403 视为「端点存在但受保护」（记录备注，不算成功也不降级）；5xx 才告警。**第二批 CHK-252 起 `source="discovered"` 的探针同样降为可选证据**——静态路由扫描无法判断鉴权与返回语义（受保护的 `/health` 返回 401 不应回滚容器），mandatory 门槛只来自用户显式声明（`lwa probe set <ID> <路径>`，或用 `lwa probe auto <ID> off` 关闭自动探针）。**V0.7.9**：源码扫描只采纳可确认的 GET/HEAD 健康路径（`/health`、`/healthz`、`/ping`、`/ready` 等），忽略 POST 与注释文本；探针对 2xx/3xx（含 204）一律通过。无声明/发现探针时 `servesApi` 产生「API 无法实证」告警（验证降级），不再因 guessed `/health` 假红或假绿。`frontend/` 子目录的 npm 构建在 `current/<subdir>` 执行；`sourceSubdir` 不得越出 `current/`。
 
 **关于降级**：top-1 候选 build/start 失败时，按 `fallback_policy` 策略处理（默认 `confirm` 需用户确认；`auto-equivalent` 在能力等价时可自动降级；`disabled` 不降级）。后端候选不会自动降级为静态/前端候选（能力守恒）。
 
@@ -895,7 +906,7 @@ curl -X POST http://127.0.0.1:17800/api/instances/<id>/update-from-dir \
 
 * 看 `lwa status` 是否标明「仅 Windows 宿主可达」，以及 `lwa doctor` 的 `wsl_lan_exposure` / `--json` 里的 `wslNetwork`。
 * `lanAddressStale=false` 只表示地址没漂，**不能**证明局域网已通。
-* LWA **不会**自动改 portproxy 或防火墙。缺少转发时 doctor 会给出供管理员审阅的命令；有转发也只标「候选」，最终须用另一台设备打开 Windows 局域网 IP。独立设备验证后用 `lwa access record-observation --vantage lan-client` 记录；`lwa access review` 的本机探活不能升格为外部已验证。网络变了，或后来改了 HTTPS/端口/路径，旧记录会失效，但不会在重启或重建时被删掉。
+* LWA **不会**自动改 portproxy 或防火墙。缺少转发时 doctor 会给出供管理员审阅的命令；有转发也只标「候选」，最终须用另一台设备打开 Windows 局域网 IP。独立设备验证后用 `lwa access record-observation <ID> --vantage lan-client --protocol <http或https> --evidence <content-match或page> --status <状态码> --url <实际访问的完整地址>` 记录；`lwa access review` 的本机探活不能升格为外部已验证。网络变了，或后来改了 HTTPS/端口/路径，旧记录会失效，但不会在重启或重建时被删掉。
 * 管理页经 Windows 转发访问时仍须带 token；本机 `127.0.0.1` 才免 token。详见 [已知限制 · LAN 访问与防火墙](known-limitations.md#lan-访问与防火墙)。
 
 记录外部验证时，请用 `--url` 填写实际访问的完整 HTTP(S) 地址。只有协议、主机、端口、
@@ -927,7 +938,7 @@ curl -X POST http://127.0.0.1:17800/api/instances/<id>/update-from-dir \
 * **根因 B — 浏览器缓存了旧 HTML**：产物已重建为相对路径，但浏览器仍用重建前的旧 HTML（绝对路径 + 旧 hash）→ 同样白屏。重启 lwa / 网关无效（服务端已正确，问题在客户端缓存）。
   * 自查：访问日志 `logs/static-access.log` 中出现 `GET /assets/<旧hash>.js`、`size=0` 且 referer 为别名页，即为缓存旧 HTML。
   * 修复：浏览器**硬刷新**（macOS `Cmd+Shift+R` / Windows `Ctrl+F5`），或无痕窗口 / 清该源缓存。
-* **统一排查**：`lwa access review` 对每个别名实例做入口 + 绝对路径子资源对照（空 200 / 404 / 错误 MIME）+ 绝对 API 路径对照（IMP-055），直接指出哪些实例需要 rebuild 或 API 改造；`lwa gateway on` / `lwa gateway switch` 也会在交接后默认跑一次。瞬时连接失败（TIMEOUT / REFUSED）**不**算 IMP-023，避免误触发 `--rebuild-if-needed`。
+* **统一排查**：`lwa access review` 对每个别名实例做入口 + 绝对路径子资源对照（空 200 / 404 / 错误 MIME）；绝对 API 路径对照（IMP-055 / IMP-070）只对 **container** 实例执行，直接指出哪些实例需要 rebuild 或 API 改造；`lwa gateway on` / `lwa gateway switch` 也会在交接后默认跑一次。瞬时连接失败（TIMEOUT / REFUSED）**不**算 IMP-023，避免误触发 `--rebuild-if-needed`。
 * **采样边界（V0.9.3，issue #58）**：别名活验证采样覆盖入口 HTML **直接引用**的加载型资源——`script src`、stylesheet / modulepreload / preload 等 `link`、`img` 等媒体标签与 `srcset`（相对路径拼别名前缀参与探测；外部 / 协议相对引用跳过不占名额），上限 20 条；manifest 记录 `aliasProbeCoverage={checked, found, truncated, skippedExternal}`，通过/失败消息会说明边界。JS bundle 内部动态加载的资源不在采样范围。
 * **纯 API 服务（V0.9.3，N5）**：契约 `servesUi=false` 的实例没有 HTML 入口——别名入口返回任意非 5xx 即视为别名可用，记 `passed(api-only)`，跳过 HTML 与资源探针；之前这类实例设别名后验证必然失败。
 
@@ -957,7 +968,7 @@ lwa gateway switch builtin --dry-run     # 只看将影响的实例
 - 切回 **caddy**：按 manifest 重建别名片段并 reload。若 Caddy master 启动失败，会把切换前停掉的 builtin 静态服务尽力原样拉回（`http.server`，BUG-517/523），不留下站点下线。
 - 切换事务全程持有跨进程锁 `run/gateway-switch.lock`（BUG-514）：CLI 与管理页并发切换时，后到者在锁上等待约 15s 后快速失败并提示稍后重试（`GATEWAY_SWITCH_LOCKED`），不会交错写 YAML/manifest。
 - 失败会回滚（含 manifest 与 registry `static_sites` 行，BUG-515）；若回滚也失败，结果带 `degraded` + `repairHint`，**不会**假报成功。
-- `--json` / `POST /api/gateway/switch` 返回中：`ok=true` 表示切换事务本身成功，但 **`ok` ≠ `fullyOk`**；`accessOk=false` 表示后端已切成功、访问复核仍有风险（不假绿）。`fullyOk` 需切换与访问复核均通过。
+- `--json` / `POST /api/gateway/switch` 返回中：`ok=true` 表示切换事务本身成功，但 **`ok` ≠ `fullyOk`**；`accessOk=false` 表示后端已切成功，但访问地址刷新或复核出错，或复核有 FAIL。只有 WARN（含 IMP-023 资源错位、IMP-055 API 路径错位）时 `accessOk` 与 `fullyOk` 仍为 `true`，要看复核明细。`fullyOk` 需切换成功未降级且复核无 FAIL。
 - **主动停止的实例**（`desiredState=stopped`）在 access review 中标 `[SKIP]`，不会因回环 REFUSED 拖垮 switch/review 的 overall（BUG-301）。
 - 管理页等价：`POST /api/gateway/switch`（body `{"backend":"caddy"|"builtin"}`）。
 

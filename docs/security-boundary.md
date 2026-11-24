@@ -159,6 +159,13 @@ defaultResourceLimits:
 * `/api/health` 的完整 `capabilities` 仅对本机或已鉴权客户端可见；未鉴权局域网只见 `profile` 与 `overall`。
 * `run/capability-*.json`、`full-setup-state.json`、token 等敏感运行态文件默认 `0600`。
 
+## LWA 自身发出的探针请求
+
+`lwa access review`（以及默认带复核的 `lwa gateway on` / `lwa gateway switch` / `lwa update` 收尾、`lwa doctor --access`）会对运行中的实例发起**不带凭据的 GET**：回环 `127.0.0.1:<hostPort>`、`lanUrl`、别名入口 `/<alias>/` 及其引用的绝对资源、页面 HTML/JS 写出的 `/api/...`（入口根与带别名前缀各一次），以及 container 实例的 `/<alias>/openapi.json` 与直连口 `/openapi.json`（IMP-070：正文上限 1 MiB、不跟随重定向）。只发 GET，不会替应用发 POST。实例启动与自愈的健康探测同样是对回环 `/` 的一次 GET。
+
+* 探针请求带查询参数 `__lwa_probe=1`，访问复核的请求头为 `User-Agent: lwa-access-review`；它们会出现在实例的访问日志与容器应用日志里。来自回环的这类 GET 是 LWA 自身探测，不是外部扫描。
+* `__lwa_probe` 只是浏览量统计的排除标记，**不做鉴权**：任何客户端带上该参数都不会被计入浏览量，浏览量不能当作审计日志。
+
 ## V1 不做的安全承诺
 
 详见 [已知限制](known-limitations.md)。重点：

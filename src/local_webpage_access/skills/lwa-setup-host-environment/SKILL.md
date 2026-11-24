@@ -41,6 +41,39 @@ description: >-
 
 排障：未 init 也可 `lwa doctor --json` 看 `platformSupport`。
 
+## 首次安装的 Python 引导（IMP-068）
+
+**LWA 要求 Python ≥ 3.13，而系统自带的往往更低**——Ubuntu 22.04 是 3.10、Debian 12 是 3.11。此时不要用系统 `python3 -m venv`，也不要用 apt/dnf 装 `python3.13`（这些仓库里没有该包）。用 uv 装一个**独立的** CPython，不碰系统 Python：
+
+```bash
+# 1. 安装 uv（Astral 官方 installer；先下载审阅再执行是受支持的做法）
+curl -LsSf https://astral.sh/uv/install.sh -o /tmp/uv-install.sh && less /tmp/uv-install.sh
+sh /tmp/uv-install.sh
+# installer 默认装到 ~/.local/bin；当前 shell 找不到 uv 时先：
+source "$HOME/.local/bin/env"     # 或直接用 ~/.local/bin/uv
+
+# 2. 装独立 CPython 3.13 并建 venv
+uv python install 3.13
+uv venv --seed --python 3.13 .venv   # --python 钉住版本；--seed 必带，否则 venv 内没有 pip 模块
+
+# 3. 自证 venv 内的 pip 链
+.venv/bin/python --version            # 应为 3.13.x
+.venv/bin/python -m pip --version     # 必须成功
+
+# 4. 用 venv 内的绝对入口安装 lwa
+.venv/bin/python -m pip install -e .
+.venv/bin/lwa version
+```
+
+要点：
+
+- **`--python 3.13` 不能省**。宿主的 `.python-version` 或更新的系统解释器（3.14 之类）会让 uv 选到 LWA 未验证的版本。
+- **`--seed` 不能省**。`lwa update` 用当前解释器的 `-m pip` 装新版；venv 里没有 pip 模块时升级会在「代码已快进、环境没跟上」处断链（issue #27）。
+- **一律用 venv 内的绝对入口** `.venv/bin/python` / `.venv/bin/lwa`，不要假设新开的 shell 已经把 venv 放进 PATH；autostart 单元与 update 也按同一解释器解析。
+- 发行版自带的 `python3` 已是 3.13+ 时（Ubuntu 24.10+ / Debian 13+ / Fedora 41+），可以跳过 uv：`sudo apt install python3-venv python3-pip`（Fedora 用 `python3-pip`）→ `python3 -V` → `python3 -m venv .venv`。**不要点名具体小版本**：各发行版默认版本不同，Ubuntu 24.04 是 3.12、24.10 起是 3.13、26.04 换成了 3.14（`BUG-1041`）。Ubuntu 22.04/24.04、Debian 12、Fedora 40 自带版本低于 3.13 且仓库无 3.13，只能走 uv。
+- 备选方案：pyenv 需要编译依赖且耗时明显更长；PPA / 第三方源属于额外信任边界，装之前要说清楚。代理、系统证书与下载缓存按 uv 官方能力处理，不要编造镜像地址。
+- **不替换、不污染**系统 `/usr/bin/python3` 与 apt 依赖；本 skill 不内置自动替换系统 Python 的动作。
+
 ## 输出
 
 - **不修改任何工作区文件**（本 skill 只产出操作步骤与命令，不直接写盘）。
@@ -77,12 +110,12 @@ description: >-
 ## 处理流程
 
 ```text
-1. 让用户运行：lwa setup（或 lwa setup --json）（default，无需工作区）
-2. 按 fail 项逐条给出平台相关安装命令
+1. 先按上节完成 Python 引导并安装 lwa：`.venv/bin/python -m pip install -e .`（venv 里还没有 lwa 命令，先装再检测）
+2. 让用户运行：`.venv/bin/lwa setup`（或 `--json`）（default，无需工作区）
+3. 按 fail 项逐条给出平台相关安装命令
    - 优先：内置脚本（见 lwa setup --script）
    - Docker：install-docker-linux.sh / install-docker-macos.sh（默认阿里云 docker-ce 源）
    - Caddy：install-caddy-linux.sh / install-caddy-macos.sh
-3. 安装 lwa：pip install -e .
 4. 复核：lwa setup → 全部必需项 ok
 5. 初始化工作区：
    - default：lwa init
@@ -139,23 +172,28 @@ Full 闭环要点（对用户输出时必提）：
 助手应回复：
 
 ```bash
-# 1. 检测宿主机环境
-lwa setup
+# 0. Python ≥ 3.13（系统低于 3.13 时用 uv 独立装，别动系统 Python）
+uv python install 3.13
+uv venv --seed --python 3.13 .venv
+.venv/bin/python -m pip --version     # 必须成功
 
-# 2. 按提示安装缺失组件后，安装 lwa
-pip install -e .
+# 1. 安装 lwa（venv 里还没有 lwa 命令，先装再检测）
+.venv/bin/python -m pip install -e .
 
-# 3. 再次检测
-lwa setup
+# 2. 检测宿主机环境，按提示补齐缺失组件
+.venv/bin/lwa setup
+
+# 3. 补齐缺失组件后再次检测
+.venv/bin/lwa setup
 
 # 4. 初始化工作区
-lwa init
+.venv/bin/lwa init
 
 # 5. 完整环境诊断
-lwa doctor
+.venv/bin/lwa doctor
 ```
 
-需要脚本参考时：`lwa setup --script` 打印内置 Docker/Caddy 脚本路径。Full 一次装齐并闭环：
+需要脚本参考时：`lwa setup --script` 打印内置 Docker 安装脚本路径（`--full` 时含 Caddy），并附一份按当前发行版生成的参考安装脚本（含 Python 引导，注释为主）。Full 一次装齐并闭环：
 优先 `lwa init --full --yes`，或先 `lwa init` 再 `lwa setup --full --yes`
 （需管理员权限，macOS 可能仍要手动开一次 Docker Desktop）。
 权限刷新后续跑：`lwa setup --full --resume`；验收：`lwa doctor --profile full`。

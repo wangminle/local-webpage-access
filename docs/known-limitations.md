@@ -11,9 +11,9 @@
   * macOS：**14 Sonoma+**（滚动下限，对齐 Docker Desktop「当前及前两版」；截至 2026-07）
   * 架构仅 **x86_64/amd64**、**arm64/aarch64**
 * **明确不支持**：**Windows 原生**进程（CLI/服务入口 hard fail，请改用 WSL2）；WSL1；Ubuntu 非 LTS；Debian sid/testing；Fedora Rawhide 与未纳入滚动窗口的 Fedora 版本；Alpine/musl、RHEL/CentOS/Arch 等未纳入矩阵的发行版；32 位 / ARMv7 等。
-* **平台诊断**：`lwa doctor --json` 在**未初始化工作区**时仍输出 `platformSupport`（reasons / action / supported），便于排障；已初始化时人类可读模式也会在末尾打印「平台支持」段（`doctor` 是唯一豁免平台门禁的命令）。
+* **平台诊断**：`lwa doctor --json` 在**未初始化工作区**时仍输出 `platformSupport`（reasons / action / supported），便于排障；已初始化时人类可读模式也会在末尾打印「平台支持」段（`doctor` 与 `version` 豁免平台门禁）。
 * **WSL 包版本探测**：优先 PATH 中的 `wsl.exe`，并回退 `/mnt/<drive>/Windows/System32/wsl.exe`（覆盖 `appendWindowsPath=false`）；已处理 UTF-16LE 输出与中文本地化。若 `[interop] enabled=false` 导致 Windows 二进制完全不可执行，则仍会 `wslVersion=unknown` 并 fail-closed——此时应在 Windows 侧确认版本。
-* **Python**：要求 3.13+，不支持更早版本。
+* **Python**：要求 3.13+，不支持更早版本。Ubuntu 22.04/24.04 与 Debian 12 自带的 python3 更低（3.10 / 3.12 / 3.11），仓库里也装不到 `python3.13`：用 uv 装独立的 CPython 3.13 再建 venv（`lwa setup` / `lwa doctor` 会按发行版给出对应建议，完整步骤见[运维手册「Python 引导」](operations-playbook.md#python-引导imp-068先于下面所有档位)），不要替换系统 python3。Ubuntu 26.04、Debian 13、Fedora 43/44 自带的 python3 已满足要求，直接 `python3 -m venv .venv`（缺 venv/pip 支持时补装 `python3-venv` / `python3-pip`）。
 * **Docker**：要求 Docker + Docker Compose 插件（`docker compose` 子命令）。
   Compose v1 独立二进制不支持；低于推荐版本时仅告警，不阻断已满足最低线的环境。
   `lwa setup --full` / 内置安装脚本覆盖 **macOS / Ubuntu / Debian / Fedora（含 WSL2）**。`--full` **需要已初始化工作区**（`lwa init --full` 或先 `init` 再 `setup --full`）；default 的 `lwa setup` 可无工作区。
@@ -155,7 +155,7 @@ swap=4GB
 
   **IMP-055 收敛 BUG-465 回退**：此前曾为 docker-compose 实例追加全局 `/assets`/`favicon` 回退路由作为临时方案，现**默认关闭**（多实例争抢 `/assets`、管不住 `/api` 与 Router）。旧回退片段在下次 `alias set`/rebuild 别名时自动消失。逃生舱可通过 config 显式开启，但不作为长期方案。
 
-  `lwa access review` 除静态子资源外，还抽样绝对 `/api/...` 与「带别名前缀 API」对照（IMP-055）；绝对 API 根空 200 且前缀成功时降 overall，不再假绿。瞬时连接失败（TIMEOUT/REFUSED）不计 IMP-023。**深层路由抽样未覆盖**（055.12）：`access review` 不对 `/<alias>/` 下每条子路由逐一刷新验证 SPA fallback 行为，仅检测入口 HTML 与已知 API 模式；深层路由问题需人工浏览确认。
+  `lwa access review` 除静态子资源外，仅对 **container** 实例抽样绝对 `/api/...` 与「带别名前缀 API」对照（IMP-055 / IMP-070）：`shared-static` 没有同源后端，不执行 API 对照；未从入口 HTML/JS bundle 发现路径时的默认兜底 `/api/`、`/api/v1/`，以及带前缀只返回 `text/html`（SPA 回退）的情况，都只记 `ℹ`，不计错位、不降 overall。页面明确写出的 `/api/` 仍会对照。只有确实发现的绝对 API 路径、入口根缺失/空 200、且带前缀到达真实路由（非 404、非空 200、不是 2xx 的 HTML 回退；401/405/422 等即使返回 HTML 也算路由存在，204 等成功码同理）时才判错位。容器会额外尝试 `/<alias>/openapi.json`（不跟随 3xx，失败再试实例直连口 `/openapi.json`）读取 method：响应须为 2xx、JSON、正文不超过 1 MiB，且是带 `openapi: "3.x.y"` 或 `swagger: "2.0"` 版本字段、操作对象为 object 的规范（Swagger 2 的 `basePath` 并入路径前缀，含 `{param}` 的模板路径不参与匹配），路径按 URL path 精确匹配（去掉 query、保留尾斜杠）。对页面写出的路径，OpenAPI 标明该 path 不含 GET 且两端实际 404 时，记为「预期」`ℹ` 而不再标不确定。OpenAPI 关闭、401/403、HTML 回退、普通 JSON、重定向到其他应用或非 FastAPI 栈都静默忽略，不承诺能枚举所有后端，也不会把规范里未在页面出现的 path 升为 WARN。瞬时连接失败（TIMEOUT/REFUSED）不计 IMP-023。**深层路由抽样未覆盖**（055.12）：`access review` 不对 `/<alias>/` 下每条子路由逐一刷新验证 SPA fallback 行为，仅检测入口 HTML 与已知 API 模式；深层路由问题需人工浏览确认。
 
 * **浏览量统计**：Caddy 模式下别名入口与无别名静态站点的直连端口均可计入（IMP-028 按 `request.host` 端口归属；探测请求 `__lwa_probe` 排除）；builtin 解析各实例 `gateway.log`；有别名的容器优先走 Caddy 日志（IMP-027），无别名容器仍为 docker logs 尽力解析（近似）。游标为路径无关稳定 key（工作区改名不致重复计入）。**V0.6.13** 起 Caddy `-size.log.gz` 多轮转/旧游标迁移/归档暂时不可读时的补读逻辑已加固（避免双计或永久漏计）。
 * **工作区迁移（IMP-042）**：`lwa workspace relocate` **仅同卷**原子改名（macOS / Linux / WSL Linux 盘）；跨盘 / 跨机不自动，见 [工作区迁移手册](workspace-rename.md)。勿只做 `mv`。**V0.6.12** 起代码侧加固裸 mv 残留（gateway 启动前写主配置、SQLite mount 漂移 fail-safe、派生路径回写、doctor `workspace_path_consistency`），**V0.6.13** 起容器查询失败禁止绕过挂载 fail-safe、registry 不可读时一致性检查 SKIP，但仍不能替代正式 relocate 事务。

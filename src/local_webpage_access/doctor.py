@@ -189,17 +189,47 @@ def _default_port_in_use(port: int) -> bool:
 # ---- 环境检查（WBS-26.02~09）-----------------------------------------------
 
 
-def check_python_version() -> CheckResult:
-    """WBS-26.02：Python 版本 ≥ 3.13。"""
-    info = sys.version_info
-    current = f"{info.major}.{info.minor}.{info.micro}"
-    if (info.major, info.minor) >= (3, 13):
+def check_python_version(
+    *,
+    version_info: tuple[int, ...] | None = None,
+    distro: tuple[str | None, str | None] | None = None,
+    plat: str | None = None,
+) -> CheckResult:
+    """WBS-26.02：Python 版本 ≥ 3.13。
+
+    BUG-1040：低版本时的建议必须按发行版给——Ubuntu 22.04 的仓库里没有
+    ``python3.13``，泛泛一句「安装 Python 3.13+ 后重试」会把用户送去执行
+    一条装不上的 apt 命令。建议文案与 ``lwa setup`` 共用 python_bootstrap。
+    """
+    if version_info is None:
+        info = sys.version_info
+        major, minor, micro = info.major, info.minor, info.micro
+    else:
+        major, minor = version_info[0], version_info[1]
+        micro = version_info[2] if len(version_info) > 2 else 0
+    current = f"{major}.{minor}.{micro}"
+    if (major, minor) >= (3, 13):
         return CheckResult("python_version", STATUS_OK, f"Python {current}（满足 ≥ 3.13）")
+    if plat is None:
+        if distro is not None:
+            # 只给了发行版：按 Linux 口径给建议（测试与 setup 都走这条）。
+            plat = "linux"
+        else:
+            from local_webpage_access.platform_detect import detect_platform
+
+            plat = detect_platform()
+            if plat in ("linux", "wsl"):
+                from local_webpage_access.platform_support import detect_distro_identity
+
+                distro = detect_distro_identity()
+    from local_webpage_access.python_bootstrap import python_install_hint
+
+    suggestion = python_install_hint("linux" if plat == "wsl" else plat, distro)
     return CheckResult(
         "python_version",
         STATUS_FAIL,
         f"Python {current} 不满足最低要求 ≥ 3.13",
-        suggestion="安装 Python 3.13+ 后重试",
+        suggestion=suggestion,
     )
 
 

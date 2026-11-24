@@ -8,7 +8,8 @@
 
 | 命令 | 用途 |
 | --- | --- |
-| `lwa setup` | 检测宿主工具，无需已有工作区；缺失依赖时给出安装指引，交互环境可询问安装 Docker |
+| `lwa setup` | 检测宿主工具，无需已有工作区；缺失依赖时给出安装指引（Python 低于 3.13 时按发行版给出）。缺 Docker 时交互环境会询问是否执行内置安装脚本；非交互环境用 `--install-docker` 强制执行、`--no-install-docker` 跳过询问 |
+| `lwa setup --script [--full]` | 打印内置安装脚本路径（默认只列 Docker Engine + Compose，加 `--full` 另列 Caddy），并附当前平台的参考安装脚本（注释为主，Linux 的 Python 段按发行版分流）；只输出不执行，需人工审阅 |
 | `lwa init --workspace <目录>` | 创建工作区、配置与 registry；默认目录为当前目录 |
 | `lwa init --workspace <目录> --full --yes` | 初始化后安装 Docker/Caddy，并验收运行能力 |
 | `lwa setup --full --yes` | 在已有工作区执行完整装配与能力验收 |
@@ -16,7 +17,9 @@
 | `lwa --workspace <目录> <命令>` | 从任意目录操作指定的已有工作区 |
 | `lwa workspace use <目录>` / `lwa workspace use --clear` | 记住或清除默认工作区 |
 | `lwa workspace relocate <新目录> --dry-run` | 预检同卷工作区迁移；正式迁移与恢复见[迁移手册](workspace-rename.md) |
-| `lwa update` | 更新 LWA 自身；仅接受干净、未分叉、非浅克隆且未 detached 的源码仓库 |
+| `lwa update` | 更新 LWA 自身：默认先把源码仓库安全快进（要求 tracked 文件干净、未领先或未分叉、未 detached；浅克隆须能证明快进关系），再刷新运行环境并重启自有服务；`--no-pull` 跳过源码快进，仅用本地代码刷新 |
+| `lwa update --check [--repo <源码根>] [--json]` | 只探测远端版本，不改工作树与运行环境，不需要已初始化工作区；退出码 0 探测完成 / 1 本地仓库或参数不合法 / 2 远端不可达；与 `--dry-run` 互斥 |
+| `lwa update --dry-run` | 零写入预览更新计划（不联网、不取锁） |
 | `lwa version` | 显示版本 |
 
 工作区定位顺序：显式 `--workspace` → 当前目录向上查找 `local-web.yml` → `LWA_WORKSPACE` → `lwa workspace use` 保存的目录。
@@ -36,6 +39,8 @@
 | `lwa import --from-git <URL> --update <ID> --ref <新ref> --allow-source-change` | 更换已有 git 实例的分支 / 标签 / commit 或 `--subdir`，保留原实例 |
 | `lwa import --from-dir <新目录> --update <ID> --allow-source-change` | 更换已关联的文件夹路径，保留原实例 |
 | `lwa import <zip> --update <ID> --dry-run` | 预览更新；全新导入不支持 `--dry-run` |
+| `lwa import <zip> --name <名称> --path-alias <别名>` | 导入时登记路径别名（需 Caddy；不能与 `--update` 同用） |
+| `lwa import … --update <ID> --no-restart` | 更新后不自动 restart（维护窗口用；默认原实例在运行则 restart）；新包的 kind 或 runtime 与原实例不同时须加 `--force-kind-change` |
 | `lwa scan <ID>` | 重新识别指定实例；省略 ID 时扫描待识别实例 |
 
 更新默认保留 `data/`。使用 `--no-keep-data` 会清空 `data/`，使用前应备份并查看帮助。未识别或未确认的项目保持 `pending`，不会被当作静态站强行启动。支持的项目布局见[已知限制](known-limitations.md)。
@@ -45,7 +50,7 @@
 | 命令 | 用途 |
 | --- | --- |
 | `lwa list` / `lwa status [ID]` | 查看实例列表、状态与端口；status 额外显示已配置的别名地址 |
-| `lwa start <ID>` / `lwa stop <ID>` / `lwa restart <ID>` | 启动、停止、重启 |
+| `lwa start <ID>` / `lwa stop <ID>` / `lwa restart <ID>` | 启动、停止、重启。`start` 在首选部署失败且有等价候选时默认交互确认：`--auto-fallback` 或 `--yes` 自动降级，`--no-fallback` 直接失败；非交互终端须显式给其一，否则退出码 1 |
 | `lwa recover <ID>` | 尝试恢复实例，必要时先拉起网关 |
 | `lwa env record <ID> [--force]` | 为 V0.9.14 及更早部署的旧容器实例补记 last-good 业务环境：比对运行容器环境与 `docker/.env.local`，逐键一致才记录；不一致只列键名，核对后用 `--force` 显式确认（issue #154，见[工作区文档](runtime-workspace.md)） |
 | `lwa rebuild <ID>` | 通过构建队列强制重建当前工作区中的项目副本；若有待处理的宿主预构建，先执行它再构建容器 |
@@ -87,10 +92,10 @@
 | `lwa access lan show` | 查看当前工作区的 LAN 策略、选中地址、候选接口与降级原因 |
 | `lwa access lan set <IP>` / `lwa access lan auto` | 固定工作区 LAN IP 或恢复自动选址，并刷新实例入口 |
 | `lwa access refresh` | 换网或 IP 变化后刷新访问地址。没有可信地址时保留现有入口并报告原因 |
-| `lwa access review [--json] [--rebuild-if-needed]` | 复核实际访问入口、资源和 API 路径 |
+| `lwa access review [--json] [--rebuild-if-needed]` | 复核实际访问入口、资源与 API 路径；API 路径对照只对 container 实例执行，不确定项与默认兜底只给 ℹ 提示、不升 WARN |
 | `lwa access record-observation <ID> --vantage <lan-client/windows-host/guest> --protocol <http/https> --evidence <证据> [--status N] [--url URL]` | 记录一次来自独立设备的外部观测（LWA 不自行跨设备探测）；成功观测仅在协议/端口/路径与当前入口一致且网络指纹未变时升格为已验证 |
-| `lwa gateway on` / `lwa gateway off` / `lwa gateway status` | 管理工作区的 Caddy 网关 |
-| `lwa gateway switch <caddy或builtin> [--dry-run]` | 预检或切换静态网关后端，失败回滚 |
+| `lwa gateway on [--rebuild-if-needed]` / `lwa gateway off` / `lwa gateway status` | 管理工作区的 Caddy 网关；`on` 交接后默认跑一次 access review，加 `--rebuild-if-needed` 对检出 IMP-023 资源错位的实例自动 rebuild |
+| `lwa gateway switch <caddy或builtin> [--dry-run] [--json] [--no-review]` | 预检或切换静态网关后端，失败回滚；切换成功后默认做一次 access refresh 与 review（`--no-review` 跳过）。切换失败、回滚未完全成功或访问复核出错/有 FAIL 时退出码 1 |
 | `lwa probe show <ID>` | 查看继承、覆盖及最终生效的探针 |
 | `lwa probe set <ID> <路径> [--expected-status N]` | 增加必选就绪探针 |
 | `lwa probe reset <ID>` / `lwa probe auto <ID> <on或off>` | 清空探针覆盖，或切换自动契约探针 |
@@ -121,7 +126,7 @@
 | `lwa doctor [ID] [--json] [--profile full] [--access]` | 检查环境、实例、服务与访问；未初始化时可用 `--json` 获取平台诊断 |
 | `lwa capabilities [--json]` | 查看工作区运行能力 |
 | `lwa stats [ID]` / `lwa pageviews [ID] [-n 条数]` | 查看资源占用或浏览量 |
-| `lwa migrate-user <ID> [--root]` | 显式迁移旧容器的运行身份，先检查数据目录写权限 |
+| `lwa migrate-user <ID> [--root]` | 显式迁移旧容器的运行身份：默认先过属主与数据目录写权限预检，通过才改为非 root；`--root` 是反向操作，显式选择 root 兼容并跳过预检。rebuild 后生效 |
 | `lwa registry check [--json]` / `lwa registry repair [-y]` | 只读检查 registry 孤儿行，或确认后修复 |
 
 症状、日志位置与处理步骤见 [FAQ](faq.md)。

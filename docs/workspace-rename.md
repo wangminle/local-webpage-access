@@ -449,7 +449,7 @@ lwa list
 
 | 组件 | 建议 |
 | --- | --- |
-| CLI / 库代码 | 独立 venv 或系统工具目录：`pip install local-webpage-access`（或固定路径 `pip install -e /opt/lwa/src`） |
+| CLI / 库代码 | 独立 venv（解释器 ≥ 3.13，与工作区解耦）：`<venv>/bin/python -m pip install -e /opt/lwa/src`；系统 `python3` 低于 3.13 时先按[运维手册「Python 引导」](operations-playbook.md#python-引导imp-068先于下面所有档位)用 uv 建 venv |
 | Runtime 工作区 | 仅 `local-web.yml`、`apps/`、`registry/`、`run/`、`logs/`、`static-gateway/`、`inbox/` |
 | 工作区路径 | Linux 原生文件系统；WSL **不要**放 `/mnt/<drive>` |
 | 自启 | `lwa autostart install [--with-caddy]`，解释器指向上述 venv |

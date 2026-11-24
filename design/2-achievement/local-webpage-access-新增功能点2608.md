@@ -1,6 +1,6 @@
 # 新增功能点计划（202608）— 编号续接 IMP-043
 
-> **归档状态（2026-09-01）**：2026 年 8 月主开发范围已收口并转入成果归档。IMP-044～047、051～065 的既定开发交付均已落地（其中 IMP-056/057 为 MVP、IMP-058 Gate-A/B/C + A.R01 + C.R01～C.R07 完成）；IMP-065 公共仓静态项目实机 E2E 已由 CHK-279 完成，真实 Docker 门控覆盖 12 项。未并入“开发完成”的 IMP-029、IMP-048～050 与 IMP-063.13，其活动内容已统一迁入 [`lwa-新增功能表-2609期.md`](../3-plans/lwa-新增功能表-2609期.md)；本文件只保留 8 月已完成范围、历史决策和转交索引。
+> **归档状态（2026-09-01）**：2026 年 8 月主开发范围已收口并转入成果归档。IMP-044～047、051～065 的既定开发交付均已落地（其中 IMP-056/057 为 MVP、IMP-058 Gate-A/B/C + A.R01 + C.R01～C.R07 完成）；IMP-065 公共仓静态项目实机 E2E 已由 CHK-279 完成，真实 Docker 门控覆盖 12 项。未并入“开发完成”的 IMP-029、IMP-048～050 与 IMP-063.13，其活动内容已统一迁入 [`lwa-新增功能表-26Q4期.md`](../3-plans/lwa-新增功能表-26Q4期.md)；本文件只保留 8 月已完成范围、历史决策和转交索引。
 >
 > **历史状态（2026-08-11 起，保留追溯）**：本文件承接 [`./local-webpage-access-新增功能点2607.md`](./local-webpage-access-新增功能点2607.md)。**2607 范围内 IMP-025～028 / IMP-030～043 主路径均已落地**（见下「§0 上月收口」）。**8 月初已落地补记：IMP-044 / IMP-045**。**IMP-046 Token 7×24h 自动轮换已落地**（DEV-095）；**IMP-047 本机文件夹源导入与一键更新已落地**（DEV-096）。**IMP-051 管理页「选择文件夹」已落地**（DEV-097；仅 loopback）。**V0.7.1**：导入 UX 护栏（选根/dist、pending 勿冒充成功、错误码前缀剥离、`lwa update` 等导入空闲）与中文名 ID 回退等已收口。**IMP-052 / BUG-455 / BUG-456**：家庭图书 Agent 部署复盘后的 Python 启动推断与 manager off 跨工作区提示（见 §11）。**IMP-053**：已有 Runtime 复用提示（§11.5，DEV-099）。**IMP-055**：路径别名兼容性门禁与文档口径见 §12；2026-08-11 评审后明确为「入口 HTML 根绝对资源负向守卫」，不构成整体兼容证明。**IMP-056 / IMP-057 的 MVP、IMP-058 Gate-A 原战术范围与 Gate-B 已落地；后续状态以当前复评和 Scanner 文档为准。** **后续 / 不着急：IMP-048 zip↔文件夹转换；IMP-049 / IMP-050。** **当时新立项：IMP-064 待实施；IMP-065 后续已落地 DEV-120，公共仓实机 E2E 待完成。** **IMP-042.b 跨盘/跨机不纳入本文件、暂不开发**。候选仍含 IMP-029。
 > **范围**：§0 为 2607 与实施计划合集核对；§1～§2 已落地补记（044/045）；**§4～§5 为已落地的 046/047**；**§6 为已落地的 IMP-051 + V0.7.1 导入护栏**；§7–8 仅保留延期项转交索引；§9 为运维验收与追加模板；§10 为编号约定；**§11～§17 保留 IMP-052～065 的已完成设计与实现历史**。IMP-029、048～050、063.13 的后续状态以 2609 主账和 `task-list.md` 为准。
@@ -491,7 +491,7 @@ IMP-047 主路径落地后，管理页文件夹导入仍出现「待识别死胡
 
 ## 7–8. 延期内容转交（已迁 2609）
 
-> **状态（2026-09-01）**：IMP-029、IMP-048、IMP-049、IMP-050 与 IMP-063.13 的活动内容已迁入 [`lwa-新增功能表-2609期.md`](../3-plans/lwa-新增功能表-2609期.md)。本归档稿不再承担这些事项的详细规划和状态维护。
+> **状态（2026-09-01）**：IMP-029、IMP-048、IMP-049、IMP-050 与 IMP-063.13 的活动内容已迁入 [`lwa-新增功能表-26Q4期.md`](../3-plans/lwa-新增功能表-26Q4期.md)。本归档稿不再承担这些事项的详细规划和状态维护。
 
 | 条目 | 2609 真相源 |
 | --- | --- |
@@ -1149,7 +1149,7 @@ IMP-056/057 的后置体验与 workspace 生态扩展，则从《导入预检与
 | --- | --- | --- | --- | --- | --- | --- |
 | **063.12** | 自动化场景矩阵 | L | `tests/test_update_source.py` + `tests/test_updater*.py` + CLI 测试 | bare remote/clone/linked worktree/shallow；九态×fetch 成败×固定 OID；handoff 新旧代码证明；双 update 竞争；check/dry-run/JSON/退出码 | 063.01–11 | 全绿且不触外网；包含路径空格与超长 behind 截断 |
 
-> 063.13 的活动工作包已迁入 [`lwa-新增功能表-2609期.md` §5](../3-plans/lwa-新增功能表-2609期.md#5-imp-06313--一键-github-更新通道实机验收)，不在本归档稿维护状态。
+> 063.13 的活动工作包已迁入 [`lwa-新增功能表-26Q4期.md` §5](../3-plans/lwa-新增功能表-26Q4期.md#5-imp-06313--一键-github-更新通道实机验收)，不在本归档稿维护状态。
 
 ### 15.6 验收标准
 
@@ -1580,7 +1580,7 @@ H  065.27 → 065.28
 
 | 日期 | 变更 |
 | --- | --- |
-| 2026-09-01 | **延期项迁入 2609**：按方案 A 将 IMP-029、IMP-048～050 与 IMP-063.13 的活动规划统一迁入 `design/3-plans/lwa-新增功能表-2609期.md`；本归档稿删除其详细活动 WBS，仅保留历史背景和转交索引。 |
+| 2026-09-01 | **延期项迁入 2609**：按方案 A 将 IMP-029、IMP-048～050 与 IMP-063.13 的活动规划统一迁入 `design/3-plans/lwa-新增功能表-26Q4期.md`；本归档稿删除其详细活动 WBS，仅保留历史背景和转交索引。 |
 | 2026-09-01 | **8 月主账收口归档**：复核 IMP-044～065 的代码、测试与台账状态；确认既定开发交付均已落地。IMP-063.13 转 `docs/acceptance-checklist.md` 持续跟踪实机运维验收；IMP-029 与 IMP-048～050 分别保留在既有候选记录及 PLN-031～033，不作为月度开发欠账。文档由 `design/3-plans/` 迁入 `design/2-achievement/`。 |
 | 2026-08-21 | **GitHub issues #6–#9 修复收口 + V0.8.5**：#6（BUG-581）生成 `.dockerignore` 的 `**/dist`、`**/build` 收窄为构建上下文根级 `current/dist`、`current/build`（嵌套产物目录保留，修复 home-bookshelf `dist/skills` 404）；#7（DEV-121）manifest 新增 `buildHooks`/`preStart` 声明式构建钩子，三渲染器接入（hooks 依赖层后逐条 RUN、preStart 走 `sh -c "... && exec ..."`），`audit_dockerfile` 把关；#8（DEV-122）`check_source_staleness`（folder 指纹 / git ls-remote）+ `lwa rebuild --sync`（复用 import --update 管线）+ doctor `source_freshness`（WARN 纯离线）+ manager API `sourceStaleWarnings`；#9（DEV-123）别名片段 `header_up X-Real-IP {remote_host}` + FAQ 转发头口径（不做 HMAC、转发头不可作鉴权）。另 BUG-580 修测试隔离（HOME 未指 tmp 写穿真实 LaunchAgents plist 致网关不自启）。OPS-125 在 GitHub 逐条回复并关闭 #6–#9，9 个 issue 全部 CLOSED。新增回归 tests/test_source_staleness.py 22 例等；版本提升 **V0.8.5**（10 处）；README/known-limitations/testing/manager-page/release-checklist 同步。台账 [[CHK-247]]～[[CHK-250]]、[[OPS-125]]。 |
 | 2026-08-19 | **版本提升 V0.8.4（OPS-122）**：全量代码审阅报告（CHK-243/245）§三约 90 条候选疑点逐项核实收口--BUG-574～578 五批 58 修复（hosting/lifecycle/构建/doctor/autostart/迁移/access/cli 各组），BUG-579 manager API `_body_bool` 非 bool 一律 400（CHK-246 复核）；新增 tests/test_chk245_review_fixes.py 15 例，全量 2333 passed。 |

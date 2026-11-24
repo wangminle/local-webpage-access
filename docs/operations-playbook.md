@@ -8,6 +8,49 @@ lwa 在局域网小主机上的日常运维、选型与排障速查。面向已 
 
 ## 零、宿主机装配（IMP-031/032/033）
 
+### Python 引导（IMP-068，先于下面所有档位）
+
+LWA 要求 **Python ≥ 3.13**，而系统自带版本常常更低：Ubuntu 22.04 是 3.10、Debian 12 是 3.11。**这些发行版的仓库里没有 `python3.13` 包**，`sudo apt install python3.13` 会直接失败；也不要用系统的 `python3 -m venv`（建出来的是 3.10/3.11 环境）。正确的做法是用 [uv](https://docs.astral.sh/uv/) 装一个独立的 CPython，系统 Python 与 apt 依赖一律不动：
+
+```bash
+# 1. 安装 uv（Astral 官方 installer；先下载审阅再执行同样受支持）
+curl -LsSf https://astral.sh/uv/install.sh -o /tmp/uv-install.sh && less /tmp/uv-install.sh
+sh /tmp/uv-install.sh
+# installer 默认装到 ~/.local/bin。没重开 shell 就敲 uv 会提示找不到，此时：
+source "$HOME/.local/bin/env"     # 或直接用 ~/.local/bin/uv
+
+# 2. 独立 CPython 3.13 + venv。--python 必须显式钉住：宿主的 .python-version、
+#    或比 3.13 更新的系统解释器（如 /usr/local/bin/python 3.14）会抢走 uv 的选择；
+#    --seed 必带，否则 venv 内没有 pip 模块
+uv python install 3.13
+uv venv --seed --python 3.13 .venv
+
+# 3. 自证 venv 内的 pip 链
+.venv/bin/python --version
+.venv/bin/python -m pip --version
+
+# 4. 后续一律用 venv 内的绝对入口
+.venv/bin/python -m pip install -e .
+.venv/bin/lwa setup
+```
+
+为什么 `--python 3.13` 不能省：不写这一项时，uv 的选版优先级会让宿主的 `.python-version`、或机器上更新版本的解释器（3.14 之类）胜出，建出来的地址是 LWA 未验证的组合；写死 3.13 才是可复现的起点。想换版本时改这一处即可，其余命令不用动。
+
+为什么 `--seed` 不能省：`lwa update` 用**当前解释器**的 `-m pip` 安装新版本（issue #27 的预检也据此阻断）。venv 里没有 pip 模块时，升级会停在「代码已快进、运行环境没跟上」的中间态，而恢复链本身又依赖缺失的 pip。
+
+为什么用绝对入口：新开的 shell 不一定刷新过 PATH，`lwa` 可能指向别处。`.venv/bin/lwa` 与 autostart 单元、`lwa update` 解析的是同一个解释器，行为可预测。
+
+代理或网络不稳时，`pip install -e .` 可能因**构建隔离环境**拉不到 `hatchling` / `editables` 而失败（报错通常指向 `editables`，容易被误读成包本身有问题）。此时先把构建后端装进 venv，再关掉隔离重试：
+
+```bash
+.venv/bin/python -m pip install hatchling editables
+.venv/bin/python -m pip install --no-build-isolation -e .
+```
+
+如果发行版自带的 `python3` 已是 3.13 或更高（Ubuntu 24.10+ / Debian 13+ / Fedora 41+，各发行版默认版本不同，见下一段），上面的 uv 步骤可以整段跳过：`sudo apt install python3-venv python3-pip`（Fedora 用 `sudo dnf install python3-pip`）→ `python3 -V` 确认 → `python3 -m venv .venv` → `.venv/bin/python -m pip --version`。`lwa setup` 会按当前发行版分流，给出的包名一律与版本无关。
+
+**为什么指引不点名 `python3.13`**：每个发行版自带的默认主版本不同，而且会往前走——Ubuntu 24.04 是 3.12、24.10 起是 3.13、26.04（resolute）换成了 **3.14**（其仓库里没有 `python3.13`）。写死某个小版本，下一个发行版就会给出一条装不上的命令（`BUG-1037` / `BUG-1041`）。用 `python3-venv` / `python3-pip` 这类元包 + `python3 -m venv`，发行版换主版本时命令依然成立。**Ubuntu 22.04/24.04、Debian 12、Fedora 40 自带的 python3 低于 3.13**，仓库里也没有 3.13，只能走上面的 uv 路径。pyenv 需要编译依赖、耗时明显更长；PPA 等第三方源属于额外信任边界。代理与证书问题按 uv 官方能力排查，不要编造镜像地址。
+
 首次部署或换机时，用 `lwa setup` / `lwa init` 的装配档位装齐依赖：
 
 | 档位 | 命令 | 行为 |
@@ -18,7 +61,7 @@ lwa 在局域网小主机上的日常运维、选型与排障速查。面向已 
 常用开关：
 
 ```bash
-lwa setup --script                 # 打印内置脚本路径（不自动执行）
+lwa setup --script                 # 打印内置脚本路径与按发行版生成的参考脚本（不自动执行）
 lwa setup --install-docker         # default 档强制跑 Docker 安装脚本
 lwa setup --no-install-docker      # default 档跳过询问
 lwa init --full --yes              # 初始化工作区并走 Full；倾向 staticGateway: caddy
@@ -150,7 +193,7 @@ builtin 时**保留** `routeHost` 元数据但别名入口未激活；切回 cad
 仍可用手改 `local-web.yml` 的 `staticGateway` 后 `lwa gateway on/off`（旧路径）；
 `lwa gateway off` 不校验版本，即便刚切到 builtin 也能关掉残留 Caddy master。
 
-> 决策记录见 `task-list.md` CHK-013：阶段 0（P0）已把 Caddy 生命周期/原子配置/自愈落地，迁移 nginx 不省工作量，**维持 Caddy**。
+> 决策背景（CHK-013）：阶段 0（P0）已把 Caddy 生命周期/原子配置/自愈落地，迁移 nginx 不省工作量，**维持 Caddy**。
 
 ---
 
@@ -583,9 +626,16 @@ lwa access review --json   # 机器可读
 
 逐实例探测：回环 `127.0.0.1:<hostPort>`（权威，区分「服务没起」vs「LAN URL 陈旧」）、lanUrl、routeUrl；对别名入口解析 HTML 的绝对路径 `src`/`href`，对照「无前缀」与「带别名前缀」两种请求——前者空 200 / 404 / 错误 MIME、后者有正确实体 → **IMP-023 风险**（SPA 需构建时设相对 base，如 Vite `base: './'`）。瞬时连接失败（TIMEOUT/REFUSED）**不计** IMP-023。这才是别名下「可用」的真实口径，而非仅看入口 HTML 200。
 
+**绝对 API 路径对照（IMP-055 / IMP-070）**只对 **container** 实例执行——`shared-static` 没有同源后端，不做这项对照。从别名入口 HTML 及其引用的 JS bundle 收集页面写出的绝对 `/api/...`，分别 GET 入口根与带 `/<alias>/` 前缀两处（只发 GET，不替你发 POST）：
+
+- **错位（WARN）**：入口根 404 或空 200，而带前缀到达真实 API 路由（非 404、非空 200，且不是 2xx 的 HTML 回退；204 等成功码算路由存在）。这是前端写死绝对路径所致，需应用侧改造（API 客户端从 `BASE_URL` 派生路径）；`--rebuild-if-needed` 只处理 IMP-023，修不了它。
+- **不确定（ℹ）**：两端都 404 或空 200——GET 分不清「路由不存在」与「只接受 POST / 需登录」，证据不足，不计错位。若能读到应用的 OpenAPI 规范（`/<alias>/openapi.json`，读不到再试实例直连口 `/openapi.json`）且该路径不含 GET，则改记「GET 404 为预期」。
+- **默认兜底 / HTML 回退（ℹ）**：页面没写出任何 `/api/...` 时只探默认的 `/api/`、`/api/v1/`，即使入口根缺失、带前缀可达也只提示、不升 WARN。页面写出的路径若带前缀只拿到 SPA 回退 HTML，同样只提示、不判错位。
+- ℹ 行不升 WARN、不影响 overall；`--json` 里在实例的 `notes` 字段（不在 `findings`）。报告末尾的「API 路径错位（IMP-055）」段只列真正错位的实例。
+
 **主动停止的实例**（`desiredState=stopped`）标 `[SKIP]`，不探活、不计入 FAIL（BUG-301），避免拖垮 `gateway on` / `gateway switch` 的 overall。
 
-`lwa gateway on` 交接收尾后会**默认**跑一次 access review（见 7.6）。
+`lwa gateway on` 交接收尾后会**默认**跑一次 access review（见 7.4）。
 
 ### 7.4 切换后 rebuild 兼容检查（G6）
 
@@ -643,7 +693,7 @@ cd /abs/NEW && lwa workspace relocate --verify
 
 代码侧已加固，但**仍应优先用 `relocate`**。若已手工搬迁：
 
-1. 新路径 `pip install -e .` + `lwa autostart install --with-caddy`（或 `repair`）。
+1. 新路径 `.venv/bin/python -m pip install -e .`（lwa 所在 venv 的解释器）+ `lwa autostart install --with-caddy`（或 `repair`）。
 2. `lwa doctor`：关注 `workspace_path_consistency`（路径陈旧 / Caddy 引用落在旧根 / data mount 漂移）。
 3. `lwa gateway on`：启动前会按当前工作区原子落盘主 Caddyfile（BUG-420），避免首次加载旧绝对路径。
 4. SQLite 容器：`lwa start` / `rebuild` 会检测 data bind mount 漂移；漂移时先 fail-safe 救援，`down` 失败或数据冲突会中止并要求人工确认（BUG-421/423/424），不要强行继续。

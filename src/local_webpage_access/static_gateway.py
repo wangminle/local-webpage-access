@@ -60,7 +60,7 @@ from local_webpage_access.probe import mark_probe_url, urlopen_direct
 log = get_logger("gateway")
 
 _HEALTH_TIMEOUT = 5
-_START_WAIT = 3.0
+_START_WAIT = 8.0
 _KILL_TIMEOUT = 10
 _GATEWAY_MUTATION_TIMEOUT = 30.0
 _gateway_mutation_thread_lock = threading.RLock()
@@ -1173,7 +1173,9 @@ class StaticGateway:
 
             if backend == "builtin":
                 self._start_builtin(instance_id, host_port, root)
-                if wait_health and not self._wait_until_healthy(host_port):
+                if wait_health and not self._wait_until_healthy(
+                    host_port, instance_id=instance_id
+                ):
                     raise GatewayError(
                         f"静态站点启动后健康检查失败（端口 {host_port}）",
                         instance_id=instance_id,
@@ -1324,17 +1326,28 @@ class StaticGateway:
         except Exception:  # noqa: BLE001
             return False
 
-    def _wait_until_healthy(self, host_port: int, *, timeout: float = _START_WAIT) -> bool:
+    def _wait_until_healthy(
+        self,
+        host_port: int,
+        *,
+        timeout: float | None = None,
+        instance_id: str | None = None,
+    ) -> bool:
         """启动后轮询健康检查（BUG-045）。
 
         ``subprocess.Popen`` 返回时 ``http.server`` 已 fork 但仍在导入 / 绑定
-        端口，立即一次性探测会偶发失败并触发误回滚。此前模块级 ``_START_WAIT``
-        定义后从未被使用，builtin 启动后只做了一次 ``health_check``。
+        端口，立即一次性探测会偶发失败并触发误回滚。若子进程已提前退出则
+        立即返回 False，不白等整个超时窗口。
         """
-        deadline = time.monotonic() + timeout
+        wait = _START_WAIT if timeout is None else timeout
+        deadline = time.monotonic() + wait
         while True:
             if self.health_check(host_port):
                 return True
+            if instance_id is not None:
+                proc = self._procs.get(instance_id)
+                if proc is not None and proc.poll() is not None:
+                    return False
             if time.monotonic() >= deadline:
                 return False
             time.sleep(0.1)

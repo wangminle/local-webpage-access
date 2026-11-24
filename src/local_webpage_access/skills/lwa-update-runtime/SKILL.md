@@ -22,7 +22,7 @@ description: >-
 | `lwa init` | **首次**创建工作区（目录、registry、配置） |
 | **`lwa update`（V0.4.0 起）** | 已有工作区 + **lwa 包升级** + skills/config 同步 + 重启 manager/daemon |
 
-当前已实现 `lwa update` CLI（**V0.10.2** 为当前版本）；本 skill 应优先调用它。只有在 `lwa update`
+当前已实现 `lwa update` CLI（**V0.10.3** 为当前版本）；本 skill 应优先调用它。只有在 `lwa update`
 执行失败、需要定位具体步骤，或用户明确要求手动处理时，才使用下方手动兜底步骤。
 
 ## 输入
@@ -115,7 +115,7 @@ lwa update --no-restart-gateway
 ```bash
 # ── A. 刷新 lwa Python 包（editable 安装）──
 cd /path/to/local-webpage-access
-pip install -e .
+<venv>/bin/python -m pip install -e .   # lwa 所在 venv 的解释器；裸 pip 在未激活 venv 时会落到系统 pip
 
 # ── B. 同步 skills 到工作区（可选，与 init 行为一致）──
 # 可手动从 src/local_webpage_access/skills/ 复制新增 SKILL
@@ -168,7 +168,6 @@ curl -s http://127.0.0.1:17800/api/health   # version 字段应已更新
 
 ## 相关文档
 
-- [待改进 IMP-008](../../../../design/2-achievement/待改进功能点记录-20260706.md)
 - [Runtime 工作区说明](../../../../docs/runtime-workspace.md)
 - [开机自启（停服/update 协调）](../../../../docs/autostart.md)
 - [访问地址复核](../lwa-review-access-urls/SKILL.md)

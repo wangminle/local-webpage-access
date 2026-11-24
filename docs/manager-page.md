@@ -123,13 +123,13 @@ LWA 运行环境自身的 Tailscale IP，并隐藏“本机”回环链接。切
 | GET | `/api/instances/{id}/verification` | 读取实例验证探针覆盖层（继承探针 + 用户覆盖 + 合并后的有效探针，CHK-252） |
 | PATCH | `/api/instances/{id}/verification` | 更新实例 `verificationOverrides`（写入即持久化，重扫/rebuild 不覆盖；CLI：`lwa probe show\|set\|reset\|auto`） |
 | POST | `/api/pick-directory` | 在 **LWA 宿主机**打开原生目录选择器（IMP-051）；**仅 loopback** 客户端可用，成功返回 `{path}`；局域网即使有 token 也 403 `loopback_required` |
-| POST | `/api/instances/{id}/remove?purge=&force=` | 移除单个实例（IMP-019 / IMP-035）；默认仅清 registry（`purge=false`）；`purge=true` 删 `apps/<id>/`；非空 `data/` 且未 `force` 时返回 **409 `data_nonempty`**；成功体回显 `instanceId/action/purge/force` |
+| POST | `/api/instances/{id}/remove?purge=&force=` | 移除单个实例（IMP-019 / IMP-035）；默认仅清 registry（`purge=false`）；`purge=true` 删 `apps/<id>/`；`purge=true` 或 `force=true` 时请求体须带 `{"confirmId":"<实例ID>"}`，否则 400 `confirmation_required`；非空 `data/` 且未 `force` 时返回 **409 `data_nonempty`**；成功体回显 `instanceId/action/purge/force` |
 | PATCH | `/api/instances/{id}/path-alias` | 设置或清除路径别名（IMP-006 / IMP-014 / IMP-022） |
 | PATCH | `/api/instances/{id}/settings` | **S3-05 / V0.9.4**：实例配置部分更新（buildEnv、buildBaseFromAlias、redundancyAcknowledged、systemDeps、buildHooks、hostBuild/preSync、extraVolumes）；未知字段 400；响应含 `extraVolumes`（容器实例，改后 `lwa restart` 生效） |
 | GET | `/api/instances/{id}/pageviews?limit=` | 单实例浏览量详情：按天分布 + 最近命中 + `uniqueIpList`（IMP-024/026；page 级过滤见 IMP-025）；CLI：`lwa pageviews <id>` |
 | GET | `/api/pageviews` | 全部实例浏览量汇总（惰性摄入日志后返回，IMP-024；Caddy 无别名直连端口见 IMP-028）；CLI：`lwa pageviews` |
 | GET | `/api/redundant` | 冗余实例列表（同 `sourceZipHash` 分组中非最早者，IMP-019；每项附 `configLossReasons`，issue #31） |
-| POST | `/api/redundant/remove?purge=&force=&allowConfigLoss=` | 批量移除冗余实例，保留每组最早者（IMP-019；携带独立配置者默认跳过并记入响应 `skipped`，issue #31） |
+| POST | `/api/redundant/remove?purge=&force=&allowConfigLoss=&confirm=` | 批量移除冗余实例，保留每组最早者（IMP-019；携带独立配置者默认跳过并记入响应 `skipped`，issue #31）；`purge=true` 或 `force=true` 时须显式传 `confirm=true`，否则 409 `confirmation_required` |
 | GET | `/api/pending` | pending 与 failed 实例队列 |
 | GET | `/api/port-pool` | 端口池占用摘要 |
 | GET/POST | `/api/agent/v1/*` | **Agent 专用通道（M1，V0.8.18）**：能力快照 / 实例分页与详情 / 访问地址 / 脱敏日志 / 部署计划与应用 / 异步操作与生命周期。鉴权比管理页更严——**仅本机回环且必须携带 token**（仅 `Authorization: Bearer` / `X-LWA-Token`，无 `?token=` 通道）；写操作要求幂等键并支持 `expectedRevision` 乐观锁。端点清单与语义详见 [Agent 指南](agent-guide.md) §9 |
@@ -142,7 +142,7 @@ LWA 运行环境自身的 Tailscale IP，并隐藏“本机”回环链接。切
 {"error": {"code": "not_found", "message": "实例 xxx 不存在"}}
 ```
 
-常见 code：`unauthorized`、`csrf_forbidden`（回环非同源写请求）、`not_found`、`bad_request`、`conflict`、`data_nonempty`（IMP-035：purge 遇非空 data/）、`destructive_build_hooks`（issue #141：旧产物拷贝钩子）、`lifecycle_error`、`capability_denied`、`recognition_error`、`internal`。
+常见 code：`unauthorized`、`csrf_forbidden`（回环非同源写请求）、`not_found`、`bad_request`、`conflict`、`data_nonempty`（IMP-035：purge 遇非空 data/）、`confirmation_required`（purge/force 删除缺确认：单实例缺 `confirmId` 返回 400，批量缺 `confirm=true` 返回 409）、`destructive_build_hooks`（issue #141：旧产物拷贝钩子）、`lifecycle_error`、`capability_denied`、`recognition_error`、`internal`。
 
 ### 能力降级（IMP-033）
 
@@ -395,7 +395,7 @@ Content-Type: application/json
 
 与 `lwa gateway switch` 同源原子事务。成功返回 `GatewaySwitchResult`（含 `ok` /
 `fullyOk` / `accessOk` / `stages`）；后端切换失败时 HTTP 409 + detail 为同一结构。
-`ok=true` 但 `accessOk=false` 表示后端已切成功、访问复核有风险（不假绿）。
+`ok=true` 但 `accessOk=false` 表示后端已切成功，但访问地址刷新或复核出错，或复核有 FAIL（只有 WARN 时 `accessOk` 仍为 `true`，需看复核明细）。
 并发护栏（V0.7.10）：切换全程持跨进程锁，与 CLI 或另一个管理页切换并发时，
 后到者约 15s 后失败并提示稍后重试（BUG-514）；切 builtin 遇运行中但 manifest
 损坏的静态实例时拒绝执行（BUG-516），详情见切换结果 `error`。
@@ -442,6 +442,8 @@ Authorization: Bearer <token>
 
 成功响应至少含：`{"instanceId","action":"remove","purge","force"}`。
 
+`purge=true` 或 `force=true` 属于删盘操作：请求体必须带与实例 ID 完全一致的 `confirmId`，缺失或不符返回 HTTP **400**、错误码 `confirmation_required`。示例：`POST /api/instances/my-app/remove?purge=true`，请求体 `{"confirmId":"my-app"}`。
+
 若 `purge=true&force=false` 且 `data/` 非空，返回 HTTP **409**、错误码 **`data_nonempty`**（不是 500）。管理页据此进入「强制删除」再确认，**不会**自动带 `force=true` 重试。其他错误码不得进入 force 分支。
 
 IMP-041：每次删除请求会在 `manager.log` 写一行无 token 的 `audit remove instance=… status=… code=…`；服务层另有可 grep 的 `remove stage=…` 阶段日志与 orphan `remove_stage` 事件（详见 [FAQ](faq.md)「删除后如何对账」）。
@@ -460,7 +462,7 @@ POST /api/redundant/remove?purge=false&force=false&allowConfigLoss=false
 Authorization: Bearer <token>
 ```
 
-批量移除冗余（保留每组最早导入者），与 CLI `lwa remove --redundant` 同路径。`purge` / `force` 语义同单个 `remove`。
+批量移除冗余（保留每组最早导入者），与 CLI `lwa remove --redundant` 同路径。`purge` / `force` 的删盘含义同单个 `remove`，但确认方式不同：本接口用查询参数 `confirm=true`（`purge=true` 或 `force=true` 时必带，否则 HTTP **409** `confirmation_required`），单个 `remove` 用请求体 `confirmId`。
 
 **护栏（issue #31）**：携带独立配置的冗余实例（`configLossReasons` 非空）默认**跳过**；仅传 `allowConfigLoss=true` 才会删除。响应形如：
 

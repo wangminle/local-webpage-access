@@ -660,7 +660,13 @@ def test_check_api_paths_forwards_tls_scheme_and_context(monkeypatch) -> None:
     rep = access_mod.InstanceAccessReport(instance_id="demo")
     html = '<script src="/demo/assets/index.js"></script>'
     access_mod._check_api_paths(
-        rep, _tls_config(), "demo", html, host_port=18001, ssl_context=ctx
+        rep,
+        _tls_config(),
+        "demo",
+        html,
+        host_port=18001,
+        ssl_context=ctx,
+        openapi_methods={},
     )
 
     assert captured.get("entry_scheme") == "https"

@@ -1,6 +1,6 @@
 # HTTPS 传输加密（gatewayTls）
 
-> 适用版本：V0.10.2（HTTPS 自 V0.9.0 起；V0.9.1 起 LAN IP 漂移会重载在线 Caddy 的 TLS 站点绑定）。
+> 适用版本：V0.10.3（HTTPS 自 V0.9.0 起；V0.9.1 起 LAN IP 漂移会重载在线 Caddy 的 TLS 站点绑定）。
 > 目标：保护 LAN 管理凭据与应用登录的传输安全——明文只存在于回环。
 
 ## 1. 支持矩阵
@@ -71,7 +71,7 @@ curl / Agent 客户端：`curl --cacert lwa-root-ca.crt https://…`；Python：
 设 `127.0.0.1` 后三处同步绑定：builtin 网关 `--bind`、Caddy 站点块 `bind`、Docker 端口发布 `127.0.0.1:<host>:<container>`（IPv6 需 `::1`）。收敛后：
 
 - LAN 只剩网关入口（8443/9443）——"单入口 + 加密"；
-- `lanUrl` 的直连语义退化（直连口仅本机可达），路径别名成为唯一 LAN 入口；无别名的实例在 LAN 不可直连，`lwa access review` / `lwa doctor` 会给出迁移提示（设别名或保持宽松绑定）。
+- `lanUrl` 的直连语义退化（直连口仅本机可达），路径别名成为唯一 LAN 入口；无别名的实例在 LAN 不可直连。`lwa access review` 在 `lanUrl` 探活失败时只报「lanUrl … 探活失败」（WARN），`lwa doctor` 的 `gateway_tls` 只说明「实例直连已收敛绑定 127.0.0.1」——两者都不会给出「设别名还是放宽绑定」的处置建议；需要 LAN 可达时请手动设别名（`lwa alias set <ID> <别名>`）或把 `instanceBindHost` 改回 `0.0.0.0`。
 
 **Docker/防火墙注意**（官方 Docker 文档 Packet filtering and firewalls）：Docker 发布端口的流量在 iptables FORWARD 链处理，可能绕过普通 ufw 规则——收敛与否都以**实际端口扫描**为准做验收；显式 host-ip 发布（`instanceBindHost=127.0.0.1`）只绑该地址，是比防火墙规则更可靠的收敛方式。IPv6 同理：Caddy 端口通配监听双栈，Docker 显式 `127.0.0.1` 发布不会开放 v6。
 

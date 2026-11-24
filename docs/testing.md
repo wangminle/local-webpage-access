@@ -71,7 +71,7 @@ python3 -m pytest tests/scripts/test_docker_integration.py
 | — 文件夹源（IMP-047） | `test_folder_source.py` | 绝对路径校验、打包/指纹、import/update、scan 保元数据、CLI 路径一致性、隔离红线 |
 | — 选择文件夹 / 导入护栏（IMP-051） | `test_directory_picker.py`、`test_import_activity.py`、`test_manager_static_app.py` | 原生选目录、导入活动锁、`lwa update` 等空闲、管理页提示与错误前缀 |
 | 28.08 项目识别 | `test_scanner.py` | static / node / python / pending |
-| 28.09 静态配置 | `test_static_gateway.py` | 网关路由、端口 |
+| 28.09 静态配置 | `test_static_gateway.py` | 网关路由、端口、启动后健康检查等待与子进程提前退出时快速失败 |
 | 28.10 Dockerfile | `test_dockerfile_templates.py`、`test_security.py`（生成门禁） | 模板渲染；`audit_dockerfile` critical 拒绝写出 |
 | 28.11 Compose | `test_compose.py`、`test_security.py` | 模板、env、安全审计 |
 | 28.12 生命周期 | `test_lifecycle.py`、`test_health_status.py` | start/stop/restart/rebuild/remove / 冗余清理 |
@@ -116,6 +116,11 @@ python3 -m pytest tests/scripts/test_docker_integration.py
 | - 宿主预构建别名更新与同步参数（BUG-1013/1014） | `test_bug1013_1014_host_build_alias.py`（23 项） | ZIP/目录/真实本地 Git 的 hostBuild/preSync 与自动/手动 base；预构建、缺模块、混合资源、伪造源码与错误 base 仍拒绝；CLI folder/Git 显式忽略参数穿过同步阶段并审计，默认仍检查 |
 | - r5 构建网络与 Git 同参更新 | `test_imp066_gunicorn_wsgi.py`、`test_bug997_django_static_recipe.py`、`test_git_source.py` | uv Gunicorn 补装复用自定义 pip 主源/回退源、超时与 uv 缓存；Django prune 禁用在线 audit/fund；重复传入相同 Git ref+subdir 仍探测 OID 且不再强制克隆 |
 | - 静态 helper 审计、事务与 URL 边界 | `test_static_helper_audit_url.py`（86 项）、`test_static_helper_generated_transaction.py`（9 项） | critical 审计拒绝时 Dockerfile/helper 保持原样；可选 helper 的旧快照兼容、缺失/存在恢复、版本回滚失败补偿、aggregate/build 指纹；空白/根路径/CDN STATIC_URL 不遮蔽动态路由，正常前缀与 HEAD 保持兼容 |
+| - 入口证书组事务恢复（BUG-1022，V0.10.0） | `test_bug1022_certificate_recovery.py`（30 项） | 证书落盘走可写句柄、证书锁可重入；写入中断或进程退出后，下一次读取先恢复整组旧证书；恢复自身可被中断、恢复失败保留恢复记录待重试、无 openssl 也执行恢复；成功提交后不回滚，Caddy 加载前恢复并持证书锁 |
+| - LAN 多网卡选址与工作区手工策略（#158，V0.10.1） | `test_lan_policy.py`（14 项）、`test_lan_acceptance_followup.py`（15 项） | Linux 有线优先并按接口顺序、macOS 按硬件类型、Windows 按介质类型内接口索引；仅有隧道时无自动候选；接口探测不可用则拒绝未验证的 UDP 地址；`lwa access lan set/auto` 设定与恢复工作区策略、后台检查采用新策略；LAN 未知时静态启用保留合法链接并在状态中标记待复核，畸形 URL 可诊断并经刷新修复，刷新遇实例锁只重试被锁实例 |
+| - 旧实例 last-good 环境迁移（#154，V0.10.2） | `test_issue154_env_record.py`（12 项） | `lwa env record` 读取运行容器环境与 `docker/.env.local` 逐键比对：全等才补记 last-good；不等默认拒绝且只列键名不泄值，`--force` 才记录并审计；已有记录时 no-op，无容器 fail-closed，compose 引用而 `.env.local` 缺失时拒绝 |
+| - access review API 对照收敛与 OpenAPI 解释（IMP-070，V0.10.3） | `test_imp070_openapi.py`（17 项）、`test_bug843_access_probe_semantics.py`（45 项） | OpenAPI 拉取仅接受 2xx JSON 对象，HTML / 401 / 404 / 非法 JSON 拒绝；声明长度与流式正文超限（1 MiB）拒绝，分块尾部滴流与持续不结束的响应受总读取时限约束；别名入口优先、读不到回退容器直连口，普通 JSON 不当作规范并继续回退，不跟随 3xx、跨别名重定向忽略；规范版本值校验、模板路径跳过、Swagger 2 的 basePath 并入前缀；仅 POST 的双 GET 404 解释为预期，规范独有 path 不升 WARN，204 与空 200 不被解释；页面 `/api/` 可发现并判错位，默认兜底只记 ℹ，#155 仅不确定项的实例保持 OK |
+| - 发行版感知的 Python 引导（IMP-068，V0.10.3） | `test_imp068_ubuntu2204_bootstrap.py`（47 项） | 仓库无 `python3.13` 包的发行版（Ubuntu 22.04/24.04、Debian 12、Fedora 40）指向 uv，自带版本达标的发行版用系统解释器与版本无关的包名，未知发行版保守处理；Ubuntu 26.04 与 Fedora 43/44 分支；参考脚本三条分支都先建 `.venv` 再用其内入口、不自动执行 uv installer；`lwa doctor` 低版本建议按发行版；README / 运维手册 / `lwa-setup-host-environment` skill 的文档契约（`--seed`、`--python 3.13`、uv 路径说明、不推荐 `apt install python3.13`、快速入门先激活 venv） |
 
 ## 常见问题
 

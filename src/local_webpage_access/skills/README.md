@@ -79,8 +79,9 @@ skill 的持久输出落在 manifest 与诊断说明。`docker/Dockerfile` 与 `
 ## pending 实例处理流程（WBS-24.15）
 
 **新环境首次部署**请先走 [`lwa-setup-host-environment`](lwa-setup-host-environment/SKILL.md)：
-`lwa setup`（default）→ 安装缺失工具 → `pip install -e .` → `lwa init`
-（Full 用 `lwa init --full --yes`，或先 init 再 `lwa setup --full --yes`）→
+Python 引导（系统 `python3` 低于 3.13 时用 uv：`uv venv --seed --python 3.13 .venv`）→
+`.venv/bin/python -m pip install -e .` → `.venv/bin/lwa setup`（default，无需工作区）→ 按提示安装缺失工具 →
+`lwa init`（执行裸 `lwa` 前先 `source .venv/bin/activate`；Full 用 `lwa init --full --yes`，或先 init 再 `lwa setup --full --yes`）→
 `lwa doctor`（Full 再加 `--profile full` / `lwa capabilities --json`；exit 2 则 `--resume`）。
 
 当 `lwa import` 或 `lwa daemon` 把实例标记为 `pending` 时，按以下流程处理：

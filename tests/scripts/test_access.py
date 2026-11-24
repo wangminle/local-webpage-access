@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import http.server
+import json
 import sys
 import socketserver
 import threading
@@ -48,9 +49,11 @@ def _seed_static(
     lan_url: str | None = "http://10.0.0.99:21000",
     route_host: str | None = None,
     route_url: str | None = None,
+    container: bool = False,
 ):
-    """种入一个 shared-static 实例（含 manifest + registry 行）。"""
+    """种入一个 static（默认）或 container 实例（含 manifest + registry 行）。"""
     from local_webpage_access.models import (
+        ContainerConfig,
         InstanceManifest,
         Kind,
         NetworkConfig,
@@ -64,26 +67,40 @@ def _seed_static(
     )
 
     workspace.ensure_app_dirs(iid)
+    route_mode = RouteMode.NAME.value if route_host else RouteMode.PORT.value
     manifest = InstanceManifest(
         id=iid,
         name=iid,
         version="1",
-        kind=Kind.STATIC,
-        runtime=Runtime.SHARED_STATIC,
-        servingMode=ServingMode.SHARED_STATIC,
+        kind=Kind.NODE if container else Kind.STATIC,
+        runtime=Runtime.DOCKER_COMPOSE if container else Runtime.SHARED_STATIC,
+        servingMode=ServingMode.CONTAINER if container else ServingMode.SHARED_STATIC,
         resourceProfile=ResourceProfile.TINY,
         status=Status.RUNNING,
         desiredState=DesiredState.RUNNING,
         static=StaticConfig(
             root="public",
             hostPort=host_port,
-            routeMode=(RouteMode.NAME.value if route_host else RouteMode.PORT.value),
+            routeMode=route_mode,
             routeHost=route_host,
             enabled=True,
         ),
+        container=(
+            ContainerConfig(
+                projectName=iid,
+                composePath="docker/compose.yaml",
+                dockerfilePath="docker/Dockerfile",
+                hostPort=host_port,
+                internalPort=host_port,
+                routeMode=route_mode,
+                routeHost=route_host,
+            )
+            if container
+            else None
+        ),
         network=NetworkConfig(
             hostPort=host_port,
-            routeMode=(RouteMode.NAME.value if route_host else RouteMode.PORT.value),
+            routeMode=route_mode,
             routeHost=route_host,
             routeUrl=route_url,
             lanUrl=lan_url,
@@ -1496,6 +1513,7 @@ def test_review_detects_api_mismatch_from_js_bundle(
         lan_url=f"http://127.0.0.1:{port}",
         route_host="home-bookshelf",
         route_url=f"http://127.0.0.1:{port}/home-bookshelf/",
+        container=True,
     )
     monkeypatch.setattr("local_webpage_access.access.resolve_lan_ip", lambda cfg: "127.0.0.1")
 
@@ -1748,6 +1766,7 @@ def test_review_probable_json_404_now_uncertain(
         lan_url=f"http://127.0.0.1:{port}",
         route_host="home-bookshelf",
         route_url=f"http://127.0.0.1:{port}/home-bookshelf/",
+        container=True,
     )
     monkeypatch.setattr("local_webpage_access.access.resolve_lan_ip", lambda cfg: "127.0.0.1")
 
@@ -1837,6 +1856,7 @@ def test_review_compatible_prefixed_app_overall_ok(
         lan_url=f"http://127.0.0.1:{port}",
         route_host="home-bookshelf",
         route_url=f"http://127.0.0.1:{port}/home-bookshelf/",
+        container=True,
     )
     monkeypatch.setattr("local_webpage_access.access.resolve_lan_ip", lambda cfg: "127.0.0.1")
 
@@ -1975,6 +1995,7 @@ def test_review_no_api_project_default_probes_no_false_positive(
         lan_url=f"http://127.0.0.1:{port}",
         route_host="demo",
         route_url=f"http://127.0.0.1:{port}/demo/",
+        container=True,
     )
     monkeypatch.setattr("local_webpage_access.access.resolve_lan_ip", lambda cfg: "127.0.0.1")
 
@@ -1982,6 +2003,310 @@ def test_review_no_api_project_default_probes_no_false_positive(
     rep = report.instances[0]
     assert rep.has_api_mismatch is False
     assert rep.status == "ok"
+
+
+class _ApiEvidenceHandler(http.server.BaseHTTPRequestHandler):
+    """IMP-070：可控 API 对照证据（是否从 bundle 发现、前缀返回 JSON/HTML/401）。"""
+
+    DISCOVERED = True
+    PREFIX_STATUS = 200
+    PREFIX_BODY = b'{"ok":true}'
+    PREFIX_TYPE = "application/json"
+    OPENAPI = None
+    OPENAPI_STATUS = 200
+    OPENAPI_TYPE = "application/json"
+
+    HTML = b"<!doctype html><html><body>app</body></html>"
+    HTML_WITH_BUNDLE = (
+        b"<!doctype html><html><head>"
+        b'<script type="module" src="/assets/app.js"></script>'
+        b"</head><body>app</body></html>"
+    )
+    BUNDLE = b'const u="/api/v1/members";fetch(u);'
+    NOT_FOUND = b'{"detail":"Not Found"}'
+
+    def do_GET(self):  # noqa: N802
+        path = self.path.split("?", 1)[0]
+        if path in {"/openapi.json", "/demo/openapi.json"}:
+            self._send_openapi()
+            return
+        if path in {"/", "/demo", "/demo/"}:
+            body = self.HTML_WITH_BUNDLE if self.DISCOVERED else self.HTML
+            self._send(200, body, "text/html")
+        elif path in {"/assets/app.js", "/demo/assets/app.js"} and self.DISCOVERED:
+            self._send(200, self.BUNDLE, "application/javascript")
+        elif path in {"/api/v1/members", "/api/", "/api/v1/", "/api/v1"}:
+            self._send(404, self.NOT_FOUND, "application/json")
+        elif path.startswith("/demo/api/"):
+            self._send(self.PREFIX_STATUS, self.PREFIX_BODY, self.PREFIX_TYPE)
+        else:
+            self._send(404, b"nf", "text/plain")
+
+    def _send_openapi(self):
+        if self.OPENAPI is None and self.OPENAPI_STATUS == 200:
+            self._send(404, self.NOT_FOUND, "application/json")
+            return
+        body = (
+            self.OPENAPI
+            if isinstance(self.OPENAPI, (bytes, bytearray))
+            else json.dumps(self.OPENAPI or {}).encode()
+        )
+        self._send(self.OPENAPI_STATUS, body, self.OPENAPI_TYPE)
+
+    def _send(self, code, body, content_type):
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Type", content_type)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):  # noqa: ARG002
+        pass
+
+
+def _start_evidence_server(**attrs):
+    """启动一个按类属性定制响应形态的 evidence server。"""
+    cls = type("_ConfiguredEvidenceHandler", (_ApiEvidenceHandler,), attrs)
+    port = _free_port()
+    httpd = socketserver.TCPServer(("127.0.0.1", port), cls)
+    httpd.allow_reuse_address = True
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return port, httpd
+
+
+def test_review_shared_static_skips_api_probe(workspace, registry, config, monkeypatch):
+    """IMP-070：shared-static 无同源后端，不产生 apiFindings，也不升 WARN。"""
+    port, httpd = _start_evidence_server()
+    try:
+        config.staticGatewayPort = port
+        _seed_static(
+            workspace,
+            registry,
+            "static-app",
+            host_port=port,
+            lan_url=f"http://127.0.0.1:{port}",
+            route_host="demo",
+            route_url=f"http://127.0.0.1:{port}/demo/",
+        )
+        monkeypatch.setattr(
+            "local_webpage_access.access.resolve_lan_ip", lambda cfg: "127.0.0.1"
+        )
+        rep = review_access(workspace, config, registry).instances[0]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert rep.api_findings == []
+    assert rep.status == "ok"
+    assert not any("IMP-055" in n for n in rep.notes)
+
+
+def test_review_default_fallback_evidence_is_info_only(
+    workspace, registry, config, monkeypatch
+):
+    """IMP-070：默认兜底路径根缺失、前缀 JSON 可达时只记 ℹ，不判错位。"""
+    port, httpd = _start_evidence_server(DISCOVERED=False)
+    try:
+        config.staticGatewayPort = port
+        _seed_static(
+            workspace,
+            registry,
+            "default-only",
+            host_port=port,
+            lan_url=f"http://127.0.0.1:{port}",
+            route_host="demo",
+            route_url=f"http://127.0.0.1:{port}/demo/",
+            container=True,
+        )
+        monkeypatch.setattr(
+            "local_webpage_access.access.resolve_lan_ip", lambda cfg: "127.0.0.1"
+        )
+        rep = review_access(workspace, config, registry).instances[0]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert rep.status == "ok"
+    assert rep.has_api_mismatch is False
+    assert not any("路径错位" in f for f in rep.findings)
+    assert any("默认兜底" in n for n in rep.notes)
+
+
+def test_review_html_fallback_is_not_route_exists(workspace, registry, config, monkeypatch):
+    """IMP-070：带前缀返回 200 text/html 是 SPA 回退，不得当作 API 路由存在。"""
+    port, httpd = _start_evidence_server(
+        DISCOVERED=True,
+        PREFIX_STATUS=200,
+        PREFIX_BODY=b"<!doctype html><html><body>fallback</body></html>",
+        PREFIX_TYPE="text/html",
+    )
+    try:
+        config.staticGatewayPort = port
+        _seed_static(
+            workspace,
+            registry,
+            "html-fallback",
+            host_port=port,
+            lan_url=f"http://127.0.0.1:{port}",
+            route_host="demo",
+            route_url=f"http://127.0.0.1:{port}/demo/",
+            container=True,
+        )
+        monkeypatch.setattr(
+            "local_webpage_access.access.resolve_lan_ip", lambda cfg: "127.0.0.1"
+        )
+        rep = review_access(workspace, config, registry).instances[0]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert rep.status == "ok"
+    assert rep.has_api_mismatch is False
+    assert not any("路径错位" in f for f in rep.findings)
+    assert any("HTML 回退" in n for n in rep.notes)
+
+
+def test_review_discovered_json_401_still_warns(workspace, registry, config, monkeypatch):
+    """IMP-070：401 JSON 说明路由已到达处理器，发现的绝对 API 路径仍判错位。"""
+    port, httpd = _start_evidence_server(
+        DISCOVERED=True,
+        PREFIX_STATUS=401,
+        PREFIX_BODY=b'{"detail":"Unauthorized"}',
+        PREFIX_TYPE="application/json",
+    )
+    try:
+        config.staticGatewayPort = port
+        _seed_static(
+            workspace,
+            registry,
+            "real-api",
+            host_port=port,
+            lan_url=f"http://127.0.0.1:{port}",
+            route_host="demo",
+            route_url=f"http://127.0.0.1:{port}/demo/",
+            container=True,
+        )
+        monkeypatch.setattr(
+            "local_webpage_access.access.resolve_lan_ip", lambda cfg: "127.0.0.1"
+        )
+        rep = review_access(workspace, config, registry).instances[0]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert rep.status == "warn"
+    assert rep.has_api_mismatch is True
+    assert any("IMP-055" in f and "路径错位" in f for f in rep.findings)
+
+
+def test_review_openapi_post_only_explains_uncertain(
+    workspace, registry, config, monkeypatch
+):
+    """IMP-070 二期：OpenAPI 标明仅 POST 时，双 GET 404 改 ℹ，不升 WARN。"""
+    port, httpd = _start_evidence_server(
+        DISCOVERED=True,
+        PREFIX_STATUS=404,
+        PREFIX_BODY=b'{"detail":"Not Found"}',
+        PREFIX_TYPE="application/json",
+        BUNDLE=b'axios.post("/api/auth/login");',
+        OPENAPI={
+            "openapi": "3.1.0",
+            "paths": {"/api/auth/login": {"post": {"responses": {"200": {}}}}},
+        },
+    )
+    try:
+        config.staticGatewayPort = port
+        _seed_static(
+            workspace,
+            registry,
+            "openapi-post",
+            host_port=port,
+            lan_url=f"http://127.0.0.1:{port}",
+            route_host="demo",
+            route_url=f"http://127.0.0.1:{port}/demo/",
+            container=True,
+        )
+        monkeypatch.setattr(
+            "local_webpage_access.access.resolve_lan_ip", lambda cfg: "127.0.0.1"
+        )
+        rep = review_access(workspace, config, registry).instances[0]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert rep.status == "ok"
+    assert rep.has_api_mismatch is False
+    assert not any("不确定" in n for n in rep.notes)
+    assert any("OpenAPI" in n and "POST" in n for n in rep.notes)
+
+
+def test_review_openapi_html_fallback_keeps_phase1_uncertain(
+    workspace, registry, config, monkeypatch
+):
+    """非 FastAPI / OpenAPI 返回 HTML 时静默回退一期不确定口径。"""
+    port, httpd = _start_evidence_server(
+        DISCOVERED=True,
+        PREFIX_STATUS=404,
+        PREFIX_BODY=b'{"detail":"Not Found"}',
+        PREFIX_TYPE="application/json",
+        BUNDLE=b'axios.post("/api/auth/login");',
+        OPENAPI=b"<!doctype html><html></html>",
+        OPENAPI_TYPE="text/html",
+    )
+    try:
+        config.staticGatewayPort = port
+        _seed_static(
+            workspace,
+            registry,
+            "no-openapi",
+            host_port=port,
+            lan_url=f"http://127.0.0.1:{port}",
+            route_host="demo",
+            route_url=f"http://127.0.0.1:{port}/demo/",
+            container=True,
+        )
+        monkeypatch.setattr(
+            "local_webpage_access.access.resolve_lan_ip", lambda cfg: "127.0.0.1"
+        )
+        rep = review_access(workspace, config, registry).instances[0]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert rep.status == "ok"
+    assert any("不确定" in n for n in rep.notes)
+    assert not any("OpenAPI" in n for n in rep.notes)
+
+
+def test_review_openapi_401_keeps_phase1_uncertain(
+    workspace, registry, config, monkeypatch
+):
+    """OpenAPI 认证拦截（401）静默回退一期不确定口径。"""
+    port, httpd = _start_evidence_server(
+        DISCOVERED=True,
+        PREFIX_STATUS=404,
+        PREFIX_BODY=b'{"detail":"Not Found"}',
+        PREFIX_TYPE="application/json",
+        BUNDLE=b'axios.post("/api/auth/login");',
+        OPENAPI=b'{"detail":"Unauthorized"}',
+        OPENAPI_STATUS=401,
+    )
+    try:
+        config.staticGatewayPort = port
+        _seed_static(
+            workspace,
+            registry,
+            "openapi-auth",
+            host_port=port,
+            lan_url=f"http://127.0.0.1:{port}",
+            route_host="demo",
+            route_url=f"http://127.0.0.1:{port}/demo/",
+            container=True,
+        )
+        monkeypatch.setattr(
+            "local_webpage_access.access.resolve_lan_ip", lambda cfg: "127.0.0.1"
+        )
+        rep = review_access(workspace, config, registry).instances[0]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert rep.status == "ok"
+    assert any("不确定" in n for n in rep.notes)
+    assert not any("OpenAPI" in n for n in rep.notes)
 
 
 def test_review_warns_about_benchmark_urls_even_when_local_http_works(

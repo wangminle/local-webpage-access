@@ -248,8 +248,8 @@ lwa update
 # lwa update --no-review-access
 
 # ── 仅当 lwa update 失败时的手动兜底 ──
-# 仓库根：刷新 editable 安装
-pip install -e .
+# 仓库根：刷新 editable 安装（用 lwa 所在 venv 的解释器；裸 pip 在未激活 venv 时会落到系统 pip）
+.venv/bin/python -m pip install -e .
 
 # 工作区：重启 lwa 自有服务
 cd runtime

@@ -74,7 +74,10 @@ def urlopen_direct(
 
 
 def urlopen_no_redirect(
-    url: str | urllib.request.Request, *, timeout: float | None = None
+    url: str | urllib.request.Request,
+    *,
+    timeout: float | None = None,
+    ssl_context: ssl.SSLContext | None = None,
 ) -> Any:
     """直连且禁止自动跟随重定向的探测封装（BUG-770）。
 
@@ -82,7 +85,14 @@ def urlopen_no_redirect(
     不自动跳转：3xx 原样变成 :class:`urllib.error.HTTPError` 返回，由调用方按
     声明的期望状态判定。仅限证据探针使用；访问类请求不得改用本函数。
     """
-    return _NO_REDIRECT_OPENER.open(url, timeout=timeout)
+    if ssl_context is None:
+        return _NO_REDIRECT_OPENER.open(url, timeout=timeout)
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirectHandler(),
+        urllib.request.HTTPSHandler(context=ssl_context),
+    )
+    return opener.open(url, timeout=timeout)
 
 
 __all__ = [
