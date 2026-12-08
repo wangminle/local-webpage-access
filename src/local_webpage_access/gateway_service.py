@@ -284,12 +284,14 @@ def _restore_stopped_builtin(
             from local_webpage_access.models import InstanceManifest
 
             host_port: int | None = None
+            spa_fallback = False
             path = workspace.app_manifest_path(iid)
             if path.is_file():
                 try:
                     m = InstanceManifest.load(path)
                     if m.static is not None and m.static.hostPort is not None:
                         host_port = int(m.static.hostPort)
+                    spa_fallback = bool(m.entry.build)
                 except Exception:  # noqa: BLE001
                     host_port = None
             if host_port is None and registry is not None:
@@ -307,7 +309,10 @@ def _restore_stopped_builtin(
             # detect_backend() 只要 PATH 里有 caddy 就走 Caddy 分支（写站点片段
             # + reload_all → 再次 caddy start），不会拉起 http.server。对照
             # gateway_switch._rollback 的 builtin 恢复，直接启动内置进程。
-            gateway._start_builtin(iid, host_port, public)
+            if spa_fallback:
+                gateway._start_builtin(iid, host_port, public, spa_fallback=True)
+            else:
+                gateway._start_builtin(iid, host_port, public)
             log.info("已恢复 builtin 静态服务 %s（port=%d）", iid, host_port)
         except Exception as exc:  # noqa: BLE001
             log.warning("恢复 builtin 静态服务 %s 失败（忽略）：%s", iid, exc)

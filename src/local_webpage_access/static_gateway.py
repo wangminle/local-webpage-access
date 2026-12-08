@@ -1172,7 +1172,10 @@ class StaticGateway:
                 )
 
             if backend == "builtin":
-                self._start_builtin(instance_id, host_port, root)
+                if spa_fallback:
+                    self._start_builtin(instance_id, host_port, root, spa_fallback=True)
+                else:
+                    self._start_builtin(instance_id, host_port, root)
                 if wait_health and not self._wait_until_healthy(
                     host_port, instance_id=instance_id
                 ):
@@ -1242,7 +1245,13 @@ class StaticGateway:
             elif restore_builtin and prev_port is not None and prev_root is not None:
                 if prev_root.is_dir():
                     try:
-                        self._start_builtin(instance_id, prev_port, prev_root)
+                        prev_spa = bool(prev_site and "try_files" in prev_site)
+                        if prev_spa:
+                            self._start_builtin(
+                                instance_id, prev_port, prev_root, spa_fallback=True
+                            )
+                        else:
+                            self._start_builtin(instance_id, prev_port, prev_root)
                         log.info(
                             "已恢复实例 %s 旧 builtin（port=%d root=%s）",
                             instance_id,
@@ -2576,9 +2585,9 @@ class StaticGateway:
             # ``-a`` 才输出完整命令行；Darwin 的 ``-lf`` 已含命令行（``-af`` 只输出 PID）。
             # 按平台选择旗标，否则 Linux 上孤儿 builtin 枚举恒空。
             pgrep_flags = (
-                ["-af", "http.server"]
+                ["-af", "http.server|builtin_static_server"]
                 if sys.platform.startswith("linux")
-                else ["-lf", "http.server"]
+                else ["-lf", "http.server|builtin_static_server"]
             )
             result = subprocess.run(
                 ["pgrep", *pgrep_flags],
@@ -2591,7 +2600,9 @@ class StaticGateway:
         out: list[tuple[int, str]] = []
         for line in result.stdout.splitlines():
             line = line.strip()
-            if not line or "http.server" not in line:
+            if not line or (
+                "http.server" not in line and "builtin_static_server" not in line
+            ):
                 continue
             if apps_prefix not in line:
                 continue
@@ -2641,8 +2652,15 @@ class StaticGateway:
             except OSError:
                 pass
 
-    def _start_builtin(self, instance_id: str, host_port: int, root: Path) -> None:
-        """启动一个 ``python -m http.server`` 子进程。"""
+    def _start_builtin(
+        self,
+        instance_id: str,
+        host_port: int,
+        root: Path,
+        *,
+        spa_fallback: bool = False,
+    ) -> None:
+        """启动内置静态服务子进程（``spa_fallback=True`` 时启用 SPA history 回退）。"""
         from local_webpage_access.logs import open_append
 
         log_path = self.ws.app_logs(instance_id) / "gateway.log"
@@ -2650,11 +2668,14 @@ class StaticGateway:
         # BUG-186：打开前按大小滚动，避免 gateway.log 无限增长
         log_fh = open_append(log_path)
 
+        module = (
+            "local_webpage_access.builtin_static_server" if spa_fallback else "http.server"
+        )
         cmd = [
             sys.executable,
             "-u",
             "-m",
-            "http.server",
+            module,
             str(host_port),
             "--directory",
             str(root),
@@ -2662,6 +2683,8 @@ class StaticGateway:
             # W06：实例直连绑定跟随 instanceBindHost（收敛场景 127.0.0.1）
             getattr(self.config, "instanceBindHost", "0.0.0.0") or "0.0.0.0",
         ]
+        if spa_fallback:
+            cmd.append("--spa-fallback")
         popen_kwargs: dict = {
             "stdout": log_fh,
             "stderr": subprocess.STDOUT,
@@ -2755,7 +2778,10 @@ class StaticGateway:
         # http.server 与该实例 public（或工作区 apps 前缀）才允许 killpg。
         if proc is None and self._pid_alive(pid):
             identity_path = expected_path or self.ws.apps
-            if not pid_cmdline_contains(pid, "http.server", str(identity_path)):
+            if not (
+            pid_cmdline_contains(pid, "http.server", str(identity_path))
+            or pid_cmdline_contains(pid, "builtin_static_server", str(identity_path))
+        ):
                 log.warning(
                     "静态服务 PID %d 身份不匹配，拒绝终止并清理陈旧 pidfile",
                     pid,

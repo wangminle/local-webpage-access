@@ -44,8 +44,29 @@ log = get_logger("git_source")
 #: ``www.github.com`` / ``gist.github.com``。MVP 仅 github.com；常量预留扩展。
 ALLOWED_GIT_HOSTS: tuple[str, ...] = ("github.com",)
 
-#: clone 超时（秒）→ ``clone_timeout``
+#: clone 超时（秒）→ ``clone_timeout``（BUG-1066：可经配置 gitCloneTimeout 或
+#: 环境变量 LWA_GIT_CLONE_TIMEOUT 覆盖，范围 30–3600s）
 CLONE_TIMEOUT = 180
+CLONE_TIMEOUT_ENV = "LWA_GIT_CLONE_TIMEOUT"
+CLONE_TIMEOUT_MIN = 30
+CLONE_TIMEOUT_MAX = 3600
+
+
+def resolve_clone_timeout(configured: int | None = None) -> int:
+    """解析生效的 git 浅克隆超时（秒）：环境变量 > 工作区配置 > 默认 180s。"""
+    raw_env = os.environ.get(CLONE_TIMEOUT_ENV, "").strip()
+    if raw_env:
+        try:
+            parsed = int(raw_env)
+        except ValueError:
+            log.warning("忽略非法的 %s=%r，回退默认/配置超时", CLONE_TIMEOUT_ENV, raw_env)
+        else:
+            if parsed > 0:
+                return max(CLONE_TIMEOUT_MIN, min(CLONE_TIMEOUT_MAX, parsed))
+            log.warning("忽略非正的 %s=%r，回退默认/配置超时", CLONE_TIMEOUT_ENV, raw_env)
+    if configured is not None:
+        return max(CLONE_TIMEOUT_MIN, min(CLONE_TIMEOUT_MAX, int(configured)))
+    return CLONE_TIMEOUT
 
 #: clone 后源码树体积上限（字节）→ ``size_exceeded``。git 无 ``--max-size``，
 #: 只能在克隆完成后 ``os.walk`` 合计，超限删除 staging（065.08）。
@@ -523,7 +544,7 @@ def stage_git_clone(
     *,
     ref: str | None = None,
     clone_url: str | None = None,
-    timeout: int = CLONE_TIMEOUT,
+    timeout: int | None = None,
     size_limit_bytes: int = CLONE_SIZE_LIMIT,
 ) -> Iterator[CloneResult]:
     """一次性浅克隆到工作区外系统临时目录；无论成败，退出时删除 staging（065.07）。
@@ -534,7 +555,7 @@ def stage_git_clone(
         clone_url: 实际克隆地址，默认 ``target.url``。仅供零外网测试注入
             本地 bare remote（065.05：clone 层接收已解析 target，两层分开，
             不构成对阶段 A 纯函数的绕过）。生产调用方不得传。
-        timeout: clone 超时秒数。
+        timeout: clone 超时秒数；None 时按 ``LWA_GIT_CLONE_TIMEOUT`` / 默认值解析。
         size_limit_bytes: 克隆后源码树体积上限。
 
     Raises:
@@ -542,6 +563,7 @@ def stage_git_clone(
             ``remote_unreachable`` / ``ref_not_found``。
     """
     require_git_binary()
+    effective_timeout = resolve_clone_timeout() if timeout is None else timeout
 
     staging_root: Path | None = None
     template_dir: Path | None = None
@@ -553,11 +575,13 @@ def stage_git_clone(
         remote = clone_url or target.url
         try:
             if looks_like_commit_ref(ref):
-                proc = _clone_at_commit(remote, dest, ref or "", template_dir, timeout)
+                proc = _clone_at_commit(remote, dest, ref or "", template_dir, effective_timeout)
             elif _looks_like_abbreviated_sha(ref):
-                if _remote_named_ref_exists(remote, ref or "", timeout=min(timeout, LS_REMOTE_TIMEOUT)):
+                if _remote_named_ref_exists(
+                    remote, ref or "", timeout=min(effective_timeout, LS_REMOTE_TIMEOUT)
+                ):
                     argv = _build_clone_argv(remote, dest, ref, template_dir)
-                    proc = _run_git_no_prompt(argv, timeout=timeout)
+                    proc = _run_git_no_prompt(argv, timeout=effective_timeout)
                 else:
                     raise _git_error(
                         "ref_not_found",
@@ -567,11 +591,11 @@ def stage_git_clone(
                     )
             else:
                 argv = _build_clone_argv(remote, dest, ref, template_dir)
-                proc = _run_git_no_prompt(argv, timeout=timeout)
+                proc = _run_git_no_prompt(argv, timeout=effective_timeout)
         except subprocess.TimeoutExpired as exc:
             raise _git_error(
                 "clone_timeout",
-                f"git clone 超时（>{timeout}s）：{target.url}",
+                f"git clone 超时（>{effective_timeout}s）：{target.url}",
             ) from exc
         if proc.returncode != 0:
             raise _classify_clone_failure(proc.stderr, ref=ref)

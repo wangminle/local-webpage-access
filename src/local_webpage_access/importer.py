@@ -1839,8 +1839,13 @@ class Importer:
         fd, tmp_zip_path = tempfile.mkstemp(suffix=".zip", prefix="lwa-git-import-")
         os.close(fd)
         tmp_zip = Path(tmp_zip_path)
+        clone_timeout = git_source.resolve_clone_timeout(
+            getattr(getattr(self, "config", None), "gitCloneTimeout", None)
+        )
         try:
-            with git_source.stage_git_clone(target, ref=ref, clone_url=clone_url) as clone:
+            with git_source.stage_git_clone(
+                target, ref=ref, clone_url=clone_url, timeout=clone_timeout
+            ) as clone:
                 pack_root = clone.directory
                 if subdir:
                     pack_root = _resolve_git_pack_root(clone.directory, subdir)
@@ -2137,8 +2142,13 @@ class Importer:
         fd, tmp_zip_path = tempfile.mkstemp(suffix=".zip", prefix="lwa-git-update-")
         os.close(fd)
         tmp_zip = Path(tmp_zip_path)
+        clone_timeout = git_source.resolve_clone_timeout(
+            getattr(getattr(self, "config", None), "gitCloneTimeout", None)
+        )
         try:
-            with git_source.stage_git_clone(target, ref=stored_ref, clone_url=clone_url) as clone:
+            with git_source.stage_git_clone(
+                target, ref=stored_ref, clone_url=clone_url, timeout=clone_timeout
+            ) as clone:
                 pack_root = clone.directory
                 if stored_subdir:
                     # BUG-557：存量 manifest 可能被手改，join 前过安全解析

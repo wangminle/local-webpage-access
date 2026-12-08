@@ -615,8 +615,13 @@ def test_fetch_javascript_passes_ssl_context_to_urlopen(monkeypatch) -> None:
         status = 200
         headers = {"Content-Type": "application/javascript"}
 
-        def read(self):
-            return b'fetch("/api/v1/users")'
+        def __init__(self) -> None:
+            self._body: bytes | None = b'fetch("/api/v1/users")'
+
+        def read(self, _size: int = -1) -> bytes:
+            chunk = self._body or b""
+            self._body = None
+            return chunk
 
         def __enter__(self):
             return self

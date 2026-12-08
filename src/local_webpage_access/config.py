@@ -218,6 +218,25 @@ class BuildProxy(BaseModel):
 
     enabled: bool = False
     url: str = ""
+    # BUG-1067 / issue #159：构建网络。空串 = Docker 默认桥接；``host`` 让构建
+    # 容器共享宿主网络栈，可直接访问仅监听宿主 127.0.0.1 的代理（原生 Linux
+    # Docker 的桥接网络即使有 host-gateway 映射也到不了宿主回环）。仅在代理
+    # 启用时写入 compose ``build.network``。
+    network: str = ""
+
+    @field_validator("network", mode="before")
+    @classmethod
+    def _validate_network(cls, value: object) -> str:
+        text = "" if value is None else str(value).strip().lower()
+        if text in {"", "default", "bridge"}:
+            return ""
+        if text == "host":
+            return "host"
+        raise ValueError("构建网络只支持留空（默认桥接）或 host")
+
+    def uses_host_network(self) -> bool:
+        """构建是否使用宿主网络（仅在代理启用时生效）。"""
+        return self.enabled and bool(self.url) and self.network == "host"
 
     @field_validator("url")
     @classmethod
@@ -278,6 +297,9 @@ class BuildProxy(BaseModel):
 
         if not self.url or not self.uses_loopback_host():
             return self.url
+        if self.uses_host_network():
+            # 宿主网络下容器的 127.0.0.1 就是宿主回环，无需改写。
+            return self.url
         parsed = urlparse(self.url)
         userinfo = ""
         if parsed.username:
@@ -307,6 +329,9 @@ class BuildProxy(BaseModel):
             "https_proxy": url,
             "NO_PROXY": bypass,
             "no_proxy": bypass,
+            # BUG-1062：Node 22+ 内置 fetch/undici（含 Corepack 下载）默认忽略
+            # HTTP(S)_PROXY，需显式开启 NODE_USE_ENV_PROXY=1 才走代理。
+            "NODE_USE_ENV_PROXY": "1",
         }
 
     def redacted_url(self) -> str:
@@ -374,6 +399,9 @@ class Config(BaseModel):
     # BUG-988：容器镜像构建超时（秒）。慢网络宿主（官方 apk CDN 极慢）或
     # HedgeDoc 级大依赖项目 1800s 不够时可调高；与 hostBuildTimeout 解耦。
     buildTimeout: int = Field(default=1800, ge=60, le=21600)
+    # BUG-1066：GitHub 浅克隆超时（秒）。大仓或慢网络下 180s 不够时可在工作区
+    # 配置或通过环境变量 LWA_GIT_CLONE_TIMEOUT 覆盖。
+    gitCloneTimeout: int = Field(default=180, ge=30, le=3600)
     # S3-01 / DEV-157：镜像版本留档——每个实例保留最近 N 个成功构建的镜像
     # 标签（lwa-<id>-app:b<build_id>）与生成物快照；超出的由部署成功后 GC 清理。
     # 正在使用的镜像与上一个可用版本永远不被 GC 删除。
@@ -808,9 +836,14 @@ staticRateLimit:
 # 的地址在容器内自动改用 host.docker.internal，代理须允许宿主机网络连入
 # （如开启「允许局域网连接」）。基础镜像拉取由 Docker daemon 执行，不走该代理，
 # 需要时请在 daemon/Docker Desktop 配置代理或 registry-mirrors。
+#
+# network: 构建网络。留空为 Docker 默认桥接；原生 Linux Docker 上代理只监听宿主
+# 127.0.0.1 时，桥接网络（含 host-gateway）访问不到它，可设为 host，让构建容器
+# 共享宿主网络（compose build.network: host）。Docker Desktop 无需此项。
 buildProxy:
   enabled: false
   url: ""
+  network: ""
 
 # 容器构建镜像源（BUG-200）：默认启用国内源；海外可设 enabled: false
 # issue #18：pip 默认阿里 → 官方 → 腾讯，每源 retries 3；pipFallbacks: [] 关闭切源

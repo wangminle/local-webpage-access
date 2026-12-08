@@ -22,7 +22,7 @@ description: >-
 | `lwa init` | **首次**创建工作区（目录、registry、配置） |
 | **`lwa update`（V0.4.0 起）** | 已有工作区 + **lwa 包升级** + skills/config 同步 + 重启 manager/daemon |
 
-当前已实现 `lwa update` CLI（**V0.10.3** 为当前版本）；本 skill 应优先调用它。只有在 `lwa update`
+当前已实现 `lwa update` CLI（**V0.10.4** 为当前版本）；本 skill 应优先调用它。只有在 `lwa update`
 执行失败、需要定位具体步骤，或用户明确要求手动处理时，才使用下方手动兜底步骤。
 
 ## 输入
@@ -97,7 +97,10 @@ lwa update --no-restart-gateway
 
 - `lwa version` 与管理页 `/api/health` 的 `version` 一致；
 - 工作区 `skills/` 已同步新增/更新的内置 skill；
-- 新增配置字段已非破坏性补齐，并在需要时生成 `.bak`；
+- 新增配置字段已非破坏性补齐，并在需要时生成 `.bak`。顶层是 JSON / flow 写法的
+  `local-web.yml` 同样并入原映射；改写结果校验不过（解析失败、与预期不一致、过不了
+  配置校验）时**不写盘**，`migrateConfig` 标 `skipped` 并写明「未写回：原因」——
+  不影响运行（缺省值加载时生效），按原因处理后重跑；
 - manager / daemon / gateway 按**三态 reconcile**（IMP-059）：运行中 → 重启；
   enabled 但意外未运行 → 自动拉起并标注「意外未运行（中断约 X），已恢复」；
   enabled=false → 跳过（`--no-reconcile` 可关掉拉起语义，仅排障用）；

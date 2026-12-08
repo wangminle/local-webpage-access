@@ -67,7 +67,7 @@ uv venv --seed --python 3.13 .venv   # --python 钉住版本；--seed 必带，�
 
 要点：
 
-- **`--python 3.13` 不能省**。宿主的 `.python-version` 或更新的系统解释器（3.14 之类）会让 uv 选到 LWA 未验证的版本。
+- **`--python 3.13` 不能省**。宿主的 `.python-version` 或更新的系统解释器（3.14 之类）会让 uv 选到不同版本；LWA 依赖声明是 `>=3.13`（新发行版自带的 3.14 也可用），但文档与 CI 以 3.13 为可复现基线。
 - **`--seed` 不能省**。`lwa update` 用当前解释器的 `-m pip` 装新版；venv 里没有 pip 模块时升级会在「代码已快进、环境没跟上」处断链（issue #27）。
 - **一律用 venv 内的绝对入口** `.venv/bin/python` / `.venv/bin/lwa`，不要假设新开的 shell 已经把 venv 放进 PATH；autostart 单元与 update 也按同一解释器解析。
 - 发行版自带的 `python3` 已是 3.13+ 时（Ubuntu 24.10+ / Debian 13+ / Fedora 41+），可以跳过 uv：`sudo apt install python3-venv python3-pip`（Fedora 用 `python3-pip`）→ `python3 -V` → `python3 -m venv .venv`。**不要点名具体小版本**：各发行版默认版本不同，Ubuntu 24.04 是 3.12、24.10 起是 3.13、26.04 换成了 3.14（`BUG-1041`）。Ubuntu 22.04/24.04、Debian 12、Fedora 40 自带版本低于 3.13 且仓库无 3.13，只能走 uv。

@@ -53,6 +53,11 @@ _PROBE_TIMEOUT = 3.0
 _MAX_SUBRESOURCES = 6
 _OPENAPI_MAX_BYTES = 1024 * 1024
 _OPENAPI_READ_CHUNK_BYTES = 64 * 1024
+# 访问探针只读“有没有正文”：入口 HTML / JS bundle 各自设上限，超限截断即可
+# （BUG-1047：流式响应会不断重置单次 socket timeout，必须按总时限放弃）。
+_PROBE_BODY_MAX_BYTES = 1024 * 1024
+_HTML_MAX_BYTES = 4 * 1024 * 1024
+_JS_MAX_BYTES = 8 * 1024 * 1024
 
 # 匹配 HTML 中 src=/href= 引用的绝对路径资源（以单个 / 开头，非 // 协议相对）。
 _ABS_RESOURCE_RE = re.compile(r"""(?:src|href)\s*=\s*["'](/[^/"'][^"']*)["']""", re.IGNORECASE)
@@ -770,24 +775,38 @@ def _http_get(
     req = urllib.request.Request(mark_probe_url(url), headers={"User-Agent": "lwa-access-review"})
     try:
         with urlopen_direct(req, timeout=timeout, ssl_context=ssl_context) as resp:
-            body = resp.read()
             probe.status_code = resp.status
-            probe.content_length = _content_length(resp.headers) or len(body)
             probe.content_type = _content_type(resp.headers)
             probe.ok = 200 <= resp.status < 300
+            declared = _content_length(resp.headers)
+            if declared is not None:
+                # 有 Content-Length 就不必读正文：只关心“有没有实体”。
+                # 也避免对声明了长度的流式响应做无界读取（BUG-1047）。
+                probe.content_length = declared
+                return probe
+            body_len, reason = _consume_body_limited(resp, timeout=timeout)
+            probe.content_length = body_len
+            if reason == "TIMEOUT":
+                probe.note = "TIMEOUT"
+                # 已经开始输出的流式响应不是“空 200”，不能当作 API 路径缺失
+                if probe.status_code == 200 and body_len == 0:
+                    probe.content_length = 1
+            elif reason == "BODY_LIMIT":
+                probe.note = "BODY_LIMIT"
+            elif reason == "ERROR":
+                probe.note = "ERROR"
             return probe
     except urllib.error.HTTPError as exc:
         # 4xx/5xx 仍拿到响应头；尽量读 body 以补全 Content-Length（IMP-055 JSON 404）
         probe.status_code = exc.code
         probe.content_type = _content_type(exc.headers)
-        body_len: int | None = None
-        try:
-            body = exc.read()
-            body_len = len(body) if body is not None else None
-        except Exception:  # noqa: BLE001
-            body_len = None
+        body_len, reason = _consume_body_limited(exc, timeout=timeout)
         probe.content_length = _content_length(exc.headers) or body_len
         probe.note = f"HTTP {exc.code}"
+        if reason == "BODY_LIMIT":
+            probe.note = f"HTTP {exc.code} BODY_LIMIT"
+        elif reason == "TIMEOUT":
+            probe.note = f"HTTP {exc.code} TIMEOUT"
         probe.ok = 200 <= exc.code < 300
         return probe
     except urllib.error.URLError as exc:
@@ -1008,7 +1027,9 @@ def scan_absolute_spa_resources(html: str, *, alias: str | None = None) -> SpaAb
 
 # 匹配 HTML / JS 中出现的绝对 API 路径模式（/api、/api/、/api/v1/、/api/v1/members 等）。
 # 尾斜杠后允许 0 个字符，这样 fetch("/api/") 仍能识别为页面引用。
-_API_PATH_RE = re.compile(r"""["\'](/api(?:/[^"\'\s]*)?)["\']""", re.IGNORECASE)
+_API_PATH_RE = re.compile(r"""["'`](/api(?:/[^"'`\s]*)?)["'`]""", re.IGNORECASE)
+# 匹配 const EP = "..." 这类把字面量直接赋给变量的形态（用于间接拼接过滤）。
+_ASSIGNED_NAME_RE = re.compile(r"([A-Za-z_$][\w$]*)\s*=\s*$")
 # 匹配 HTML 中 <script src=...> 引用的脚本路径（绝对或相对），用于 fetch bundle
 # 后再抽取其中的 API 路径（BUG-467：home-bookshelf 的 /api/v1/members 在 JS bundle 内）。
 _JS_SRC_RE = re.compile(r"""<script\b[^>]*\bsrc\s*=\s*["']([^"']+\.js)["']""", re.IGNORECASE)
@@ -1034,6 +1055,19 @@ def _extract_api_paths(html: str, *, limit: int = 6) -> list[str]:
         if prefix_ctx.endswith("+"):
             continue
         path = match.group(1)
+        # 模板插值里的静态片段不是完整路径（/api/${id} 形态）。
+        if "${" in path:
+            continue
+        # BUG-1047：间接拼接同样不是绝对证据——
+        #   const EP = "/api/v1/members"; fetch(P + EP);
+        # 路径字面量赋给变量后作为 + 的右操作数，实际请求是 base + path。
+        name_match = _ASSIGNED_NAME_RE.search(
+            html[max(0, match.start() - 80) : match.start()]
+        )
+        if name_match and re.search(
+            r"\+\s*" + re.escape(name_match.group(1)) + r"\b", html
+        ):
+            continue
         if path in seen:
             continue
         seen.add(path)
@@ -1180,7 +1214,12 @@ def _fetch_javascript(
                 return None
             if not _is_javascript_content_type(_content_type(resp.headers)):
                 return None
-            return resp.read().decode("utf-8", "replace")
+            body, _reason = _read_text_limited(
+                resp, timeout=timeout, max_bytes=_JS_MAX_BYTES
+            )
+            if body is None:
+                return None
+            return body.decode("utf-8", "replace")
     except Exception:  # noqa: BLE001
         return None
 
@@ -1208,6 +1247,94 @@ def _abort_response_read(resp: Any) -> None:
             sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
+
+
+def _consume_body_limited(
+    resp: Any, *, timeout: float, max_bytes: int = _PROBE_BODY_MAX_BYTES
+) -> tuple[int, str | None]:
+    """读取并丢弃正文，返回 (已读字节数, 停止原因)（BUG-1047）。
+
+    访问探针只需要“有没有实体”，不保留正文。单次 read 的 socket timeout
+    会被持续到达的数据不断重置（SSE/日志流永不过期），因此与
+    :func:`_read_json_body` 一样用守护线程 + 总时限，到期 shutdown socket。
+    停止原因：None 正常读完、"TIMEOUT" 总时限内未读完、
+    "BODY_LIMIT" 超过上限、"ERROR" 连接异常。
+    """
+    state = {"total": 0}
+    outcome: list[str | None] = []
+
+    def read_body() -> None:
+        read_chunk = getattr(resp, "read1", None) or resp.read
+        try:
+            while state["total"] < max_bytes:
+                chunk = read_chunk(
+                    min(_OPENAPI_READ_CHUNK_BYTES, max_bytes - state["total"])
+                )
+                if not chunk:
+                    outcome.append(None)
+                    return
+                state["total"] += len(chunk)
+            outcome.append("BODY_LIMIT")
+        except Exception as exc:  # noqa: BLE001
+            outcome.append(
+                "TIMEOUT"
+                if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower()
+                else "ERROR"
+            )
+
+    started = time.monotonic()
+    worker = threading.Thread(target=read_body, name="lwa-probe-body", daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        _abort_response_read(resp)
+        return state["total"], "TIMEOUT"
+    if time.monotonic() - started >= timeout:
+        return state["total"], "TIMEOUT"
+    return state["total"], (outcome[0] if outcome else None)
+
+
+def _read_text_limited(
+    resp: Any, *, timeout: float, max_bytes: int
+) -> tuple[bytes | None, str | None]:
+    """限时限量读取正文文本字节；超限返回已读前缀，超时返回 None。"""
+    chunks: list[bytes] = []
+    state = {"total": 0}
+    outcome: list[str | None] = []
+
+    def read_body() -> None:
+        read_chunk = getattr(resp, "read1", None) or resp.read
+        try:
+            while state["total"] < max_bytes:
+                chunk = read_chunk(
+                    min(_OPENAPI_READ_CHUNK_BYTES, max_bytes - state["total"])
+                )
+                if not chunk:
+                    outcome.append(None)
+                    return
+                chunks.append(chunk)
+                state["total"] += len(chunk)
+            outcome.append("BODY_LIMIT")
+        except Exception as exc:  # noqa: BLE001
+            outcome.append(
+                "TIMEOUT"
+                if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower()
+                else "ERROR"
+            )
+
+    started = time.monotonic()
+    worker = threading.Thread(target=read_body, name="lwa-probe-text", daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        _abort_response_read(resp)
+        return None, "TIMEOUT"
+    if time.monotonic() - started >= timeout:
+        return None, "TIMEOUT"
+    reason = outcome[0] if outcome else None
+    if reason in ("TIMEOUT", "ERROR"):
+        return None, reason
+    return b"".join(chunks), reason
 
 
 def _read_json_body(resp: Any, *, timeout: float, max_bytes: int) -> bytes | None:
@@ -1462,16 +1589,18 @@ def _check_api_paths(
 
     mismatch 判定（BUG-843 / IMP-070 收紧）：
 
-    * **错位**：路径确实从入口 HTML/JS bundle 发现，入口根 404/空 200，且带前缀
-      到达真实 API 路由（非 404、非空 200、且不是 ``text/html`` SPA 回退；
-      204 等成功码视为路由存在）。
+    * **错位**：路径确实从入口 HTML/JS bundle 发现，入口根 404/空 200（或只拿到
+      带正文的 2xx text/html 回退），且带前缀到达真实 API 路由（非 404、非空 200、
+      且不是**带正文**的 2xx text/html SPA 回退；204/205 等无正文成功码即使带
+      text/html 也视为路由存在）。
     * **默认兜底**：未发现路径时探测 ``/api/`` ``/api/v1/``；即使入口根缺失、
       带前缀可达，也只记 ℹ，不判错位、不升 WARN。页面明确写出的 ``/api/`` 仍对照。
     * **不确定**：入口根与带前缀都 404/空 200——GET 无法区分「路由不存在」
       与「该端点仅接受非 GET」，证据不足不计错位，仅记一条说明（不发 POST、
       不升 WARN）。OpenAPI 标明该 path 不含 GET **且两端实际 404** 时改为「预期」ℹ，
       不再标不确定。
-    * 根返回任何非 404 响应（401/405/422 等）说明绝对路由存在，不判错位。
+    * 根返回 401/405/422 等非 2xx 响应说明绝对路由存在，不判错位；但带正文的
+      2xx text/html 只是根站 catch-all/SPA 回退，不能当证据（与带前缀侧同口径）。
     * OpenAPI 只解释已探测路径的 method，不把规范里的其它 path 并入 discovered。
     """
     entry_port = lan_entry_port(config)
@@ -1510,11 +1639,23 @@ def _check_api_paths(
         # BUG-843：GET 的 404 不证明路由不存在（POST-only 端点同样 404）；
         # 任何非 404 响应都证明路由存在于该位置。空 200 仍视为缺失（网关无实体）；
         # 204/205 等成功码即使 0 字节也证明路由已到达。
-        abs_missing = _is_missing_api_response(absolute)
+        # IMP-070/BUG-1047：入口根的“带正文 2xx HTML”同样只是 SPA/站点回退，
+        # 不能当作绝对 API 路由存在——与带前缀侧同口径，否则根站 catch-all 会
+        # 吞掉该路径、漏报真实错位。
+        abs_html_fallback = (
+            absolute.ok
+            and (absolute.content_length or 0) > 0
+            and _is_html_content_type(absolute.content_type)
+        )
+        abs_missing = _is_missing_api_response(absolute) or abs_html_fallback
         # IMP-070：SPA/StaticFiles 回退常对未知路径返回 200 text/html，
         # 不能当作“API 路由存在”。401/403/405/422 等非 2xx 仍证明路由已到达。
-        prefixed_html_fallback = prefixed.ok and _is_html_content_type(
-            prefixed.content_type
+        # 只有“带正文”的 2xx HTML 才是 SPA 回退：204/205 等无正文成功码即使
+        # 带了 text/html Content-Type 也证明路由已到达（BUG-1047）。
+        prefixed_html_fallback = (
+            prefixed.ok
+            and (prefixed.content_length or 0) > 0
+            and _is_html_content_type(prefixed.content_type)
         )
         prefixed_route_exists = (
             prefixed.status_code is not None
@@ -1553,6 +1694,11 @@ def _check_api_paths(
         if mismatch:
             if absolute.status_code == 404:
                 abs_desc = "返回 404"
+            elif abs_html_fallback:
+                abs_desc = (
+                    f"返回 {absolute.status_code} 的 HTML 回退"
+                    f"（{absolute.content_length or 0} 字节）"
+                )
             else:
                 abs_desc = "返回 200 但 0 字节"
             detail = (
@@ -1589,8 +1735,8 @@ def _check_api_paths(
     if uncertain_paths:
         # #155：证据不足不计错位，也不升 WARN——记入 notes（INFO），不进 findings。
         rep.notes.append(
-            "IMP-055 API 路径仅以 GET 探测无法判定（入口根与带前缀均 404，"
-            "可能为仅接受非 GET 的端点）："
+            "IMP-055 API 路径仅以 GET 探测无法判定（入口根缺失或只得到 HTML 回退，"
+            "带前缀也返回 404/空 200，可能为仅接受非 GET 的端点）："
             + ", ".join(uncertain_paths[:5])
             + "——不确定，不计错位"
         )
@@ -1950,7 +2096,12 @@ def _fetch_text(
         with urlopen_direct(req, timeout=timeout, ssl_context=ssl_context) as resp:
             if not (200 <= resp.status < 300):
                 return None
-            return resp.read().decode("utf-8", "replace")
+            body, _reason = _read_text_limited(
+                resp, timeout=timeout, max_bytes=_HTML_MAX_BYTES
+            )
+            if body is None:
+                return None
+            return body.decode("utf-8", "replace")
     except Exception:  # noqa: BLE001
         return None
 

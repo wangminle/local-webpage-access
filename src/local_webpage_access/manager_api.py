@@ -1187,7 +1187,7 @@ def _register_routes(app: FastAPI) -> None:
         ctx = _Ctx(app)
         # CLI 直接改 config.json 后内存配置已过期；按写入侧同一口径读磁盘最新值。
         proxy = load_config(ctx.workspace).buildProxy
-        return {"enabled": proxy.enabled, "url": proxy.url}
+        return {"enabled": proxy.enabled, "url": proxy.url, "network": proxy.network}
 
     @app.get("/api/build-proxy/detect", dependencies=[api], tags=["config"])
     def detect_build_proxy() -> dict[str, Any]:
@@ -1203,7 +1203,7 @@ def _register_routes(app: FastAPI) -> None:
         from pydantic import ValidationError
 
         from local_webpage_access.build_proxy import write_build_proxy
-        from local_webpage_access.config import BuildProxy, load_config
+        from local_webpage_access.config import BuildProxy
 
         ctx = _Ctx(app)
         try:
@@ -1211,6 +1211,7 @@ def _register_routes(app: FastAPI) -> None:
                 {
                     "enabled": _body_bool(payload, "enabled", False),
                     "url": "" if payload.get("url") is None else str(payload.get("url")),
+                    "network": payload.get("network"),
                 }
             )
         except ValidationError as exc:
@@ -1219,10 +1220,11 @@ def _register_routes(app: FastAPI) -> None:
                 message = str(exc.errors()[0].get("msg") or message)
                 message = message.removeprefix("Value error, ")
             raise HTTPException(status_code=400, detail=message) from exc
-        write_build_proxy(ctx.workspace.config_path, proxy)
-        saved = load_config(ctx.workspace).buildProxy
+        saved = write_build_proxy(
+            ctx.workspace.config_path, proxy, preserve_network="network" not in payload
+        )
         app.state.config.buildProxy = saved
-        return {"ok": True, "enabled": saved.enabled, "url": saved.url}
+        return {"ok": True, "enabled": saved.enabled, "url": saved.url, "network": saved.network}
 
     @app.post(
         "/api/instances/{instance_id}/lan-observation",

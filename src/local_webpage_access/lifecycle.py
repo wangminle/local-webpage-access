@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import os
+import re
 import shutil
 import sys
 import threading
@@ -1042,6 +1043,17 @@ def _compute_config_fingerprint(
     return h.hexdigest()
 
 
+# BUG-1068：BUG-1062 起 Dockerfile 每个 FROM 阶段后多一行无敏感值、无副作用的
+# ``ARG NODE_USE_ENV_PROXY``。V0.10.3 存量实例的基线按无此行的字节计算，若把它计入
+# 构建指纹，升级后首次 start 会因 buildConfigHash 变化误触发 full_rebuild。
+# 哈希前剔除这些声明行：新旧 Dockerfile 指纹一致，其它任何构建内容变化仍触发重建。
+_NODE_PROXY_ARG_LINE_RE = re.compile(rb"(?m)^[ \t]*ARG[ \t]+NODE_USE_ENV_PROXY[ \t]*\r?\n?")
+
+
+def _build_dockerfile_bytes(raw: bytes) -> bytes:
+    return _NODE_PROXY_ARG_LINE_RE.sub(b"", raw)
+
+
 def _compute_build_config_fingerprint(
     dockerfile_path: Path | None,
     *,
@@ -1052,7 +1064,7 @@ def _compute_build_config_fingerprint(
     h.update(b"dockerfile\0")
     if dockerfile_path and isinstance(dockerfile_path, Path) and dockerfile_path.is_file():
         try:
-            h.update(dockerfile_path.read_bytes())
+            h.update(_build_dockerfile_bytes(dockerfile_path.read_bytes()))
         except OSError:
             h.update(b"<read-error>")
     else:
@@ -1569,8 +1581,14 @@ def _rollback_attempt(
         from local_webpage_access.docker_runtime import DockerRuntime
 
         runtime = DockerRuntime(workspace, registry)
-        if runtime.is_running(instance_id):
-            container_was_running = True
+        running = runtime.is_running(instance_id)
+        # BUG-1053：启动即崩的容器处在 restarting（偶尔 exited），is_running 为 False，
+        # 但容器与网络已经创建。回滚必须把它 down 掉——否则下一步恢复/删除本次生成的
+        # compose.yaml 之后，remove 再也定位不到它，留下重启循环的容器和专用网络。
+        state = None if running else _existing_container_state(runtime, instance_id)
+        if running or state is not None:
+            # 已启动过（可能跑过迁移）：除 created 之外的任何状态都算启动过。
+            container_was_running = running or state != "created"
             runtime.down(instance_id)
             rolled_back.append("container")
     except Exception as exc:  # noqa: BLE001
@@ -1668,6 +1686,24 @@ def _rollback_attempt(
             SideEffectRecord(**r) if isinstance(r, dict) else r for r in (side_effect_records or [])
         ],
     )
+
+
+def _existing_container_state(runtime: Any, instance_id: str) -> str | None:
+    """容器不在 running 时的状态（``restarting`` / ``exited`` / …）；无容器返回 None。
+
+    BUG-1053：回滚不能把「不在 running」等同于「没有容器」。观测失败同样返回
+    None——与 :meth:`DockerRuntime.is_running` 抛错时一样，没有可靠判据就不臆断
+    容器存在。测试替身返回的不是真实观测快照，同样按无容器处理。
+    """
+    from local_webpage_access.docker_runtime import ContainerStatus
+
+    try:
+        status = runtime.status(instance_id)
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(status, ContainerStatus):
+        return None
+    return status.state or ""
 
 
 def _has_active_resources(
@@ -2674,6 +2710,9 @@ def remove_instance(
     with instance_lock(workspace, instance_id):
         manifest = _load_optional(workspace, instance_id)
         registry_row = registry.get_instance(instance_id) or {}
+        if not registry_row:
+            # 保数据移除后 apps/<id>/ 仍在：再次 remove 属于残留清理，如实留痕（BUG-1058）。
+            log.info("实例 %s 不在 registry 中，按残留资源清理处理", instance_id)
 
         if redundant_only:
             reasons = _redundant_state_reasons(workspace, registry, instance_id)

@@ -618,18 +618,46 @@ class Registry:
         *,
         source: str | None = None,
     ) -> int:
+        """写一条事件；返回事件行 id。
+
+        ``instance_id`` 指向已不存在的实例行时（如保数据移除后再次 ``lwa remove``，
+        清理阶段仍会为该实例记 stop / down 事件），外键约束会让写入失败——
+        改为 orphan 事件（``instance_id=NULL``，与 BUG-047 的 remove 事件同形，
+        BUG-1058）：实例 ID 保留在 message 里，审计记录不丢，也不再以 ERROR 堆栈刷日志。
+    """
         # S3-04：来源缺省取当前操作来源（cli/manager/daemon/agent），调用方无需逐处传参
         event_source = source or current_op_source()
+        try:
+            with self.txn() as tx:
+                return self._insert_event(
+                    tx, instance_id, event_type, message, event_source
+                )
+        except RegistryError as exc:
+            if instance_id is None or "FOREIGN KEY" not in str(exc.message).upper():
+                raise
+        log.info("实例 %s 已不在 registry，事件 %s 改记为 orphan 事件", instance_id, event_type)
         with self.txn() as tx:
-            cur = tx.execute(
-                "INSERT INTO events(instance_id, event_type, message, created_at, source) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (instance_id, event_type, message, now_iso(), event_source),
+            return self._insert_event(
+                tx, None, event_type, f"[instance={instance_id}] {message}", event_source
             )
-            row_id = cur.lastrowid
-            if row_id is None:
-                raise RuntimeError("INSERT events 未返回 lastrowid")
-            return int(row_id)
+
+    @staticmethod
+    def _insert_event(
+        tx: sqlite3.Connection,
+        instance_id: str | None,
+        event_type: str,
+        message: str,
+        event_source: str | None,
+    ) -> int:
+        cur = tx.execute(
+            "INSERT INTO events(instance_id, event_type, message, created_at, source) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (instance_id, event_type, message, now_iso(), event_source),
+        )
+        row_id = cur.lastrowid
+        if row_id is None:
+            raise RuntimeError("INSERT events 未返回 lastrowid")
+        return int(row_id)
 
     def list_events(
         self, instance_id: str | None = None, *, limit: int = 100

@@ -20,9 +20,11 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import posixpath
 import re
 import shlex
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -155,10 +157,16 @@ def generate_dockerfile(
             content,
             identity.docker_user(),
             chown_tree=_non_root_chown_tree(manifest, source_dir),
+            normalize_modes=_needs_mode_normalization(manifest, workspace, source_dir),
         )
     # BUG-969：不在 Dockerfile 显式声明代理 ARG。代理经 compose build.args
     # 以 Docker 内置代理构建参数传入，默认排除在镜像历史与缓存之外；显式
     # ARG 会把代理地址与凭据留在 docker history 里。
+    # BUG-1062：NODE_USE_ENV_PROXY 不是 Docker 内置构建参数，在 FROM 阶段
+    # 声明无敏感值的构建期 ARG（不写 ENV），让 Node 22+/Corepack 在启用
+    # buildProxy 时走代理，同时不污染运行镜像；无条件声明可保证切换
+    # buildProxy 开关时不改变 Dockerfile 哈希（不触发 full_rebuild）。
+    content = _insert_node_proxy_arg(content)
 
     # 与 generate_compose 对称：写出前审计；pipe_to_shell / add_remote_url 为
     # critical，拒绝落盘（防止模板改动或 entry.install/build 注入供应链风险）。
@@ -736,11 +744,15 @@ def _apt_body(install_args: str, mirrors: BuildMirrors | None) -> str:
     ``timeout``，到点连同子进程一并终止并让 ``||`` 切下一个源；真正的 dpkg
     安装在下载完成后离线执行、不受预算约束——因此预算只会打断下载，
     不会把 dpkg 留在半安装状态。
+
+    构建容器没有 TTY：不指定 ``DEBIAN_FRONTEND`` 时 debconf 会依次尝试
+    Dialog / Readline / Teletype 并各打一段告警；显式 noninteractive 直接消掉（BUG-1060）。
     """
     opts = _apt_retry_opts(mirrors)
     budget = _apt_budget(mirrors)
-    base = f"apt-get {opts} install -y --no-install-recommends"
-    update = f"apt-get {opts} update"
+    apt = "DEBIAN_FRONTEND=noninteractive apt-get"
+    base = f"{apt} {opts} install -y --no-install-recommends"
+    update = f"{apt} {opts} update"
     if budget <= 0:
         return f"{update} && {base} {install_args}"
     fetch = f"{update} && {base} --download-only {install_args}"
@@ -1866,8 +1878,25 @@ def _build_env_arg_block(manifest: InstanceManifest) -> str:
 # ---- 辅助 --------------------------------------------------------------------
 
 
+def _insert_node_proxy_arg(content: str) -> str:
+    """BUG-1062：在每个 FROM 阶段后声明 ``ARG NODE_USE_ENV_PROXY``（不写 ENV）。"""
+    if re.search(r"(?m)^\s*ARG\s+NODE_USE_ENV_PROXY\b", content):
+        return content
+    out: list[str] = []
+    for line in content.splitlines():
+        out.append(line)
+        if re.match(r"^\s*FROM\s+", line, re.IGNORECASE):
+            out.append("ARG NODE_USE_ENV_PROXY")
+    trailing = "\n" if content.endswith("\n") else ""
+    return "\n".join(out) + trailing
+
+
 def _insert_user_before_cmd(
-    content: str, docker_user: str, *, chown_tree: str | None = None
+    content: str,
+    docker_user: str,
+    *,
+    chown_tree: str | None = None,
+    normalize_modes: bool = False,
 ) -> str:
     """issue #20 / #22：把 chown（可选）+ ``ENV HOME=/tmp`` + ``USER`` 插在最后一条 CMD 之前。
 
@@ -1878,16 +1907,102 @@ def _insert_user_before_cmd(
     issue #22：bind mount 的 ``data/`` 运行时属主由宿主决定，但镜像内非挂载
     目录（``/app/runtime`` 及兄弟子目录、WORKDIR ``/app``）构建期属主是
     root。``chown_tree`` 与 ``sqlite_mkdir`` 同源；无 sqlite 时回退 ``/app``。
+
+    BUG-1052：``normalize_modes`` 为真时在 chown 之后追加 ``chmod -R a+rX /app``（同一条
+    RUN，不多占一层）——宿主 umask 受限（077/007）时 COPY 进来的源码是
+    0600/0700，非 root 运行用户读不到；是否需要由
+    :func:`_needs_mode_normalization` 在渲染时判定，常规权限下输出不变。
     """
     lines = content.splitlines()
     user_lines = ["ENV HOME=/tmp", f"USER {docker_user}"]
+    fixups: list[str] = []
     if chown_tree:
-        user_lines.insert(0, f"RUN chown -R {docker_user} {chown_tree}")
+        fixups.append(f"chown -R {docker_user} {chown_tree}")
+    if normalize_modes:
+        # X：只给目录和原本带执行位的文件补执行位；其余文件仅补读权限，不放开写。
+        fixups.append("chmod -R a+rX /app")
+    if fixups:
+        user_lines.insert(0, f"RUN {' && '.join(fixups)}")
     for i in range(len(lines) - 1, -1, -1):
         if lines[i].startswith("CMD "):
             lines[i:i] = user_lines
             return "\n".join(lines) + "\n"
     return content.rstrip("\n") + "\n" + "\n".join(user_lines) + "\n"
+
+
+# .dockerignore 已排除、不会进镜像的大目录：扫描源码权限时跳过。
+_MODE_SCAN_SKIP_DIRS = frozenset({
+    "node_modules", ".git", ".venv", "venv", "__pycache__",
+    ".pytest_cache", ".mypy_cache", ".ruff_cache",
+})
+
+
+def _unreadable_by_others(path: Path) -> bool:
+    """``path``（文件或目录树）里是否有「非属主读不到」的条目（BUG-1052）。
+
+    ``COPY`` 原样保留宿主文件的权限位，镜像内属主是 root，以非 root 身份运行时
+    只有 other 位对运行用户生效。宿主 umask 为 077 / 007 时源码是 0600 / 0700，
+    运行用户读不到 ``/app`` 下的源码：Python 包回落到 site-packages、Node 读
+    package.json 报 EACCES。目录须可读可进入，文件须可读。符号链接不扫（COPY
+    复制的是目标内容）；读不到的条目不臆断为有问题。
+    """
+    try:
+        mode = path.lstat().st_mode
+    except OSError:
+        return False
+    if stat.S_ISLNK(mode):
+        return False
+    if not stat.S_ISDIR(mode):
+        return not mode & 0o004
+    if not mode & 0o005:
+        return True
+    pending = [path]
+    while pending:
+        current = pending.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        entry_mode = entry.stat(follow_symlinks=False).st_mode
+                    except OSError:
+                        continue
+                    if stat.S_ISLNK(entry_mode):
+                        continue
+                    if stat.S_ISDIR(entry_mode):
+                        if not entry_mode & 0o005:
+                            return True
+                        if entry.name not in _MODE_SCAN_SKIP_DIRS:
+                            pending.append(Path(entry.path))
+                    elif not entry_mode & 0o004:
+                        return True
+        except OSError:
+            continue
+    return False
+
+
+def _needs_mode_normalization(
+    manifest: InstanceManifest, workspace: Workspace, source_dir: Path | None
+) -> bool:
+    """待拷入镜像的内容里是否有运行用户读不到的条目。
+
+    只是附加保护：任何读不到、判不了的情况都按「不需要」处理，绝不因此让
+    Dockerfile 生成失败。
+    """
+    if not isinstance(source_dir, Path):
+        return False
+    try:
+        copied = [_node_lifecycle_root(source_dir, _copy_prefix(manifest))]
+        # lwa 自己写出的 helper 随本进程 umask 落盘，与源码来源的权限无关。
+        helper = workspace.app_docker(manifest.id) / "lwa_static_wsgi.py"
+        if isinstance(helper, Path):
+            copied.append(helper)
+        return any(
+            _unreadable_by_others(path)
+            for path in copied
+            if path.is_symlink() or path.exists()
+        )
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
 
 
 def _non_root_chown_tree(

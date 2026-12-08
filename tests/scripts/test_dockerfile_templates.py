@@ -1230,17 +1230,30 @@ def _budget_mirrors(budget: int, **kw):
 
 
 def test_apt_budget_default_keeps_legacy_render() -> None:
-    """未配置预算（默认 0）时渲染与旧版逐字一致：不引入 timeout / download-only。"""
+    """未配置预算（默认 0）时不引入 timeout / download-only（DEBIAN_FRONTEND 前缀见下例）。"""
     from local_webpage_access.dockerfile_templates import _render_apt_deps_block
 
     out = _render_apt_deps_block(["ffmpeg"], _budget_mirrors(0))
     assert "timeout -k" not in out
     assert "--download-only" not in out
     assert (
-        "apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update && "
-        "apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 "
+        "DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 "
+        "-o Acquire::http::Timeout=30 update && "
+        "DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 "
+        "-o Acquire::http::Timeout=30 "
         "install -y --no-install-recommends --fix-missing ffmpeg"
     ) in out
+
+
+def test_apt_body_sets_noninteractive_frontend() -> None:
+    """BUG-1060：构建容器没有 TTY，update 与 install 都显式 noninteractive，免掉 debconf 告警。"""
+    from local_webpage_access.dockerfile_templates import _apt_body
+
+    for budget, expected in ((0, 2), (120, 3)):
+        body = _apt_body("--fix-missing hello", _budget_mirrors(budget))
+        stripped = body.replace("DEBIAN_FRONTEND=noninteractive apt-get", "")
+        assert "apt-get" not in stripped  # 没有漏加前缀的 apt-get
+        assert body.count("DEBIAN_FRONTEND=noninteractive apt-get") == expected
 
 
 def test_apt_budget_wraps_network_phase_per_source_candidate() -> None:
@@ -1254,7 +1267,10 @@ def test_apt_budget_wraps_network_phase_per_source_candidate() -> None:
     assert out.count("timeout -k 10 120 sh -c") == len(hosts)
     assert out.count("--download-only --fix-missing ffmpeg") == len(hosts)
     # 离线安装在 timeout 之外（不被预算打断，避免 dpkg 半安装）
-    offline = "&& apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends --fix-missing ffmpeg"
+    offline = (
+        "&& DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 "
+        "-o Acquire::http::Timeout=30 install -y --no-install-recommends --fix-missing ffmpeg"
+    )
     assert out.count(offline) == len(hosts)
     assert "aptBudget" in out
 

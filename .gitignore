@@ -98,5 +98,8 @@ design/5-checkpoints/
 /tests/evals/*
 !/tests/evals/evals-readme.md
 
+# ---- 本地评测运行工作区（与 runtime/ 平级隔离，不同步 NAS、不入库）--------
+/local-eval/
+
 # 台账工具锁文件（本地并发控制，勿提交）
 /task-list.md.lock

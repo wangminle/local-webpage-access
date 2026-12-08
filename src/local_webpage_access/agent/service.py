@@ -545,7 +545,12 @@ class AgentService:
 
         try:
             target = git_source.parse_github_url(source.url)
-            with git_source.stage_git_clone(target, ref=source.ref) as cloned:
+            clone_timeout = git_source.resolve_clone_timeout(
+                getattr(getattr(self, "config", None), "gitCloneTimeout", None)
+            )
+            with git_source.stage_git_clone(
+                target, ref=source.ref, timeout=clone_timeout
+            ) as cloned:
                 tree = cloned.directory
                 if source.subdir:
                     # 根与子路径都 resolve 后再比包含：macOS tempfile 位于 /var

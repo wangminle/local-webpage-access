@@ -20,15 +20,30 @@ import uuid
 from pathlib import Path
 
 import yaml
+from yaml.nodes import MappingNode
 
 from local_webpage_access.config import BuildProxy, Config
-from local_webpage_access.config_edit import config_save_lock
+from local_webpage_access.config_edit import (
+    apply_edits,
+    compose_mapping,
+    config_save_lock,
+    flow_entry,
+    flow_mapping_insert_edit,
+    flow_value,
+    mapping_key_count,
+    mapping_pair,
+    replace_span_edit,
+    uses_json_keys,
+)
 from local_webpage_access.errors import ConfigError
 from local_webpage_access.paths import Workspace
 
 # BUG-970：按 YAML 节点边界定位 buildProxy 映射，而非正则片段——块内空行、
 # 缩进注释同属该节点；块止于下一个顶层的非空非注释行。
 _BLOCK_START_RE = re.compile(r"^buildProxy:(?:\s|$)")
+_DUPLICATE_SECTION_MSG = (
+    "已中止写入：配置中存在重复的 buildProxy 段，旧值会覆盖新值，请手工删除多余段落后重试"
+)
 
 
 def detect_system_proxy() -> str:
@@ -95,7 +110,11 @@ def config_with_latest_build_proxy(workspace: Workspace, config: Config) -> Conf
 
     latest = load_config(workspace).buildProxy
     current = config.buildProxy
-    if current.enabled == latest.enabled and current.url == latest.url:
+    if (
+        current.enabled == latest.enabled
+        and current.url == latest.url
+        and current.network == latest.network
+    ):
         return config
     return config.model_copy(update={"buildProxy": latest})
 
@@ -108,19 +127,65 @@ def merge_into(base: dict[str, str], config: Config) -> dict[str, str]:
     return {**base, **extra}
 
 
+def _proxy_fields(proxy: BuildProxy) -> dict[str, object]:
+    return proxy.model_dump(exclude={"network"} if not proxy.network else None)
+
+
 def render_block(proxy: BuildProxy) -> str:
     enabled = "true" if proxy.enabled else "false"
     url = json.dumps(proxy.url, ensure_ascii=False)
-    return f"buildProxy:\n  enabled: {enabled}\n  url: {url}\n"
+    block = f"buildProxy:\n  enabled: {enabled}\n  url: {url}\n"
+    if proxy.network:
+        # 默认桥接不落盘，保持既有配置字节不变。
+        block += f"  network: {json.dumps(proxy.network, ensure_ascii=False)}\n"
+    return block
 
 
-def _replace_block(text: str, block: str) -> str:
+def _replace_flow_entry(text: str, root: MappingNode, proxy: BuildProxy) -> str:
+    """顶层 flow 映射（含 JSON 写法）：替换已有 buildProxy 的值，或并入映射之内。
+
+    块状的 ``buildProxy:`` 段追加在 ``}`` 之后会得到两个文档、直接写坏配置
+    （BUG-1055）。重复键沿用 BUG-970 的拒绝语义：YAML 后值覆盖前值，必须让用户手工清理。
+    """
+    if mapping_key_count(root, "buildProxy") > 1:
+        raise ConfigError(_DUPLICATE_SECTION_MSG)
+    json_style = uses_json_keys(root)
+    pair = mapping_pair(root, "buildProxy")
+    if pair is not None:
+        value_node = pair[1]
+        return apply_edits(
+            text,
+            [
+                replace_span_edit(
+                    value_node, flow_value(_proxy_fields(proxy), json_style=json_style)
+                )
+            ],
+        )
+    edit = flow_mapping_insert_edit(
+        text, root, [flow_entry("buildProxy", _proxy_fields(proxy), json_style=json_style)]
+    )
+    if edit is None:
+        raise ConfigError("已中止写入：无法在配置顶层 flow 映射中定位 buildProxy")
+    return apply_edits(text, [edit])
+
+
+def _replace_block(text: str, block: str, proxy: BuildProxy) -> str:
     """用 ``block`` 替换文本中的顶层 ``buildProxy`` 节点；不存在则追加到末尾。
 
     节点范围 = ``buildProxy:`` 行及其后所有缩进行，含夹在中间的空行/注释行
     （BUG-970：旧正则在空行停止，遗留的旧 ``url`` 会覆盖新值）。空行/注释行
     之后的首个内容行不再缩进时，这些行归后续内容，予以保留。
+
+    顶层为 flow 映射时改走 :func:`_replace_flow_entry`（按 ``proxy`` 渲染单行
+    取值），块状 ``block`` 不参与。
     """
+    try:
+        root = compose_mapping(text)
+    except yaml.YAMLError:
+        # 解析失败：沿用块状路径，由 _validate_full_config 统一拒绝写盘。
+        root = None
+    if root is not None and root.flow_style:
+        return _replace_flow_entry(text, root, proxy)
     lines = text.splitlines(keepends=True)
     start = next(
         (i for i, line in enumerate(lines) if _BLOCK_START_RE.match(line)), None
@@ -151,32 +216,24 @@ def _replace_block(text: str, block: str) -> str:
     return "".join(lines[:start]) + block + "".join(lines[end:])
 
 
-def _validate_full_config(updated_text: str, checked: BuildProxy) -> None:
-    """写盘前校验更新后的**完整**配置（BUG-970）。
-
-    任一失败都抛 :class:`ConfigError`，调用方不得触碰磁盘。除了解析与模型
-    校验，还要确认加载结果与本次写入值一致——文件里若残留第二个
-    ``buildProxy`` 段（含旧实现的损坏产物），YAML 后值覆盖前值，必须拒绝。
-    """
+def _parse_config_text(text: str) -> Config:
     try:
-        raw = yaml.safe_load(updated_text) or {}
+        raw = yaml.safe_load(text) or {}
     except yaml.YAMLError as exc:
-        raise ConfigError(f"已中止写入：更新后的配置 YAML 解析失败：{exc}") from exc
+        raise ConfigError(f"已中止写入：配置 YAML 解析失败：{exc}") from exc
     if not isinstance(raw, dict):
-        raise ConfigError("已中止写入：更新后的配置顶层不是映射")
+        raise ConfigError("已中止写入：配置顶层不是映射")
     # 与 load_config 的旧值兼容口径一致：nginx 视为 builtin（仅用于校验，
     # 不改写落盘内容——持久迁移由 `lwa update` 负责）。
     if raw.get("staticGateway") == "nginx":
         raw["staticGateway"] = "builtin"
-    parsed = Config.from_dict(raw)
-    if (
-        parsed.buildProxy.enabled != checked.enabled
-        or parsed.buildProxy.url != checked.url
-    ):
-        raise ConfigError(
-            "已中止写入：配置中存在重复的 buildProxy 段，旧值会覆盖新值，"
-            "请手工删除多余段落后重试"
-        )
+    return Config.from_dict(raw)
+
+
+def _validate_full_config(updated_text: str, checked: BuildProxy) -> None:
+    """写盘前校验完整配置，拒绝被残留的重复 buildProxy 段覆盖（BUG-970）。"""
+    if _parse_config_text(updated_text).buildProxy != checked:
+        raise ConfigError(_DUPLICATE_SECTION_MSG)
 
 
 def _atomic_write(path: Path, content: str) -> None:
@@ -204,26 +261,31 @@ def _atomic_write(path: Path, content: str) -> None:
         raise
 
 
-def write_build_proxy(path: Path, proxy: BuildProxy) -> BuildProxy:
+def write_build_proxy(
+    path: Path, proxy: BuildProxy, *, preserve_network: bool = False
+) -> BuildProxy:
     """校验并写回 ``buildProxy`` 段，保留文件里其余内容和注释。
 
     BUG-970：按 YAML 节点边界替换；写盘前先对更新后的完整配置做解析、
     模型与一致性校验，失败时磁盘保持原样（旧实现先写坏文件再让
-    ``load_config`` 报错，配置从此无法加载）。
+    ``load_config`` 报错，配置从此无法加载）。顶层为 flow 映射（含 JSON
+    写法）的配置把 buildProxy 并进 ``}`` 之内。
+
+    BUG-1069：旧客户端省略 network 时，持锁读取并保留当前值。
     """
-    checked = BuildProxy.model_validate({"enabled": proxy.enabled, "url": proxy.url})
-    block = render_block(checked)
+    checked = BuildProxy.model_validate(
+        {"enabled": proxy.enabled, "url": proxy.url, "network": proxy.network}
+    )
     path.parent.mkdir(parents=True, exist_ok=True)
     with config_save_lock(path):
-        if not path.is_file():
-            _validate_full_config(block, checked)
-            _atomic_write(path, block)
-            return checked
         try:
-            text = path.read_text(encoding="utf-8")
+            text = path.read_text(encoding="utf-8") if path.is_file() else ""
         except OSError as exc:
             raise ConfigError(f"读取配置失败，已中止写入：{exc}") from exc
-        updated = _replace_block(text, block)
+        if preserve_network:
+            current = _parse_config_text(text).buildProxy
+            checked = checked.model_copy(update={"network": current.network})
+        updated = _replace_block(text, render_block(checked), checked)
         if not updated.endswith("\n"):
             updated += "\n"
         _validate_full_config(updated, checked)

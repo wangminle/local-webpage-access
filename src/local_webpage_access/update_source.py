@@ -682,6 +682,19 @@ def _collect_behind(repo: Path, head: str, candidate: str) -> tuple[list[BehindC
 # ---- 063.05 fetch 固定候选 + --check -------------------------------------------
 
 
+def _git_error_head(stderr: str) -> str:
+    """git stderr 的主因行：首个 ``fatal:`` / ``error:`` 行；没有则取最后一行非空内容。
+
+    git 的多段说明以无前缀的句子收尾（如 ``…and the repository exists.``），
+    只取最后一行会把真正的原因丢掉（BUG-1059）。
+    """
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    for line in lines:
+        if line.startswith(("fatal:", "error:")):
+            return line
+    return lines[-1] if lines else ""
+
+
 def fetch_candidate(repo: Path, target: SourceTarget, *, timeout: int = FETCH_TIMEOUT) -> str:
     """单次 fetch 固定候选 OID（§15.1.3）。
 
@@ -708,15 +721,15 @@ def fetch_candidate(repo: Path, target: SourceTarget, *, timeout: int = FETCH_TI
         raise FetchError(f"git fetch 无法执行：{exc}") from exc
     if res.returncode != 0:
         stderr = (res.stderr or "").strip()
-        tail = stderr.splitlines()[-1] if stderr else str(res.returncode)
+        head = _git_error_head(stderr) or str(res.returncode)
         # 显式 refspec 拉不存在的远端分支：目标错误（invalid_ref），非网络故障
         if "couldn't find remote ref" in stderr:
             raise SourceUpdateError(
                 "invalid_ref",
-                f"远端不存在分支 {target.remote}/{target.branch}（{tail}）",
+                f"远端不存在分支 {target.remote}/{target.branch}（{head}）",
                 action="检查 --remote/--ref 是否正确",
             )
-        raise FetchError(f"git fetch 失败：{tail}", stderr=stderr)
+        raise FetchError(f"git fetch 失败：{head}", stderr=stderr)
     try:
         probe = _git(repo, "rev-parse", target.tracking_ref)
     except (OSError, subprocess.SubprocessError) as exc:

@@ -480,6 +480,82 @@ def test_flow_fetch_warning_degrades_offline(git_env: GitEnv, tmp_path, monkeypa
     assert report.step("pip").status == "ok"
     assert not report.has_failures
     assert report.has_warnings
+    # 不带语境的裸消息仍由流程补上「git fetch 失败」
+    assert src.message.startswith("git fetch 失败（网络不可达）：不改工作树")
+
+
+#: eval16 现场的 git stderr（BUG-1059）：多段说明以无前缀句子收尾，旧实现取最后一行只剩它。
+_GIT_FETCH_STDERR = (
+    "fatal: '/srv/git/lwa.git' does not appear to be a git repository\n"
+    "fatal: Could not read from remote repository.\n"
+    "\n"
+    "Please make sure you have the correct access rights\n"
+    "and the repository exists.\n"
+)
+
+
+def test_fetch_candidate_reports_primary_git_error_line(monkeypatch) -> None:
+    """fetch 失败消息取首个 ``fatal:`` 行（主因），不再丢成「…and the repository exists.」。"""
+    target = us.SourceTarget(
+        repo=Path("."), remote="origin", branch="main", from_upstream=False, head="0" * 40
+    )
+
+    class _Failed:
+        returncode = 128
+        stdout = ""
+        stderr = _GIT_FETCH_STDERR
+
+    monkeypatch.setattr(us.subprocess, "run", lambda *a, **k: _Failed())
+
+    with pytest.raises(us.FetchError) as excinfo:
+        us.fetch_candidate(Path("."), target)
+
+    assert excinfo.value.message == (
+        "git fetch 失败：fatal: '/srv/git/lwa.git' does not appear to be a git repository"
+    )
+    assert excinfo.value.stderr == _GIT_FETCH_STDERR.strip()  # 完整 stderr 仍随异常保留
+
+
+def test_fetch_candidate_without_fatal_line_falls_back_to_last_line(monkeypatch) -> None:
+    target = us.SourceTarget(
+        repo=Path("."), remote="origin", branch="main", from_upstream=False, head="0" * 40
+    )
+
+    class _Failed:
+        returncode = 1
+        stdout = ""
+        stderr = "remote: something went wrong\nremote: access denied\n"
+
+    monkeypatch.setattr(us.subprocess, "run", lambda *a, **k: _Failed())
+
+    with pytest.raises(us.FetchError) as excinfo:
+        us.fetch_candidate(Path("."), target)
+
+    assert excinfo.value.message == "git fetch 失败：remote: access denied"
+
+
+def test_flow_fetch_warning_has_single_prefix_and_primary_cause(
+    git_env: GitEnv, tmp_path, monkeypatch
+) -> None:
+    """流程层不再把已带「git fetch 失败」的消息再包一层，主因留在 warning 里。"""
+    from local_webpage_access import update_flow
+
+    ws_root = _make_workspace(tmp_path)
+    monkeypatch.setattr(update_flow, "run_pip_install", lambda repo: "pip ok")
+    message = "git fetch 失败：fatal: '/srv/git/lwa.git' does not appear to be a git repository"
+    monkeypatch.setattr(
+        update_flow.us,
+        "fetch_candidate",
+        lambda repo, target, **kw: (_ for _ in ()).throw(us.FetchError(message)),
+    )
+
+    report = run_update_flow(ws_root, _flow_options(git_env.repo))
+
+    src = report.step("sourceUpdate")
+    assert src.status == "warning"
+    assert src.message.count("git fetch 失败") == 1
+    assert src.message.startswith(message + "：不改工作树")
+    assert "and the repository exists" not in src.message
 
 
 def test_flow_dirty_rejected_inline_continues(git_env: GitEnv, tmp_path, monkeypatch) -> None:

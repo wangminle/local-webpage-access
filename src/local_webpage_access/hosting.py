@@ -433,6 +433,17 @@ def _version_major(version: str) -> int | None:
         return None
 
 
+def _is_yarn1_command(cmd: str | None) -> bool:
+    """判断命令是否调用 yarn 1（未钉版或主版本为 1，不含 yarn berry >=2）。"""
+    if not cmd:
+        return False
+    match = re.search(r"(?:^|\s)yarn(?:@([0-9A-Za-z._-]+))?(?:\s|$)", cmd)
+    if not match:
+        return False
+    pinned = match.group(1)
+    return pinned is None or (_version_major(pinned) or 0) == 1
+
+
 def _apply_engines_compat(
     install_cmd: str | None,
     work_dir: Path,
@@ -883,6 +894,15 @@ def build_and_host_frontend(
             if manifest.entry.build
             else None
         )
+        # BUG-1061：nodeEnginesIgnore=true 时，yarn 1 的 install 追加了 --ignore-engines，
+        # 但 build 阶段（如 corepack yarn@1.22.22 workspace ... run build）同样会执行
+        # engines.node 校验。向构建环境注入 YARN_IGNORE_ENGINES=1 覆盖整个安装+构建链路。
+        if (
+            selected_node is None
+            and bool(getattr(config, "nodeEnginesIgnore", False))
+            and (_is_yarn1_command(install_cmd) or _is_yarn1_command(build_cmd))
+        ):
+            build_env.setdefault("YARN_IGNORE_ENGINES", "1")
         # BUG-902：corepack 直跑改写不产生 yarn/pnpm shim——安装生命周期脚本与
         # build 脚本内部的嵌套 yarn/pnpm 调用（如 build: "yarn run compile"）
         # 会以 127 失败。在工作区生成 shim 目录并**追加**到 PATH（PATH 已有的
@@ -2835,7 +2855,10 @@ def _gateway_holds_static_port(
     if pid is None or not StaticGateway._pid_alive(pid):
         return Ownership.FOREIGN
     public = str(workspace.app_public(instance_id))
-    if not pid_cmdline_contains(pid, "http.server", str(port), public):
+    if not (
+        pid_cmdline_contains(pid, "http.server", str(port), public)
+        or pid_cmdline_contains(pid, "builtin_static_server", str(port), public)
+    ):
         return Ownership.FOREIGN
     if names is None:
         # lsof 缺失：监听者身份不可见，无法确证——维持放行但标记 UNKNOWN。

@@ -162,7 +162,9 @@ def test_enable_passes_spa_fallback_to_site_config(
     gateway: StaticGateway, workspace: Workspace, monkeypatch
 ) -> None:
     """enable(spa_fallback=True) 落盘的站点配置带 try_files 回退。"""
-    monkeypatch.setattr(StaticGateway, "_start_builtin", lambda self, iid, port, root: None)
+    monkeypatch.setattr(
+        StaticGateway, "_start_builtin", lambda self, iid, port, root, **kw: None
+    )
     monkeypatch.setattr(StaticGateway, "_stop_live_builtin_if_any", lambda self, iid: None)
     monkeypatch.setattr(StaticGateway, "_wait_until_healthy", lambda self, port: True)
     monkeypatch.setattr(StaticGateway, "_clear_stale_static_pid", lambda self, iid: None)

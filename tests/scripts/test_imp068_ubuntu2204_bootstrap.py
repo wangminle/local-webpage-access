@@ -429,3 +429,36 @@ def test_readme_quickstart_activates_venv_before_workspace_commands() -> None:
         assert "source .venv/bin/activate" in block, (
             f"README 第 {idx + 1} 行调用裸 lwa，但本段此前没有激活 venv"
         )
+
+
+def test_macos_script_uses_version_check_and_venv_entries() -> None:
+    """BUG-1048：macOS 参考脚本不能只看 python3 是否存在，也不能裸调 lwa。
+
+    装了 Xcode CLT 的 Mac 自带 /usr/bin/python3（3.9），命令存在性检查会跳过
+    brew 安装，随后用 3.9 建环境；脚本又从未建 venv，最后的裸 lwa setup
+    在无全局 lwa 的机器上必然 command not found。
+    """
+    script = render_setup_script("macos")
+    assert "sys.version_info >= (3, 13)" in script
+    assert "command -v python3" not in script
+    assert ".venv/bin/python -m pip install -e ." in script
+    assert ".venv/bin/lwa setup" in script
+    assert "\nlwa setup" not in script
+    assert "\npython3 -m pip install -e ." not in script
+
+
+def test_linux_script_guards_missing_venv_before_verification() -> None:
+    """BUG-1049：创建 venv 属于参考步骤，验证段必须给明确提示而非 No such file。"""
+    for distro in (("ubuntu", "22.04"), ("ubuntu", "24.10"), ("fedora", "99")):
+        script = render_setup_script("linux", distro=distro)
+        assert "[ ! -x .venv/bin/python ]" in script
+        assert "请先按上面的 Python 段创建 venv" in script
+        assert "[ -x .venv/bin/lwa ]" in script
+
+
+def test_windows_script_does_not_recommend_bare_pip() -> None:
+    """BUG-1050：Windows/WSL 参考脚本也必须走 seed venv，而不是裸 pip。"""
+    script = render_setup_script("windows")
+    assert "uv venv --seed --python 3.13 .venv" in script
+    assert ".venv/bin/python -m pip install -e ." in script
+    assert "（在 WSL 内）pip install -e ." not in script

@@ -623,8 +623,10 @@
             open: false,
             enabled: false,
             url: "",
+            network: "",
             draftEnabled: false,
             draftUrl: "",
+            draftHostNetwork: false,
             error: "",
             submitting: false,
             detecting: false,
@@ -937,6 +939,7 @@
           apiFetch(this, "/api/build-proxy").then(function (data) {
             self.buildProxy.enabled = !!data.enabled;
             self.buildProxy.url = data.url || "";
+            self.buildProxy.network = data.network || "";
           }).catch(function () { /* 顶栏状态失败时保持关闭，打开弹窗会再读一次 */ });
         },
         openBuildProxy: function () {
@@ -946,12 +949,15 @@
           apiFetch(this, "/api/build-proxy").then(function (data) {
             self.buildProxy.enabled = !!data.enabled;
             self.buildProxy.url = data.url || "";
+            self.buildProxy.network = data.network || "";
             self.buildProxy.draftEnabled = self.buildProxy.enabled;
             self.buildProxy.draftUrl = self.buildProxy.url;
+            self.buildProxy.draftHostNetwork = self.buildProxy.network === "host";
             self.buildProxy.open = true;
           }).catch(function (e) {
             self.buildProxy.draftEnabled = self.buildProxy.enabled;
             self.buildProxy.draftUrl = self.buildProxy.url;
+            self.buildProxy.draftHostNetwork = self.buildProxy.network === "host";
             self.buildProxy.error = e.message;
             self.buildProxy.open = true;
           });
@@ -986,11 +992,13 @@
             body: JSON.stringify({
               enabled: !!this.buildProxy.draftEnabled,
               url: (this.buildProxy.draftUrl || "").trim(),
+              network: this.buildProxy.draftHostNetwork ? "host" : "",
             }),
           }).then(function (data) {
             self.buildProxy.submitting = false;
             self.buildProxy.enabled = !!data.enabled;
             self.buildProxy.url = data.url || "";
+            self.buildProxy.network = data.network || "";
             self.buildProxy.open = false;
             self.toast(data.enabled ? "构建代理已启用，下一次构建生效" : "构建代理已关闭");
           }).catch(function (e) {
@@ -2187,6 +2195,7 @@
     '    <label class="build-proxy-enable"><input type="checkbox" v-model="buildProxy.draftEnabled" /> <span>启用</span></label>',
     '    <label class="remove-dialog-field"><span>代理地址</span>',
     '      <input type="text" placeholder="http://127.0.0.1:10808" autocomplete="off" spellcheck="false" :disabled="buildProxy.detecting" v-model="buildProxy.draftUrl" @keydown.enter="saveBuildProxy" /></label>',
+    '    <label class="build-proxy-enable"><input type="checkbox" v-model="buildProxy.draftHostNetwork" /> <span>构建使用宿主网络（原生 Linux Docker 且代理只监听 127.0.0.1 时勾选）</span></label>',
     '    <button class="btn" type="button" :disabled="buildProxy.detecting || buildProxy.submitting" @click="detectBuildProxy">{{ buildProxy.detecting ? "检测中…" : "检测系统代理" }}</button>',
     '    <p class="path-alias-error" :hidden="!buildProxy.error">{{ buildProxy.error }}</p>',
     '    <div class="remove-dialog-actions">',

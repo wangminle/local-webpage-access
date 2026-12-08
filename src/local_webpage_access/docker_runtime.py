@@ -160,6 +160,30 @@ def registry_timeout_hint(text: str | None) -> str:
     return "\n".join(lines)
 
 
+# BuildKit 构建输出的标志行：步骤失败/命令回显、进度步骤或 RPC 中断。
+_BUILDKIT_PROCESS_RE = re.compile(
+    r"(?m)^(?:#\d+ ERROR: process |(?:ERROR: failed to build: )?failed to solve: process |"
+    r"#\d+\s+\[|failed to receive status:)"
+)
+
+
+def _clip_clean_tail(blob: str, room: int) -> str:
+    """BUG-1064：无论是否有归因提示，BuildKit 输出都先去回显再按整行截尾。"""
+    if not blob or room <= 0:
+        return ""
+    from local_webpage_access.build_diagnostics import strip_buildkit_echo
+
+    source = blob
+    if _BUILDKIT_PROCESS_RE.search(blob):
+        actual = strip_buildkit_echo(blob, drop_trace=True)
+        if actual.strip():
+            source = actual
+    head = source[-room:]
+    if len(source) > room and "\n" in head:
+        head = head.split("\n", 1)[1]  # 按字符截尾的首行是半行，丢掉
+    return head
+
+
 def _error_summary_with_hint(
     text: str | None, limit: int = 1200, *, proxy_env: dict[str, str] | None = None
 ) -> str:
@@ -169,6 +193,9 @@ def _error_summary_with_hint(
     None 表示未配置工作区代理、构建沿用父进程环境，诊断回退读进程
     ``os.environ``；配置 buildProxy 时必须传构建时使用的环境，否则网络类
     失败会误报「构建环境未设置 HTTP_PROXY/HTTPS_PROXY」。
+
+    BuildKit 失败输出的原始尾部是 ``failed to solve: process "<长命令>"`` 的命令
+    回显，真正的报错行在其之前：这类输出附的是去回显后的失败步骤输出。
     """
     from local_webpage_access.build_diagnostics import classify_build_failure
 
@@ -193,9 +220,9 @@ def _error_summary_with_hint(
             )
     extra = "\n".join(extras)
     if not extra:
-        return blob[-limit:] if blob else ""
+        return _clip_clean_tail(blob, limit)
     room = max(0, limit - len(extra) - 4)
-    head = blob[-room:] if room else ""
+    head = _clip_clean_tail(blob, room) if room else ""
     summary = f"{extra}\n——\n{head}" if head else extra
     return summary[:limit]
 
@@ -851,7 +878,9 @@ class DockerRuntime:
                 "镜像构建使用工作区代理 %s",
                 proxy.redacted_url(),
             )
-            if proxy.uses_loopback_host():
+            if proxy.uses_host_network():
+                log.info("镜像构建使用宿主网络（buildProxy.network=host），可直接访问宿主回环代理")
+            elif proxy.uses_loopback_host():
                 # BUG-968：容器内安装改经 host.docker.internal 访问宿主机，
                 # 代理只监听 127.0.0.1 时仍会连接失败，必须提前说清。
                 from local_webpage_access.config import HOST_GATEWAY_NAME
@@ -859,7 +888,9 @@ class DockerRuntime:
                 log.warning(
                     "代理 %s 指向宿主机回环：容器内安装将改用 %s 访问宿主机，"
                     "请确认代理允许来自宿主机网络的连接"
-                    "（如开启「允许局域网连接」/监听 0.0.0.0）",
+                    "（如开启「允许局域网连接」/监听 0.0.0.0）；"
+                    "原生 Linux Docker 上代理仅监听 127.0.0.1 时桥接网络不可达，"
+                    "可设置 buildProxy.network: host",
                     proxy.redacted_url(),
                     HOST_GATEWAY_NAME,
                 )
@@ -954,7 +985,7 @@ class DockerRuntime:
     ) -> ComposeResult:
         """``docker compose stop``（WBS-14.04）——停止但不删除容器。"""
         result = _execute(
-            self._compose_cmd(instance_id, "stop"),
+            self._teardown_cmd(instance_id, "stop"),
             cwd=self.workspace.app_dir(instance_id),
             log_path=log_path or self.workspace.app_logs(instance_id) / _RUN_LOG,
             timeout=timeout,
@@ -1012,7 +1043,7 @@ class DockerRuntime:
         会删除容器与网络；``remove_volumes=True`` 同时删命名卷。
         实例的 bind mount（``data/``）不受影响。
         """
-        args = self._compose_cmd(instance_id, "down")
+        args = self._teardown_cmd(instance_id, "down")
         if remove_volumes:
             args.append("-v")
         result = _execute(
@@ -1203,34 +1234,11 @@ class DockerRuntime:
         ps_args = ("ps", "--all", "-q") if all_containers else ("ps", "-q")
         missing_compose = not self.workspace.app_compose_path(instance_id).exists()
         if missing_compose:
-            try:
-                manifest = InstanceManifest.load(self.workspace.app_manifest_path(instance_id))
-            except SchemaError as exc:
-                raise DockerError(
-                    f"查询容器失败（实例 {instance_id}）：无法读取 manifest 容器身份：{exc}",
-                    instance_id=instance_id, action="ps",
-                ) from exc
-            container = manifest.container
-            if manifest.id != instance_id or container is None or not container.serviceName.strip():
-                raise DockerError(
-                    f"查询容器失败（实例 {instance_id}）：manifest 容器身份不完整或不匹配",
-                    instance_id=instance_id, action="ps",
-                )
-            # 与 generate_compose 的 name 渲染规则保持一致，不从目录或缓存 id 猜身份。
-            project = container.projectName
-            if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", project or ""):
-                project = manifest.id
-            # Compose 将顶层 name 转小写并移除点号等字符后再写入 project label。
-            project = re.sub(r"[^a-z0-9_-]", "", project.lower()).lstrip("_-")
-            if not project:
-                raise DockerError(
-                    f"查询容器失败（实例 {instance_id}）：manifest 项目身份无效",
-                    instance_id=instance_id, action="ps",
-                )
+            project, service = self._missing_compose_identity(instance_id)
             command = [
                 "docker", *ps_args,
                 "--filter", f"label=com.docker.compose.project={project}",
-                "--filter", f"label=com.docker.compose.service={container.serviceName}",
+                "--filter", f"label=com.docker.compose.service={service}",
             ]
         else:
             command = self._compose_cmd(instance_id, *ps_args)
@@ -1396,7 +1404,7 @@ class DockerRuntime:
         「查不到」误当成「已停止」。
         """
         result = _execute(
-            self._compose_cmd(instance_id, "ps", "--format", "json", "--all"),
+            self._ps_cmd(instance_id),
             cwd=self.workspace.app_dir(instance_id),
             timeout=_QUERY_TIMEOUT,
         )
@@ -1483,6 +1491,128 @@ class DockerRuntime:
         cmd += list(args)
         return cmd
 
+    def _missing_compose_identity(
+        self, instance_id: str, *, what: str = "查询容器失败"
+    ) -> tuple[str, str]:
+        """``compose.yaml`` 缺失时实例在 Docker 里的固定身份 ``(project, service)``。
+
+        文件缺失本身不能证明旧容器及其数据不存在（BUG-429）。project 按
+        ``generate_compose`` 的 name 渲染规则从 manifest 推出，不从目录或缓存 id
+        猜身份。身份读不到或不完整时抛 :class:`DockerError`（``what`` 是文案开头），
+        调用方须 fail-safe。
+        """
+        try:
+            manifest = InstanceManifest.load(self.workspace.app_manifest_path(instance_id))
+        except SchemaError as exc:
+            raise DockerError(
+                f"{what}（实例 {instance_id}）：无法读取 manifest 容器身份：{exc}",
+                instance_id=instance_id, action="ps",
+            ) from exc
+        container = manifest.container
+        if manifest.id != instance_id or container is None or not container.serviceName.strip():
+            raise DockerError(
+                f"{what}（实例 {instance_id}）：manifest 容器身份不完整或不匹配",
+                instance_id=instance_id, action="ps",
+            )
+        # 与 generate_compose 的 name 渲染规则保持一致，不从目录或缓存 id 猜身份。
+        project = container.projectName
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", project or ""):
+            project = manifest.id
+        # Compose 将顶层 name 转小写并移除点号等字符后再写入 project label。
+        project = re.sub(r"[^a-z0-9_-]", "", project.lower()).lstrip("_-")
+        if not project:
+            raise DockerError(
+                f"{what}（实例 {instance_id}）：manifest 项目身份无效",
+                instance_id=instance_id, action="ps",
+            )
+        return project, container.serviceName
+
+    def _ps_cmd(self, instance_id: str) -> list[str]:
+        """``ps`` 观测命令；``compose.yaml`` 缺失时退回 ``-p <project>``（只读）。"""
+        args = ("ps", "--format", "json", "--all")
+        if self.workspace.app_compose_path(instance_id).exists():
+            return self._compose_cmd(instance_id, *args)
+        try:
+            project, service = self._missing_compose_identity(instance_id)
+        except DockerError:
+            # 身份不可得：沿用原命令，由它报出缺失的文件，调用方按「无容器」处理。
+            return self._compose_cmd(instance_id, *args)
+        return ["docker", "compose", "-p", project, *args, service]
+
+    def _teardown_cmd(self, instance_id: str, *args: str) -> list[str]:
+        """``stop`` / ``down`` 命令；``compose.yaml`` 缺失时按项目标签收回实例资源。
+
+        首次启动失败的回滚会删掉本次生成的 ``compose.yaml``；其后实例若仍留有
+        容器与网络（BUG-1053），带 ``-f`` 的命令只会报文件不存在。Compose 不依赖
+        文件也能按 ``-p <project>`` 定位并回收。销毁前先核对带本项目标签的容器
+        都建自本实例的 ``docker/`` 目录，避免误删别的工作区同名实例的资源。
+        """
+        if self.workspace.app_compose_path(instance_id).exists():
+            return self._compose_cmd(instance_id, *args)
+        action = args[0] if args else "down"
+        what = f"Docker {action} 失败"
+        project, _service = self._missing_compose_identity(instance_id, what=what)
+        self._assert_project_owned(instance_id, project, action=action)
+        log.info(
+            "实例 %s 的 compose.yaml 缺失，按项目标签 %s 收回其容器与网络", instance_id, project
+        )
+        return ["docker", "compose", "-p", project, *args]
+
+    def _assert_project_owned(self, instance_id: str, project: str, *, action: str) -> None:
+        """带 ``project`` 标签的容器必须都建自本实例的 ``docker/`` 目录。
+
+        Compose 把 compose 文件所在目录记在 ``com.docker.compose.project.working_dir``
+        标签里。实例 id 在两个工作区重名时 project 标签相同，少了这道核对，
+        ``-p`` 回收会连别的工作区的容器一起删。查询失败或标签对不上一律中止。
+        """
+        cwd = self.workspace.app_dir(instance_id)
+
+        def refuse(detail: str) -> DockerError:
+            return DockerError(
+                f"Docker {action} 失败（实例 {instance_id}）：{detail}",
+                instance_id=instance_id,
+                action=action,
+            )
+
+        listed = _execute(
+            ["docker", "ps", "-aq", "--filter", f"label=com.docker.compose.project={project}"],
+            cwd=cwd,
+            timeout=_QUERY_TIMEOUT,
+        )
+        ids = listed.stdout.split() if listed.ok else []
+        if not ids:
+            if not listed.ok:
+                raise refuse(
+                    "compose.yaml 缺失，且无法核对容器归属："
+                    f"{(listed.stderr or listed.stdout).strip()[:200] or '无详细输出'}"
+                )
+            return
+        inspected = _execute(
+            [
+                "docker", "inspect", "--format",
+                '{{index .Config.Labels "com.docker.compose.project.working_dir"}}',
+                *ids,
+            ],
+            cwd=cwd,
+            timeout=_QUERY_TIMEOUT,
+        )
+        if not inspected.ok:
+            raise refuse(
+                "compose.yaml 缺失，且无法核对容器归属："
+                f"{(inspected.stderr or inspected.stdout).strip()[:200] or '无详细输出'}"
+            )
+        try:
+            expected = self.workspace.app_docker(instance_id).resolve()
+        except OSError as exc:
+            raise refuse(f"compose.yaml 缺失，且无法确定本实例目录：{exc}") from exc
+        labels = inspected.stdout.splitlines()
+        foreign = sum(1 for label in labels if not _same_directory(label.strip(), expected))
+        if foreign or len(labels) != len(ids):
+            raise refuse(
+                f"compose.yaml 缺失，且 {foreign or len(ids)} 个带本项目标签（{project}）的容器"
+                "不属于本工作区，已中止以免误删其他实例的资源；请恢复 docker/compose.yaml 后重试"
+            )
+
     def _event(self, instance_id: str, event_type: str, message: str) -> None:
         """记录状态变化事件（WBS-14.15）。registry 未设置时跳过。"""
         if self.registry is None:
@@ -1491,6 +1621,16 @@ class DockerRuntime:
             self.registry.add_event(instance_id, event_type, message)
         except Exception:  # noqa: BLE001
             log.exception("写入事件失败")
+
+
+def _same_directory(label: str, expected: Path) -> bool:
+    """compose 的 ``working_dir`` 标签是否指向 ``expected``（按解析后的真实路径比较）。"""
+    if not label:
+        return False
+    try:
+        return Path(label).resolve() == expected
+    except OSError:
+        return False
 
 
 # ---- 模块级便捷函数 ----------------------------------------------------------

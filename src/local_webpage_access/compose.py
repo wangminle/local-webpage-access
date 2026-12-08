@@ -194,9 +194,23 @@ def _build_extra_hosts_block(config: Config | None = None) -> str:
     proxy = config.buildProxy
     if not proxy.proxy_env() or not proxy.uses_loopback_host():
         return ""
+    if proxy.uses_host_network():
+        # BUG-1067：宿主网络下回环地址原样可用，不需要网关映射。
+        return ""
     from local_webpage_access.config import HOST_GATEWAY_NAME
 
     return f'      extra_hosts:\n        - "{HOST_GATEWAY_NAME}:host-gateway"\n'
+
+
+def _build_network_block(config: Config | None = None) -> str:
+    """BUG-1067 / issue #159：代理启用且配置 ``network: host`` 时，构建走宿主网络。
+
+    原生 Linux Docker 的桥接网络（即使有 host-gateway 映射）访问不到仅监听
+    宿主回环的代理；``build.network: host`` 让构建容器共享宿主网络栈。
+    """
+    if config is None or not config.buildProxy.uses_host_network():
+        return ""
+    return "      network: host\n"
 
 
 def _compose_literal_scalar(value: str) -> str:
@@ -315,7 +329,7 @@ def generate_compose(
         extra_environment=extra_environment,
         user_block=user_block,
         build_args_block=_build_args_block(manifest, config),
-        build_extra_hosts_block=_build_extra_hosts_block(config),
+        build_extra_hosts_block=_build_network_block(config) + _build_extra_hosts_block(config),
     )
     # WBS-25.03/04/05：自检生成的 compose 是否含 critical 安全问题
     # （模板本身安全；此检查防止模板被改动或 skill 覆盖后引入风险）。

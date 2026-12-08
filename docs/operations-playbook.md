@@ -34,7 +34,7 @@ uv venv --seed --python 3.13 .venv
 .venv/bin/lwa setup
 ```
 
-为什么 `--python 3.13` 不能省：不写这一项时，uv 的选版优先级会让宿主的 `.python-version`、或机器上更新版本的解释器（3.14 之类）胜出，建出来的地址是 LWA 未验证的组合；写死 3.13 才是可复现的起点。想换版本时改这一处即可，其余命令不用动。
+为什么 `--python 3.13` 不能省：不写这一项时，uv 的选版优先级会让宿主的 `.python-version`、或机器上更新版本的解释器（3.14 之类）胜出，同一份步骤在不同机器上就会建出不同版本。LWA 的依赖声明是 `>=3.13`（Ubuntu 26.04 等新发行版自带的 3.14 也可用，生产上已有 3.14 实例），但文档与 CI 以 3.13 为可复现基线；写死 3.13 是为了结果可复现，想换版本时改这一处即可。
 
 为什么 `--seed` 不能省：`lwa update` 用**当前解释器**的 `-m pip` 安装新版本（issue #27 的预检也据此阻断）。venv 里没有 pip 模块时，升级会停在「代码已快进、运行环境没跟上」的中间态，而恢复链本身又依赖缺失的 pip。
 
@@ -421,11 +421,16 @@ lwa rollback <id> [--to <build-id>] [--yes]
 ### 构建慢 / pip 下载失败（issue #18，V0.8.9）
 
 生成的 Dockerfile pip 层按源链执行：**主源 → `pipFallbacks` 逐段 `||`**（china
-默认阿里云 → 官方 PyPI → 腾讯云），每段 `--retries 3 --timeout 60`。排障口径：
+默认阿里云 → 官方 PyPI → 腾讯云），每段 `--retries 3 --timeout 60`。排障口径（构建失败
+消息先给归因提示，再附失败步骤的实际输出；完整命令与全程输出见
+`apps/<id>/logs/build.log`）：
 
 - **构建报「依赖安装失败」并带换源提示** → 三段源全部硬故障：查 LWA 机器的
   出网/代理（`https_proxy` 对 git 生效，对 Docker 构建内的 pip 不生效——构建
   网络由 Docker 管理），或临时 `buildMirrors.enabled: false` 走官方源重试。
+- **pip 报 `No matching distribution found` / `Could not find a version`** →
+  消息提示 pip 在当前源找不到可用版本：可能是源不可达或未同步，也可能是包名、
+  版本号写错。先按上一条排查出网/代理或换源；仍报错则核对依赖清单。
 - **构建极慢但最终成功** → 主源限速（`||` 不切走慢而能通的源）：换主源
   （`buildMirrors.pip`，如清华 `https://pypi.tuna.tsinghua.edu.cn/simple`），
   或给 Docker 配 registry 代理之外再配 build 网络代理。
@@ -444,6 +449,9 @@ lwa rollback <id> [--to <build-id>] [--yes]
 - **镜像源不可达**（`Failed to fetch` / `Connection failed`）→ 调 `aptFallbacks` /
   `aptRetries` / `aptTimeout`，或把包装入 `systemDeps` 后 rebuild。构建长时间卡在 apt 而不报错时，
   设 `aptBudget`（每个源的总时间预算，秒）让慢源到点切换。
+- **`E: Unable to locate package`，失败步骤里没有拉取失败特征** → 多为包名写错、
+  当前镜像源没有该包，或 `apt-get update` 失败导致索引为空。先核对 `systemDeps`
+  里的包名；换源参数同上一条。
 - **cannot allocate memory / OOMKilled** → 提高 Docker Desktop 内存，避免并发构建。
 - **仅出现 Killed** → 原因未确认，结合 ExitCode / OOMKilled 与日志，不要直接当成 VM 内存不足。
 - **No space left on device** → `docker builder prune`。

@@ -70,6 +70,25 @@ def test_concat_context_literal_not_extracted() -> None:
     assert _extract_api_paths('af="/demo/"+"/api/x"') == []
 
 
+def test_template_literal_static_path_extracted() -> None:
+    """无插值的模板字面量也是绝对路径证据；带插值则不是完整路径。"""
+    assert _extract_api_paths("fetch(`/api/v1/members`)") == ["/api/v1/members"]
+    assert _extract_api_paths("fetch(`/api/${id}`)") == []
+
+
+def test_indirect_concat_variable_is_not_absolute_evidence() -> None:
+    """BUG-1047：变量间接拼接（base + 路径变量）不得被当成死写绝对路径。"""
+    js = 'const P = "/demo"; const EP = "/api/v1/members"; fetch(P + EP);'
+    assert _extract_api_paths(js) == []
+    # 直接使用变量、或绝对 base 在左侧拼接时仍是绝对证据。
+    assert _extract_api_paths('const EP = "/api/v1/members"; fetch(EP);') == [
+        "/api/v1/members"
+    ]
+    assert _extract_api_paths('const API = "/api"; fetch(API + "/v1/members");') == [
+        "/api"
+    ]
+
+
 def test_extract_api_paths_keeps_root_trailing_slash() -> None:
     """`fetch("/api/")` 必须抽到带尾斜杠的根路径，不能漏成默认兜底。"""
     assert _extract_api_paths('fetch("/api/")') == ["/api/"]
@@ -130,6 +149,21 @@ def test_mismatch_with_prefixed_auth_route(monkeypatch) -> None:
         prefixed=_probe(status=401, length=31, ctype="application/json"),
     )
     assert rep.api_findings[0].mismatch is True
+
+
+def test_root_html_fallback_is_not_route_exists(monkeypatch) -> None:
+    """BUG-1047：入口根返回 200 text/html 只是根站/SPA 回退，不能证明 API 存在。"""
+    rep = _run_check(
+        monkeypatch,
+        'fetch("/api/items")',
+        absolute=_probe(status=200, length=512, ctype="text/html"),
+        prefixed=_probe(status=200, length=64, ctype="application/json"),
+        openapi_methods={},
+    )
+    assert rep.api_findings[0].mismatch is True
+    assert rep.status == "warn"
+    assert any("HTML 回退" in f for f in rep.findings)
+    assert not any("0 字节" in f for f in rep.findings)
 
 
 def test_absolute_route_exists_is_not_mismatch(monkeypatch) -> None:
@@ -448,6 +482,39 @@ def test_openapi_does_not_explain_prefixed_204(monkeypatch) -> None:
     assert rep.status == "warn"
     assert any("路径错位" in f for f in rep.findings)
     assert not any("GET 404 为预期" in n for n in rep.notes)
+
+
+@pytest.mark.parametrize("status", [204, 205])
+def test_prefixed_no_content_success_with_html_type_is_route_exists(
+    monkeypatch, status: int
+) -> None:
+    """BUG-1047：204/205 无正文，即使 Content-Type 是 text/html 也证明路由到达。
+
+    SPA 回退必须“带正文”；无正文成功码被当成 HTML 回退会漏报真实错位。
+    """
+    rep = _run_check(
+        monkeypatch,
+        'fetch("/api/items")',
+        absolute=_probe(status=404, length=22, ctype="application/json"),
+        prefixed=_probe(status=status, length=0, ctype="text/html"),
+        openapi_methods={},
+    )
+    assert rep.api_findings[0].mismatch is True
+    assert rep.status == "warn"
+    assert not any("HTML 回退" in n for n in rep.notes)
+
+
+def test_uncertain_note_describes_empty_200_not_only_404(monkeypatch) -> None:
+    """BUG-1047：两端都空 200 时提示不得说成“均 404”。"""
+    rep = _run_check(
+        monkeypatch,
+        'fetch("/api/items")',
+        absolute=_probe(status=200, length=0, ctype="application/json"),
+        prefixed=_probe(status=200, length=0, ctype="application/json"),
+        openapi_methods={},
+    )
+    assert rep.api_findings[0].uncertain is True
+    assert any("空 200" in n for n in rep.notes)
 
 
 def test_openapi_verbs_strip_query_and_keep_trailing_slash() -> None:

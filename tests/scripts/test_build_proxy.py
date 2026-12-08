@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
 import pytest
 from fastapi.testclient import TestClient
 
+from local_webpage_access import build_proxy
 from local_webpage_access.build_proxy import (
     merge_into,
     subprocess_env,
@@ -287,7 +290,7 @@ def test_manager_dialog_api_persists_and_rejects_a_bad_url(
     with TestClient(app) as client:
         current = client.get("/api/build-proxy", headers=headers)
         assert current.status_code == 200
-        assert current.json() == {"enabled": False, "url": ""}
+        assert current.json() == {"enabled": False, "url": "", "network": ""}
 
         rejected = client.put(
             "/api/build-proxy",
@@ -364,7 +367,7 @@ def test_manager_build_proxy_rejects_string_bool(workspace: Workspace, registry)
         )
         assert resp.status_code == 400
         current = client.get("/api/build-proxy", headers=headers)
-        assert current.json() == {"enabled": False, "url": ""}
+        assert current.json() == {"enabled": False, "url": "", "network": ""}
 
 
 def test_manager_build_proxy_get_reflects_cli_disk_changes(
@@ -380,6 +383,7 @@ def test_manager_build_proxy_get_reflects_cli_disk_changes(
         assert client.get("/api/build-proxy", headers=headers).json() == {
             "enabled": False,
             "url": "",
+            "network": "",
         }
         # 模拟 CLI 直接写 config.json（未经过 API，内存 app.state 保持旧值）。
         write_build_proxy(
@@ -391,7 +395,56 @@ def test_manager_build_proxy_get_reflects_cli_disk_changes(
         assert current.json() == {
             "enabled": True,
             "url": "http://127.0.0.1:10812",
+            "network": "",
         }
+
+
+@pytest.mark.parametrize("initial, explicit", [("", "host"), ("host", ""), ("host", None)])
+def test_legacy_build_proxy_save_preserves_concurrent_network_change(
+    workspace: Workspace, registry, monkeypatch, initial: str, explicit: str | None
+) -> None:
+    """BUG-1069：旧请求省略 network，并发设置或清除后应保留磁盘最新值。"""
+    workspace.config_path.write_text(example_config_text(), encoding="utf-8")
+    write_build_proxy(workspace.config_path, BuildProxy(network=initial))
+    token = ensure_token(workspace)
+    app = create_app(workspace, load_config(workspace), registry, token=token)
+    headers = {"Authorization": f"Bearer {token}"}
+    legacy_url = "http://127.0.0.1:10812"
+    explicit_url = "http://127.0.0.1:10813"
+    legacy_ready = Event()
+    resume_legacy = Event()
+
+    def pause_before_save(path, proxy, **kwargs):
+        if proxy.url == legacy_url:
+            legacy_ready.set()
+            assert resume_legacy.wait(10)
+        return write_build_proxy(path, proxy, **kwargs)
+
+    monkeypatch.setattr(build_proxy, "write_build_proxy", pause_before_save)
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as executor:
+        legacy = executor.submit(
+            client.put,
+            "/api/build-proxy",
+            headers=headers,
+            json={"enabled": True, "url": legacy_url},
+        )
+        try:
+            assert legacy_ready.wait(10)
+            response = client.put(
+                "/api/build-proxy",
+                headers=headers,
+                json={"enabled": True, "url": explicit_url, "network": explicit},
+            )
+            assert response.status_code == 200
+            assert response.json()["network"] == (explicit or "")
+        finally:
+            resume_legacy.set()
+        legacy_response = legacy.result(timeout=10)
+
+    assert legacy_response.status_code == 200
+    assert legacy_response.json()["network"] == (explicit or "")
+    saved = load_config(workspace).buildProxy
+    assert (saved.enabled, saved.url, saved.network) == (True, legacy_url, explicit or "")
 
 
 def test_proxy_save_does_not_recreate_the_running_container(

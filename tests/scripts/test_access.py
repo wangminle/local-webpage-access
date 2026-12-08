@@ -16,6 +16,7 @@ import json
 import sys
 import socketserver
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -25,6 +26,7 @@ from local_webpage_access.access import (
     _extract_api_paths,
     _extract_js_bundle_paths,
     _fetch_text,
+    _http_get,
     format_rebuild_advice,
     format_review_report,
     instance_still_has_imp023,
@@ -1346,9 +1348,9 @@ def test_enumerate_workspace_builtin_pids_parses_pgrep_lf(workspace, config, mon
     found = gateway._enumerate_workspace_builtin_pids()
     assert captured["cmd"][0] == "pgrep"
     if sys.platform.startswith("linux"):
-        assert captured["cmd"][1:3] == ["-af", "http.server"]
+        assert captured["cmd"][1:3] == ["-af", "http.server|builtin_static_server"]
     else:
-        assert captured["cmd"][1:3] == ["-lf", "http.server"]
+        assert captured["cmd"][1:3] == ["-lf", "http.server|builtin_static_server"]
     assert found == [(65599, "demo-static")]
 
     # Darwin -af 形态：只有 PID → 应被过滤（无 cmdline）
@@ -1373,8 +1375,13 @@ def test_fetch_text_marks_probe_param(monkeypatch) -> None:
     class _Resp:
         status = 200
 
-        def read(self):
-            return b"<html>alias entry</html>"
+        def __init__(self) -> None:
+            self._body: bytes | None = b"<html>alias entry</html>"
+
+        def read(self, _size: int = -1) -> bytes:
+            chunk = self._body or b""
+            self._body = None
+            return chunk
 
         def __enter__(self):
             return self
@@ -2324,3 +2331,61 @@ def test_review_warns_about_benchmark_urls_even_when_local_http_works(
     monkeypatch.setattr(access_mod, "_http_get", lambda url, **kwargs: _probe_ok(url))
     monkeypatch.setattr(access_mod, "_fetch_text", lambda *a, **kw: None)
     assert review_access(workspace, config, registry).overall == "warn"
+
+
+class _StreamingHandler(http.server.BaseHTTPRequestHandler):
+    """持续输出 3 秒的流式响应（SSE/日志流形态）；单次 socket timeout 不会触发。"""
+
+    def do_GET(self):  # noqa: N802
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        deadline = time.monotonic() + 3
+        try:
+            while time.monotonic() < deadline:
+                self.wfile.write(b"data: x\n\n")
+                self.wfile.flush()
+                time.sleep(0.01)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def log_message(self, *a):  # noqa: ARG002
+        pass
+
+
+def _start_streaming_server():
+    port = _free_port()
+    httpd = socketserver.ThreadingTCPServer(("127.0.0.1", port), _StreamingHandler)
+    httpd.daemon_threads = True
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return port, httpd
+
+
+def test_http_get_bounds_streaming_body_read():
+    """BUG-1047：流式端点不得让访问复核无限挂起（按总时限放弃）。"""
+    port, httpd = _start_streaming_server()
+    started = time.monotonic()
+    try:
+        probe = _http_get(f"http://127.0.0.1:{port}/api/events", timeout=0.2)
+        elapsed = time.monotonic() - started
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert elapsed < 1.5
+    assert probe.status_code == 200
+    assert probe.content_length >= 1
+    assert probe.note == "TIMEOUT"
+
+
+def test_fetch_text_bounds_streaming_body_read():
+    """BUG-1047：入口 HTML 拉取同样按总时限放弃，不无限等待。"""
+    port, httpd = _start_streaming_server()
+    started = time.monotonic()
+    try:
+        html = _fetch_text(f"http://127.0.0.1:{port}/", timeout=0.2)
+        elapsed = time.monotonic() - started
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert html is None
+    assert elapsed < 1.5

@@ -81,6 +81,17 @@ def _version_note(desc: us.CommitDescriptor | None) -> str:
     return desc.head[:12]
 
 
+def _fetch_failure_reason(exc: us.FetchError) -> str:
+    """sourceUpdate warning 的失败原因（BUG-1059）。
+
+    FetchError 的消息多数已自带 ``git fetch`` 语境，外层再包一层会得到
+    「git fetch 失败（git fetch 失败：…）」；只有不带语境的裸消息才补前缀。
+    """
+    if exc.message.startswith("git fetch"):
+        return exc.message
+    return f"git fetch 失败（{exc.message}）"
+
+
 def _dry_run_source_step(repo: Path | None, options: UpdateOptions) -> StepResult:
     """dry-run 源码预览：零写入（不联网、不 fetch、不取锁），标 fresh=false。"""
     if repo is None:
@@ -346,7 +357,7 @@ def run_update_flow(
                 StepResult(
                     "sourceUpdate",
                     "warning",
-                    f"git fetch 失败（{exc.message}）：不改工作树，"
+                    f"{_fetch_failure_reason(exc)}：不改工作树，"
                     "以本地代码继续；检查网络/代理后重试可拉取新版本",
                     extra={"errorKind": "fetch_failed"},
                 )

@@ -28,8 +28,21 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from yaml.nodes import MappingNode, ScalarNode
 
+from local_webpage_access.atomic_io import atomic_write_text
 from local_webpage_access.config import Config
+from local_webpage_access.config_edit import (
+    apply_edits,
+    compose_mapping,
+    config_save_lock,
+    flow_entry,
+    flow_mapping_insert_edit,
+    mapping_pair,
+    replace_span_edit,
+    uses_json_keys,
+)
+from local_webpage_access.errors import ConfigError
 from local_webpage_access.import_activity import (
     DEFAULT_IDLE_WAIT,
     wait_until_import_idle,
@@ -52,6 +65,9 @@ _RESTARTABLE_STATUSES = frozenset({"running", "stopped", "failed"})
 
 # pip install 超时（大依赖网络慢，留足窗口）
 _PIP_TIMEOUT = 300
+
+# migrate_config_defaults 未写回时附在返回列表末尾的说明前缀（仅供报告展示）。
+_MIGRATE_NOTE_PREFIX = "未写回："
 
 
 # ---- 数据结构 --------------------------------------------------------------
@@ -420,20 +436,175 @@ def sync_templates(ws: Workspace) -> tuple[list[str], list[str], list[str]]:
     return _sync_bundled(_BUNDLED_TEMPLATES, ws.templates, force=True)
 
 
-def _deep_merge_defaults(defaults: dict, existing: dict) -> dict:
-    """深层合并：existing 的值优先；同为 dict 的键递归补齐 defaults 的子键。
+def _nested_missing_defaults(defaults: dict, existing: dict) -> dict[str, dict]:
+    """顶层字段里缺失的嵌套子键：``{字段: {子键: 默认值}}``。"""
+    nested: dict[str, dict] = {}
+    for key, default_value in defaults.items():
+        current_value = existing.get(key)
+        if isinstance(default_value, dict) and isinstance(current_value, dict):
+            child_missing = {
+                child: value
+                for child, value in default_value.items()
+                if child not in current_value
+            }
+            if child_missing:
+                nested[key] = child_missing
+    return nested
 
-    避免 ``{**defaults, **existing}`` 对 ``portPool``/``defaultResourceLimits``/
-    ``staticRateLimit`` 等嵌套字段做整体覆盖——旧配置只写了部分子键时，缺失子键
-    从 defaults 补齐而非丢失（已有的子键仍保留用户值）。
+
+def _insert_block_children(updated_raw: str, key: str, nested_missing: dict) -> str | None:
+    """把 ``nested_missing`` 子键插进块状 ``key:`` 段的末尾；找不到该段返回 ``None``。"""
+    lines = updated_raw.splitlines(keepends=True)
+    start = None
+    key_prefix = f"{key}:"
+    for i, line in enumerate(lines):
+        stripped = line.rstrip("\r\n")
+        if stripped == key_prefix:
+            start = i
+            break
+        # 评审-组6：`portPool:  # 端口池` 行尾注释此前精确匹配失败 → 嵌套
+        # 缺省子键静默不补；先剥行尾注释再匹配
+        comment_stripped = stripped.split("#", 1)[0].rstrip()
+        if comment_stripped == key_prefix:
+            start = i
+            break
+    if start is None:
+        return None
+    end = start + 1
+    while end < len(lines) and (
+        lines[end].startswith((" ", "\t")) or not lines[end].strip()
+    ):
+        end += 1
+    fragment = yaml.safe_dump(nested_missing, allow_unicode=True, sort_keys=False)
+    lines[end:end] = ["  " + line for line in fragment.splitlines(keepends=True)]
+    return "".join(lines)
+
+
+@dataclass
+class _ConfigMigration:
+    """配置迁移的改写计划（纯文本计算结果，尚未触盘）。"""
+
+    updated: str
+    #: 改写前加载到的配置数据（非映射时为空）
+    existing: dict
+    #: 补齐的顶层键
+    missing: list[str]
+    #: 实际并入的嵌套子键（块状段落定位失败时该键不在此列，保持原样）
+    nested_done: dict[str, dict]
+    #: 旧 ``staticGateway: nginx`` 是否已改写为 builtin
+    legacy_nginx: bool
+
+
+def _plan_config_migration(raw: str, defaults: dict) -> _ConfigMigration:
+    """计算补齐缺省字段后的配置全文；无法安全改写时抛 :class:`ConfigError`。
+
+    BUG-1054：顶层 flow 映射此前被写成两个文档（eval16 首轮 manager 起不来）。
+    BUG-356：只把缺失键追加/嵌入原文，保留注释、键顺序与用户格式。
+    CHK-115：flow-style（``portPool: {start: …}``）也须补齐嵌套缺省子键。
+    BUG-1054：顶层为 flow 映射（含 JSON 写法）时，块状键只能并进 ``}`` 之内——
+    追加在闭合括号之后会得到两个文档，manager 随即无法加载配置。
     """
-    merged = {**defaults}
-    for key, value in existing.items():
-        if isinstance(value, dict) and isinstance(merged.get(key), dict):
-            merged[key] = _deep_merge_defaults(merged[key], value)
-        else:
-            merged[key] = value
-    return merged
+    existing = yaml.safe_load(raw) or {}
+    if not isinstance(existing, dict):
+        return _ConfigMigration(raw, {}, [], {}, False)
+    missing = [key for key in defaults if key not in existing]
+    nested = _nested_missing_defaults(defaults, existing)
+    nested_done: dict[str, dict] = {}
+    legacy_nginx = False
+    edits: list[tuple[int, int, str]] = []
+
+    root = compose_mapping(raw)  # 空文档 → None，走末尾追加
+    flow_root = root is not None and bool(root.flow_style)
+    json_style = flow_root and uses_json_keys(root)
+
+    # IMP-067：旧 nginx 值的持久迁移只改写值本身（保留行内注释与用户格式）。
+    if root is not None and existing.get("staticGateway") == "nginx":
+        pair = mapping_pair(root, "staticGateway")
+        if pair is not None and isinstance(pair[1], ScalarNode) and pair[1].value == "nginx":
+            edits.append(replace_span_edit(pair[1], "builtin"))
+            legacy_nginx = True
+
+    # flow 映射（顶层的，或块状文档里嵌套的）按节点位置并入，位置均相对原文。
+    for key, child_missing in nested.items():
+        pair = mapping_pair(root, key) if root is not None else None
+        if pair is None or not isinstance(pair[1], MappingNode) or not pair[1].flow_style:
+            continue
+        edit = flow_mapping_insert_edit(
+            raw,
+            pair[1],
+            (
+                flow_entry(child, value, json_style=json_style)
+                for child, value in child_missing.items()
+            ),
+        )
+        if edit is None:
+            raise ConfigError(f"配置项 {key} 的 flow 映射无法安全定位，已中止改写")
+        edits.append(edit)
+        nested_done[key] = child_missing
+    if flow_root and missing:
+        edit = flow_mapping_insert_edit(
+            raw,
+            root,
+            (flow_entry(key, defaults[key], json_style=json_style) for key in missing),
+        )
+        if edit is None:
+            raise ConfigError("配置顶层 flow 映射无法安全定位，已中止改写")
+        edits.append(edit)
+    updated = apply_edits(raw, edits)
+
+    # 块状嵌套子键：行级插在节点编辑之后做，行号不受上面的偏移影响。
+    for key, child_missing in nested.items():
+        if key in nested_done:
+            continue
+        inserted = _insert_block_children(updated, key, child_missing)
+        if inserted is not None:
+            updated = inserted
+            nested_done[key] = child_missing
+    skipped = [key for key in nested if key not in nested_done]
+    if skipped:
+        log.warning("配置迁移：未能在原文定位 %s 段，嵌套缺省子键未写回", "、".join(skipped))
+    if missing and not flow_root:
+        addition = yaml.safe_dump(
+            {key: defaults[key] for key in missing},
+            allow_unicode=True,
+            sort_keys=False,
+            default_flow_style=False,
+        )
+        prefix = updated if updated.endswith("\n") else updated + "\n"
+        updated = prefix + addition
+    return _ConfigMigration(updated, existing, missing, nested_done, legacy_nginx)
+
+
+def _expected_config_data(
+    existing: dict, defaults: dict, missing: list[str], nested_done: dict[str, dict]
+) -> dict:
+    """改写后应得到的配置数据：用户已有的值原样保留，只多出补齐的键。"""
+    expected = {**existing, **{key: defaults[key] for key in missing}}
+    for key, child_missing in nested_done.items():
+        expected[key] = {**child_missing, **existing[key]}
+    # 与 load_config 的旧值兼容口径一致：nginx 视为 builtin（仅用于校验）。
+    if expected.get("staticGateway") == "nginx":
+        expected["staticGateway"] = "builtin"
+    return expected
+
+
+def _verify_migrated_config(text: str, expected: dict) -> str | None:
+    """写盘前校验改写结果；通过返回 ``None``，否则返回原因（调用方不得写盘）。"""
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        return f"改写后的配置无法解析（{exc}）"
+    if not isinstance(data, dict):
+        return "改写后的配置顶层不是映射"
+    if data.get("staticGateway") == "nginx":
+        data["staticGateway"] = "builtin"
+    if data != expected:
+        return "改写结果与预期不一致（原文可能存在重复键）"
+    try:
+        Config.from_dict(data)
+    except ConfigError as exc:
+        return exc.message
+    return None
 
 
 def migrate_config_defaults(ws: Workspace, config: Config) -> tuple[list[str], bool]:
@@ -443,125 +614,65 @@ def migrate_config_defaults(ws: Workspace, config: Config) -> tuple[list[str], b
     此函数把缺失的顶层键写回文件，使配置文件反映当前 schema。已有键**不改动**，
     原始文件先备份为 ``local-web.yml.bak``。
 
-    返回 (缺失并补齐的键列表, 是否发生了写盘)。
+    写回在 :func:`config_save_lock` 内「锁内重读 → 改写 → 校验 → 备份 → 原子替换」
+    全程完成；改写结果解析失败、与预期不一致或过不了 ``Config`` 校验时**不写盘**。
+    顶层为 flow 映射（含 JSON 写法）的配置同样只并入 ``}`` 之内。
+
+    返回 (补齐的键列表, 是否发生了写盘)。未写回时列表末尾附一条「未写回：原因」
+    说明，仅供 update 报告展示。
     """
     config_path = ws.config_path
     if not config_path.is_file():
         return [], False
-
+    defaults = Config().model_dump()
     try:
-        raw = config_path.read_text(encoding="utf-8")
-        existing = yaml.safe_load(raw) or {}
+        existing = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
     except (OSError, yaml.YAMLError) as exc:
         log.warning("读取 %s 失败，跳过配置迁移：%s", config_path, exc)
         return [], False
     if not isinstance(existing, dict):
         return [], False
-
-    # Config 模型的全部顶层字段 → 默认值
-    defaults = Config().model_dump()
-    missing = [k for k in defaults if k not in existing]
-    # IMP-067（067.c）：旧 nginx 值的持久迁移——与缺失键补齐共用「备份→写回」
-    # 事务：只改写 staticGateway 值本身（保留行内注释与用户格式），可重跑
-    # 幂等；迁移失败（如备份失败）保留原文件，update 报告显式呈现。
-    import re
-
-    # 必须落到行尾或行内注释，避免 nginx-custom / nginx2 被改成 builtin-custom。
-    _legacy_nginx = re.compile(
-        r"""(?m)^(staticGateway:\s*)["']?nginx["']?(?=\s*(?:#.*)?$)"""
-    )
-    has_legacy_nginx = bool(_legacy_nginx.search(raw))
-    if not missing and not has_legacy_nginx:
+    missing = [key for key in defaults if key not in existing]
+    if (
+        not missing
+        and not _nested_missing_defaults(defaults, existing)
+        and existing.get("staticGateway") != "nginx"
+    ):
+        # 无需迁移：不建锁文件、不备份、不写盘。
         return [], False
 
-    # 备份后写回：用 existing + 缺失键的默认值合并，保留用户已有键的值
-    backup = config_path.with_suffix(".yml.bak")
-    try:
-        backup.write_text(raw, encoding="utf-8")
-    except OSError as exc:
-        log.warning("配置迁移备份失败，中止写回：%s", exc)
-        return missing, False
+    def skipped(reason: str) -> tuple[list[str], bool]:
+        log.warning("配置迁移未写回，%s 保持不变：%s", config_path.name, reason)
+        return [*missing, f"未写回：{reason}"], False
 
-    # BUG-356：只把缺失键追加/嵌入原文，保留注释、键顺序与用户格式。
-    # CHK-115：flow-style（portPool: {start: …}）也须补齐嵌套缺省子键。
-    # IMP-067：nginx 迁移先行改写值行，后续缺失键操作在改写后的文本上进行。
-    updated_raw = _legacy_nginx.sub(r"\1builtin", raw, count=1) if has_legacy_nginx else raw
-    for key, default_value in defaults.items():
-        current_value = existing.get(key)
-        if not isinstance(default_value, dict) or not isinstance(current_value, dict):
-            continue
-        nested_missing = {
-            child: value for child, value in default_value.items() if child not in current_value
-        }
-        if not nested_missing:
-            continue
-        lines = updated_raw.splitlines(keepends=True)
-        start = None
-        flow_style = False
-        key_prefix = f"{key}:"
-        for i, line in enumerate(lines):
-            stripped = line.rstrip("\r\n")
-            if stripped == key_prefix:
-                start = i
-                flow_style = False
-                break
-            # 评审-组6：`portPool:  # 端口池` 行尾注释此前精确匹配失败 → 嵌套
-            # 缺省子键静默不补；先剥行尾注释再匹配
-            comment_stripped = stripped.split("#", 1)[0].rstrip()
-            if comment_stripped == key_prefix:
-                start = i
-                flow_style = False
-                break
-            # flow-style：`portPool: {start: 19000}`（允许 key 后空白）
-            probe = comment_stripped or stripped
-            if probe.startswith(key_prefix):
-                remainder = probe[len(key_prefix) :].lstrip()
-                if remainder.startswith("{"):
-                    start = i
-                    flow_style = True
-                    break
-        if start is None:
-            continue
-        if flow_style:
-            merged = _deep_merge_defaults(default_value, current_value)
-            fragment = yaml.safe_dump(
-                {key: merged},
-                allow_unicode=True,
-                sort_keys=False,
-                default_flow_style=False,
+    try:
+        with config_save_lock(config_path):
+            # 锁内重读：与管理页保存代理 / LAN 策略共用一把锁，读-改-写不被插队。
+            raw = config_path.read_text(encoding="utf-8")
+            plan = _plan_config_migration(raw, defaults)
+            missing = plan.missing
+            if not plan.missing and not plan.legacy_nginx:
+                return [], False
+            problem = _verify_migrated_config(
+                plan.updated,
+                _expected_config_data(
+                    plan.existing, defaults, plan.missing, plan.nested_done
+                ),
             )
-            replacement = list(fragment.splitlines(keepends=True))
-            if not replacement[-1].endswith("\n"):
-                replacement[-1] = replacement[-1] + "\n"
-            # 尽量沿用原行结尾风格
-            if lines[start].endswith("\r\n"):
-                replacement = [
-                    (ln if ln.endswith("\r\n") else ln.rstrip("\n") + "\r\n") for ln in replacement
-                ]
-            lines[start : start + 1] = replacement
-        else:
-            end = start + 1
-            while end < len(lines) and (
-                lines[end].startswith((" ", "\t")) or not lines[end].strip()
-            ):
-                end += 1
-            fragment = yaml.safe_dump(nested_missing, allow_unicode=True, sort_keys=False)
-            lines[end:end] = ["  " + line for line in fragment.splitlines(keepends=True)]
-        updated_raw = "".join(lines)
-    addition = (
-        yaml.safe_dump(
-            {key: defaults[key] for key in missing},
-            allow_unicode=True,
-            sort_keys=False,
-            default_flow_style=False,
-        )
-        if missing
-        else ""
-    )
-    prefix = updated_raw if updated_raw.endswith("\n") else updated_raw + "\n"
-    config_path.write_text(prefix + addition, encoding="utf-8")
-    if has_legacy_nginx:
-        # 返回列表中的标记仅用于 update 报告展示（在写盘与 addition 构造之后追加）
+            if problem is not None:
+                return skipped(problem)
+            backup = config_path.with_suffix(".yml.bak")
+            try:
+                backup.write_text(raw, encoding="utf-8")
+            except OSError as exc:
+                return skipped(f"备份失败（{exc}）")
+            atomic_write_text(config_path, plan.updated)
+    except (OSError, ConfigError, yaml.YAMLError) as exc:
+        # ConfigError 带错误码前缀（[CONFIG_ERROR] …），报告里只需要说明本身。
+        reason = exc.message if isinstance(exc, ConfigError) else str(exc)
+        return skipped(reason)
+    if plan.legacy_nginx:
+        # 返回列表中的标记仅用于 update 报告展示
         missing.append("staticGateway: nginx→builtin（IMP-067 持久迁移）")
         log.info("配置迁移：旧 staticGateway=nginx 已改写为 builtin（备份 → %s）", backup.name)
     log.info("配置迁移：补齐 %d 个缺失字段（备份 → %s）", len(missing), backup.name)
@@ -705,7 +816,7 @@ def _wait_services_ready(
 
     daemon（锁+心跳）与 gateway（admin :2019 绑定）在监督器重启后需要数百毫秒
     到数秒才真正就绪。manager 的 health 在 ``restart_manager`` 内已轮询校验过，
-    调用方仅在 manager 实际被重启/拉起时才把它纳入等待（issue #32 取舍），
+    调用方只在服务**本次实际被重启/拉起**时才把它纳入等待（issue #32 取舍），
     且就绪判定要求健康响应属于本工作区。轮询直至全部就绪或超时；
     返回 (是否就绪, 等待秒数, 未就绪列表)。
     """
@@ -1293,11 +1404,20 @@ def _run_runtime_phase(
         # BUG-357：pip 后须在新进程迁移，否则旧 Config 类漏补新字段
         missing, written = run_migrate_config_defaults(workspace)
         if missing:
+            # 未写回时列表末尾带「未写回：原因」说明，不能仍报成「已补齐」。
+            notes = [item for item in missing if item.startswith(_MIGRATE_NOTE_PREFIX)]
+            keys = [item for item in missing if not item.startswith(_MIGRATE_NOTE_PREFIX)]
+            if written:
+                message = f"补齐 {len(missing)} 个缺失字段：{', '.join(missing)}"
+            else:
+                message = "；".join(
+                    [*notes, f"原文件保持不变；待补齐字段：{', '.join(keys)}"]
+                )
             report.steps.append(
                 StepResult(
                     "migrateConfig",
                     "ok" if written else "skipped",
-                    f"补齐 {len(missing)} 个缺失字段：{', '.join(missing)}",
+                    message,
                     extra={"missing": missing, "written": written},
                 )
             )
@@ -1358,10 +1478,12 @@ def _run_runtime_phase(
             )
 
     # ---- 7. 重启 daemon ----
+    daemon_restarted = False
     if options.restart_daemon:
         try:
             info = restart_daemon(workspace, config, reconcile=options.reconcile_services)
             status = "ok" if (info.get("wasRunning") or info.get("reconciled")) else "skipped"
+            daemon_restarted = status == "ok"
             report.steps.append(StepResult("restartDaemon", status, info["message"], extra=info))
         except Exception as exc:  # noqa: BLE001
             report.steps.append(StepResult("restartDaemon", "failed", str(exc)))
@@ -1383,10 +1505,12 @@ def _run_runtime_phase(
         report.steps.append(StepResult("rewriteAliasFragments", "failed", str(exc)))
 
     # ---- 8. 重启 Gateway ----
+    gateway_restarted = False
     if options.restart_gateway:
         try:
             info = restart_gateway(workspace, config, reconcile=options.reconcile_services)
             status = "ok" if (info.get("wasRunning") or info.get("reconciled")) else "skipped"
+            gateway_restarted = status == "ok"
             report.steps.append(StepResult("restartGateway", status, info["message"], extra=info))
         except Exception as exc:  # noqa: BLE001
             report.steps.append(StepResult("restartGateway", "failed", str(exc)))
@@ -1411,10 +1535,14 @@ def _run_runtime_phase(
     # ---- 9.2 issue #5：重启后等就绪再做 access/doctor 自检 ----
     # stop->start 后立即探测会把「服务还在绑端口/加载配置」的瞬态当成 FAIL；
     # 轮询等待（复用实例探针的思路），超时降级为 warning 并提示复检（L3/L7）。
+    # BUG-1056：此前直接看重启开关，daemon/gateway 的 skipped 之后仍白等 30s。
+    # 只等**本次实际重启/拉起**的服务：原本未运行、显式关闭、无需重启（如
+    # staticGateway=builtin）或重启失败的服务不纳入——它们不会「即将就绪」，
+    # 等满 30s 只会白等并误报 warning（失败已由各自的 restart 步骤报告）。
     wait_names: list[str] = []
-    if options.restart_daemon:
+    if daemon_restarted:
         wait_names.append("daemon")
-    if options.restart_gateway:
+    if gateway_restarted:
         wait_names.append("gateway")
     if manager_restarted:
         # issue #32 取舍：manager 实际被重启/拉起过才纳入就绪等待——显式关闭、

@@ -369,12 +369,25 @@ _SCRIPT_MACOS = """\
 set -euo pipefail
 
 echo "==> Python 3.13+"
-if ! command -v python3 &>/dev/null; then
+# 只看有没有 python3 不够：装了 Xcode Command Line Tools 的 Mac 自带 /usr/bin/python3（通常 3.9）。
+# 这里按版本判断；Homebrew 的 python@3.13 是版本化 formula，装完不一定接管 python3，
+# 因此再用它的绝对路径兜底。
+py_ok() { "$1" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 13) else 1)' 2>/dev/null; }
+PY=python3
+if ! py_ok "$PY"; then
   brew install python@3.13
+  if py_ok python3; then
+    PY=python3
+  else
+    PY="$(brew --prefix python@3.13)/bin/python3.13"
+  fi
 fi
 
 echo "==> 安装 lwa（在项目根目录执行）"
-# pip install -e .
+# 先建 venv，再用 venv 内的绝对入口安装：新 shell 里没有全局 lwa/pip 也能跑。
+"$PY" -m venv .venv
+.venv/bin/python -m pip --version
+.venv/bin/python -m pip install -e .
 
 echo "==> Docker Desktop（含 Compose 插件，Docker 需 ≥ 29.0.0；Compose 最低 ≥ 2.40.2，推荐 ≥ 5.2.0）"
 if ! command -v docker &>/dev/null; then
@@ -390,15 +403,19 @@ fi
 echo "==> Node.js（前端 SPA 构建需要，推荐 ≥ 24）"
 if ! command -v node &>/dev/null; then
   brew install node@24
+  # node@24 是 keg-only：Homebrew 不会把 node 链接进 PATH，需显式加入。
+  export PATH="$(brew --prefix node@24)/bin:$PATH"
+  echo "node@24 未加入全局 PATH；新 shell 请把它加入 PATH，或执行 brew link --overwrite node@24"
 fi
 
 echo "==> 验证"
-python3 --version
-docker version
-docker compose version --short
+.venv/bin/python --version
+.venv/bin/python -m pip --version
+docker version || true
+docker compose version --short || true
 caddy version || true
 node --version || true
-lwa setup
+.venv/bin/lwa setup
 """
 
 def _linux_script(distro: tuple[str | None, str | None] | None = None) -> str:
@@ -483,13 +500,24 @@ echo "==> Node.js（前端 SPA 构建需要，推荐 ≥ 24）"
 # 示例：fnm / nvm / NodeSource
 
 echo "==> 验证"
+# 创建 venv 与安装 lwa 属于上面的参考步骤（含需要人工确认的 uv / sudo 命令），
+# 本脚本不代为执行。未完成时给出明确提示，而不是抛 "No such file or directory"。
+if [ ! -x .venv/bin/python ]; then
+  echo "未找到 .venv/bin/python：请先按上面的 Python 段创建 venv。" >&2
+  exit 1
+fi
 .venv/bin/python --version
 .venv/bin/python -m pip --version
-docker version
-docker compose version --short
+docker version || true
+docker compose version --short || true
 caddy version || true
 node --version || true
-.venv/bin/lwa setup
+if [ -x .venv/bin/lwa ]; then
+  .venv/bin/lwa setup
+else
+  echo "未找到 .venv/bin/lwa：请先执行 .venv/bin/python -m pip install -e ." >&2
+  exit 1
+fi
 """
     header = (
         "#!/usr/bin/env bash\n"
@@ -504,7 +532,9 @@ node --version || true
 _SCRIPT_WINDOWS = """# lwa 不支持 Windows 原生进程。
 # 请在 WSL2 中安装 Ubuntu 22.04+ 或 Debian 12+，启用 systemd 后：
 #   wsl --install -d Ubuntu-24.04
-#   （在 WSL 内）pip install -e . && lwa init --full
+#   （在 WSL 内先建 Python 3.13 venv；Ubuntu 24.04 自带 3.12，裸 pip 也会被 PEP 668 拒绝）
+#   uv python install 3.13 && uv venv --seed --python 3.13 .venv
+#   .venv/bin/python -m pip install -e . && .venv/bin/lwa init --full
 # Windows 仅作为 WSL2 宿主；详见 docs/faq.md / docs/known-limitations.md
 """
 
