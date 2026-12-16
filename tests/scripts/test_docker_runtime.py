@@ -336,7 +336,97 @@ def test_build_command_uses_compose_build(workspace, monkeypatch) -> None:
     fake = _FakeExecute()
     monkeypatch.setattr("local_webpage_access.docker_runtime._execute", fake)
     DockerRuntime(workspace).build("api")
-    assert "build" in fake.calls[0]["args"]
+    assert "build" in fake.calls[-1]["args"]
+
+
+def test_build_command_still_issued_on_linux_after_daemon_probe(workspace, monkeypatch) -> None:
+    """Linux 构建前会多一次 `docker info` 探测，build 命令仍须正常发出。"""
+    _seed_compose_files(workspace, "api")
+    fake = _FakeExecute()
+    monkeypatch.setattr("local_webpage_access.docker_runtime._execute", fake)
+    monkeypatch.setattr("local_webpage_access.docker_runtime.sys.platform", "linux")
+    DockerRuntime(workspace).build("api")
+    assert fake.calls[0]["args"][:2] == ["docker", "info"]
+    assert "build" in fake.calls[-1]["args"]
+
+
+def test_build_not_blocked_by_malformed_daemon_proxy_url(workspace, monkeypatch) -> None:
+    """daemon 返回畸形代理地址（如未闭合的 IPv6 方括号）不得阻断构建。"""
+    _seed_compose_files(workspace, "api")
+    fake = _FakeExecute()
+    fake.by_subcmd["info"] = ComposeResult(
+        args=[], returncode=0, stdout="http://[::1:8080\n\nUbuntu 24.04 LTS\n"
+    )
+    monkeypatch.setattr("local_webpage_access.docker_runtime._execute", fake)
+    monkeypatch.setattr("local_webpage_access.docker_runtime.sys.platform", "linux")
+    result = DockerRuntime(workspace).build("api")
+    assert result.ok
+
+
+def test_build_warns_when_only_linux_daemon_uses_loopback_proxy(
+    workspace, monkeypatch, caplog
+) -> None:
+    _seed_compose_files(workspace, "api")
+    fake = _FakeExecute()
+    fake.by_subcmd["info"] = ComposeResult(
+        args=[],
+        returncode=0,
+        stdout="http://user:secret@127.0.0.1:10808\n\nUbuntu 24.04 LTS\n",
+    )
+    monkeypatch.setattr("local_webpage_access.docker_runtime._execute", fake)
+    monkeypatch.setattr("local_webpage_access.docker_runtime.sys.platform", "linux")
+
+    with caplog.at_level("WARNING", logger="docker.runtime"):
+        DockerRuntime(workspace).build("api")
+
+    messages = [record.message for record in caplog.records]
+    assert any("daemon" in message and "回环代理" in message for message in messages)
+    assert any("启用相同代理" in message for message in messages)
+    assert any("buildProxy.network: host" in message for message in messages)
+    assert all("secret" not in message for message in messages)
+
+
+def test_build_socks_daemon_proxy_warning_gives_actionable_advice(
+    workspace, monkeypatch, caplog
+) -> None:
+    """SOCKS 回环 daemon 代理：不得建议“启用相同代理”（buildProxy 不接受 socks）。"""
+    _seed_compose_files(workspace, "api")
+    fake = _FakeExecute()
+    fake.by_subcmd["info"] = ComposeResult(
+        args=[],
+        returncode=0,
+        stdout="socks5://user:secret@127.0.0.1:10808\n\nUbuntu 24.04 LTS\n",
+    )
+    monkeypatch.setattr("local_webpage_access.docker_runtime._execute", fake)
+    monkeypatch.setattr("local_webpage_access.docker_runtime.sys.platform", "linux")
+
+    with caplog.at_level("WARNING", logger="docker.runtime"):
+        DockerRuntime(workspace).build("api")
+
+    messages = [record.message for record in caplog.records]
+    assert any("SOCKS" in message and "http://" in message for message in messages)
+    assert not any("启用相同代理" in message for message in messages)
+    assert any("buildProxy.network: host" in message for message in messages)
+    assert all("secret" not in message for message in messages)
+
+
+def test_build_does_not_warn_for_docker_desktop_loopback_proxy(
+    workspace, monkeypatch, caplog
+) -> None:
+    _seed_compose_files(workspace, "api")
+    fake = _FakeExecute()
+    fake.by_subcmd["info"] = ComposeResult(
+        args=[],
+        returncode=0,
+        stdout="http://127.0.0.1:10808\nhttp://127.0.0.1:10808\nDocker Desktop\n",
+    )
+    monkeypatch.setattr("local_webpage_access.docker_runtime._execute", fake)
+    monkeypatch.setattr("local_webpage_access.docker_runtime.sys.platform", "linux")
+
+    with caplog.at_level("WARNING", logger="docker.runtime"):
+        DockerRuntime(workspace).build("api")
+
+    assert not any("仅 daemon 使用回环代理" in record.message for record in caplog.records)
 
 
 # ---- up / stop / start / restart / down（WBS-14.03~07）---------------------

@@ -1,0 +1,58 @@
+managerPort: 17800
+managerHost: 0.0.0.0
+managerEnabled: true
+managerTokenRotateHours: 168
+portPool:
+  start: 18000
+  end: 19999
+staticGateway: caddy
+staticGatewayPort: 8080
+buildConcurrency: 1
+defaultResourceLimits:
+  memory: 512m
+  cpus: '0.75'
+staticRateLimit:
+  enabled: false
+  rps: 3
+  burst: 6
+buildMirrors:
+  enabled: true
+  preset: china
+  pip: null
+  pipExtraIndex: null
+  pipFallbacks: null
+  pipRetries: 3
+  pipTimeout: 60
+  npm: null
+  nodeDistBase: null
+  aptMirror: null
+  aptFallbacks: null
+  aptRetries: 2
+  aptTimeout: 30
+  aptBudget: 0
+  apkMirror: null
+lanIpStrategy: auto
+manualLanIp: null
+logLevel: INFO
+profile: full
+serviceUser: lwa-demo
+agent:
+  allowedSourceRoots: []
+  maxPendingOperations: 32
+gatewayTls: internal
+gatewayTlsPort: 8443
+managerTlsPort: 9443
+gatewayPlainPort: 8080
+instanceBindHost: 0.0.0.0
+imageRetention: 3
+selfHealPreferLastGood: true
+hostBuildTimeout: 1800
+nodeEnginesIgnore: false
+buildTimeout: 1800
+buildProxy:
+  enabled: false
+  url: ''
+  network: ''
+nodeFallbackPaths:
+  - "/opt/lwa/node/bin/node"
+gitCloneTimeout: 180

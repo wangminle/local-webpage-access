@@ -1336,9 +1336,17 @@ def _register_routes(app: FastAPI) -> None:
         builds = ctx.registry.list_builds(instance_id, limit=20)
         events = ctx.registry.list_events(instance_id, limit=30)
         resources = ctx.registry.get_resources(instance_id)
+        dev_server_warning = None
+        if manifest and manifest.get("runtime") == "docker-compose":
+            from local_webpage_access.scanner import dev_server_fallback_warning
+
+            entry = manifest.get("entry") or {}
+            if isinstance(entry, dict):
+                dev_server_warning = dev_server_fallback_warning(entry.get("start"))
         return {
             "instance": snap.to_dict(),
             "manifest": manifest,
+            "devServerWarning": dev_server_warning,
             "builds": [_camelize_keys(row) for row in builds],
             "events": [_camelize_keys(row) for row in events],
             "resources": _camelize_keys(resources) if resources else None,

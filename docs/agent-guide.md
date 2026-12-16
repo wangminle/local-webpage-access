@@ -1,6 +1,6 @@
 # Agent 接入指南（Agent Guide）
 
-> **状态：本文描述 V0.10.4 当前实际可用的接入方式。**
+> **状态：本文描述 V0.10.5 当前实际可用的接入方式。**
 > V0.8.18 起提供 **M1 本机协作通道**：Agent 专用 HTTP API `GET/POST /api/agent/v1/*`（仅本机回环）、stdio MCP 适配器 `lwa mcp`、接入引导 `lwa agent connection-info`（见[第 9 节](#9-agent-专用通道m1-本机已落地)）。远程/LAN Agent 通道（M2）仍处规划阶段。管理页另有公开发现入口 `GET /llms.txt`、`GET /agent-info.json` 与 `GET /agent-guide`（即本指南精简版），可用来自动确认目标运行的是 LWA。
 
 **读者：** 代表用户操作 LWA 的 LLM Agent（本机或局域网），以及配置、监督这些 Agent 的人。
@@ -69,7 +69,7 @@ token 由 LWA 工作区管理员提供，存放于服务器工作区 `run/manage
 | `/api/health` | 存活与版本（免鉴权，见 §2） |
 | `/api/capability` | 依赖能力就绪状态（Docker/Caddy 等） |
 | `/api/instances` | 实例列表与摘要 |
-| `/api/instances/{id}` | 单实例详情（**V0.9.4 / S3-01**：响应只增不改，新增 `versions` 版本留档负载字段，非容器实例为 `null`） |
+| `/api/instances/{id}` | 单实例详情（**V0.9.4 / S3-01**：响应只增不改，新增 `versions` 版本留档负载字段，非容器实例为 `null`；**V0.10.5 / IMP-066**：新增 `devServerWarning`——容器实例仍以框架开发服务器启动时的提示文案，其余为 `null`） |
 | `/api/instances/{id}/versions` | 版本留档列表（S3-01 / V0.9.4；同详情的 `versions` 负载；非容器 409 `not_container`） |
 | `/api/instances/{id}/timeline` | 操作时间线（S3-04 / V0.9.4，只读；合并事件、构建与 lastOperation，每条含 `source` 发起方与 `kind`，query `limit` 1–200） |
 | `/api/instances/{id}/logs?category=&tail=` | 构建与运行日志（按分类取最后 N 行：`category` 为 build/run/gateway/import/scan，`tail` 1–5000，默认 run/200；无游标分页） |

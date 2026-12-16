@@ -49,6 +49,29 @@ def _css_rule(css: str, selector: str) -> str:
     return css[start : css.index("}", start)]
 
 
+def test_imp066_detail_warning_is_visible_and_escaped() -> None:
+    _run(
+        f"""
+const assert = require("node:assert");
+const context = {{ window: {{ __LWA_TEST_HOOKS__: {{}} }}, console }};
+vm.runInNewContext({_load_helpers_body()}, context);
+vm.runInNewContext({_load_app_body()}, context);
+context.window.LWA.createManagerApp(
+  {{createApp: component => {{ return {{}}; }}}},
+  {{fetch: () => Promise.resolve({{ok: true, json: () => Promise.resolve({{}})}})}}
+);
+const render = context.window.__LWA_TEST_HOOKS__.renderDetailHtml;
+const warning = '启动命令使用框架开发服务器 <img src=x onerror=alert(1)>（IMP-066）';
+const html = render({{instance: {{id: 'demo'}}, manifest: {{}}, devServerWarning: warning}}, 'lan', null);
+assert.ok(html.includes('dev-server-fallback-alert'));
+assert.ok(html.includes('role="alert"'));
+assert.ok(html.includes('&lt;img src=x onerror=alert(1)&gt;'));
+assert.ok(!html.includes('<img src=x'));
+assert.ok(!render({{instance: {{}}, manifest: {{}}, devServerWarning: null}}, 'lan', null).includes('IMP-066'));
+"""
+    )
+
+
 def test_build_proxy_detection_fills_only_draft_and_preserves_it_when_empty() -> None:
     _run(
         f"""

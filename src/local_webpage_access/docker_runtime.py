@@ -29,11 +29,13 @@ from __future__ import annotations
 
 import contextlib
 import filecmp
+import ipaddress
 import json
 import queue
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -272,15 +274,22 @@ def probe_docker_permission() -> str | None:
     return None
 
 
-def _daemon_pull_uses_proxy() -> bool | None:
-    """探测 daemon 侧是否已配置代理（``docker info`` 的 HTTP(S)Proxy 字段）。
+@dataclass(frozen=True)
+class _DaemonProxyInfo:
+    urls: tuple[str, ...]
+    is_desktop: bool
 
-    BUG-971：基础镜像拉取发生在 daemon/BuildKit 侧，CLI 环境变量对其无效。
-    返回 ``True``/``False``；探测失败返回 ``None``（不确定时不告警）。
-    """
+
+def _daemon_pull_proxy_info() -> _DaemonProxyInfo | None:
+    """读取 daemon 拉镜像代理及 Docker Desktop 身份；探测失败返回 None。"""
     try:
         result = _execute(
-            ["docker", "info", "--format", "{{.HTTPProxy}} {{.HTTPSProxy}}"],
+            [
+                "docker",
+                "info",
+                "--format",
+                "{{println .HTTPProxy}}{{println .HTTPSProxy}}{{println .OperatingSystem}}",
+            ],
             cwd=Path.cwd(),
             timeout=10,
         )
@@ -288,7 +297,44 @@ def _daemon_pull_uses_proxy() -> bool | None:
         return None
     if not result.ok:
         return None
-    return bool(result.stdout.strip())
+    lines = result.stdout.splitlines()
+    urls = tuple(
+        dict.fromkeys(
+            line.strip()
+            for line in lines[:2]
+            if line.strip() and line.strip() != "<no value>"
+        )
+    )
+    operating_system = lines[2].strip().lower() if len(lines) > 2 else ""
+    return _DaemonProxyInfo(urls=urls, is_desktop="docker desktop" in operating_system)
+
+
+def _daemon_pull_uses_proxy() -> bool | None:
+    """探测 daemon 侧是否已配置代理；探测失败返回 None。"""
+    info = _daemon_pull_proxy_info()
+    return None if info is None else bool(info.urls)
+
+
+def _is_loopback_proxy_url(url: str) -> bool:
+    """判断代理地址是否指向回环；daemon 返回的地址畸形时按“否”处理，不得阻断构建。"""
+    from urllib.parse import urlparse
+
+    try:
+        host = (urlparse(url if "://" in url else f"//{url}").hostname or "").strip().lower()
+    except ValueError:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_http_proxy_url(url: str) -> bool:
+    """代理地址是否可作为工作区 buildProxy（http/https；无 scheme 视为 http）。"""
+    scheme = url.split("://", 1)[0].strip().lower() if "://" in url else "http"
+    return scheme in {"http", "https"}
 
 
 # ---- 结果数据类 --------------------------------------------------------------
@@ -872,6 +918,11 @@ class DockerRuntime:
         if timeout is None:
             timeout = int(getattr(build_config, "buildTimeout", 0) or _BUILD_TIMEOUT)
         proxy_env = subprocess_env(build_config)
+        daemon_proxy = (
+            _daemon_pull_proxy_info()
+            if proxy_env is not None or sys.platform == "linux"
+            else None
+        )
         if proxy_env is not None:
             proxy = build_config.buildProxy
             log.info(
@@ -894,7 +945,7 @@ class DockerRuntime:
                     proxy.redacted_url(),
                     HOST_GATEWAY_NAME,
                 )
-            if _daemon_pull_uses_proxy() is False:
+            if daemon_proxy is not None and not daemon_proxy.urls:
                 # BUG-971：基础镜像由 daemon/BuildKit 拉取，CLI 环境对 daemon
                 # 无效——honest 告警，不承诺该地址覆盖拉镜像链路。
                 log.warning(
@@ -902,6 +953,28 @@ class DockerRuntime:
                     "若拉镜像需要代理，请配置 Docker daemon/Desktop 代理或 "
                     "registry-mirrors（容器内安装命令不受影响）",
                     proxy.redacted_url(),
+                )
+        elif (
+            sys.platform == "linux"
+            and daemon_proxy is not None
+            and not daemon_proxy.is_desktop
+            and any(_is_loopback_proxy_url(url) for url in daemon_proxy.urls)
+        ):
+            loopback_urls = [url for url in daemon_proxy.urls if _is_loopback_proxy_url(url)]
+            if any(_is_http_proxy_url(url) for url in loopback_urls):
+                log.warning(
+                    "检测到仅 daemon 使用回环代理：该配置可帮助拉取基础镜像，但默认桥接构建容器"
+                    "无法访问宿主回环地址。需要经代理下载依赖时，请在工作区启用相同代理并设置 "
+                    "buildProxy.network: host；可直连时则不要启用工作区构建代理"
+                )
+            else:
+                # 工作区 buildProxy 只接受 http/https（pip 无 SOCKS 依赖），
+                # 不能建议“启用相同代理”——该地址保存时会被校验拒绝。
+                log.warning(
+                    "检测到仅 daemon 使用回环 SOCKS 代理：该配置可帮助拉取基础镜像，但默认桥接"
+                    "构建容器无法访问宿主回环地址，且工作区构建代理不支持 socks 协议。"
+                    "需要经代理下载依赖时，请改用该代理软件提供的 http:// 端口作为工作区代理"
+                    "并设置 buildProxy.network: host；可直连时则不要启用工作区构建代理"
                 )
         try:
             result = _execute(

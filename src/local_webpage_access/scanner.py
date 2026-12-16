@@ -2299,7 +2299,7 @@ def _note_wsgi_fallback(notes: list[str] | None, framework: str, reason: str | N
 
 
 def dev_server_fallback_warning(start: str | None) -> str | None:
-    """IMP-066（066.f）：开发服务器 fallback 的同源警告文案（doctor / 扫描共用）。"""
+    """IMP-066（066.f）：开发服务器 fallback 的同源警告文案（doctor / 管理页 / 扫描共用）。"""
     if not start or not _DEV_SERVER_START_RE.search(start):
         return None
     return (

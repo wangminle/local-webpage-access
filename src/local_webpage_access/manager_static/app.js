@@ -273,6 +273,11 @@
         ? LWA.tailscaleUrl(inst.routeUrl, tailscaleIp)
         : inst.routeUrl;
       var html = "";
+      if (data.devServerWarning) {
+        html += '<div class="remove-dialog-warn dev-server-fallback-alert" role="alert">' +
+          '<strong>开发服务器 fallback（IMP-066）</strong><br>' +
+          LWA.esc(data.devServerWarning) + "</div>";
+      }
       html += section(
         "基本信息",
         kvList(inst, [
@@ -1938,6 +1943,7 @@
     // IMP-026：暴露纯渲染函数供测试（renderPageviewHtml 等定义在本作用域内）
     if (typeof window !== "undefined" && window.__LWA_TEST_HOOKS__) {
       window.__LWA_TEST_HOOKS__.renderPageviewHtml = renderPageviewHtml;
+      window.__LWA_TEST_HOOKS__.renderDetailHtml = renderDetailHtml;
       window.__LWA_TEST_HOOKS__.closeIpListsOnOutsideClick = closeIpListsOnOutsideClick;
       // S2-09 / BUG-751：乐观并发纯函数
       window.__LWA_TEST_HOOKS__.opUrlWithRevision = opUrlWithRevision;

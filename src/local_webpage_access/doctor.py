@@ -2954,7 +2954,7 @@ def check_dev_server_fallback(ws: Workspace, registry: Registry | None) -> Check
     """IMP-066（066.f）：容器实例仍以框架开发服务器启动的同源警告（WARN）。
 
     判定谓词与扫描期 fallback 备注共用 :func:`scanner.dev_server_fallback_warning`
-    ——doctor、扫描/导入输出、manifest ``preflightSummary`` 三处同源展示。
+    ——doctor、管理页详情、扫描/导入输出、manifest ``preflightSummary`` 同源展示。
     """
     if registry is None:
         return CheckResult(

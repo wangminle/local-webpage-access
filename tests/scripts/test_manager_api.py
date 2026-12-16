@@ -1597,6 +1597,35 @@ def test_instance_detail(manager_env: EnvBundle) -> None:
     assert "events" in body
 
 
+def test_instance_detail_exposes_imp066_dev_server_warning(manager_env: EnvBundle) -> None:
+    from local_webpage_access.models import EntryConfig
+    from tests.scripts._helpers import make_container_manifest
+
+    instance_id = "imp066-fallback"
+    manifest = make_container_manifest(
+        instance_id,
+        entry=EntryConfig(start="flask --app app run"),
+        preflightSummary="[预检警告] IMP-066：入口不可证明",
+    )
+    manifest.save(manager_env.workspace.app_manifest_path(instance_id))
+    manager_env.registry.upsert_from_manifest(manifest)
+
+    resp = manager_env.client.get(
+        f"/api/instances/{instance_id}", headers=manager_env.auth_headers()
+    )
+    assert resp.status_code == 200
+    warning = resp.json()["devServerWarning"]
+    assert "IMP-066" in warning
+    assert "开发服务器" in warning
+
+    manifest.entry = EntryConfig(start="gunicorn app:app")
+    manifest.save(manager_env.workspace.app_manifest_path(instance_id))
+    resp = manager_env.client.get(
+        f"/api/instances/{instance_id}", headers=manager_env.auth_headers()
+    )
+    assert resp.json()["devServerWarning"] is None
+
+
 def test_instance_detail_returns_camel_case_builds_and_events(
     manager_env: EnvBundle,
 ) -> None:
