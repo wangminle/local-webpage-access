@@ -200,7 +200,7 @@ def test_round3_bug06_macos_platform_and_dual_stack_tailscale_ids(
     import local_webpage_access.platform_detect as pd
 
     monkeypatch.setattr(pd, "detect_platform", lambda: "macos")
-    online = {"available": True, "state": "Running", "ipv4": "100.64.0.8", "ipv6": "fd7a:115c:a1e0::8"}
+    online = {"available": True, "state": "Running", "ipv4": "100.64.0.8", "ipv6": "fd7a:115c:a1e0::8", "interfaceVerified": True}
     decision = tailscale_path_evidence(online)
     assert decision.allowed is True and decision.code == "ok"
     assert tailscale_path_evidence(online, platform="wsl").allowed is False
@@ -341,7 +341,7 @@ def test_round3_bug09_outlet_disabled_compiler_suppresses_and_retry_revokes(
         assert result["enabled"] is False and result["possiblyPublic"] is True
         assert load_config(ws).visibility.outlet.enabled is False
         assert any(
-            g["scope"] == "public" and g["status"] == "active"
+            g["scope"] == "public" and g["status"] == "revoking"
             for g in list_grants(reg, instance_id="demo")
         )
         # 即使拿着旧 config（outlet=true），按磁盘新配置编译也不得再出现 42000。

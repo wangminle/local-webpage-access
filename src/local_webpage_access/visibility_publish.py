@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 import ipaddress
+import os
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -140,20 +142,251 @@ def outlet_capability(config: Any, *, gateway: Any = None, caddy_bin: bool | Non
     }
 
 
+def _outlet_workspace(registry: Any) -> Any:
+    db_path = getattr(registry, "db_path", None)
+    if not db_path:
+        return None
+    try:
+        from local_webpage_access.paths import Workspace
+
+        root = Path(db_path).resolve().parent.parent
+        return Workspace(root)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _dependency_from_binding(
+    instance_id: str,
+    *,
+    instance_identity: str | None = None,
+    mode: str | None = None,
+    protocol: str | None = None,
+    address_family: str | None = None,
+    listen_host: str | None = None,
+    listen_port: Any = None,
+    residual: bool = False,
+    reason: str = "",
+) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "instance_id": instance_id,
+        "instance_identity": instance_identity,
+        "mode": mode,
+        "protocol": protocol,
+        "address_family": address_family,
+        "listen_host": listen_host,
+        "listen_port": listen_port,
+    }
+    if residual:
+        data["residual"] = True
+        data["reason"] = reason
+    return data
+
+
+def _outlet_dependency_list(registry: Any) -> list[dict[str, Any]]:
+    """收集所有可能仍公开的依赖（含残留投票/身份/保留/清单/未完成操作）。"""
+    from local_webpage_access.visibility_apply import read_apply_state
+    from local_webpage_access.visibility_store import active_reservations, list_operations
+
+    dependencies: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+
+    def add(dep: dict[str, Any]) -> None:
+        key = (
+            dep.get("instance_id"),
+            dep.get("mode") or "",
+            dep.get("address_family") or "",
+            str(dep.get("listen_host") or ""),
+            int(dep.get("listen_port") or 0),
+        )
+        if key in seen:
+            return
+        seen.add(key)
+        dependencies.append(dep)
+
+    # 1) pending/active/revoking 公网授权。
+    for grant in sorted(_active_public_grants(registry), key=lambda g: g["instance_id"]):
+        add(
+            _dependency_from_binding(
+                grant["instance_id"],
+                instance_identity=grant.get("instance_identity"),
+                mode=grant.get("public_mode"),
+                protocol=grant.get("protocol"),
+                address_family=grant.get("address_family"),
+                listen_host=grant.get("listen_host"),
+                listen_port=grant.get("listen_port"),
+            )
+        )
+
+    identities: dict[str, dict[str, Any]] = {}
+    try:
+        rows = registry._fetchall(
+            "SELECT * FROM visibility_identities WHERE state = 'active'"
+        )
+        for row in rows:
+            identities[str(row["instance_id"])] = dict(row)
+    except Exception:  # noqa: BLE001 — 旧库/无表按无身份处理
+        identities = {}
+
+    def grant_for(identity: str, instance_id: str) -> dict[str, Any] | None:
+        grants = [
+            g
+            for g in list_grants(
+                registry,
+                instance_id=instance_id,
+                instance_identity=identity,
+                include_revoked=True,
+            )
+            if g.get("scope") == "public"
+        ]
+        if not grants:
+            return None
+        return grants[-1]
+
+    # 2) 身份仍记录 public_mode 但授权可能被错误置为 revoked/缺失。
+    for iid, row in sorted(identities.items()):
+        mode = row.get("public_mode")
+        if not mode:
+            continue
+        grant = grant_for(str(row.get("identity") or ""), iid)
+        binding = grant or {}
+        add(
+            _dependency_from_binding(
+                iid,
+                instance_identity=row.get("identity"),
+                mode=mode,
+                protocol=binding.get("protocol") or "http",
+                address_family=binding.get("address_family"),
+                listen_host=binding.get("listen_host"),
+                listen_port=binding.get("listen_port"),
+                residual=True,
+                reason="identity_public_mode",
+            )
+        )
+
+    # 3) 未完成/未知操作状态相关的公网端口保留。
+    unfinished: dict[str, dict[str, Any]] = {}
+    latest_set_succeeded = False
+    try:
+        operations = list_operations(registry, limit=500)
+        for op in operations:
+            if op.get("status") in ("pending", "running"):
+                iid = str(op.get("instance_id") or "")
+                if iid:
+                    unfinished.setdefault(iid, op)
+        set_ops = [
+            op for op in operations if str(op.get("kind") or "") == "visibility.set"
+        ]
+        latest_set_succeeded = bool(
+            set_ops and set_ops[0].get("status") == "succeeded"
+        )
+    except Exception:  # noqa: BLE001
+        unfinished = {}
+    workspace = _outlet_workspace(registry)
+    apply_state: dict[str, Any] = {}
+    if workspace is not None:
+        with __import__("contextlib").suppress(Exception):
+            apply_state = read_apply_state(workspace) or {}
+    state_uncertain = bool(
+        not latest_set_succeeded
+        and (
+            apply_state.get("block_reuse")
+            or apply_state.get("status") == "unknown"
+            or apply_state.get("stage")
+            in {"withdraw_failed", "rollback_failed", "withdraw_retry"}
+        )
+    )
+    for reservation in active_reservations(registry):
+        if str(reservation.get("purpose") or "") != "public":
+            continue
+        iid = str(reservation.get("instance_id") or "")
+        if not iid:
+            continue
+        identity_row = identities.get(iid) or {}
+        if not (
+            identity_row.get("public_mode")
+            or iid in unfinished
+            or state_uncertain
+        ):
+            continue
+        grant = grant_for(str(identity_row.get("identity") or ""), iid) or {}
+        add(
+            _dependency_from_binding(
+                iid,
+                instance_identity=reservation.get("instance_identity")
+                or identity_row.get("identity"),
+                mode=identity_row.get("public_mode") or "direct",
+                protocol=grant.get("protocol") or "http",
+                address_family=reservation.get("address_family"),
+                listen_host=reservation.get("listen_host"),
+                listen_port=reservation.get("port"),
+                residual=True,
+                reason="public_port_reservation",
+            )
+        )
+
+    # 4) 路由清单中残留的公网路由（即使库内授权已清空，也须经网关清理核实）。
+    if workspace is not None:
+        try:
+            from local_webpage_access.visibility_routes import load_route_manifest
+
+            manifest = load_route_manifest(workspace)
+        except Exception:  # noqa: BLE001
+            manifest = None
+        if manifest is not None:
+            for route in manifest.routes:
+                if route.scope != "public" or not route.instance_id:
+                    continue
+                iid = str(route.instance_id)
+                add(
+                    _dependency_from_binding(
+                        iid,
+                        instance_identity=route.instance_identity,
+                        mode=route.access_mode,
+                        protocol=route.protocol,
+                        address_family=route.address_family,
+                        listen_host=route.listen_host,
+                        listen_port=route.listen_port,
+                        residual=True,
+                        reason="route_manifest_public",
+                    )
+                )
+
+    # 5) 未完成操作中已申请公网绑定的实例。
+    for iid, op in sorted(unfinished.items()):
+        if iid in {dep.get("instance_id") for dep in dependencies}:
+            continue
+        payload = op.get("payload") if isinstance(op.get("payload"), dict) else {}
+        requested = payload.get("requested") if isinstance(payload, dict) else {}
+        public_req = requested.get("public") if isinstance(requested, dict) else None
+        binding = payload.get("public_binding") if isinstance(payload, dict) else None
+        if not public_req and not (identity_row_mode := (identities.get(iid) or {}).get("public_mode")):
+            continue
+        binding = binding if isinstance(binding, dict) else {}
+        add(
+            _dependency_from_binding(
+                iid,
+                instance_identity=(identities.get(iid) or {}).get("identity"),
+                mode=(public_req or {}).get("mode")
+                if isinstance(public_req, dict)
+                else identity_row_mode,
+                protocol=(public_req or {}).get("protocol")
+                if isinstance(public_req, dict)
+                else "http",
+                address_family=binding.get("address_family"),
+                listen_host=binding.get("listen_host"),
+                listen_port=binding.get("listen_port"),
+                residual=True,
+                reason="unfinished_public_operation",
+            )
+        )
+
+    dependencies.sort(key=lambda d: (str(d.get("instance_id")), str(d.get("listen_host")), int(d.get("listen_port") or 0)))
+    return dependencies
+
+
 def outlet_status(registry: Any, config: Any) -> dict[str, Any]:
     visibility = _load_visibility(config)
-    dependencies = [
-        {
-            "instance_id": grant["instance_id"],
-            "instance_identity": grant.get("instance_identity"),
-            "mode": grant.get("public_mode"),
-            "protocol": grant.get("protocol"),
-            "address_family": grant.get("address_family"),
-            "listen_host": grant.get("listen_host"),
-            "listen_port": grant.get("listen_port"),
-        }
-        for grant in sorted(_active_public_grants(registry), key=lambda g: g["instance_id"])
-    ]
+    dependencies = _outlet_dependency_list(registry)
     return {
         "enabled": bool(visibility.outlet.enabled),
         "dependencies": dependencies,
@@ -200,6 +433,7 @@ def preview_outlet_change(
         "requires_confirmation": requires_confirmation,
         "blocked_reasons": blocked_reasons,
     }
+    digest = digest_payload(payload)
     return {
         "currentEnabled": current,
         "targetEnabled": target,
@@ -209,7 +443,9 @@ def preview_outlet_change(
         "requiresConfirmation": requires_confirmation,
         "blocked": bool(blocked_reasons),
         "blockedReasons": blocked_reasons,
-        "confirmationDigest": digest_payload(payload),
+        "confirmationDigest": digest,
+        "confirmation_digest": digest,
+        "previewDigest": digest,
         "capability": capability,
         "reenableRule": "重新启用出口不会恢复任何旧公网授权；授权集始终为空，须逐实例重新申请",
     }
@@ -244,13 +480,29 @@ def apply_outlet_change(
         raise VisibilityBlockedError("出口变更被阻止：" + "；".join(preview["blockedReasons"]))
     if preview["requiresConfirmation"] and not confirmed:
         raise VisibilityBlockedError("停用出口将撤回全部公开实例，需要显式确认")
+    if not enabled and gateway is None:
+        raise VisibilityBlockedError(
+            "停用公网出口缺少网关适配器，无法核实清理 Caddy 公网监听"
+        )
     if not preview["changed"]:
+        failed_noop: dict[str, str] = {}
+        if not enabled and gateway is not None:
+            sync_fn = getattr(gateway, "sync_workspace_routes", None)
+            if callable(sync_fn):
+                try:
+                    sync_result = sync_fn()
+                    if isinstance(sync_result, dict) and sync_result.get("ok") is False:
+                        failed_noop["_gateway"] = str(
+                            sync_result.get("error") or "网关同步失败"
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    failed_noop["_gateway"] = str(exc)
         return {
             "changed": False,
             "enabled": bool(visibility.outlet.enabled),
             "revoked": [],
-            "failed": {},
-            "possiblyPublic": False,
+            "failed": failed_noop,
+            "possiblyPublic": bool(failed_noop),
         }
     if bool(visibility.outlet.enabled) != bool(enabled):
         new_policy = visibility.model_copy(
@@ -291,11 +543,70 @@ def apply_outlet_change(
             revoked.append(iid)
         except Exception as exc:  # noqa: BLE001 — 保留停用结果并逐项报告失败
             failed[iid] = str(exc)
+    # 即使依赖为空也必须调用网关重新编译/核实 Caddy，确认没有残留公网监听。
+    sync_fn = getattr(gateway, "sync_workspace_routes", None)
+    gateway_synced = False
+    if callable(sync_fn):
+        try:
+            sync_result = sync_fn()
+            if isinstance(sync_result, dict) and sync_result.get("ok") is False:
+                failed["_gateway"] = str(sync_result.get("error") or "网关同步失败")
+            else:
+                gateway_synced = True
+        except Exception as exc:  # noqa: BLE001
+            failed["_gateway"] = str(exc)
+    # 网关同步后再次核对：任何残留公网依赖或未关闭监听都不得报告成功。
+    if not failed:
+        try:
+            remaining_deps = _outlet_dependency_list(registry)
+        except Exception as exc:  # noqa: BLE001
+            remaining_deps = []
+            failed["_residual_check"] = f"残留依赖复检失败：{exc}"
+        for dep in remaining_deps:
+            iid = str(dep.get("instance_id") or "_residual")
+            failed.setdefault(
+                iid,
+                "残留公网依赖尚未清理："
+                + str(dep.get("listen_host") or "-")
+                + ":"
+                + str(dep.get("listen_port") or "-"),
+            )
+    if not failed and gateway_synced:
+        listener_verifier = getattr(gateway, "verify_retracted_listener", None)
+        if callable(listener_verifier):
+            for dep in preview["dependencies"]:
+                host = str(dep.get("listen_host") or "").strip("[]")
+                try:
+                    port = int(dep.get("listen_port") or 0)
+                except (TypeError, ValueError):
+                    port = 0
+                if not host or port <= 0:
+                    continue
+                iid = str(dep.get("instance_id") or "_listener")
+                binding = {
+                    "listen_host": host,
+                    "listen_port": port,
+                    "address_family": dep.get("address_family") or "",
+                    "protocol": dep.get("protocol") or "http",
+                }
+                try:
+                    closed = bool(listener_verifier(binding))
+                    err = ""
+                except Exception as exc:  # noqa: BLE001
+                    closed = False
+                    err = str(exc)
+                if not closed:
+                    failed.setdefault(
+                        iid,
+                        f"旧公网监听仍未确认关闭：{host}:{port}"
+                        + (f"（{err}）" if err else ""),
+                    )
     return {
         "changed": True,
         "enabled": False,
         "revoked": sorted(revoked),
         "failed": failed,
+        "gatewaySynced": gateway_synced,
         "possiblyPublic": bool(failed),
         "note": (
             "出口已停用；部分实例撤回失败，可能仍公开，请重试或停机排查"
@@ -306,6 +617,46 @@ def apply_outlet_change(
     }
 
 
+def _probe_local_upstream(workspace: Any, instance_id: str) -> dict[str, Any] | None:
+    """直连本机实例上游读取根路径响应头（不经代理、不跟随重定向）。"""
+    import http.client
+
+    manifest_path = workspace.app_manifest_path(instance_id)
+    if not manifest_path.is_file():
+        return None
+    try:
+        from local_webpage_access.models import InstanceManifest
+
+        manifest = InstanceManifest.load(manifest_path)
+    except Exception:  # noqa: BLE001
+        return None
+    port: int | None = None
+    for attr in ("network", "static", "container"):
+        section = getattr(manifest, attr, None)
+        candidate = getattr(section, "hostPort", None) if section is not None else None
+        if isinstance(candidate, int) and not isinstance(candidate, bool) and candidate > 0:
+            port = candidate
+            break
+    if port is None:
+        return None
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)
+        try:
+            conn.request("GET", "/")
+            response = conn.getresponse()
+            headers = {str(k).lower(): str(v) for k, v in response.getheaders()}
+            status = int(response.status)
+            try:
+                response.read(2048)
+            except Exception:  # noqa: BLE001
+                pass
+        finally:
+            conn.close()
+        return {"status": status, "headers": headers}
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def preflight_public_checks(
     workspace: Any,
     instance_id: str,
@@ -314,25 +665,101 @@ def preflight_public_checks(
     mode: str = "direct",
     observations: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """公开前自检：未核实项保持 unknown，绝不默认标 pass。"""
+    """公开前自检：真实探测本机上游响应头，未核实项保持 unknown，不默认 pass。"""
+    from local_webpage_access.paths import validate_instance_id
+
+    validate_instance_id(instance_id)
     obs = observations or {}
-    root: Path | None = None
+    roots: list[tuple[str, Path]] = []
+    incomplete: list[str] = []
+    manifest = None
     try:
-        candidate = workspace.app_current(instance_id)
-        if candidate.is_dir():
-            root = candidate
-    except Exception:  # noqa: BLE001
-        root = None
+        manifest_path = workspace.app_manifest_path(instance_id)
+        if manifest_path.is_file():
+            from local_webpage_access.models import InstanceManifest
+
+            manifest = InstanceManifest.load(manifest_path)
+    except Exception as exc:  # noqa: BLE001
+        incomplete.append(f"manifest 无法读取：{exc}")
+    try:
+        current_root = workspace.app_current(instance_id)
+        if current_root.is_dir():
+            roots.append(("current", current_root))
+        elif current_root.exists():
+            incomplete.append(f"应用源码路径不是目录：{current_root}")
+        else:
+            incomplete.append("应用源码目录不存在，无法检查敏感文件")
+    except Exception as exc:  # noqa: BLE001
+        incomplete.append(f"应用源码目录不可读：{exc}")
+    static_cfg = getattr(manifest, "static", None) if manifest is not None else None
+    static_expected = bool(
+        static_cfg is not None and getattr(static_cfg, "enabled", True) is True
+    )
+    if static_expected:
+        try:
+            public_root = workspace.app_public(instance_id)
+            if public_root.is_dir():
+                roots.append(("public", public_root))
+            elif public_root.exists():
+                incomplete.append(f"实际静态根目录不是目录：{public_root}")
+            else:
+                incomplete.append("实际静态发布目录 public/ 不存在，扫描不完整")
+        except Exception as exc:  # noqa: BLE001
+            incomplete.append(f"实际静态发布目录不可读：{exc}")
     sensitive: list[str] = []
-    if root is not None:
-        for path in root.rglob("*"):
-            if not path.is_file():
-                continue
-            name = path.name
-            if name in SENSITIVE_BASENAMES or name.endswith(SENSITIVE_SUFFIXES):
-                sensitive.append(str(path.relative_to(root)))
-            if len(sensitive) >= 10:
-                break
+    scan_errors: list[str] = []
+    seen_roots: set[Path] = set()
+    for label, root in roots:
+        try:
+            resolved = root.resolve()
+        except OSError:
+            resolved = root
+        if resolved in seen_roots:
+            continue
+        seen_roots.add(resolved)
+        def _walk_error(exc: OSError, *, _label: str = label) -> None:
+            # Path.rglob 会吞掉遍历期 OSError（例如目录权限 000），使未扫描区域
+            # 被误判为通过；os.walk 的 onerror 能显式暴露并标为扫描不完整。
+            scan_errors.append(f"{_label} 扫描失败：{exc}")
+
+        try:
+            for dirpath, dirnames, filenames in os.walk(root, onerror=_walk_error):
+                dirnames.sort()
+                filenames.sort()
+                for name in filenames:
+                    path = Path(dirpath) / name
+                    try:
+                        # Path.is_file() 在 Python 3.14 遇 PermissionError 会返回
+                        # False；必须用 os.stat 区分“确实非普通文件”与“元数据
+                        # 不可读”，后者记入 scan_errors，禁止误报扫描通过。
+                        file_stat = os.stat(path)
+                    except FileNotFoundError:
+                        continue
+                    except OSError as exc:
+                        scan_errors.append(f"{label} 文件元数据读取失败：{exc}")
+                        continue
+                    if not stat.S_ISREG(file_stat.st_mode):
+                        continue
+                    if name in SENSITIVE_BASENAMES or name.endswith(SENSITIVE_SUFFIXES):
+                        rel = str(path.relative_to(root))
+                        sensitive.append(f"{label}:{rel}")
+                    if len(sensitive) >= 10:
+                        break
+                if len(sensitive) >= 10:
+                    break
+        except OSError as exc:
+            scan_errors.append(f"{label} 扫描失败：{exc}")
+        if len(sensitive) >= 10:
+            break
+    if not roots:
+        incomplete.append("没有可扫描的应用/静态目录")
+    root_error = "；".join([*incomplete, *scan_errors]) or None
+    probe = _probe_local_upstream(workspace, instance_id)
+    response_headers: dict[str, str] = {}
+    probe_status: int | None = None
+    if probe is not None:
+        response_headers = probe["headers"]
+        probe_status = int(probe["status"])
     checks: list[dict[str, Any]] = []
 
     def _observed(key: str, default_status: str = "unknown", message: str = "") -> None:
@@ -351,22 +778,63 @@ def preflight_public_checks(
         else:
             checks.append({"name": key, "status": default_status, "message": message})
 
-    _observed("app_login", "unknown", "未核实应用登录保护；LWA 不读取或猜测应用账号")
-    _observed("default_credentials", "unknown", "未核实是否存在默认账号/弱口令")
-    checks.append(
-        {
+    if probe_status is None:
+        login_status, login_msg = "unknown", "未探测到本机上游响应，无法核实应用登录保护"
+    elif probe_status in (401, 403):
+        login_status, login_msg = "pass", f"应用根路径要求鉴权（HTTP {probe_status}）"
+    elif probe_status in (301, 302, 303, 307, 308) and "login" in response_headers.get("location", "").lower():
+        login_status, login_msg = "pass", "应用根路径重定向到登录页"
+    else:
+        login_status, login_msg = "unknown", "根路径可匿名响应，无法确认是否另有登录保护"
+    _observed("app_login", login_status, login_msg)
+    _observed("default_credentials", "unknown", "未核实是否存在默认账号/弱口令；LWA 不读取或猜测应用账号")
+    if sensitive:
+        sensitive_check = {
             "name": "sensitive_files",
-            "status": "fail" if sensitive else "pass",
-            "message": (
-                "发现疑似敏感文件：" + ", ".join(sensitive)
-                if sensitive
-                else "应用目录未发现常见敏感文件（不替代人工核对）"
-            ),
+            "status": "fail",
+            "message": "发现疑似敏感文件：" + ", ".join(sensitive),
         }
-    )
-    _observed("upload_limit", "unknown", "未核实应用上传大小/类型限制")
-    _observed("response_headers", "unknown", "未核实响应安全头")
-    _observed("cache", "unknown", "未核实缓存策略")
+    elif root_error or not roots:
+        sensitive_check = {
+            "name": "sensitive_files",
+            "status": "unknown",
+            "message": (root_error or "应用/静态目录扫描不完整") + "（扫描不完整）",
+        }
+    else:
+        sensitive_check = {
+            "name": "sensitive_files",
+            "status": "pass",
+            "message": "应用与实际静态目录未发现常见敏感文件（不替代人工核对）",
+        }
+    checks.append(sensitive_check)
+    _observed("upload_limit", "unknown", "未核实应用上传大小/类型限制，建议人工检查")
+    if probe_status is None:
+        headers_status, headers_msg = "unknown", "未探测到本机上游响应，无法核实响应安全头"
+    else:
+        has_cto = response_headers.get("x-content-type-options", "").lower() == "nosniff"
+        has_frame = bool(
+            response_headers.get("x-frame-options")
+            or response_headers.get("content-security-policy")
+            or response_headers.get("referrer-policy")
+        )
+        if has_cto and has_frame:
+            headers_status, headers_msg = "pass", "检测到基础响应安全头"
+        else:
+            headers_status, headers_msg = "warn", "应用响应缺少部分安全头（nosniff/CSP 或 X-Frame-Options）"
+    _observed("response_headers", headers_status, headers_msg)
+    if probe_status is None:
+        cache_status, cache_msg = "unknown", "未探测到本机上游响应，无法核实缓存策略"
+    else:
+        has_cache = any(
+            response_headers.get(name)
+            for name in ("cache-control", "etag", "last-modified")
+        )
+        cache_status, cache_msg = (
+            ("pass", "响应包含缓存控制/校验头")
+            if has_cache
+            else ("warn", "响应未见缓存控制头，公开后请确认敏感内容不被缓存")
+        )
+    _observed("cache", cache_status, cache_msg)
     checks.append(
         {
             "name": "encryption",
@@ -378,12 +846,18 @@ def preflight_public_checks(
             ),
         }
     )
-    checks.append(
-        {
-            "name": "proxy_protection",
-            "status": "unknown",
-            "message": "未检测上层代理鉴权或限速；direct 模式不假定存在代理保护",
-        }
+    if mode == "direct":
+        _observed(
+            "proxy_protection",
+            "warn",
+            "direct 模式不假定存在上层代理鉴权或限速；请自行评估暴露面",
+        )
+    else:
+        _observed("proxy_protection", "unknown", "loopback 代理侧鉴权/限速不在 LWA 探测范围")
+    _observed(
+        "long_connections",
+        "unknown",
+        "长连接与外部缓存是否仍保留旧内容需在撤回时人工核实",
     )
     return checks
 
@@ -398,6 +872,7 @@ def preview_publish(
     listen_port: int,
     address_family: str | None = None,
     private: list[str] | None = None,
+    lan_networks: list[str] | None = None,
     config: Any = None,
     gateway: Any = None,
     existing_instance_ports: Any = (),
@@ -414,7 +889,9 @@ def preview_publish(
         raise VisibilityBlockedError(f"实例 {instance_id} 缺少有效可见范围身份")
     target_private = list(state.get("private_scope") or []) if private is None else list(private)
     target = InstanceVisibilityPolicy(
-        private=target_private, public=PublicGrant(mode=mode, protocol="http")
+        private=target_private,
+        public=PublicGrant(mode=mode, protocol="http"),
+        **({"lanNetworks": list(lan_networks)} if lan_networks is not None else {}),
     )
     binding = {
         "address_family": family,
@@ -429,6 +906,7 @@ def preview_publish(
         existing_instance_ports=existing_instance_ports,
         public_binding=binding,
         gateway=gateway,
+        alias=alias,
     )
     blocked_reasons = list(preview["blocked_reasons"])
     if not visibility.outlet.enabled:
@@ -437,6 +915,14 @@ def preview_publish(
     if not capability["ready"]:
         blocked_reasons.extend(capability["reasons"])
     checks = preflight_public_checks(workspace, instance_id, protocol="http", mode=mode)
+    failing_checks = [item for item in checks if item.get("status") == "fail"]
+    if failing_checks:
+        blocked_reasons.append(
+            "公开前检查未通过："
+            + "；".join(
+                f"{item.get('name')}: {item.get('message')}" for item in failing_checks
+            )
+        )
     warnings: list[str] = []
     if mode == "direct":
         warnings.append(
@@ -448,6 +934,15 @@ def preview_publish(
             f"仅回环：只在 {host}:{port} 监听供运维代理/隧道回源；"
             "代理缺失或不在线不会转为直接对外"
         )
+    warnings.append(
+        "撤回公网入口不等待外部代理/缓存/长连接处理；如需清理外部缓存或长连接请另行核实"
+    )
+    warnings.append(
+        "公网入口不自动清理浏览器/CDN/外部代理缓存；公开前请确认应用缓存策略并准备缓存失效"
+    )
+    warnings.append(
+        "撤回公网入口不保证终止已有长连接；如需立即中断请重启上游或撤销会话凭据"
+    )
     preview.update(
         {
             "mode": mode,
@@ -482,6 +977,7 @@ def apply_publish(
     listen_port: int,
     address_family: str | None = None,
     private: list[str] | None = None,
+    lan_networks: list[str] | None = None,
     preview_digest: str | None,
     confirmed: bool = False,
     gateway: Any,
@@ -497,6 +993,11 @@ def apply_publish(
     visibility = _load_visibility(cfg)
     if not visibility.outlet.enabled:
         raise VisibilityBlockedError("工作区公网出口未激活，拒绝公开实例")
+    capability = outlet_capability(cfg, gateway=gateway)
+    if not capability["ready"]:
+        raise VisibilityBlockedError(
+            "当前网关不具备公网出口能力：" + "；".join(capability["reasons"])
+        )
     if not mode:
         raise VisibilityPolicyError("公开实例必须显式选择接入方式：direct 或 loopback")
     mode = validate_public_mode(mode)
@@ -506,9 +1007,20 @@ def apply_publish(
     state = get_instance_state(registry, instance_id)
     if state is None or state.get("state") != "active":
         raise VisibilityBlockedError(f"实例 {instance_id} 缺少有效可见范围身份")
+    preflight = preflight_public_checks(workspace, instance_id, protocol="http", mode=mode)
+    failing_preflight = [item for item in preflight if item.get("status") == "fail"]
+    if failing_preflight:
+        raise VisibilityBlockedError(
+            "公开前检查未通过，拒绝发布："
+            + "；".join(
+                f"{item.get('name')}: {item.get('message')}" for item in failing_preflight
+            )
+        )
     target_private = list(state.get("private_scope") or []) if private is None else list(private)
     target = InstanceVisibilityPolicy(
-        private=target_private, public=PublicGrant(mode=mode, protocol="http")
+        private=target_private,
+        public=PublicGrant(mode=mode, protocol="http"),
+        **({"lanNetworks": list(lan_networks)} if lan_networks is not None else {}),
     )
     binding = {
         "address_family": family,
@@ -617,6 +1129,7 @@ def revoke_public_instance(
     return result
 
 
+@operation_locked
 def switch_public_mode(
     workspace: Any,
     registry: Any,

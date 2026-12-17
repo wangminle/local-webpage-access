@@ -590,6 +590,16 @@ def refresh_network_entries(
         report.skipped.extend(str(row["id"]) for row in rows)
         reason = lan_reason_text(resolution.reason, resolution.probe_address)
         log.warning("刷新访问地址：%s；保留现有地址并跳过写盘", reason or "未解析到 LAN IP")
+        if instance_ids is None:
+            from local_webpage_access.visibility_runtime import uses_visibility_model
+
+            if uses_visibility_model(config):
+                # 新模型纯 Tailscale / 无 LAN IP 场景也必须按当前证据重编路由。
+                reloaded, reload_error = sync_visibility_model_routes(
+                    workspace, config, registry
+                )
+                report.caddy_reloaded = reloaded
+                report.caddy_reload_error = reload_error
         return report
     for row in rows:
         iid = row["id"]
@@ -665,7 +675,14 @@ def refresh_network_entries(
         report.drifted_count,
     )
     if instance_ids is None:
-        report.caddy_reloaded, report.caddy_reload_error = sync_caddy_tls_bind(workspace, config, lan_ip)
+        from local_webpage_access.visibility_runtime import uses_visibility_model
+
+        if uses_visibility_model(config):
+            report.caddy_reloaded, report.caddy_reload_error = sync_visibility_model_routes(
+                workspace, config, registry
+            )
+        else:
+            report.caddy_reloaded, report.caddy_reload_error = sync_caddy_tls_bind(workspace, config, lan_ip)
     return report
 
 
@@ -707,6 +724,249 @@ def caddyfile_tls_bind_stale(
     return False
 
 
+_VISIBILITY_FINGERPRINT_KEY = "visibility_private_evidence_fingerprint"
+
+
+def _read_visibility_fingerprint(registry: Registry) -> str | None:
+    try:
+        row = registry._fetchone(
+            "SELECT value FROM workspace_meta WHERE key = ?",
+            (_VISIBILITY_FINGERPRINT_KEY,),
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    if row is None:
+        return None
+    try:
+        return str(row["value"])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _write_visibility_fingerprint(registry: Registry, fingerprint: str) -> None:
+    try:
+        with registry.txn() as tx:
+            tx.execute(
+                "INSERT OR REPLACE INTO workspace_meta(key, value) VALUES (?, ?)",
+                (_VISIBILITY_FINGERPRINT_KEY, fingerprint),
+            )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def sync_visibility_model_routes(
+    workspace: Workspace,
+    config: Config,
+    registry: Registry | None = None,
+) -> tuple[bool, str | None]:
+    """新可见范围模型：按当前网络证据重编并应用路由清单。
+
+    与旧模型 ``sync_caddy_tls_bind`` 不同，本路径统一走
+    ``compile_workspace_routes_from_state`` + ``apply_route_plan``（经操作锁、
+    运行配置核实与 ``visibility-routes.json`` 更新），默认 HTTP 与纯 Tailscale
+    场景也会运行；网络证据与清单摘要均未变化时不触发 reload，避免重载风暴。
+    """
+    from local_webpage_access.visibility_runtime import uses_visibility_model
+    from local_webpage_access.visibility_service import visibility_operation_lock
+
+    def _run() -> tuple[bool, str | None]:
+        if not uses_visibility_model(config):
+            return False, None
+        fresh = config
+        try:
+            from local_webpage_access.config import load_config
+
+            disk = load_config(workspace)
+            if getattr(disk, "visibility", None) is not None:
+                fresh = disk
+        except Exception:  # noqa: BLE001 — 磁盘配置损坏时保留调用方已验证配置
+            fresh = config
+        if not uses_visibility_model(fresh):
+            return False, None
+        own_registry = registry is None
+        reg = registry
+        if reg is None:
+            from local_webpage_access.registry import Registry
+
+            reg = Registry(workspace.db_path)
+            reg.open()
+        try:
+            from local_webpage_access.visibility_apply import read_apply_state
+            from local_webpage_access.visibility_routes import (
+                RouteConflictError,
+                compile_workspace_routes_from_state,
+                write_route_manifest,
+            )
+            from local_webpage_access.visibility_sources import (
+                evidence_fingerprint,
+                reconcile_private_routes,
+            )
+            from local_webpage_access import lan_network, tailscale_network
+
+            visibility = getattr(fresh, "visibility", None)
+            net_fn = getattr(visibility, "application_lan_networks", None)
+            networks = list(net_fn()) if callable(net_fn) else []
+            try:
+                candidates = lan_network.lan_candidates() or []
+            except Exception:  # noqa: BLE001
+                candidates = []
+            if not networks:
+                from local_webpage_access.visibility_sources import trusted_lan_networks
+
+                with __import__("contextlib").suppress(Exception):
+                    networks = trusted_lan_networks(candidates)
+            # 工作区级默认网段与实例网卡异构时，个别实例的显式 lanNetworks
+            # 覆盖也可能与本机接口匹配；合并活动实例覆盖参与路径核验，避免
+            # reconcile 把合法实例 LAN 路由误判为失效并裁掉。最终路由仍由
+            # compile_workspace_routes_from_state 按实例覆盖逐条裁决。
+            try:
+                from local_webpage_access.visibility_policy import normalize_lan_networks
+                from local_webpage_access.visibility_store import get_instance_state
+
+                identity_rows = reg._fetchall(
+                    "SELECT instance_id FROM visibility_identities WHERE state = 'active'"
+                )
+                instance_networks: list[str] = []
+                for identity_row in identity_rows:
+                    state_view = (
+                        get_instance_state(reg, str(identity_row["instance_id"])) or {}
+                    )
+                    override = state_view.get("lan_networks")
+                    if override is None:
+                        continue
+                    try:
+                        instance_networks.extend(normalize_lan_networks(list(override)))
+                    except (TypeError, ValueError):
+                        continue
+                if instance_networks:
+                    try:
+                        networks = normalize_lan_networks(list(networks) + instance_networks)
+                    except ValueError:
+                        networks = sorted(set(networks) | set(instance_networks))
+            except Exception:  # noqa: BLE001 — 身份表缺失时沿用工作区级网段
+                pass
+            try:
+                grant_rows = reg._fetchall(
+                    "SELECT DISTINCT scope FROM visibility_grants WHERE scope IN ('lan','tailscale') "
+                    "AND status IN ('pending','active','revoking')"
+                )
+                scopes = [str(r["scope"]) for r in grant_rows]
+            except Exception:  # noqa: BLE001
+                scopes = []
+            snapshot = tailscale_network.cached_tls_snapshot()
+            try:
+                from local_webpage_access.platform_detect import detect_platform
+
+                platform = detect_platform()
+            except Exception:  # noqa: BLE001
+                platform = None
+            runtime_path = (snapshot or {}).get("runtimePath") if isinstance(snapshot, dict) else None
+            fp = evidence_fingerprint(
+                lan_candidates=candidates,
+                tailscale_snapshot=snapshot,
+                platform=platform,
+                runtime_path=runtime_path,
+            )
+            previous_fp = _read_visibility_fingerprint(reg)
+            reconciliation = reconcile_private_routes(
+                scopes,
+                networks=networks,
+                previous_fingerprint=previous_fp,
+                current_fingerprint=fp,
+                lan_candidates=candidates,
+                tailscale_snapshot=snapshot,
+                platform=platform,
+                runtime_path=runtime_path,
+            )
+            try:
+                plan = compile_workspace_routes_from_state(
+                    workspace,
+                    fresh,
+                    reg,
+                    lan_evidence=candidates,
+                    tailscale_snapshot=snapshot,
+                )
+            except RouteConflictError as exc:
+                # 多网卡歧义只影响 LAN 入口本身；不得阻断已明确失效 Tailscale/
+                # 其他私网入口的安全收缩。先暂撤歧义 LAN 并继续撤回失效入口。
+                if "多个网卡/地址同时匹配已授权 LAN" not in str(exc):
+                    raise
+                plan = compile_workspace_routes_from_state(
+                    workspace,
+                    fresh,
+                    reg,
+                    lan_evidence=candidates,
+                    tailscale_snapshot=snapshot,
+                    defer_ambiguous_lan=True,
+                )
+            revoked_scopes = set(reconciliation.get("revokedScopes") or [])
+            if revoked_scopes:
+                kept = [
+                    route
+                    for route in plan.routes
+                    if not (
+                        route.scope == "private"
+                        and route.access_mode in revoked_scopes
+                    )
+                ]
+                if len(kept) != len(plan.routes):
+                    from local_webpage_access.visibility_routes import (
+                        RouteEntry,
+                        RoutePlan,
+                        validate_route_plan,
+                    )
+
+                    plan = RoutePlan(
+                        workspace_id=plan.workspace_id,
+                        routes=tuple(sorted(kept, key=RouteEntry.route_key)),
+                        policy_revision=plan.policy_revision,
+                        warnings=plan.warnings
+                        + tuple(
+                            f"已按网络证据自动撤回失效私网入口：{scope}"
+                            for scope in sorted(revoked_scopes)
+                        ),
+                    )
+                    validate_route_plan(plan)
+            state = read_apply_state(workspace) or {}
+            digest_matches = (
+                state.get("status") == "verified"
+                and state.get("applied_digest") == plan.digest()
+                and not state.get("block_reuse")
+            )
+            from local_webpage_access.static_gateway import StaticGateway
+
+            static = StaticGateway(workspace, fresh)
+            if static.detect_backend() != "caddy":
+                write_route_manifest(workspace, plan)
+                _write_visibility_fingerprint(reg, fp)
+                return False, None
+            if not static._admin_alive():
+                # 网关被用户关闭时不擅自拉起，也不改动当前磁盘主配置。
+                _write_visibility_fingerprint(reg, fp)
+                return False, None
+            if digest_matches:
+                # 证据指纹可能因控制面元数据刷新而变化；清单摘要与已核实配置一致时
+                # 不触发 reload，避免 reload 风暴/状态分裂，仅更新指纹记录。
+                _write_visibility_fingerprint(reg, fp)
+                return False, None
+            from local_webpage_access.visibility_apply import apply_route_plan
+
+            result = apply_route_plan(static, plan)
+            _write_visibility_fingerprint(reg, fp)
+            return bool(result.get("ok")), None if result.get("ok") else str(result.get("error") or "")
+        except Exception as exc:  # noqa: BLE001 — 刷新失败记录警告，不推翻已落盘地址刷新
+            log.warning("可见范围路由重编/同步失败（可手动检查网关）：%s", exc)
+            return False, str(exc)
+        finally:
+            if own_registry and reg is not None:
+                reg.close()
+
+
+    if getattr(workspace, "run", None) is None:
+        return _run()
+    with visibility_operation_lock(workspace):
+        return _run()
+
 def sync_caddy_tls_bind(
     workspace: Workspace, config: Config, lan_ip: str | None
 ) -> tuple[bool, str | None]:
@@ -717,6 +977,11 @@ def sync_caddy_tls_bind(
     网关重新拉起。reload 失败只记警告，不回滚已经写好的 manifest。
     """
     from local_webpage_access.config import tls_enabled
+    from local_webpage_access.visibility_runtime import uses_visibility_model
+
+    if uses_visibility_model(config):
+        # 新模型统一按清单重编（HTTP/HTTPS、LAN/Tailscale、换网/恢复都走同一路径）。
+        return sync_visibility_model_routes(workspace, config)
 
     if not lan_ip or not tls_enabled(config):
         return False, None
@@ -2369,6 +2634,7 @@ __all__ = [
     "record_lan_observation",
     "refresh_network_entries",
     "sync_caddy_tls_bind",
+    "sync_visibility_model_routes",
     "review_access",
     "instances_needing_rebuild",
     "instance_still_has_imp023",

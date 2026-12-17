@@ -1389,6 +1389,11 @@ def _set_instance_path_alias_locked(
                     verified_clear=True,
                     confirmed_by="visibility-service",
                     release_reason=f"alias change failed and rolled back; old alias retained ({reason})",
+                    release_evidence={
+                        "active_connections": 0,
+                        "backend_clear": True,
+                        "external_mapping": "confirmed_removed",
+                    },
                 )
 
     else:

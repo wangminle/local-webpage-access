@@ -244,8 +244,60 @@ def _load_runtime_config(gateway: Any) -> Any:
         ws = getattr(gateway, "ws", None)
         port = (read_admin_port(ws) if ws is not None else None) or 2019
         url = f"http://127.0.0.1:{port}/config/"
-    with urllib.request.urlopen(url, timeout=3) as response:
+    from local_webpage_access.probe import urlopen_direct
+
+    with urlopen_direct(url, timeout=3) as response:
         return json.loads(response.read().decode("utf-8"))
+
+
+def _runtime_listener_present(actual: Any, host: str, port: int) -> bool | None:
+    """从结构化运行配置判断监听是否存在；无法判断返回 None（不伪报已移除）。"""
+    if not isinstance(actual, dict):
+        return None
+    if "apps" not in actual:
+        if _empty_runtime_config_safe(actual):
+            return False
+        return None
+    apps = actual.get("apps")
+    if not isinstance(apps, dict):
+        return None
+    http_app = apps.get("http")
+    if http_app in (None, {}):
+        return False
+    if not isinstance(http_app, dict):
+        return None
+    servers = http_app.get("servers")
+    if servers is None or servers == {}:
+        return False
+    if not isinstance(servers, dict):
+        return None
+    target = _norm_addr(str(host).strip("[]"), int(port))
+    for server in servers.values():
+        if not isinstance(server, dict):
+            continue
+        for listen in server.get("listen") or []:
+            if _parse_listen(str(listen)) == target:
+                return True
+    return False
+
+
+def _empty_runtime_config_safe(actual: dict[str, Any]) -> bool:
+    """判断不含 apps 的运行配置是否为合法空配置（仅 admin/logging/storage）。"""
+    if not set(actual) <= {"admin", "logging", "storage"}:
+        return False
+    for key, value in actual.items():
+        nodes = list(_walk_caddy(value))
+        for node in nodes:
+            for suspicious in ("servers", "routes", "stale"):
+                if node.get(suspicious):
+                    return False
+            if node.get("handler") in {"reverse_proxy", "file_server"}:
+                return False
+        if key != "admin":
+            for node in nodes:
+                if node.get("listen") or node.get("listen_addresses"):
+                    return False
+    return True
 
 
 def _flatten_text(payload: Any) -> str:
@@ -608,6 +660,40 @@ def _structured_runtime_match(actual: dict[str, Any], plan: RoutePlan) -> tuple[
                         f"监听 {listener} 反代分支与实例/上游映射不匹配："
                         f"期望 {expected_dial} / {expected_iid or '-'} / {expected_identity or '-'}",
                     )
+    # HTTPS 内部证书策略必须覆盖所有期望主体；禁止 caddy adapt 静默丢弃前序
+    # 站点 subjects 导致某些 IP 走公网 ACME。
+    expected_https: set[str] = set()
+    for route in plan.routes:
+        if route.protocol != "https":
+            continue
+        for candidate in (route.listen_host, *route.hosts, *route.tls_names):
+            raw = str(candidate or "").strip().strip("[]").lower()
+            if raw:
+                expected_https.add(raw)
+    if expected_https:
+        tls_app = apps.get("tls") or {}
+        automation = tls_app.get("automation") if isinstance(tls_app, dict) else {}
+        policies = automation.get("policies") if isinstance(automation, dict) else None
+        covered: set[str] = set()
+        if isinstance(policies, list):
+            for policy in policies:
+                if not isinstance(policy, dict):
+                    continue
+                issuers = policy.get("issuers") or []
+                internal = any(
+                    isinstance(issuer, dict) and issuer.get("module") == "internal"
+                    for issuer in issuers
+                )
+                if not internal:
+                    continue
+                for subject in policy.get("subjects") or []:
+                    covered.add(str(subject).strip().strip("[]").lower())
+        missing_tls = sorted(expected_https - covered)
+        if missing_tls:
+            return (
+                False,
+                "运行配置 TLS internal 证书策略缺少主体：" + ", ".join(missing_tls[:8]),
+            )
     return True, ""
 
 
@@ -637,6 +723,8 @@ def runtime_config_matches(actual: Any, plan: RoutePlan) -> tuple[bool, str]:
     # 真实 Caddy 运行配置（带 apps 结构）绝不允许摘要快捷通过。
     if "apps" in actual:
         return _structured_runtime_match(actual, plan)
+    if not plan.routes and _empty_runtime_config_safe(actual):
+        return True, ""
     keys = set(actual)
     digest = actual.get("_lwa_plan_digest") or actual.get("digest")
     if digest is not None:
@@ -670,11 +758,16 @@ def _check_loopback_listeners(plan: RoutePlan, timeout: float = 0.4) -> list[str
         if key in seen:
             continue
         seen.add(key)
+        host = route.listen_host.strip("[]")
         try:
-            host = route.listen_host.strip("[]")
             with socket.create_connection((host, int(route.listen_port)), timeout=timeout):
                 pass
+        except (TimeoutError, socket.timeout):
+            # 超时不能视为已验证；Tailscale IPv6 路由由 apply_route_plan
+            # 的隔离逻辑移除并保留其他健康入口，其余入口按核实失败回滚。
+            missing.append(f"{route.listen_host}:{route.listen_port}")
         except OSError:
+            # 拒绝连接同样进入隔离剪枝；不直接把整条路由视为健康。
             missing.append(f"{route.listen_host}:{route.listen_port}")
     return missing
 
@@ -693,18 +786,67 @@ def _uncovered_routes(plan: RoutePlan, probes: list[dict[str, Any]]) -> list[str
     return uncovered
 
 
-def _default_probe(probe: dict[str, Any], timeout: float = 3.0) -> bool:
-    url = str(probe["url"])
-    expected_status = int(probe.get("expected_status", 200))
+def _probe_status_ok(probe: dict[str, Any], status: int) -> bool:
+    """目标可达状态判定：普通入口接受任意 <500 响应（401/403/404 属应用正常响应）。"""
+    accepted = probe.get("accepted_statuses")
+    if isinstance(accepted, (list, tuple, set)) and accepted:
+        try:
+            return int(status) in {int(item) for item in accepted}
+        except (TypeError, ValueError):
+            pass
+    if probe.get("accept_any_status"):
+        return 100 <= int(status) < 500
+    expected = int(probe.get("expected_status", 200))
+    return not expected or int(status) == expected
+
+
+def _default_probe(
+    probe: dict[str, Any],
+    timeout: float = 3.0,
+    ssl_context: Any = None,
+) -> bool:
+    """直连目标探针：不经环境代理、不跟随重定向，按探针声明校验状态码。"""
+    import http.client
+
+    url = str(probe.get("url") or "")
+    parsed = urllib.parse.urlsplit(url)
+    if not parsed.hostname or parsed.scheme not in {"http", "https"}:
+        return False
+    target = parsed.path or "/"
+    if parsed.query:
+        target += "?" + parsed.query
+    headers = {str(k): str(v) for k, v in dict(probe.get("headers") or {}).items()}
+    expected_headers = {
+        str(k).lower(): str(v)
+        for k, v in dict(probe.get("expected_headers") or {}).items()
+    }
+    conn: http.client.HTTPConnection
     try:
-        req = urllib.request.Request(url, headers=dict(probe.get("headers") or {}))
-        with urllib.request.urlopen(req, timeout=timeout) as response:
+        if parsed.scheme == "https":
+            conn = http.client.HTTPSConnection(
+                parsed.hostname, parsed.port, timeout=timeout, context=ssl_context
+            )
+        else:
+            conn = http.client.HTTPConnection(
+                parsed.hostname, parsed.port, timeout=timeout
+            )
+        with contextlib.closing(conn):
+            conn.request("GET", target, headers=headers)
+            response = conn.getresponse()
             status = int(response.status)
+            response_headers = response.headers
             body = response.read(4096).decode("utf-8", "replace")
+    except (TimeoutError, socket.timeout):
+        # 超时表示目标入口不可核实，不得当作探针通过。
+        return False
     except Exception:  # noqa: BLE001
         return False
-    if expected_status and status != expected_status:
+    if not _probe_status_ok(probe, status):
         return False
+    for name, expected in expected_headers.items():
+        actual_value = response_headers.get(name)
+        if actual_value is None or str(actual_value).strip() != expected.strip():
+            return False
     marker = probe.get("marker")
     if marker and str(marker) not in body:
         return False
@@ -783,15 +925,20 @@ def _probes_for_plan(
     return selected
 
 
-def listener_closed(host: str, port: int, timeout: float = 0.4) -> bool:
-    """只有明确拒绝连接才能证明端口关闭。超时、不可达等情况应继续保留资源。"""
+def listener_socket_state(host: str, port: int, timeout: float = 0.4) -> str:
+    """返回本机连接探测结果：open / closed / unknown。"""
     try:
         with socket.create_connection((host, port), timeout=timeout):
-            return False
+            return "open"
     except ConnectionRefusedError:
-        return True
+        return "closed"
     except OSError:
-        return False
+        return "unknown"
+
+
+def listener_closed(host: str, port: int, timeout: float = 0.4) -> bool:
+    """只有明确拒绝连接才能证明端口关闭。超时、不可达等情况应继续保留资源。"""
+    return listener_socket_state(host, port, timeout) == "closed"
 
 
 def _withdrawn_listeners_still_open(
@@ -800,8 +947,13 @@ def _withdrawn_listeners_still_open(
     rollback_plan: RoutePlan,
     *,
     timeout: float = 0.4,
+    runtime_config: Any = None,
 ) -> list[str]:
-    """回滚后单独核实已撤回/未恢复的监听端口确实关闭。"""
+    """回滚后单独核实已撤回/未恢复的监听端口确实关闭。
+
+    若提供结构化运行配置，只有明确不在配置中且本机连接未显示仍在接受连接时，
+    才把 timeout/未知判为已移除；运行配置仍含旧监听时绝不判成功。
+    """
     keep = {
         (str(route.listen_host).strip("[]"), int(route.listen_port))
         for route in rollback_plan.routes
@@ -816,9 +968,83 @@ def _withdrawn_listeners_still_open(
                 candidates[key] = None
     still_open: list[str] = []
     for host, port in candidates:
-        if not listener_closed(host, port, timeout):
-            still_open.append(f"{host}:{port}")
+        if listener_closed(host, port, timeout):
+            continue
+        if runtime_config is not None:
+            present = _runtime_listener_present(runtime_config, host, port)
+            if present is False and listener_socket_state(host, port) != "open":
+                continue
+        still_open.append(f"{host}:{port}")
     return still_open
+
+
+def _is_tailscale_ipv6_route(route: RouteEntry) -> bool:
+    return (
+        route.scope in ("private", "management")
+        and route.access_mode == "tailscale"
+        and ":" in str(route.listen_host).strip("[]")
+    )
+
+
+def _route_listen_text(route: RouteEntry) -> str:
+    host = str(route.listen_host).strip("[]")
+    return f"{host}:{int(route.listen_port)}"
+
+
+def _tailscale_ipv6_routes_from_listener_failures(
+    plan: RoutePlan, failed: Any
+) -> list[RouteEntry]:
+    if not isinstance(failed, (list, tuple)) or not failed:
+        return []
+    doomed: dict[str, RouteEntry] = {}
+    for raw in failed:
+        label = str(raw)
+        matched = [
+            route
+            for route in plan.routes
+            if _route_listen_text(route) == label
+            or f"[{str(route.listen_host).strip('[]')}]:{int(route.listen_port)}" == label
+        ]
+        if not matched or not all(_is_tailscale_ipv6_route(route) for route in matched):
+            return []
+        for route in matched:
+            doomed[route.entry_id] = route
+    return list(doomed.values())
+
+
+def _tailscale_ipv6_routes_from_probe_failures(
+    plan: RoutePlan, failed_probes: list[dict[str, Any]]
+) -> list[RouteEntry]:
+    doomed: dict[str, RouteEntry] = {}
+    for probe in failed_probes:
+        matched = [route for route in plan.routes if _probe_covers_route(probe, route)]
+        if not matched or not all(_is_tailscale_ipv6_route(route) for route in matched):
+            return []
+        for route in matched:
+            doomed[route.entry_id] = route
+    return list(doomed.values())
+
+
+def _prune_tailscale_ipv6_routes(plan: RoutePlan, doomed: list[RouteEntry]) -> RoutePlan:
+    doomed_ids = {route.entry_id for route in doomed}
+    kept = [route for route in plan.routes if route.entry_id not in doomed_ids]
+    labels = sorted({_route_listen_text(route) for route in doomed})
+    scopes = {route.scope for route in doomed}
+    affected = "及".join(
+        name for scope, name in (("management", "管理"), ("private", "应用")) if scope in scopes
+    )
+    pruned = RoutePlan(
+        workspace_id=plan.workspace_id,
+        routes=tuple(sorted(kept, key=RouteEntry.route_key)),
+        policy_revision=plan.policy_revision,
+        warnings=plan.warnings
+        + (
+            f"Tailscale IPv6 自连接不可核实，已移除对应{affected}入口并保留其他入口："
+            + ", ".join(labels),
+        ),
+    )
+    validate_route_plan(pruned)
+    return pruned
 
 
 def apply_route_plan(
@@ -837,6 +1063,9 @@ def apply_route_plan(
     probe_runner: Callable[[dict[str, Any]], bool] | None = None,
     caddy_bin: str = "caddy",
     timeout: float = 30.0,
+    _allow_tailscale_ipv6_prune: bool = True,
+    _recovery_confirmed_by: str | None = None,
+    _recovery_reason: str | None = None,
 ) -> dict[str, Any]:
     """应用并核实路由清单；任何阶段失败都保留诊断并安全回滚。"""
     validate_route_plan(plan)
@@ -847,11 +1076,53 @@ def apply_route_plan(
         if ws is not None:
             existing_state = read_apply_state(ws)
             if existing_state and existing_state.get("block_reuse"):
-                raise GatewayApplyError(
-                    "上次路由回滚结果未知，已阻止复用；请先人工核对运行网关配置",
-                    stage="blocked",
-                    diagnostics={"state": existing_state},
+                if not _recovery_confirmed_by or not _recovery_reason:
+                    raise GatewayApplyError(
+                        "上次路由回滚结果未知，已阻止复用；请先人工核对运行网关配置",
+                        stage="blocked",
+                        diagnostics={"state": existing_state},
+                    )
+                recovery_loader = runtime_config_loader or (
+                    lambda: _load_runtime_config(gateway)
                 )
+                try:
+                    recovery_runtime = recovery_loader()
+                except Exception as exc:  # noqa: BLE001 — 恢复前必须能读取当前运行配置
+                    raise GatewayApplyError(
+                        "受保护恢复失败：无法读取当前运行配置",
+                        stage="recovery_runtime_unavailable",
+                        detail=str(exc),
+                        diagnostics={"state": existing_state},
+                    ) from exc
+                if not isinstance(recovery_runtime, dict):
+                    raise GatewayApplyError(
+                        "受保护恢复失败：当前运行配置不可核验",
+                        stage="recovery_runtime_unavailable",
+                        detail=type(recovery_runtime).__name__,
+                        diagnostics={"state": existing_state},
+                    )
+                recovery_started_at = now_iso()
+                existing_state.update(
+                    {
+                        "block_reuse": False,
+                        "status": "recovering",
+                        "stage": "recovery_confirmed",
+                        "error": None,
+                        "recovery_confirmed_by": _recovery_confirmed_by.strip(),
+                        "recovery_reason": _recovery_reason.strip(),
+                        "recovery_started_at": recovery_started_at,
+                        "recovery_target_digest": plan.digest(),
+                        "recovery_runtime_sha256": _sha256(
+                            json.dumps(
+                                recovery_runtime,
+                                ensure_ascii=False,
+                                sort_keys=True,
+                            )
+                        ),
+                        "updated_at": recovery_started_at,
+                    }
+                )
+                _write_state(ws, existing_state)
             current = read_apply_state(ws)
             if reload_plan is not None:
                 latest = reload_plan()
@@ -894,11 +1165,25 @@ def apply_route_plan(
             if render_globals is not None
             else _default_global_options(getattr(gateway, "config", None))
         )
+        render_config = getattr(gateway, "config", None)
+        rate_limit_supported = None
+        if render_config is not None:
+            rl = getattr(render_config, "staticRateLimit", None)
+            rl_enabled = bool(
+                rl.get("enabled") if isinstance(rl, dict) else getattr(rl, "enabled", False)
+            )
+            if rl_enabled and callable(getattr(gateway, "supports_rate_limit", None)):
+                try:
+                    rate_limit_supported = bool(gateway.supports_rate_limit())
+                except Exception:  # noqa: BLE001
+                    rate_limit_supported = False
         candidate_text = render_plan_config(
             plan,
             admin_port=int(effective_admin),
             access_log=access_log,
             global_options=options,
+            config=render_config,
+            rate_limit_supported=rate_limit_supported,
         )
         _atomic_write(candidate, candidate_text)
         state = dict(current or {})
@@ -972,15 +1257,90 @@ def apply_route_plan(
                     else:
                         check = _check_loopback_listeners(plan)
                     if check is False or (isinstance(check, list) and check):
+                        if _allow_tailscale_ipv6_prune:
+                            pruned_targets = _tailscale_ipv6_routes_from_listener_failures(
+                                plan, check
+                            )
+                            if pruned_targets:
+                                pruned_plan = _prune_tailscale_ipv6_routes(
+                                    plan, pruned_targets
+                                )
+                                return apply_route_plan(
+                                    gateway,
+                                    pruned_plan,
+                                    reload_plan=None,
+                                    render_globals=render_globals,
+                                    admin_port=admin_port,
+                                    access_log=access_log,
+                                    validator=validator,
+                                    reloader=reloader,
+                                    runtime_config_loader=runtime_config_loader,
+                                    listener_verifier=listener_verifier,
+                                    target_probes=(
+                                        _probes_for_plan(pruned_plan, target_probes)
+                                        if target_probes is not None
+                                        else None
+                                    ),
+                                    probe_runner=probe_runner,
+                                    caddy_bin=caddy_bin,
+                                    timeout=timeout,
+                                    _allow_tailscale_ipv6_prune=False,
+                                )
                         failure_stage = "listener"
                         failure_detail = str(check)
                     else:
                         # 5) 核实目标响应（可选）；未执行/未覆盖关键入口时不得伪报已核实
                         probes = list(target_probes or [])
                         attempted_probe_count = len(probes)
-                        run_probe = probe_runner or _default_probe
+                        probe_ssl_context = None
+                        if probe_runner is None:
+                            ws_probe = getattr(gateway, "ws", None)
+                            if ws_probe is not None and any(
+                                str(probe.get("url") or "").lower().startswith("https://")
+                                for probe in probes
+                            ):
+                                try:
+                                    from local_webpage_access.static_gateway import (
+                                        make_https_ssl_context,
+                                    )
+
+                                    probe_ssl_context = make_https_ssl_context(ws_probe)
+                                except Exception:  # noqa: BLE001
+                                    probe_ssl_context = None
+                        if probe_runner is not None:
+                            run_probe = probe_runner
+                        else:
+                            def run_probe(probe: dict[str, Any]) -> bool:
+                                if probe_ssl_context is not None:
+                                    return _default_probe(probe, ssl_context=probe_ssl_context)
+                                return _default_probe(probe)
                         failed = [probe for probe in probes if not run_probe(probe)]
                         if failed:
+                            if _allow_tailscale_ipv6_prune:
+                                pruned_targets = _tailscale_ipv6_routes_from_probe_failures(
+                                    plan, failed
+                                )
+                                if pruned_targets:
+                                    pruned_plan = _prune_tailscale_ipv6_routes(
+                                        plan, pruned_targets
+                                    )
+                                    return apply_route_plan(
+                                        gateway,
+                                        pruned_plan,
+                                        reload_plan=None,
+                                        render_globals=render_globals,
+                                        admin_port=admin_port,
+                                        access_log=access_log,
+                                        validator=validator,
+                                        reloader=reloader,
+                                        runtime_config_loader=runtime_config_loader,
+                                        listener_verifier=listener_verifier,
+                                        target_probes=_probes_for_plan(pruned_plan, probes),
+                                        probe_runner=probe_runner,
+                                        caddy_bin=caddy_bin,
+                                        timeout=timeout,
+                                        _allow_tailscale_ipv6_prune=False,
+                                    )
                             failure_stage = "probe"
                             failure_detail = (
                                 f"目标响应核实失败：{len(failed)} 个（"
@@ -990,32 +1350,53 @@ def apply_route_plan(
                         else:
                             uncovered = _uncovered_routes(plan, probes)
                             targets_verified = bool(probes) and not uncovered
-                            state.update(
-                                {
+                            withdrawn_open: list[str] = []
+                            if (
+                                isinstance(actual, dict)
+                                and ("apps" in actual or _empty_runtime_config_safe(actual))
+                                and previous_plan is not None
+                            ):
+                                try:
+                                    withdrawn_open = _withdrawn_listeners_still_open(
+                                        previous_plan, plan, plan, runtime_config=actual
+                                    )
+                                except TypeError:
+                                    withdrawn_open = _withdrawn_listeners_still_open(
+                                        previous_plan, plan, plan
+                                    )
+                            if withdrawn_open:
+                                failure_stage = "withdrawn_listener"
+                                failure_detail = (
+                                    "已撤回端口仍在监听：" + ", ".join(withdrawn_open[:5])
+                                )
+                            else:
+                                state.update(
+                                    {
+                                        "status": "verified",
+                                        "stage": "verified",
+                                        "applied_digest": plan.digest(),
+                                        "applied_plan": plan.to_dict(),
+                                        "error": None,
+                                        "block_reuse": False,
+                                        "updated_at": now_iso(),
+                                    }
+                                )
+                                if ws is not None:
+                                    write_route_manifest(ws, plan)
+                                    _write_state(ws, state)
+                                return {
+                                    "ok": True,
                                     "status": "verified",
-                                    "stage": "verified",
-                                    "applied_digest": plan.digest(),
-                                    "applied_plan": plan.to_dict(),
-                                    "error": None,
-                                    "block_reuse": False,
-                                    "updated_at": now_iso(),
+                                    "digest": plan.digest(),
+                                    "runtimeVerified": True,
+                                    "listenersVerified": True,
+                                    "targetsVerified": targets_verified,
+                                    "probesRun": len(probes),
+                                    "probesVerified": targets_verified,
+                                    "unverifiedRoutes": uncovered,
+                                    "configPath": str(main),
                                 }
-                            )
-                            if ws is not None:
-                                write_route_manifest(ws, plan)
-                                _write_state(ws, state)
-                            return {
-                                "ok": True,
-                                "status": "verified",
-                                "digest": plan.digest(),
-                                "runtimeVerified": True,
-                                "listenersVerified": True,
-                                "targetsVerified": targets_verified,
-                                "probesRun": len(probes),
-                                "probesVerified": targets_verified,
-                                "unverifiedRoutes": uncovered,
-                                "configPath": str(main),
-                            }
+
 
         rollback_plan = _rollback_plan(previous_plan, plan, workspace_id)
         if failure_stage == "validate" and (
@@ -1048,6 +1429,8 @@ def apply_route_plan(
             admin_port=int(effective_admin),
             access_log=access_log,
             global_options=options,
+            config=render_config,
+            rate_limit_supported=rate_limit_supported,
         )
         rollback_detail = ""
         try:
@@ -1119,10 +1502,17 @@ def apply_route_plan(
                     )
             # 仅当运行配置来自真实 Caddy 结构化 JSON 时做 OS 插座核实，
             # 避免测试替身/摘要模式被宿主机无关监听端口误判。
-            if isinstance(rollback_actual, dict) and "apps" in rollback_actual:
-                still_open = _withdrawn_listeners_still_open(
-                    previous_plan, plan, rollback_plan
-                )
+            if isinstance(rollback_actual, dict) and (
+                "apps" in rollback_actual or _empty_runtime_config_safe(rollback_actual)
+            ):
+                try:
+                    still_open = _withdrawn_listeners_still_open(
+                        previous_plan, plan, rollback_plan, runtime_config=rollback_actual
+                    )
+                except TypeError:
+                    still_open = _withdrawn_listeners_still_open(
+                        previous_plan, plan, rollback_plan
+                    )
                 if still_open:
                     raise GatewayApplyError(
                         "回滚后已撤回端口仍在监听",
@@ -1189,6 +1579,44 @@ def apply_route_plan(
         )
 
 
+
+def recover_blocked_plan(
+    gateway: Any,
+    plan: RoutePlan,
+    *,
+    confirmed_by: str,
+    reason: str,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """受保护恢复 block_reuse：记录确认人与原因，核实运行配置后重放给定交集清单。"""
+    if not isinstance(confirmed_by, str) or not confirmed_by.strip():
+        raise VisibilityPolicyError("受保护恢复必须记录确认人")
+    if not isinstance(reason, str) or not reason.strip():
+        raise VisibilityPolicyError("受保护恢复必须记录原因")
+    validate_route_plan(plan)
+    ws = getattr(gateway, "ws", None)
+    if ws is None:
+        raise GatewayApplyError(
+            "受保护恢复需要工作区网关状态文件",
+            stage="recovery_requires_workspace",
+        )
+    state = read_apply_state(ws)
+    if not state or not state.get("block_reuse"):
+        raise GatewayApplyError(
+            "当前路由网关未处于 block_reuse 阻断状态",
+            stage="not_blocked",
+            diagnostics={"state": state},
+        )
+    kwargs.pop("_recovery_confirmed_by", None)
+    kwargs.pop("_recovery_reason", None)
+    return apply_route_plan(
+        gateway,
+        plan,
+        _recovery_confirmed_by=confirmed_by.strip(),
+        _recovery_reason=reason.strip(),
+        **kwargs,
+    )
+
 def conflict_report(plan: RoutePlan) -> list[str]:
     """返回清单校验问题列表（空列表表示无冲突），供预览/诊断使用。"""
     try:
@@ -1205,6 +1633,7 @@ __all__ = [
     "assert_workspace_gateway_owned",
     "conflict_report",
     "read_apply_state",
+    "recover_blocked_plan",
     "rollback_intersection",
     "runtime_config_matches",
     "state_path",

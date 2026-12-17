@@ -424,6 +424,34 @@ def start_gateway(
     """
     gateway = StaticGateway(workspace, config)
     _require_caddy_backend(gateway)
+    # W07-B07：手工 gateway on 与自动重载共用主机身份/迁移守卫，复制的工作区
+    # 或迁移未完成时拒绝启动并生成旧公网路由。
+    try:
+        from local_webpage_access.registry import Registry as _GuardRegistry
+        from local_webpage_access.visibility_runtime import uses_visibility_model
+        from local_webpage_access.visibility_store import workspace_compile_guard
+
+        if uses_visibility_model(config) and getattr(workspace, "db_path", None) is not None:
+            db_path = workspace.db_path
+            if db_path.is_file():
+                own_guard_registry = registry is None
+                guard_registry = registry
+                if guard_registry is None:
+                    guard_registry = _GuardRegistry(db_path)
+                    guard_registry.open()
+                try:
+                    guard_reason = workspace_compile_guard(guard_registry, workspace)
+                finally:
+                    if own_guard_registry:
+                        guard_registry.close()
+                if guard_reason:
+                    raise LifecycleError(guard_reason)
+    except LifecycleError:
+        raise
+    except Exception:  # noqa: BLE001 — 守卫实现异常按 fail-closed 处理
+        raise LifecycleError(
+            "无法核实工作区主机身份/迁移状态，拒绝启动网关生成路由"
+        ) from None
 
     with gateway_start_lock(workspace):
         if gateway._admin_alive() and not is_gateway_running(workspace, config):

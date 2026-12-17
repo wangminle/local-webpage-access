@@ -71,7 +71,7 @@ def isolated_host_ledger(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
 
 def _config(private: list[str] | None = None) -> Config:
     return Config(
-        staticGateway="builtin",
+        staticGateway="caddy",
         portPool=PortPool(start=21000, end=21050),
         visibility=WorkspaceVisibilityPolicy(
             applicationDefault=ApplicationDefaultPolicy(private=list(private or []))
@@ -129,6 +129,61 @@ class FakeGateway:
         with self._lock:
             self.rolled_back.append(plan)
         return {"ok": True, "verified": True, "rolledBack": True}
+
+
+def _enable_outlet(config: Config) -> Config:
+    from local_webpage_access.visibility_policy import (
+        OutletPolicy,
+        WorkspaceVisibilityPolicy,
+    )
+
+    visibility = config.visibility or WorkspaceVisibilityPolicy()
+    if visibility.outlet.enabled:
+        return config
+    return config.model_copy(
+        update={
+            "visibility": visibility.model_copy(
+                update={"outlet": OutletPolicy(enabled=True)}
+            )
+        }
+    )
+
+
+def _publish(registry: Registry, iid: str, *, mode: str, listen_host: str, listen_port: int,
+             gateway, config: Config, confirmed: bool = True, private: list[str] | None = None):
+    cfg = _enable_outlet(config)
+    from local_webpage_access.config import load_config
+    from local_webpage_access.config_edit import save_workspace_visibility
+
+    workspace = Workspace(Path(registry.db_path).resolve().parent.parent)
+    save_workspace_visibility(workspace, cfg.visibility)
+    cfg = load_config(workspace)
+    state = get_instance_state(registry, iid)
+    target_private = list(state.get("private_scope") or []) if private is None else list(private)
+    binding = {
+        "address_family": None,
+        "listen_host": listen_host,
+        "listen_port": listen_port,
+    }
+    preview = preview_instance_policy(
+        registry,
+        iid,
+        InstanceVisibilityPolicy(private=target_private, public=PublicGrant(mode=mode, protocol="http")),
+        config=cfg,
+        gateway=gateway,
+        public_binding=binding,
+    )
+    return publish_public_visibility(
+        registry,
+        iid,
+        mode=mode,
+        listen_host=listen_host,
+        listen_port=listen_port,
+        gateway=gateway,
+        config=cfg,
+        confirmed=confirmed,
+        preview_digest=preview["confirmation_digest"],
+    )
 
 
 @pytest.fixture()
@@ -296,7 +351,7 @@ def test_reduction_requires_explicit_confirmation_and_public_requires_binding(
         )
         assert blocked["blocked"] is True
 
-    published = publish_public_visibility(
+    published = _publish(
         public_instance,
         "demo",
         mode="loopback",
@@ -321,7 +376,7 @@ def test_reduction_requires_explicit_confirmation_and_public_requires_binding(
     assert 20030 in reserved_ports(public_instance)
 
     # 方式切换必须换专用端口（旧端口仍保留），撤回保留记录不消失
-    switched = publish_public_visibility(
+    switched = _publish(
         public_instance,
         "demo",
         mode="direct",
@@ -670,6 +725,7 @@ def test_delete_retraction_reserves_public_port_and_alias_and_blocks_reuse(
             verified_clear=False,
             confirmed_by="maintainer",
             release_reason="cleanup",
+            release_evidence={"active_connections": 0, "backend_clear": True, "external_mapping": "confirmed_removed"},
         )
     released = release_reservation(
         registry,
@@ -678,6 +734,7 @@ def test_delete_retraction_reserves_public_port_and_alias_and_blocks_reuse(
         verified_clear=True,
         confirmed_by="maintainer",
         release_reason="external mapping removed",
+        release_evidence={"active_connections": 0, "backend_clear": True, "external_mapping": "confirmed_removed"},
     )
     assert released["state"] == "released"
     assert reserved_aliases(registry) == {}
@@ -723,7 +780,7 @@ def test_restore_clone_and_host_change_never_revive_public_grants(
     public_instance: Registry, config: Config
 ) -> None:
     gateway = FakeGateway()
-    published = publish_public_visibility(
+    published = _publish(
         public_instance,
         "demo",
         mode="loopback",
@@ -759,7 +816,7 @@ def test_restore_clone_and_host_change_never_revive_public_grants(
     ensure_instance_identity(
         public_instance, "second", source_identity="s2", default_private=["lan"]
     )
-    publish_public_visibility(
+    _publish(
         public_instance,
         "second",
         mode="loopback",
@@ -938,7 +995,7 @@ def test_two_workspaces_competing_for_same_public_port(tmp_path: Path) -> None:
         ensure_instance_identity(reg_a, "a", default_private=[])
         ensure_instance_identity(reg_b, "b", default_private=[])
         cfg = _config()
-        publish_public_visibility(
+        _publish(
             reg_a,
             "a",
             mode="loopback",

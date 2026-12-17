@@ -52,6 +52,198 @@ def find_tailscale() -> str | None:
     return next((str(p) for p in candidates if p.is_file() and os.access(p, os.X_OK)), None)
 
 
+def _container_runtime() -> bool:
+    """只读识别常见容器运行环境；识别失败按非容器处理（由其他证据判定）。"""
+    try:
+        if Path("/.dockerenv").exists() or Path("/run/.containerenv").exists():
+            return True
+        cgroup = Path("/proc/1/cgroup")
+        if cgroup.is_file():
+            text = cgroup.read_text(encoding="utf-8", errors="replace").lower()
+            if any(token in text for token in ("docker", "kubepods", "containerd", "lxc", "podman")):
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def _runtime_markers(data: dict[str, Any] | None = None) -> dict[str, Any]:
+    """采集 Tailscale 入站路径运行形态标记（用户态/容器）。"""
+    payload = data if isinstance(data, dict) else {}
+    tun_flag = payload.get("TUN")
+    # tailscale status --json 在 userspace-networking 下 TUN=false；
+    # 若字段缺失则由 platform/runtime 检查决定，不把缺失当作普通 TUN。
+    user_space = tun_flag is False
+    container = _container_runtime()
+    runtime_path = "user_space" if user_space else ("container" if container else "system")
+    return {
+        "userSpace": bool(user_space),
+        "container": bool(container),
+        "runtimePath": runtime_path,
+        "tun": tun_flag if isinstance(tun_flag, bool) else None,
+    }
+
+
+def _local_interface_addresses() -> dict[str, list[str]] | None:
+    """只读枚举本机接口地址；失败返回 None（由上层 fail-closed 拒绝入口）。"""
+    try:
+        if sys.platform == "linux":
+            proc = subprocess.run(
+                ["ip", "-j", "addr", "show"],
+                capture_output=True,
+                text=True,
+                timeout=PROBE_TIMEOUT_SECONDS,
+                check=False,
+            )
+            if proc.returncode:
+                return None
+            rows = json.loads(proc.stdout)
+            if not isinstance(rows, list):
+                return None
+            out: dict[str, list[str]] = {}
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                name = str(row.get("ifname") or "")
+                if not name:
+                    continue
+                values: list[str] = []
+                for info in row.get("addr_info") or []:
+                    if not isinstance(info, dict):
+                        continue
+                    local = info.get("local")
+                    if isinstance(local, str) and local:
+                        values.append(local.strip("[]"))
+                if values:
+                    out[name] = values
+            return out
+        if sys.platform == "darwin":
+            proc = subprocess.run(
+                ["/sbin/ifconfig", "-a"],
+                capture_output=True,
+                text=True,
+                timeout=PROBE_TIMEOUT_SECONDS,
+                check=False,
+            )
+            if proc.returncode:
+                return None
+            out = {}
+            current = ""
+            for line in proc.stdout.splitlines():
+                if line and not line[0].isspace() and ":" in line:
+                    current = line.split(":", 1)[0].strip()
+                    continue
+                if not current:
+                    continue
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] in {"inet", "inet6"}:
+                    raw = parts[1].strip("[]").split("%", 1)[0]
+                    try:
+                        normalized = str(ipaddress.ip_address(raw))
+                    except ValueError:
+                        continue
+                    out.setdefault(current, [])
+                    if normalized not in out[current]:
+                        out[current].append(normalized)
+            return out
+        if sys.platform == "win32":
+            script = (
+                "Get-NetIPAddress | Select-Object InterfaceAlias,IPAddress "
+                "| ConvertTo-Json -Compress"
+            )
+            proc = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                capture_output=True,
+                text=True,
+                timeout=PROBE_TIMEOUT_SECONDS,
+                check=False,
+            )
+            if proc.returncode:
+                return None
+            rows = json.loads(proc.stdout or "[]")
+            if isinstance(rows, dict):
+                rows = [rows]
+            if not isinstance(rows, list):
+                return None
+            out = {}
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                name = str(row.get("InterfaceAlias") or "")
+                ip = str(row.get("IPAddress") or "").strip("[]").split("%", 1)[0]
+                if name and ip:
+                    out.setdefault(name, [])
+                    if ip not in out[name]:
+                        out[name].append(ip)
+            return out
+    except (OSError, subprocess.SubprocessError, ValueError, UnicodeError, json.JSONDecodeError):
+        return None
+    return None
+
+
+def _tailscale_interface_name(name: str) -> bool:
+    value = name.strip()
+    if sys.platform == "darwin":
+        return value.startswith("utun")
+    if sys.platform == "linux":
+        return value == "tailscale0" or value.startswith("tailscale")
+    return bool(value)
+
+
+def _interface_checks(ips: dict[int, str]) -> dict[str, Any]:
+    """按 IPv4/IPv6 分别核实地址是否实际位于本机 Tailscale 接口。"""
+    local = _local_interface_addresses()
+    result: dict[str, Any] = {
+        "interfaceVerified": False,
+        "allAddressesOwned": False,
+        "verifiedAddresses": [],
+        "interfaceName": None,
+        "interfaceReason": "",
+        "interfaceChecks": {},
+    }
+    if local is None:
+        result["interfaceReason"] = "interface_probe_failed"
+        return result
+    owned: list[str] = []
+    names: list[str] = []
+    checks: dict[str, Any] = {}
+    all_owned = True
+    for family, key in ((4, "ipv4"), (6, "ipv6")):
+        address = ips.get(family)
+        if not address:
+            checks[key] = {"address": None, "owned": None, "interface": None}
+            continue
+        matched_iface: str | None = None
+        for iface, addresses in local.items():
+            if not _tailscale_interface_name(iface):
+                continue
+            if address in addresses:
+                matched_iface = iface
+                break
+        checks[key] = {
+            "address": address,
+            "owned": matched_iface is not None,
+            "interface": matched_iface,
+        }
+        if matched_iface is not None:
+            owned.append(address)
+            if matched_iface not in names:
+                names.append(matched_iface)
+        else:
+            all_owned = False
+    result.update(
+        {
+            "interfaceVerified": bool(owned),
+            "allAddressesOwned": bool(owned) and all_owned,
+            "verifiedAddresses": owned,
+            "interfaceName": names[0] if names else None,
+            "interfaceReason": "" if owned else "interface_address_not_owned",
+            "interfaceChecks": checks,
+        }
+    )
+    return result
+
+
 def _unavailable(state: str, reason: str = "") -> dict[str, Any]:
     return {
         "available": False,
@@ -60,6 +252,13 @@ def _unavailable(state: str, reason: str = "") -> dict[str, Any]:
         "ipv4": None,
         "ipv6": None,
         "selectedIp": None,
+        **_runtime_markers(),
+        "interfaceVerified": False,
+        "allAddressesOwned": False,
+        "verifiedAddresses": [],
+        "interfaceName": None,
+        "interfaceReason": "",
+        "interfaceChecks": {},
     }
 
 
@@ -106,6 +305,8 @@ def probe_tailscale() -> dict[str, Any]:
                 ips.setdefault(addr.version, str(addr))
         if not ips:
             return _unavailable("Running", "no_address")
+        markers = _runtime_markers(data)
+        interface = _interface_checks(ips)
         return {
             "available": True,
             "state": "Running",
@@ -113,6 +314,8 @@ def probe_tailscale() -> dict[str, Any]:
             "ipv4": ips.get(4),
             "ipv6": ips.get(6),
             "selectedIp": ips.get(4) or ips[6],
+            **markers,
+            **interface,
         }
     except subprocess.TimeoutExpired:
         return _unavailable("unavailable", "timeout")

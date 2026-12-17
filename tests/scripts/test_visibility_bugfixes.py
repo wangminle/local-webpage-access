@@ -376,7 +376,10 @@ def test_bug04_public_render_uses_exclusive_handles_no_404_shadowing() -> None:
     assert "http://:42000" in text
     assert "bind 127.0.0.1" in text
     # 反代必须在 handle 互斥块内，不能是顶层指令后跟无条件 handle 404
-    assert "handle {\n\t\tvars lwa_instance_id `demo`\n\t\tvars lwa_instance_identity `id-demo`\n\t\treverse_proxy 127.0.0.1:21001" in text
+    assert "handle {\n\t\tvars lwa_instance_id `demo`\n\t\tvars lwa_instance_identity `id-demo`\n" in text
+    handle_idx = text.index("handle {\n\t\tvars lwa_instance_id `demo`")
+    assert "reverse_proxy 127.0.0.1:21001" in text[handle_idx:]
+    assert "X-LWA-Route-Marker" in text[handle_idx:]
     assert "\n\treverse_proxy" not in text
     assert "respond 404" in text
 

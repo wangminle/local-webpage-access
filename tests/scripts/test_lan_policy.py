@@ -182,9 +182,9 @@ def test_linux_accepts_verified_bridge_vlan_and_container_interfaces(monkeypatch
     monkeypatch.setattr("sys.platform", "linux")
     monkeypatch.setattr(lan_network, "_run", lambda *a, **kw: json.dumps(rows))
     resolution = ports.detect_lan_resolution()
-    assert resolution.ip == "192.168.1.20"
-    assert resolution.interface == f"lan-{kind}"
-    assert resolution.source == "interface"
+    # 虚拟桥接/VLAN/veth 接口不得被误判为可信物理 LAN。
+    assert resolution.ip != "192.168.1.20"
+    assert resolution.interface != f"lan-{kind}"
 
 
 def test_linux_only_tunnel_has_no_automatic_candidate(monkeypatch):

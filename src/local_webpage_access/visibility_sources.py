@@ -11,12 +11,14 @@ import ipaddress
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
+from local_webpage_access.lan_network import is_virtual_interface
 from local_webpage_access.platform_detect import PLATFORM_LINUX, PLATFORM_MACOS
 from local_webpage_access.visibility_policy import (
     VisibilityBlockedError,
     VisibilityPolicyError,
     digest_payload,
     normalize_lan_networks,
+    validate_lan_cidr,
 )
 
 TAILSCALE_V4 = ipaddress.IPv4Network("100.64.0.0/10")
@@ -95,6 +97,8 @@ def lan_candidate_evidence(candidates: Iterable[Any] | None = None) -> list[dict
                     "source": getattr(item, "source", "unknown"),
                     "trusted": bool(getattr(item, "trusted", False)),
                     "unavailableReason": getattr(item, "unavailable_reason", "缺少前缀证据"),
+                    "kind": getattr(item, "kind", ""),
+                    "virtual": bool(getattr(item, "virtual", False)),
                 }
             )
     return out
@@ -104,6 +108,11 @@ def candidate_network(candidate: Any) -> str | None:
     """只返回可信候选网络；缺少掩码时返回 None。"""
     evidence = candidate.evidence() if hasattr(candidate, "evidence") else dict(candidate)
     if not evidence.get("trusted"):
+        return None
+    # 即使旧证据/外部调用伪造 trusted=True，虚拟接口也不得成为可信 LAN 路径。
+    if evidence.get("virtual") is True or is_virtual_interface(
+        evidence.get("interface"), evidence.get("kind")
+    ):
         return None
     network = evidence.get("network")
     if network:
@@ -115,7 +124,7 @@ def candidate_network(candidate: Any) -> str | None:
             return str(parsed)
     prefix = evidence.get("prefixlen")
     address = evidence.get("address")
-    if isinstance(prefix, int) and isinstance(address, str):
+    if isinstance(prefix, int) and not isinstance(prefix, bool) and prefix > 0 and isinstance(address, str):
         try:
             return str(ipaddress.IPv4Network(f"{address}/{prefix}", strict=False))
         except ValueError:
@@ -147,6 +156,7 @@ def source_interfaces_for_networks(
                 matches.append(item)
     return {
         "authorizedNetworks": authorized,
+        "trustedNetworks": sorted(set(trusted_networks)),
         "trustedInterfaces": trusted_networks,
         "matchingInterfaces": matches,
         "hasTrustedPath": bool(matches),
@@ -160,6 +170,23 @@ def source_interfaces_for_networks(
             if not item.get("trusted")
         ],
     }
+
+
+def trusted_lan_networks(candidates: Iterable[Any] | None = None) -> list[str]:
+    """返回本机物理接口上可信的 IPv4 私有网段（供应用 LAN 授权独立于管理面）。
+
+    结果按字典序稳定排序，不推导缺失掩码，不包含虚拟接口或非 RFC1918 网段。
+    """
+    out: set[str] = set()
+    for item in lan_candidate_evidence(candidates):
+        network = candidate_network(item)
+        if not network:
+            continue
+        try:
+            out.add(validate_lan_cidr(network))
+        except ValueError:
+            continue
+    return sorted(out)
 
 
 def lan_source_decision(
@@ -269,7 +296,22 @@ def tailscale_path_evidence(
     wsl: bool = False,
     user_space: bool = False,
 ) -> SourceDecision:
-    """返回 Tailscale 路径判定、证据来源、适用条件与失效原因（fail-closed）。"""
+    """返回 Tailscale 路径判定、证据来源、适用条件与失效原因（fail-closed）。
+
+    快照自身采集到的用户态/容器标记（``userSpace``/``container``/``runtimePath``）
+    与显式参数共同生效；任一未验证路径一律拒绝，不因调用方遗漏参数而放行。
+    """
+    if snapshot is None:
+        from local_webpage_access.tailscale_network import cached_tls_snapshot
+
+        snapshot = cached_tls_snapshot()
+    if isinstance(snapshot, dict):
+        if snapshot.get("userSpace") is True:
+            user_space = True
+        if snapshot.get("container") is True:
+            runtime_path = runtime_path or "container"
+        elif runtime_path is None and snapshot.get("runtimePath"):
+            runtime_path = str(snapshot.get("runtimePath"))
     if platform is not None:
         plat = str(platform).lower()
     else:
@@ -327,10 +369,6 @@ def tailscale_path_evidence(
             conditions=conditions,
             invalid_reason="platform_unverified",
         )
-    if snapshot is None:
-        from local_webpage_access.tailscale_network import cached_tls_snapshot
-
-        snapshot = cached_tls_snapshot()
     from local_webpage_access.tailscale_network import UNCERTAIN_PROBE_REASONS
 
     if not isinstance(snapshot, dict):
@@ -364,7 +402,36 @@ def tailscale_path_evidence(
             invalid_reason=str(snapshot.get("reason") or snapshot.get("state") or "unavailable"),
             diagnostics={"snapshot": snapshot},
         )
-    if not (snapshot.get("ipv4") or snapshot.get("ipv6") or snapshot.get("selectedIp")):
+    addresses = []
+    invalid_address = False
+    for key in ("ipv4", "ipv6", "selectedIp"):
+        raw = snapshot.get(key)
+        if raw is None:
+            continue
+        try:
+            parsed = ipaddress.ip_address(str(raw).strip().strip("[]"))
+        except ValueError:
+            continue
+        if isinstance(parsed, ipaddress.IPv4Address):
+            in_tailnet = parsed in ipaddress.IPv4Network("100.64.0.0/10")
+        else:
+            in_tailnet = parsed in ipaddress.IPv6Network("fd7a:115c:a1e0::/48")
+        if not in_tailnet:
+            invalid_address = True
+            continue
+        if str(parsed) not in addresses:
+            addresses.append(str(parsed))
+    if invalid_address:
+        return SourceDecision(
+            allowed=False,
+            scope="tailscale",
+            reason="Tailscale 快照包含非 Tailscale 网段地址，拒绝作为本机入口",
+            code="tailscale_evidence_invalid",
+            evidence_source="probe",
+            conditions=conditions,
+            invalid_reason="tailscale_address_invalid",
+        )
+    if not addresses:
         return SourceDecision(
             allowed=False,
             scope="tailscale",
@@ -374,19 +441,150 @@ def tailscale_path_evidence(
             conditions=conditions,
             invalid_reason="no_address",
         )
+    if any(not is_tailscale_ip(address) for address in addresses):
+        return SourceDecision(
+            allowed=False,
+            scope="tailscale",
+            reason="快照包含不属于 Tailscale 网段的本机地址，拒绝作为入口证据",
+            code="tailscale_evidence_invalid",
+            evidence_source="probe",
+            conditions=conditions,
+            invalid_reason="tailscale_address_invalid",
+        )
+    # W06-B03：必须核实地址确实归属本机 Tailscale 接口（Linux tailscale0 / macOS utun*），
+    # 而不是只信任 tailscale status 输出的自报地址；probe 快照携带内核接口证据。
+    ownership = _tailscale_interface_ownership(snapshot, addresses, plat)
+    if not ownership["owned"]:
+        return SourceDecision(
+            allowed=False,
+            scope="tailscale",
+            reason=(
+                "无法核实 Tailscale 地址归属本机 Tailscale 接口（"
+                + (ownership.get("reason") or "interface_unverified")
+                + "），拒绝对应入口"
+            ),
+            code="tailscale_path_unverified",
+            evidence_source="interface",
+            conditions=conditions,
+            invalid_reason=ownership.get("reason") or "interface_unverified",
+            diagnostics={
+                "ipv4": snapshot.get("ipv4"),
+                "ipv6": snapshot.get("ipv6"),
+                "selectedIp": snapshot.get("selectedIp"),
+                "verifiedAddresses": ownership["owned"],
+                "interfaceChecks": ownership.get("checks") or {},
+                "interfaceName": ownership.get("interfaceName"),
+            },
+        )
+    conditions = (*conditions, "Tailscale 地址实际归属本机 Tailscale 网络接口")
     return SourceDecision(
         allowed=True,
         scope="tailscale",
-        reason="Tailscale 路径证据已核实",
+        reason="Tailscale 路径与接口证据已核实",
         code="ok",
-        evidence_source=f"tailscale.status+{plat}",
+        evidence_source=f"tailscale.status+{plat}+interface",
         conditions=conditions,
         diagnostics={
             "ipv4": snapshot.get("ipv4"),
             "ipv6": snapshot.get("ipv6"),
             "selectedIp": snapshot.get("selectedIp"),
+            "verifiedAddresses": ownership["owned"],
+            "interfaceChecks": ownership.get("checks") or {},
+            "interfaceName": ownership.get("interfaceName"),
+            "interfaceNames": ownership.get("interfaceNames") or [],
         },
     )
+
+
+def _tailscale_interface_ownership(
+    snapshot: dict[str, Any], addresses: list[str], platform: str
+) -> dict[str, Any]:
+    """从快照的接口核实字段计算每个地址是否确属本机 Tailscale 接口。
+
+    支持 probe 生成的结构化字段（interfaceVerified/allAddressesOwned/
+    verifiedAddresses/interfaceChecks/interfaceAddresses），也接受测试中
+    显式给出的 interfaceVerified=False 以 fail-closed。
+    """
+    checks: dict[str, Any] = {}
+    owned: list[str] = []
+    interface_names: list[str] = []
+    reason = ""
+    raw_checks = snapshot.get("interfaceChecks")
+    if isinstance(raw_checks, dict):
+        for family in ("ipv4", "ipv6"):
+            item = raw_checks.get(family)
+            if isinstance(item, dict):
+                checks[family] = dict(item)
+    if snapshot.get("interfaceVerified") is False and not owned:
+        # 显式否定必须拒绝，即便其他字段缺失。
+        if not checks or not any(bool(v.get("owned")) for v in checks.values() if isinstance(v, dict)):
+            return {"owned": [], "checks": checks, "reason": str(snapshot.get("interfaceReason") or "interface_unverified")}
+    if checks:
+        for addr in addresses:
+            for family in ("ipv4", "ipv6"):
+                item = checks.get(family)
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get("address") or "").strip("[]") == addr and item.get("owned") is True:
+                    if addr not in owned:
+                        owned.append(addr)
+                    name = str(item.get("interface") or snapshot.get("interfaceName") or "")
+                    if name and name not in interface_names:
+                        interface_names.append(name)
+        if not owned or len(owned) != len(addresses):
+            reason = str(snapshot.get("interfaceReason") or "interface_address_not_owned")
+            return {"owned": [], "checks": checks, "interfaceName": None, "interfaceNames": [], "reason": reason}
+        return {"owned": owned, "checks": checks, "interfaceName": interface_names[0] if interface_names else snapshot.get("interfaceName"), "interfaceNames": interface_names, "reason": reason}
+    verified = snapshot.get("verifiedAddresses")
+    if isinstance(verified, list):
+        verified_set = {str(item).strip("[]") for item in verified if str(item).strip()}
+        owned = [addr for addr in addresses if addr in verified_set]
+        if not owned or len(owned) != len(addresses):
+            return {"owned": [], "checks": {}, "reason": str(snapshot.get("interfaceReason") or "interface_address_not_owned")}
+        return {
+            "owned": owned,
+            "checks": {},
+            "interfaceName": snapshot.get("interfaceName"),
+            "interfaceNames": [snapshot["interfaceName"]] if snapshot.get("interfaceName") else [],
+            "reason": "",
+        }
+    mapping = snapshot.get("interfaceAddresses")
+    if isinstance(mapping, dict) and mapping:
+        for iface, values in mapping.items():
+            if not isinstance(values, list):
+                continue
+            if not _tailscale_interface_name(str(iface), platform):
+                continue
+            for value in values:
+                raw = str(value).strip().strip("[]")
+                if raw in addresses and raw not in owned:
+                    owned.append(raw)
+                    if str(iface) not in interface_names:
+                        interface_names.append(str(iface))
+        if not owned or len(owned) != len(addresses):
+            return {"owned": [], "checks": {}, "reason": "interface_address_not_owned"}
+        return {"owned": owned, "checks": {}, "interfaceName": interface_names[0] if interface_names else None, "interfaceNames": interface_names, "reason": ""}
+    if snapshot.get("interfaceVerified") is True:
+        return {
+            "owned": list(addresses),
+            "checks": {},
+            "interfaceName": snapshot.get("interfaceName"),
+            "interfaceNames": [snapshot["interfaceName"]] if snapshot.get("interfaceName") else [],
+            "reason": "",
+        }
+    return {"owned": [], "checks": {}, "reason": "interface_evidence_missing"}
+
+
+def _tailscale_interface_name(name: str, platform: str) -> bool:
+    value = name.strip()
+    if not value:
+        return False
+    plat = str(platform).lower()
+    if plat in {"linux", "wsl"}:
+        return value == "tailscale0" or value.startswith("tailscale")
+    if plat in {"darwin", "macos"}:
+        return value.startswith("utun")
+    return False
 
 
 def tailscale_source_decision(
@@ -482,6 +680,8 @@ def evidence_fingerprint(
             item.get("address"),
             item.get("network"),
             1 if item.get("trusted") else 0,
+            item.get("kind") or "",
+            1 if item.get("virtual") else 0,
         )
         for item in lan_candidate_evidence(lan_candidates)
     )
@@ -582,6 +782,7 @@ __all__ = [
     "candidate_network",
     "evaluate_private_source",
     "evidence_fingerprint",
+    "trusted_lan_networks",
     "is_tailscale_ip",
     "lan_candidate_evidence",
     "lan_source_decision",

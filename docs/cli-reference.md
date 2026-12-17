@@ -94,6 +94,8 @@
 | `lwa access refresh` | 换网或 IP 变化后刷新访问地址。没有可信地址时保留现有入口并报告原因 |
 | `lwa access review [--json] [--rebuild-if-needed]` | 复核实际访问入口、资源与 API 路径；API 路径对照只对 container 实例执行，不确定项与默认兜底只给 ℹ 提示、不升 WARN |
 | `lwa access record-observation <ID> --vantage <lan-client/windows-host/guest> --protocol <http/https> --evidence <证据> [--status N] [--url URL]` | 记录一次来自独立设备的外部观测（LWA 不自行跨设备探测）；成功观测仅在协议/端口/路径与当前入口一致且网络指纹未变时升格为已验证 |
+| `lwa access release-reservation --port <PORT> --listen-host <HOST> --confirm --confirmed-by <人> --reason <原因> --active-connections 0 --backend-clear --external-mapping confirmed_removed` | 释放旧监听/路由已核实清除的端口/别名保留；缺少确认或任一核实证据时拒绝执行 |
+| `lwa access recover-blocked --confirm --confirmed-by <人> --reason <原因>` | 当路由网关状态为 `block_reuse` 时执行受保护恢复：核对当前运行配置后，只重放“当前仍授权且上次已应用”的路由交集 |
 | `lwa gateway on [--rebuild-if-needed]` / `lwa gateway off` / `lwa gateway status` | 管理工作区的 Caddy 网关；`on` 交接后默认跑一次 access review，加 `--rebuild-if-needed` 对检出 IMP-023 资源错位的实例自动 rebuild |
 | `lwa gateway switch <caddy或builtin> [--dry-run] [--json] [--no-review]` | 预检或切换静态网关后端，失败回滚；切换成功后默认做一次 access refresh 与 review（`--no-review` 跳过）。切换失败、回滚未完全成功或访问复核出错/有 FAIL 时退出码 1 |
 | `lwa probe show <ID>` | 查看继承、覆盖及最终生效的探针 |
@@ -179,14 +181,18 @@ lwa access outlet --disable --preview --json
 lwa access outlet --disable --preview-digest <digest> --confirm --json
 lwa access set demo local|lan|tailscale|lan+tailscale --preview --json
 lwa access set demo --private lan --private tailscale --preview --json
+lwa access set demo --private lan --lan-network 192.168.1.0/24 --preview --json
 lwa access set demo --private lan --preview-digest <digest> --json
 lwa access set demo public --mode loopback --listen-host 127.0.0.1 --listen-port 41000 --preview --json
 lwa access set demo --mode loopback --listen-host 127.0.0.1 --listen-port 41000 --private lan   --preview-digest <digest> --confirm --json
 lwa access revoke demo --preview --json
 lwa access revoke demo --preview-digest <digest> --confirm --json
+lwa access release-reservation --port 41000 --listen-host 127.0.0.1 --confirm --confirmed-by ops --reason "已核实清理" --active-connections 0 --backend-clear --external-mapping confirmed_removed --json
+lwa access recover-blocked --confirm --confirmed-by ops --reason "人工核对运行配置后恢复" --json
 ```
 
 - 公网发布必须显式 `--mode direct|loopback` 并提供 `--listen-host` / `--listen-port`（可选 `--family ipv4|ipv6`）；缺少方式或方式改变/扩大范围需重新预览并确认，旧预览摘要不可复用。
+- `--lan-network <CIDR>` 可重复，用于设置当前实例的 LAN 授权网段覆盖；省略时保留已有覆盖，公网撤回与普通私网变更不会误删该配置。网段变更同样纳入预览摘要。
 - `loopback` 只在明确回环地址监听供自有代理/隧道回源，不是互联网链接；`direct` 按明确非回环地址监听，实际协议为 `http`，不宣称公网必达或可信证书。
 - `revoke` 仅撤回公网授权并保留 LAN/Tailscale 私网与其他实例；切换 `local` 会撤销全部远程入口但保留本机回环。
 - 操作可带 `--operation-id` 幂等重放；同一 ID 参数不同返回冲突，不重复发布。

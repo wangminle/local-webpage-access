@@ -1693,11 +1693,23 @@ class StaticGateway:
         admin_port = read_admin_port(self.ws) or LEGACY_ADMIN_PORT
         access_log = self.ws.logs / "static-access.log"
         access_log.parent.mkdir(parents=True, exist_ok=True)
+        rate_limit_supported = None
+        rl = getattr(self.config, "staticRateLimit", None)
+        rl_enabled = bool(
+            rl.get("enabled") if isinstance(rl, dict) else getattr(rl, "enabled", False)
+        )
+        if rl_enabled:
+            try:
+                rate_limit_supported = bool(self.supports_rate_limit())
+            except Exception:  # noqa: BLE001
+                rate_limit_supported = False
         return render_plan_config(
             plan,
             admin_port=admin_port,
             access_log=access_log,
             global_options=options,
+            config=self.config,
+            rate_limit_supported=rate_limit_supported,
         )
 
     def _assemble_main_config(self) -> str:

@@ -643,6 +643,7 @@ def preview_management_change(
         "entryHost": normalized_entry_host,
         "losesSessionAccess": loses_access,
     }
+    digest = digest_payload(payload)
     return {
         "current": cur_data,
         "target": tgt_data,
@@ -652,7 +653,9 @@ def preview_management_change(
         "removedEntries": removed_entries,
         "losesSessionAccess": loses_access,
         "requiresConfirmation": cur_data != tgt_data and (loses_access or cur.scope != tgt.scope),
-        "confirmationDigest": digest_payload(payload),
+        "confirmationDigest": digest,
+        "confirmation_digest": digest,
+        "previewDigest": digest,
         "localRecoveryUrl": local_recovery_url,
         "localRecoveryAvailable": True,
         "localRecoveryHint": (
@@ -1064,6 +1067,8 @@ def preview_application_default_change(
         "retroactive": False,
         "note": "仅影响之后新导入/新创建实例；已有实例私网/公网授权不变",
         "confirmationDigest": digest_payload(payload),
+        "confirmation_digest": digest_payload(payload),
+        "previewDigest": digest_payload(payload),
     }
 
 

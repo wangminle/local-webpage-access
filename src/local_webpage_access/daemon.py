@@ -1066,6 +1066,18 @@ def reconcile(
     from local_webpage_access.lifecycle import observe_status, start_instance
 
     config = config_with_latest_lan_policy(workspace, config)
+    # daemon 为长驻进程：每轮重读磁盘最新 visibility 配置段（含应用 LAN 网段、
+    # 管理范围、出口开关与默认值），配置损坏时保留上一份已验证配置。
+    try:
+        from local_webpage_access.config import load_config
+
+        fresh_config = load_config(workspace)
+        # 只刷新可见范围策略段，保留调用方/本进程其余运行期配置（如自愈开关）。
+        config = config.model_copy(
+            update={"visibility": getattr(fresh_config, "visibility", None)}
+        )
+    except Exception:  # noqa: BLE001
+        log.debug("daemon reconcile 重读配置失败，保留当前配置", exc_info=True)
 
     # IMP-040 R4：无管理页时也周期自愈落盘 lanUrl（与列表旁路共用节流 helper）
     try:

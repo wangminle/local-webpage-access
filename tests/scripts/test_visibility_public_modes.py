@@ -231,8 +231,8 @@ def test_switch_both_directions_failure_keeps_old_state_and_retry_succeeds(env) 
             confirmed=True, gateway=gateway, config=config,
         )
     state = get_instance_state(reg, "demo")
-    # 撤旧优先：撤旧失败后旧公网入口不再作为活动授权复活
-    assert state["public_mode"] is None
+    # W07-1：撤旧失败后旧公网授权保留 revoking 状态，public_mode 仍为旧值供依赖/重试发现
+    assert state["public_mode"] == "loopback"
     # 原生效端口 41020 保留；尚未进入新绑定阶段 41021 未占用
     assert 41020 in reserved_ports(reg)
     assert 41021 not in reserved_ports(reg)

@@ -58,6 +58,31 @@ def _recommended_urls(entry: dict[str, Any]) -> list[dict[str, Any]]:
     if loop:
         urls.append({"kind": "loopback", "url": loop, "authorized": True, "internet": False})
     for route in entry.get("routes", []):
+        if route.get("scope") == "private":
+            host = str(route.get("listenHost") or "")
+            port = route.get("listenPort")
+            mode = str(route.get("accessMode") or "")
+            if not host or not port or mode not in ("lan", "tailscale"):
+                continue
+            scheme = "https" if str(route.get("protocol") or "http") == "https" else "http"
+            host_text = f"[{host}]" if ":" in host else host
+            aliases = [str(a) for a in (route.get("aliases") or []) if a]
+            suffix = f"/{aliases[0]}/" if aliases else "/"
+            note = (
+                f"仅别名路径 /{aliases[0]}/ 可用，根路径 / 返回 404"
+                if aliases
+                else "私网专用入口"
+            )
+            urls.append(
+                {
+                    "kind": f"private-{mode}",
+                    "url": f"{scheme}://{host_text}:{port}{suffix}",
+                    "authorized": True,
+                    "internet": False,
+                    "note": note,
+                }
+            )
+            continue
         if route.get("scope") == "public":
             host = route.get("listenHost") or ""
             port = route.get("listenPort")
@@ -297,7 +322,24 @@ def instance_visibility_snapshot(
         "unfinishedOperations": [op.get("operation_id") for op in unfinished],
         "possiblyPublic": possibly_public,
         "recommendedUrls": _recommended_urls(
-            {"loopbackUrl": loopback_url, "routes": routes if status == "effective" else []}
+            {
+                "loopbackUrl": loopback_url,
+                "routes": (
+                    routes
+                    if status == "effective"
+                    else (
+                        [
+                            route
+                            for route in routes
+                            if route.get("scope") == "private"
+                            and route.get("accessMode") in ("lan", "tailscale")
+                        ]
+                        if status in ("not_published", "saved_not_effective")
+                        and not possibly_public
+                        else []
+                    )
+                ),
+            }
         ),
         "addressWarnings": (
             ["旧公网地址已撤回或未核实，不推荐作为链接"]

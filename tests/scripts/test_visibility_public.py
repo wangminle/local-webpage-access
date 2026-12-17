@@ -358,8 +358,11 @@ def test_switch_mode_and_failure_keeps_old_state(env) -> None:
             preview_digest=p2["confirmation_digest"], confirmed=True, gateway=failing, config=config,
         )
     state = get_instance_state(reg, "demo")
-    assert state["public_mode"] is None
+    # W07-1：撤旧失败后旧授权保留为 revoking/public_mode 仍可见，供出口依赖与撤回重试发现。
+    assert state["public_mode"] == "direct"
     assert state["policy_revision"] == 2  # 未提交新策略修订
+    public_grants = [g for g in list_grants(reg, instance_id="demo") if g["scope"] == "public"]
+    assert public_grants and public_grants[0]["status"] == "revoking"
     assert 41000 in reserved_ports(reg)
     assert 42000 not in reserved_ports(reg)
     p3 = preview_publish(

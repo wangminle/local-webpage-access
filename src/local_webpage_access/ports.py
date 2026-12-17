@@ -44,7 +44,8 @@ def is_port_in_use(port: int, *, host: str = "0.0.0.0") -> bool:
     "此刻能否绑定该端口"，正是端口分配器需要的信息。bind 成功说明空闲，
     失败说明被占用或权限不足。
     """
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
     try:
         sock.bind((host, port))
         return False

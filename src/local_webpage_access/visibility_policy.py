@@ -84,11 +84,17 @@ def validate_lan_cidr(value: str) -> str:
     if "/" not in raw:
         raise ValueError(f"LAN 网段必须带掩码：{value!r}")
     try:
-        network = ipaddress.ip_network(raw, strict=False)
+        relaxed = ipaddress.ip_network(raw, strict=False)
     except ValueError as exc:
         raise ValueError(f"非法 LAN 网段：{value!r}") from exc
-    if isinstance(network, ipaddress.IPv6Network):
+    if isinstance(relaxed, ipaddress.IPv6Network):
         raise ValueError(f"LAN 入口仅支持 IPv4 网段，拒绝 IPv6：{value!r}")
+    try:
+        network = ipaddress.ip_network(raw, strict=True)
+    except ValueError as exc:
+        raise ValueError(
+            f"LAN 网段主机位越界：{value!r}，请使用规范化网段 {relaxed}"
+        ) from exc
     assert isinstance(network, ipaddress.IPv4Network)
     if network.prefixlen == 0:
         raise ValueError("LAN 网段不得为全网 0.0.0.0/0")
@@ -234,6 +240,16 @@ class InstanceVisibilityPolicy(BaseModel):
     version: int = VISIBILITY_VERSION
     private: list[PrivateNetwork] = Field(default_factory=list)
     public: PublicGrant | None = None
+    lanNetworks: list[str] | None = None
+
+    @field_validator("lanNetworks", mode="before")
+    @classmethod
+    def _check_instance_lan_networks(cls, value: Any) -> list[str] | None:
+        if value is None:
+            return None
+        if not isinstance(value, list):
+            raise ValueError("lanNetworks 必须是列表")
+        return normalize_lan_networks(value)
 
     @field_validator("version")
     @classmethod
@@ -354,7 +370,12 @@ class OutletPolicy(BaseModel):
 
 
 class WorkspaceVisibilityPolicy(BaseModel):
-    """``local-web.yml`` 的 ``visibility`` 段。"""
+    """``local-web.yml`` 的 ``visibility`` 段。
+
+    ``lanNetworks`` 是工作区级应用 LAN 授权网段，独立于管理面范围；管理面保持
+    ``local``/``tailscale`` 时也能为应用授权 LAN。旧配置若只在
+    ``management.networks``（scope=lan）中给出网段，继续兼容作为应用 LAN 网段。
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -362,6 +383,7 @@ class WorkspaceVisibilityPolicy(BaseModel):
     management: ManagementPolicy = Field(default_factory=ManagementPolicy)
     applicationDefault: ApplicationDefaultPolicy = Field(default_factory=ApplicationDefaultPolicy)
     outlet: OutletPolicy = Field(default_factory=OutletPolicy)
+    lanNetworks: list[str] = Field(default_factory=list)
 
     @field_validator("version")
     @classmethod
@@ -369,6 +391,56 @@ class WorkspaceVisibilityPolicy(BaseModel):
         if value != VISIBILITY_VERSION:
             raise VisibilityPolicyError(f"不支持的可见范围版本：{value!r}")
         return value
+
+    @field_validator("lanNetworks", mode="before")
+    @classmethod
+    def _check_lan_networks(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise ValueError("lanNetworks 必须是列表")
+        return normalize_lan_networks(value)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _lift_application_lan_networks(cls, value: Any) -> Any:
+        """接受旧/替代写法：顶层 applicationNetworks/appNetworks 或
+        applicationDefault.networks；统一提升到独立字段，避免管理面 scope 限制。"""
+        if not isinstance(value, dict):
+            return value
+        data = dict(value)
+        lifted: Any = None
+        for alias in (
+            "applicationNetworks",
+            "appNetworks",
+            "applicationLanNetworks",
+            "appLanNetworks",
+        ):
+            if alias in data:
+                if lifted is not None:
+                    raise ValueError("应用 LAN 网段字段重复")
+                lifted = data.pop(alias)
+        app_default = data.get("applicationDefault")
+        if isinstance(app_default, dict) and "networks" in app_default:
+            nested = dict(app_default)
+            nested_networks = nested.pop("networks")
+            data["applicationDefault"] = nested
+            if lifted is not None:
+                raise ValueError("应用 LAN 网段字段重复")
+            lifted = nested_networks
+        if lifted is not None:
+            if "lanNetworks" in data:
+                raise ValueError("应用 LAN 网段字段重复")
+            data["lanNetworks"] = lifted
+        return data
+
+    def application_lan_networks(self) -> list[str]:
+        """应用私网 LAN 的显式授权网段；管理面 scope=lan 的旧配置保持兼容。"""
+        if self.lanNetworks:
+            return list(self.lanNetworks)
+        if self.management.scope == "lan" and self.management.networks:
+            return list(self.management.networks)
+        return []
 
 
 def default_workspace_visibility() -> WorkspaceVisibilityPolicy:

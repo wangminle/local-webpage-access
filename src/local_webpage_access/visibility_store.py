@@ -14,6 +14,7 @@ import os
 import sqlite3
 import uuid
 from pathlib import Path
+from collections.abc import Iterable
 from typing import Any
 
 from local_webpage_access.logging import now_iso
@@ -136,6 +137,27 @@ def _identity_row(row: Any) -> dict[str, Any]:
 # ---- instance identity / policy ---------------------------------------------
 
 
+def _lan_networks_meta_key(identity: str) -> str:
+    return f"visibility_lan_networks:{identity}"
+
+
+def _instance_state_from_tx(tx: Any, instance_id: str) -> dict[str, Any] | None:
+    """在事务连接内读取实例状态与 LAN 覆盖，避免提交后再回读导致状态分裂。"""
+    row = tx.execute(
+        "SELECT * FROM visibility_identities WHERE instance_id = ?", (instance_id,)
+    ).fetchone()
+    result = _identity_row(row) if row else None
+    if result is not None:
+        override = tx.execute(
+            "SELECT value FROM workspace_meta WHERE key = ?",
+            (_lan_networks_meta_key(str(result["identity"])),),
+        ).fetchone()
+        result["lan_networks"] = (
+            _decode_json(override["value"], None) if override is not None else None
+        )
+    return result
+
+
 def get_instance_state(registry: Any, instance_id: str) -> dict[str, Any] | None:
     try:
         row = registry._fetchone(
@@ -146,7 +168,16 @@ def get_instance_state(registry: Any, instance_id: str) -> dict[str, Any] | None
         if "no such table" in str(exc).lower():
             return None
         raise
-    return _identity_row(row) if row else None
+    result = _identity_row(row) if row else None
+    if result is not None:
+        override = registry._fetchone(
+            "SELECT value FROM workspace_meta WHERE key = ?",
+            (_lan_networks_meta_key(str(result["identity"])),),
+        )
+        result["lan_networks"] = (
+            _decode_json(override["value"], None) if override is not None else None
+        )
+    return result
 
 
 def ensure_instance_identity(
@@ -182,6 +213,11 @@ def ensure_instance_identity(
         raise VisibilityPolicyError("默认私有范围只能包含 lan / tailscale")
     now = now_iso()
     with registry.txn() as tx:
+        if existing:
+            tx.execute(
+                "DELETE FROM workspace_meta WHERE key = ?",
+                (_lan_networks_meta_key(str(existing["identity"])),),
+            )
         tx.execute(
             "INSERT OR REPLACE INTO visibility_identities("
             "instance_id, identity, workspace_id, source_identity, private_scope_json, "
@@ -217,7 +253,7 @@ def ensure_instance_identity(
                 status="active",
                 now=now,
             )
-    result = get_instance_state(registry, instance_id)
+        result = _instance_state_from_tx(tx, instance_id)
     assert result is not None
     return result
 
@@ -336,6 +372,12 @@ def set_instance_policy(
                 instance_id,
             ),
         )
+        network_key = _lan_networks_meta_key(str(row["identity"]))
+        if parsed.lanNetworks is not None:
+            tx.execute(
+                "INSERT OR REPLACE INTO workspace_meta(key, value) VALUES (?, ?)",
+                (network_key, canonical_json(parsed.lanNetworks)),
+            )
         tx.execute(
             "UPDATE visibility_grants SET status = 'revoked', updated_at = ? "
             "WHERE instance_identity = ? AND status IN ('pending','active','revoking')",
@@ -372,7 +414,7 @@ def set_instance_policy(
                 status="active",
                 now=now,
             )
-    result = get_instance_state(registry, instance_id)
+        result = _instance_state_from_tx(tx, instance_id)
     assert result is not None
     return result
 
@@ -441,7 +483,7 @@ def update_public_binding(
                 status=status,
                 now=now,
             )
-    result = get_instance_state(registry, instance_id)
+        result = _instance_state_from_tx(tx, instance_id)
     assert result is not None
     return result
 
@@ -596,12 +638,14 @@ def list_operations(
     try:
         if instance_id is None:
             rows = registry._fetchall(
-                "SELECT * FROM visibility_operations ORDER BY created_at DESC LIMIT ?", (limit,)
+                "SELECT * FROM visibility_operations "
+                "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (limit,),
             )
         else:
             rows = registry._fetchall(
                 "SELECT * FROM visibility_operations WHERE instance_id = ? "
-                "ORDER BY created_at DESC LIMIT ?",
+                "ORDER BY created_at DESC, rowid DESC LIMIT ?",
                 (instance_id, limit),
             )
     except sqlite3.OperationalError as exc:
@@ -664,8 +708,13 @@ def reserve_resource(
     purpose: str = "public",
     reason: str,
     workspace_id: str | None = None,
+    _host_tx: sqlite3.Connection | None = None,
 ) -> dict[str, Any]:
-    """持久化撤回后资源保留；不随实例删除，跨工作区主机账本同步登记。"""
+    """持久化撤回后资源保留；不随实例删除，跨工作区主机账本同步登记。
+
+    私网端口分配由调用方控制两个事务的提交顺序。该路径即使本地已有保留，
+    也要检查并补齐主机记录，避免上次主机账本提交失败后重试漏登。
+    """
     port_value, family, host = _normalize_reservation_target(
         port=port, address_family=address_family, listen_host=listen_host, alias=alias
     )
@@ -676,6 +725,8 @@ def reserve_resource(
         raise VisibilityPolicyError("资源保留必须记录原因")
     ws_id = _workspace_id(registry, workspace_id)
     now = now_iso()
+    same_owner_existing: dict[str, Any] | None = None
+    reason_changed = False
     with registry.txn() as tx:
         existing = tx.execute(
             "SELECT * FROM visibility_reservations WHERE port = ? AND address_family = ? "
@@ -694,24 +745,61 @@ def reserve_resource(
                 raise VisibilityConflictError(
                     f"资源 {port_value}/{family}/{host}/{alias_key} 仍在保留记录中，不能复用"
                 )
-            return dict(existing)
-        tx.execute(
-            "INSERT OR REPLACE INTO visibility_reservations("
-            "port, address_family, listen_host, instance_id, instance_identity, alias, purpose, "
-            "reason, state, reserved_at, released_at, release_confirmed_by, release_reason"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, NULL, NULL, NULL)",
-            (
-                port_value,
-                family,
-                host,
-                instance_id,
-                instance_identity,
-                alias_key,
-                purpose,
-                reason,
-                now,
-            ),
-        )
+            if existing["reason"] != reason or existing["purpose"] != purpose:
+                tx.execute(
+                    "UPDATE visibility_reservations SET reason = ?, purpose = ? "
+                    "WHERE port = ? AND address_family = ? AND listen_host = ? AND alias = ?",
+                    (reason, purpose, port_value, family, host, alias_key),
+                )
+                same_owner_existing = {
+                    **dict(existing),
+                    "reason": reason,
+                    "purpose": purpose,
+                }
+                reason_changed = True
+            else:
+                same_owner_existing = dict(existing)
+        else:
+            tx.execute(
+                "INSERT OR REPLACE INTO visibility_reservations("
+                "port, address_family, listen_host, instance_id, instance_identity, alias, purpose, "
+                "reason, state, reserved_at, released_at, release_confirmed_by, release_reason"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, NULL, NULL, NULL)",
+                (
+                    port_value,
+                    family,
+                    host,
+                    instance_id,
+                    instance_identity,
+                    alias_key,
+                    purpose,
+                    reason,
+                    now,
+                ),
+            )
+    if same_owner_existing is not None and _host_tx is None:
+        if reason_changed and port_value > 0:
+            # 保留记录已存在但用途/原因变化（如 active public grant → retraction）：
+            # 同步刷新主机级账本原因，且不重复插入/冲突检测。
+            hconn: sqlite3.Connection | None = None
+            try:
+                hconn = _host_connect()
+                hconn.execute("BEGIN IMMEDIATE")
+                hconn.execute(
+                    "UPDATE host_visibility_reservations SET purpose = ?, reason = ? "
+                    "WHERE state = 'reserved' AND port = ? AND workspace_id = ? "
+                    "AND instance_id = ?",
+                    (purpose, reason, port_value, ws_id, instance_id),
+                )
+                hconn.execute("COMMIT")
+            except Exception:  # noqa: BLE001 — 主机账本刷新失败不推翻本地保留
+                if hconn is not None:
+                    with contextlib.suppress(sqlite3.Error):
+                        hconn.execute("ROLLBACK")
+            finally:
+                if hconn is not None:
+                    hconn.close()
+        return same_owner_existing
     # 主机级账本：任何工作区不得复用仍保留（或去向不明）的旧目标
     previous_local = dict(existing) if existing is not None else None
 
@@ -749,8 +837,11 @@ def reserve_resource(
     hconn: sqlite3.Connection | None = None
     conflict = False
     try:
-        hconn = _host_connect()
-        hconn.execute("BEGIN IMMEDIATE")
+        if _host_tx is None:
+            hconn = _host_connect()
+            hconn.execute("BEGIN IMMEDIATE")
+        else:
+            hconn = _host_tx
         if port_value > 0:
             rows = hconn.execute(
                 "SELECT * FROM host_visibility_reservations WHERE state = 'reserved' AND port = ?",
@@ -781,8 +872,9 @@ def reserve_resource(
                     conflict = True
                     break
         if conflict:
-            hconn.execute("ROLLBACK")
-            _restore_local_reservation()
+            if _host_tx is None:
+                hconn.execute("ROLLBACK")
+                _restore_local_reservation()
             if port_value > 0:
                 raise VisibilityConflictError(f"端口 {port_value} 已由另一工作区/实例保留，不能复用")
             raise VisibilityConflictError(f"别名 {alias_key} 已由另一工作区保留，不能复用")
@@ -801,19 +893,20 @@ def reserve_resource(
                 alias_key,
                 purpose,
                 reason,
-                now,
+                same_owner_existing["reserved_at"] if same_owner_existing else now,
             ),
         )
-        hconn.execute("COMMIT")
+        if _host_tx is None:
+            hconn.execute("COMMIT")
     except Exception:
-        if hconn is not None:
+        if _host_tx is None and hconn is not None:
             with contextlib.suppress(sqlite3.Error):
                 hconn.execute("ROLLBACK")
-        if not conflict:
+        if _host_tx is None and not conflict:
             _restore_local_reservation()
         raise
     finally:
-        if hconn is not None:
+        if _host_tx is None and hconn is not None:
             hconn.close()
     return _get_reservation(registry, port_value, family, host, alias_key)
 
@@ -841,6 +934,7 @@ def release_reservation(
     verified_clear: bool,
     confirmed_by: str | None,
     release_reason: str,
+    release_evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """释放保留记录：必须核实旧监听/路由清除且有维护者明确确认。"""
     if not verified_clear:
@@ -849,6 +943,27 @@ def release_reservation(
         raise VisibilityPolicyError("释放保留资源必须记录确认人")
     if not release_reason or not str(release_reason).strip():
         raise VisibilityPolicyError("释放保留资源必须记录原因")
+    evidence = release_evidence if isinstance(release_evidence, dict) else {}
+    active_connections = evidence.get("active_connections")
+    backend_clear = evidence.get("backend_clear") is True
+    external_mapping = evidence.get("external_mapping")
+    mapping_ok = external_mapping is True or str(external_mapping or "").lower() in {
+        "confirmed_removed",
+        "removed",
+        "none",
+        "cleared",
+    }
+    if (
+        not isinstance(active_connections, int)
+        or isinstance(active_connections, bool)
+        or active_connections != 0
+        or not backend_clear
+        or not mapping_ok
+    ):
+        raise VisibilityBlockedError(
+            "释放保留资源必须提供核实证据：无活动长连接（active_connections=0）、"
+            "后端已清空（backend_clear=true）且外部映射已移除（external_mapping=confirmed_removed）"
+        )
     alias_key = (alias or "").strip()
     port_value, family, host = _normalize_reservation_target(
         port=port, address_family=address_family, listen_host=listen_host, alias=alias_key
@@ -955,6 +1070,7 @@ __all__ = [
     "bind_workspace_host",
     "current_host_identity",
     "get_workspace_host_identity",
+    "workspace_compile_guard",
     "record_instance_delete_retraction",
     "reserve_alias_retraction",
     "reserve_public_retraction",
@@ -971,6 +1087,8 @@ __all__ = [
     "list_grants",
     "list_operations",
     "release_reservation",
+    "restore_private_grants",
+    "begin_private_retraction",
     "reserve_resource",
     "reserved_aliases",
     "reserved_ports",
@@ -1121,6 +1239,43 @@ def get_workspace_host_identity(registry: Any) -> str | None:
         "SELECT value FROM workspace_meta WHERE key = ?", (WORKSPACE_HOST_KEY,)
     )
     return str(row["value"]) if row and row["value"] else None
+
+
+def workspace_compile_guard(registry: Any, workspace: Any = None) -> str | None:
+    """启动/重载/配置生成统一守卫：迁移未完成或主机身份不匹配时拒绝生成路由。
+
+    返回拒绝原因；None 表示允许。读取失败按 fail-closed 返回原因，绝不因
+    workspace_meta 缺失而放行不安全的旧公网路由。
+    """
+    try:
+        row = registry._fetchone(
+            "SELECT value FROM workspace_meta WHERE key = ?", (MIGRATION_STATE_KEY,)
+        )
+        migration_state = str(row["value"]) if row is not None else None
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            migration_state = None
+        else:
+            return f"无法读取迁移状态，拒绝生成/重载路由：{exc}"
+    except Exception as exc:  # noqa: BLE001
+        return f"无法读取迁移状态，拒绝生成/重载路由：{exc}"
+    if migration_state in MIGRATION_UNRESOLVED_STATES:
+        return f"工作区迁移状态为 {migration_state}，完成迁移/恢复前拒绝生成或重载路由"
+    try:
+        stored = get_workspace_host_identity(registry)
+    except Exception as exc:  # noqa: BLE001
+        return f"无法读取工作区主机身份，拒绝生成/重载路由：{exc}"
+    if stored:
+        try:
+            current = current_host_identity()
+        except Exception as exc:  # noqa: BLE001
+            return f"无法计算当前主机身份，拒绝生成/重载路由：{exc}"
+        if str(stored) != str(current):
+            return (
+                "工作区主机身份不匹配（疑似复制的工作区或已在另一主机恢复），"
+                "拒绝生成/重载路由；请先核对主机绑定"
+            )
+    return None
 
 
 def bind_workspace_host(registry: Any, host_identity: str | None = None) -> tuple[str, bool]:
@@ -1303,13 +1458,71 @@ def reserve_public_retraction(
         workspace_id=state["workspace_id"],
     )
 
+def begin_private_retraction(
+    registry: Any, instance_id: str, scopes: Iterable[str], *, operation_stage: str = "retracting"
+) -> dict[str, Any]:
+    """缩减私网范围前先把对应私网授权置为 revoking，确保中断后旧入口不复活。"""
+    targets = [str(scope) for scope in dict.fromkeys(scopes) if str(scope) in ("lan", "tailscale")]
+    with registry.txn() as tx:
+        row = tx.execute(
+            "SELECT * FROM visibility_identities WHERE instance_id = ?", (instance_id,)
+        ).fetchone()
+        if row is None:
+            raise VisibilityBlockedError(f"实例 {instance_id} 缺少可见范围身份")
+        if row["state"] not in ACTIVE_STATES:
+            raise VisibilityBlockedError(
+                f"实例 {instance_id} 身份状态为 {row['state']}，需恢复流程"
+            )
+        if targets:
+            now = now_iso()
+            for scope in targets:
+                tx.execute(
+                    "UPDATE visibility_grants SET status = 'revoking', updated_at = ? "
+                    "WHERE instance_identity = ? AND scope = ? "
+                    "AND status IN ('pending','active')",
+                    (now, row["identity"], scope),
+                )
+            tx.execute(
+                "UPDATE visibility_identities SET operation_stage = ?, updated_at = ? "
+                "WHERE instance_id = ?",
+                (operation_stage, now, instance_id),
+            )
+        result = _instance_state_from_tx(tx, instance_id)
+    assert result is not None
+    return result
+
+
+def restore_private_grants(
+    registry: Any, instance_id: str, scopes: Iterable[str]
+) -> None:
+    """回滚已核实后恢复尚未提交缩减的私网授权（仅限 revoking 状态）。"""
+    targets = [str(scope) for scope in dict.fromkeys(scopes) if str(scope) in ("lan", "tailscale")]
+    if not targets:
+        return
+    with registry.txn() as tx:
+        row = tx.execute(
+            "SELECT identity FROM visibility_identities WHERE instance_id = ?", (instance_id,)
+        ).fetchone()
+        if row is None:
+            return
+        now = now_iso()
+        for scope in targets:
+            tx.execute(
+                "UPDATE visibility_grants SET status = 'active', updated_at = ? "
+                "WHERE instance_identity = ? AND scope = ? AND status = 'revoking'",
+                (now, row["identity"], scope),
+            )
+
+
 def begin_public_retraction(
     registry: Any, instance_id: str, *, operation_stage: str = "retracting"
 ) -> dict[str, Any]:
-    """撤旧持久化：先把实例公网授权标记为已撤回，再允许网关撤旧。
+    """撤旧持久化：把公网授权置为 ``revoking`` 并进入撤回阶段。
 
-    不递增 policy_revision（最终提交仍按预览修订 CAS），但确保任何按库重编译
-    都不会在切换失败/重启后复活旧公网入口。
+    此时保留 ``public_mode`` 与 grant 的旧绑定，使撤旧失败/核实失败后仍可被
+    出口依赖查询和 ``revoke`` 重试发现；路由编译器会忽略 ``revoking`` 的旧
+    公网授权，确保按库重编译不会复活旧入口。只有网关撤旧并核实关闭后，
+    :func:`mark_public_retracted` 才把授权置为 ``revoked`` 并清空 ``public_mode``。
     """
     with registry.txn() as tx:
         row = tx.execute(
@@ -1323,27 +1536,38 @@ def begin_public_retraction(
             )
         now = now_iso()
         tx.execute(
-            "UPDATE visibility_grants SET status = 'revoked', updated_at = ? "
+            "UPDATE visibility_grants SET status = 'revoking', updated_at = ? "
             "WHERE instance_identity = ? AND scope = 'public' "
             "AND status IN ('pending','active','revoking')",
             (now, row["identity"]),
         )
         tx.execute(
-            "UPDATE visibility_identities SET public_mode = NULL, operation_stage = ?, "
-            "updated_at = ? WHERE instance_id = ?",
+            "UPDATE visibility_identities SET operation_stage = ?, updated_at = ? "
+            "WHERE instance_id = ?",
             (operation_stage, now, instance_id),
         )
-    result = get_instance_state(registry, instance_id)
+        result = _instance_state_from_tx(tx, instance_id)
     assert result is not None
     return result
 
 
 def mark_public_retracted(registry: Any, instance_id: str) -> None:
-    """撤旧网关应用并核实关闭后记录持久化阶段。"""
+    """撤旧网关应用并核实关闭后记录持久化阶段并撤销旧公网授权。"""
     with registry.txn() as tx:
+        row = tx.execute(
+            "SELECT identity FROM visibility_identities WHERE instance_id = ?", (instance_id,)
+        ).fetchone()
+        now = now_iso()
+        if row is not None:
+            tx.execute(
+                "UPDATE visibility_grants SET status = 'revoked', updated_at = ? "
+                "WHERE instance_identity = ? AND scope = 'public' "
+                "AND status IN ('pending','active','revoking')",
+                (now, row["identity"]),
+            )
         tx.execute(
-            "UPDATE visibility_identities SET operation_stage = 'retracted', updated_at = ? "
-            "WHERE instance_id = ?",
-            (now_iso(), instance_id),
+            "UPDATE visibility_identities SET public_mode = NULL, operation_stage = 'retracted', "
+            "updated_at = ? WHERE instance_id = ?",
+            (now, instance_id),
         )
 

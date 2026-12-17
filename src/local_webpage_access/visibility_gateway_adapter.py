@@ -14,15 +14,22 @@ from local_webpage_access.config import load_config
 from local_webpage_access.registry import Registry
 from local_webpage_access.static_gateway import StaticGateway
 from local_webpage_access.visibility_apply import (
+    _authorization_key,
     apply_route_plan,
     listener_closed,
+    listener_socket_state,
     read_apply_state,
+    recover_blocked_plan,
     rollback_intersection,
 )
 from local_webpage_access.visibility_routes import (
+    RouteEntry,
     RoutePlan,
     compile_workspace_routes_from_state,
+    instance_route_target_issue,
     load_route_manifest,
+    route_response_marker,
+    validate_route_plan,
 )
 
 
@@ -68,6 +75,7 @@ class StaticVisibilityGateway:
                 override_instance_id=plan.get("instance_id"),
                 override_private=list(target.get("private") or []),
                 override_public=override_public,
+                override_lan_networks=target.get("lanNetworks"),
                 override_route_version=int(plan.get("route_version") or 0),
                 override_alias=plan.get("alias"),
             )
@@ -104,11 +112,17 @@ class StaticVisibilityGateway:
                 if route.scope == "private" and route.excludes_self():
                     # 本机不是获准客户端，必须实际收到拒绝，并另行检查回环上游。
                     probe["expected_status"] = 403
+                    probe["accepted_statuses"] = [403]
                     probe["upstream_url"] = f"http://127.0.0.1:{route.upstream_port}/"
-                if route.scope == "management":
+                elif route.scope == "management":
                     # 经新管理入口、以期望 Host 访问健康端点；必须得到管理服务的
                     # 正常响应（状态 200 且 JSON ok=true），502/连接失败均不得核实。
                     probe["expect_json_ok"] = True
+                    probe["accepted_statuses"] = [200]
+                else:
+                    # 应用可能需要登录（401/403）或根路径仅提供 API（404）；只要得到
+                    # 上游 <500 的 HTTP 响应即证明路由可达，不把合法应用状态判为失败。
+                    probe["accept_any_status"] = True
                     if route.hosts:
                         host_header = str(route.hosts[0])
                         if ":" in host_header and not host_header.startswith("["):
@@ -116,6 +130,12 @@ class StaticVisibilityGateway:
                         probe["headers"] = {
                             "Host": f"{host_header}:{int(route.listen_port)}"
                         }
+                if not (route.scope == "private" and route.excludes_self()):
+                    # 要求网关返回该路由的稳定身份响应头，避免同端口上的无关服务
+                    # 被误认为目标入口。
+                    probe["expected_headers"] = {
+                        "X-LWA-Route-Marker": route_response_marker(route)
+                    }
                 probes.append(probe)
         return probes
 
@@ -154,8 +174,21 @@ class StaticVisibilityGateway:
                     )
                 conn.request("GET", parsed.path or "/", headers=headers)
                 with conn.getresponse() as response:
-                    if response.status != int(probe.get("expected_status", 200)):
+                    from local_webpage_access.visibility_apply import _probe_status_ok
+
+                    if not _probe_status_ok(probe, int(response.status)):
                         return False
+                    expected_headers = {
+                        str(k).lower(): str(v)
+                        for k, v in dict(probe.get("expected_headers") or {}).items()
+                    }
+                    for header_name, expected_value in expected_headers.items():
+                        actual_value = response.getheader(header_name)
+                        if (
+                            actual_value is None
+                            or str(actual_value).strip() != expected_value.strip()
+                        ):
+                            return False
                     limit = 65536 if expect_json_ok else 4096
                     data = response.read(limit + 1)
                     if expect_json_ok and response.length:
@@ -167,9 +200,21 @@ class StaticVisibilityGateway:
                 if not isinstance(payload, dict) or payload.get("ok") is not True:
                     return False
             if probe.get("upstream_url"):
-                return _default_probe({"url": probe["upstream_url"]})
+                return _default_probe(
+                    {"url": probe["upstream_url"], "accept_any_status": True}
+                )
+            text = data.decode("utf-8", "replace")
             marker = probe.get("marker")
-            return not marker or str(marker) in data.decode("utf-8", "replace")
+            if marker and str(marker) not in text:
+                return False
+            forbidden = probe.get("forbidden_marker")
+            if forbidden and str(forbidden) in text:
+                return False
+            return True
+        except (TimeoutError, socket.timeout):
+            # 超时不得判为核实通过；Tailscale IPv6 自连失败由 apply_route_plan
+            # 隔离移除该路由，其余入口按核实失败处理。
+            return False
         except (OSError, ValueError, http.client.HTTPException):
             return False
 
@@ -198,7 +243,108 @@ class StaticVisibilityGateway:
         finally:
             reg.close()
         result = self._apply_with_probes(route_plan, include_management=False)
-        return {"applied": True, "planDigest": route_plan.digest(), **result}
+        return {
+            "applied": True,
+            "planDigest": result.get("digest") or route_plan.digest(),
+            **result,
+        }
+
+    def recover_blocked_routes(self, *, confirmed_by: str, reason: str) -> dict[str, Any]:
+        """受保护恢复 block_reuse：只重放当前仍授权且上次已应用的路由交集。"""
+        from local_webpage_access.visibility_apply import GatewayApplyError
+
+        fresh = load_config(self.ws)
+        self.config = fresh
+        with contextlib.suppress(Exception):
+            self.static.config = fresh
+        reg = Registry(self.ws.db_path)
+        reg.open()
+        try:
+            fresh_plan = compile_workspace_routes_from_state(self.ws, fresh, reg)
+        finally:
+            reg.close()
+        previous = self._safe_previous_plan()
+        if previous is None:
+            raise GatewayApplyError(
+                "缺少已应用路由记录，无法确定受保护恢复交集",
+                stage="recovery_no_baseline",
+                diagnostics={"state": read_apply_state(self.ws)},
+            )
+        allowed = {_authorization_key(route) for route in previous.routes}
+        kept = tuple(
+            sorted(
+                (
+                    route
+                    for route in fresh_plan.routes
+                    if _authorization_key(route) in allowed
+                ),
+                key=RouteEntry.route_key,
+            )
+        )
+        target = RoutePlan(
+            workspace_id=fresh_plan.workspace_id,
+            routes=kept,
+            policy_revision=fresh_plan.policy_revision,
+        )
+        validate_route_plan(target)
+        result = recover_blocked_plan(
+            self.static,
+            target,
+            confirmed_by=confirmed_by,
+            reason=reason,
+            runtime_config_loader=self._load_runtime_configuration,
+            target_probes=self._target_probes(target, include_management=False),
+            probe_runner=self._run_target_probe,
+        )
+        state = read_apply_state(self.ws) or {}
+        return {
+            "applied": True,
+            "planDigest": result.get("digest") or target.digest(),
+            "recovered": True,
+            "confirmedBy": state.get("recovery_confirmed_by"),
+            "reason": state.get("recovery_reason"),
+            "targetDigest": target.digest(),
+            **result,
+        }
+
+    def port_conflict(
+        self,
+        *,
+        instance_id: str,
+        address_family: str,
+        listen_host: str,
+        listen_port: int,
+    ) -> str | None:
+        """公网端口冲突核实：本机绑定能力 + 工作区 Caddy 归属；冲突返回原因。"""
+        del instance_id, address_family
+        host = str(listen_host or "").strip().strip("[]")
+        try:
+            port = int(listen_port or 0)
+        except (TypeError, ValueError):
+            return "监听端口非法"
+        if not host or port <= 0:
+            return "监听地址/端口缺失"
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((host, port))
+        except OSError as exc:
+            return f"本机监听地址 {host}:{port} 不可用或端口已被占用：{exc}"
+        finally:
+            with contextlib.suppress(OSError):
+                sock.close()
+        try:
+            if self.static._admin_alive():
+                owner = self.static.inspect_caddy_owner()
+                if not isinstance(owner, dict) or (
+                    owner.get("owner") != "lwa_service_user"
+                    or not owner.get("workspace_match", False)
+                ):
+                    return "网关 Caddy 归属未知或不属于当前工作区，拒绝发布"
+        except Exception as exc:  # noqa: BLE001 — 归属无法核实时必须拒绝复用端口
+            return f"无法核实网关 Caddy 归属，拒绝发布：{exc}"
+        return None
 
     def _safe_previous_plan(self) -> RoutePlan | None:
         state = read_apply_state(self.ws) or {}
@@ -223,6 +369,14 @@ class StaticVisibilityGateway:
         except Exception as exc:  # noqa: BLE001 — 保留失败阶段供显式回滚核实
             errors[op_id] = exc
             raise
+        # 若应用阶段隔离移除了不可核实的 Tailscale IPv6 入口，以实际写入的
+        # applied_plan 为准，避免 verify_visibility 对比原完整清单摘要而误判失败。
+        applied_raw = (read_apply_state(self.ws) or {}).get("applied_plan")
+        if isinstance(applied_raw, dict):
+            try:
+                route_plan = RoutePlan.from_dict(applied_raw)
+            except Exception:  # noqa: BLE001
+                pass
         self._applied[op_id] = route_plan
         return {"applied": True, **result}
 
@@ -237,6 +391,96 @@ class StaticVisibilityGateway:
         )
         if route_plan is not None and any(route.scope != "management" for route in route_plan.routes):
             ok = ok and result.get("targetsVerified") is True
+        if route_plan is not None and ok:
+            target = plan.get("target_policy") or {}
+            binding = plan.get("target_binding") or {}
+            instance_id = str(plan.get("instance_id") or "")
+            instance_identity = str(plan.get("instance_identity") or "")
+            public = target.get("public")
+            expects_target_routes = bool(public) or bool(
+                [scope for scope in (target.get("private") or []) if scope in ("lan", "tailscale")]
+            )
+            target_missing_or_bad = False
+            manifest_target_info: dict[str, Any] | None = None
+            if expects_target_routes:
+                issue, target_info = instance_route_target_issue(self.ws, instance_id)
+                manifest_target_info = target_info
+                if issue:
+                    target_missing_or_bad = True
+                    ok = False
+            if ok and public:
+                mode = str(public.get("mode") or binding.get("mode") or "")
+                protocol = str(public.get("protocol") or binding.get("protocol") or "http")
+                listen_host = str(binding.get("listen_host") or "")
+                listen_port = int(binding.get("listen_port") or 0)
+                family = str(binding.get("address_family") or "")
+                matched = [
+                    route
+                    for route in route_plan.routes
+                    if route.scope == "public"
+                    and route.access_mode == mode
+                    and str(route.instance_id or "") == instance_id
+                    and (not instance_identity or route.instance_identity == instance_identity)
+                    and (not listen_host or route.listen_host == listen_host)
+                    and (not listen_port or int(route.listen_port) == listen_port)
+                    and (not protocol or route.protocol == protocol)
+                    and (not family or route.address_family == family)
+                ]
+                if len(matched) != 1:
+                    ok = False
+                elif manifest_target_info and manifest_target_info.get("host_port"):
+                    if int(matched[0].upstream_port or 0) != int(
+                        manifest_target_info["host_port"]
+                    ):
+                        ok = False
+            if ok:
+                for scope in target.get("private") or []:
+                    if scope not in ("lan", "tailscale"):
+                        continue
+                    candidates = [
+                        route
+                        for route in route_plan.routes
+                        if route.scope == "private"
+                        and route.access_mode == scope
+                        and str(route.instance_id or "") == instance_id
+                        and (not instance_identity or route.instance_identity == instance_identity)
+                    ]
+                    if not candidates:
+                        ok = False
+                        break
+                    if scope == "lan" and target.get("lanNetworks") is not None:
+                        from local_webpage_access.visibility_policy import normalize_lan_networks
+
+                        try:
+                            expected_sources = tuple(
+                                normalize_lan_networks(list(target["lanNetworks"]))
+                            )
+                        except (TypeError, ValueError):
+                            ok = False
+                            break
+                        if any(
+                            tuple(route.allowed_sources) != expected_sources
+                            for route in candidates
+                        ):
+                            ok = False
+                            break
+                    if manifest_target_info and manifest_target_info.get("host_port"):
+                        if not all(
+                            route.serve == "static"
+                            or int(route.upstream_port or 0)
+                            == int(manifest_target_info["host_port"])
+                            for route in candidates
+                        ):
+                            ok = False
+                            break
+            if not target_missing_or_bad and ok and instance_id:
+                # 目标实例若无法解析出任何路由（例如 manifest 缺失导致被静默跳过），
+                # 即使其他实例路由核实通过也不得报告成功。
+                if expects_target_routes and not any(
+                    str(route.instance_id or "") == instance_id
+                    for route in route_plan.routes
+                ):
+                    ok = False
         return {"ok": ok, "verified": ok}
 
     def _management_entries(self, route_plan: RoutePlan) -> list[dict[str, Any]]:
@@ -297,10 +541,22 @@ class StaticVisibilityGateway:
 
     _listener_closed = staticmethod(listener_closed)
 
+    def _load_runtime_configuration(self) -> Any:
+        from local_webpage_access.visibility_apply import _load_runtime_config
+
+        return _load_runtime_config(self.static)
+
     def verify_retracted_listener(
         self, binding: dict[str, Any], *, attempts: int = 8, delay: float = 0.1
     ) -> bool:
-        """核实撤旧后旧监听端口确实关闭（拒绝连接），避免仅凭配置推断。"""
+        """核实撤旧后旧监听端口确实关闭。
+
+        先看本机 socket 是否明确拒绝；若超时/不可达（例如 Tailscale IPv6 自连
+        超时），再读取 Caddy admin 运行配置确认旧监听已从所有 server.listen 移除。
+        运行配置仍含旧监听时绝不判为已撤销。
+        """
+        from local_webpage_access.visibility_apply import _runtime_listener_present
+
         host = str(binding.get("listen_host") or "").strip("[]")
         try:
             port = int(binding.get("listen_port") or 0)
@@ -311,6 +567,23 @@ class StaticVisibilityGateway:
         for attempt in range(max(1, attempts)):
             if self._listener_closed(host, port):
                 return True
+            socket_state = listener_socket_state(host, port)
+            if socket_state == "closed":
+                return True
+            runtime: Any = None
+            runtime_loaded = False
+            try:
+                runtime = self._load_runtime_configuration()
+                runtime_loaded = runtime is not None
+            except Exception:  # noqa: BLE001 — 无法读取运行配置时退回 socket 严格判定
+                runtime_loaded = False
+            if runtime_loaded:
+                present = _runtime_listener_present(runtime, host, port)
+                if present is True:
+                    # 运行配置仍保留旧监听：明确未完成撤回。
+                    pass
+                elif present is False and socket_state != "open":
+                    return True
             if attempt + 1 < attempts:
                 time.sleep(delay)
         return False
@@ -344,6 +617,13 @@ class StaticVisibilityGateway:
             )
         try:
             applied = self._apply_with_probes(route_plan, include_management=True)
+            # IPv6 隔离后，证书、旧入口清理及返回值必须基于实际生效的清单。
+            if applied.get("digest") and applied["digest"] != route_plan.digest():
+                effective = load_route_manifest(self.ws)
+                if effective is None or effective.digest() != applied["digest"]:
+                    raise GatewayApplyError("无法确认已生效的管理入口清单", stage="runtime_mismatch")
+                route_plan = effective
+                entries = self._management_entries(route_plan)
         except Exception as exc:  # noqa: BLE001 — 管理入口应用/健康探测失败必须显式返回未核实
             diagnostics = getattr(exc, "diagnostics", {}) or {}
             return {
@@ -365,6 +645,11 @@ class StaticVisibilityGateway:
         cert_results: list[dict[str, Any]] = []
         verified = bool(applied.get("ok"))
         failure_reason = "" if verified else "路由运行核实失败"
+        if target_scope in ("lan", "tailscale") and not any(
+            item["accessMode"] == target_scope for item in entries
+        ):
+            verified = False
+            failure_reason = "隔离失效地址后没有可核实的远程管理入口"
         for item in entries:
             if item.get("protocol") == "https":
                 cert: dict[str, Any] = {}
@@ -409,6 +694,7 @@ class StaticVisibilityGateway:
             "newEntryVerification": "verified" if verified else "failed",
             "reason": failure_reason,
             "certificates": cert_results,
+            "warnings": list(route_plan.warnings),
             "oldEntryCleanup": old_cleanup,
             "applyResult": applied,
         }
@@ -469,6 +755,16 @@ class StaticVisibilityGateway:
         safe_plan = rollback_intersection(previous, applied, applied.workspace_id)
         # 无路由需要撤回：仅当运行态已核实为当前已应用清单（或已核实回滚到同一交集）时
         # 才可返回成功的空操作；否则仍需重新应用安全交集并由运行态核实结果决定。
+        if safe_plan.digest() == applied.digest() and plan.get("removed"):
+            # 新计划已经缩减授权时，相同的安全交集只证明新状态仍在运行，
+            # 不能据此宣称旧状态已恢复；DB 的 revoking 授权继续保持待处理。
+            return {
+                "ok": False,
+                "verified": False,
+                "rolledBack": False,
+                "operation_id": op_id,
+                "planDigest": safe_plan.digest(),
+            }
         if (
             safe_plan.digest() == applied.digest()
             and state.get("status") == "verified"

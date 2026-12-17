@@ -129,7 +129,9 @@ def test_macos_candidate_parses_netmask_without_guessing(monkeypatch: pytest.Mon
 
 
 def test_lan_cidr_validation_normalization_and_multi_network() -> None:
-    assert validate_lan_cidr("192.168.1.7/24") == "192.168.1.0/24"
+    assert validate_lan_cidr("192.168.1.0/24") == "192.168.1.0/24"
+    with pytest.raises(ValueError, match="主机位越界.*192.168.1.0/24"):
+        validate_lan_cidr("192.168.1.7/24")
     assert normalize_lan_networks(["192.168.1.0/24", "10.0.0.5/32"]) == [
         "192.168.1.0/24",
         "10.0.0.5/32",
@@ -197,7 +199,7 @@ def test_lan_source_permission_separate_from_interface_evidence() -> None:
 def test_tailscale_path_evidence_positive_and_failure_branches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    online = {"available": True, "state": "Running", "ipv4": "100.64.0.8", "reason": ""}
+    online = {"available": True, "state": "Running", "ipv4": "100.64.0.8", "reason": "", "interfaceVerified": True}
     ok = tailscale_path_evidence(online, platform="darwin")
     assert ok.allowed is True and "tailscale.status+darwin" in ok.evidence_source
     assert ok.conditions
@@ -228,7 +230,7 @@ def test_tailscale_path_evidence_positive_and_failure_branches(
 
 
 def test_drift_reconciliation_revokes_only_affected_scope() -> None:
-    online = {"available": True, "state": "Running", "ipv4": "100.64.0.8", "reason": ""}
+    online = {"available": True, "state": "Running", "ipv4": "100.64.0.8", "reason": "", "interfaceVerified": True}
     lan_ok = [
         {
             "interface": "eth0",

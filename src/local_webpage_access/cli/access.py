@@ -62,12 +62,16 @@ def lan_show() -> None:
 
 @lan_app.command("set")
 def lan_set(address: str = typer.Argument(..., help="固定使用的 LAN IP 地址")) -> None:
-    """固定 LAN 地址并刷新实例入口。"""
+    """固定 LAN 地址并刷新实例入口（仅 IPv4，与 LAN 策略一致）。"""
     from local_webpage_access.lan_network import usable_lan_address
 
-    if not usable_lan_address(address):
-        raise typer.BadParameter("请输入可发布的 IPv4 或 IPv6 地址")
-    _apply_lan_policy(str(ipaddress.ip_address(address)))
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError as exc:
+        raise typer.BadParameter("请输入可发布的 IPv4 地址") from exc
+    if not isinstance(parsed, ipaddress.IPv4Address) or not usable_lan_address(str(parsed)):
+        raise typer.BadParameter("仅支持可发布的 IPv4 地址；LAN 新模型不开放 IPv6")
+    _apply_lan_policy(str(parsed))
 
 
 @lan_app.command("auto")
@@ -496,7 +500,13 @@ def access_outlet(
             reg.close()
     except (LwaError, ValueError) as exc:
         _emit_cli_error(exc, json_output)
-    payload = {"ok": True, **result}
+    partial = bool(result.get("failed") or result.get("possiblyPublic"))
+    payload = {"ok": not partial, **result}
+    if partial:
+        payload["error"] = {
+            "code": "outlet_partial_failure",
+            "message": "停用公网出口未能完全清理部分入口；相关授权保持待处理状态，请重试或人工核实",
+        }
     text = (
         f"公网出口：{'已激活' if result.get('enabled') else '未激活'}\n"
         f"已撤回：{', '.join(result.get('revoked') or []) or '无'}\n"
@@ -507,6 +517,8 @@ def access_outlet(
     if result.get("note"):
         text += f"\n{result['note']}"
     _print_payload(payload, json_output, text)
+    if partial:
+        raise typer.Exit(code=1)
 
 
 @app.command("set")
@@ -516,6 +528,9 @@ def access_set(
         None, help="私网预设：local / lan / tailscale / lan+tailscale；public 须配合 --mode"
     ),
     private: list[str] | None = typer.Option(None, "--private", help="私网范围（可重复：lan / tailscale）"),
+    lan_networks: list[str] | None = typer.Option(
+        None, "--lan-network", help="实例 LAN 授权网段（可重复；省略则保留现有覆盖）"
+    ),
     mode: str | None = typer.Option(None, "--mode", help="公网接入方式：direct / loopback（必须显式）"),
     listen_host: str | None = typer.Option(None, "--listen-host", help="公网专用监听地址"),
     listen_port: int | None = typer.Option(None, "--listen-port", help="公网专用监听端口"),
@@ -575,6 +590,7 @@ def access_set(
                     listen_port=listen_port,
                     address_family=address_family,
                     private=target_private,
+                    lan_networks=lan_networks,
                     config=config,
                     gateway=gateway,
                 )
@@ -601,6 +617,7 @@ def access_set(
                     listen_port=listen_port,
                     address_family=address_family,
                     private=target_private,
+                    lan_networks=lan_networks,
                     preview_digest=preview_digest,
                     confirmed=confirm,
                     gateway=gateway,
@@ -608,7 +625,11 @@ def access_set(
                     operation_id=operation_id,
                 )
             else:
-                target = InstanceVisibilityPolicy(private=target_private, public=None)
+                target = InstanceVisibilityPolicy(
+                    private=target_private,
+                    public=None,
+                    **({"lanNetworks": list(lan_networks)} if lan_networks is not None else {}),
+                )
                 existing_public = state.get("public_mode") is not None
                 # 将 local/私网预设视为撤销现有公网；preview 会列出 removed 并要求确认。
                 preview = preview_instance_policy(
@@ -716,5 +737,109 @@ def access_revoke(
         f"操作：{result.get('operation_id')}\n"
         f"保留私网：{', '.join(result.get('private') or []) or '无'}\n"
         f"{result.get('note') or ''}"
+    )
+    _print_payload(payload, json_output, text)
+
+
+@app.command("release-reservation")
+def access_release_reservation(
+    port: int = typer.Option(0, "--port", help="被保留的端口（仅别名保留可为 0）"),
+    address_family: str = typer.Option(
+        "ipv4", "--address-family", "--family", help="地址族：ipv4 / ipv6"
+    ),
+    listen_host: str = typer.Option("", "--listen-host", help="保留记录的监听地址"),
+    alias: str | None = typer.Option(None, "--alias", help="被保留的别名（可选）"),
+    confirm: bool = typer.Option(
+        False, "--confirm", help="确认旧监听/路由已清除并承担释放责任"
+    ),
+    confirmed_by: str = typer.Option("", "--confirmed-by", help="维护者确认人"),
+    reason: str = typer.Option("", "--reason", help="释放原因"),
+    active_connections: int | None = typer.Option(
+        None, "--active-connections", help="核实时的活动长连接数，必须为 0"
+    ),
+    backend_clear: bool = typer.Option(
+        False, "--backend-clear", help="已核实旧后端入口已清空"
+    ),
+    external_mapping: str = typer.Option(
+        "",
+        "--external-mapping",
+        help="外部映射核实状态：confirmed_removed / removed / none / cleared",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="输出脱敏 JSON"),
+) -> None:
+    """释放已核实清除的端口/别名保留记录（必须提供确认与核实证据）。"""
+    from local_webpage_access.visibility_store import release_reservation
+
+    try:
+        if not confirm:
+            raise LwaError(
+                "释放保留资源必须显式传入 --confirm",
+                code="missing_confirmation",
+            )
+        _, _, registry = open_workspace_registry()
+        try:
+            evidence: dict[str, object] = {
+                "backend_clear": bool(backend_clear),
+                "external_mapping": external_mapping,
+            }
+            if active_connections is not None:
+                evidence["active_connections"] = int(active_connections)
+            reservation = release_reservation(
+                registry,
+                port=int(port),
+                address_family=address_family,
+                listen_host=listen_host,
+                alias=alias,
+                verified_clear=True,
+                confirmed_by=confirmed_by,
+                release_reason=reason,
+                release_evidence=evidence,
+            )
+        finally:
+            registry.close()
+    except (LwaError, ValueError) as exc:
+        _emit_cli_error(exc, json_output)
+    payload = {"ok": True, "reservation": reservation}
+    text = (
+        f"已释放保留资源：{reservation.get('listen_host')}:{reservation.get('port')}"
+        f" ({reservation.get('address_family')})"
+        f"\n确认人：{reservation.get('release_confirmed_by')}"
+        f"\n原因：{reservation.get('release_reason')}"
+    )
+    _print_payload(payload, json_output, text)
+
+
+@app.command("recover-blocked")
+def access_recover_blocked(
+    confirm: bool = typer.Option(
+        False, "--confirm", help="确认已人工核对当前运行网关配置并执行受保护恢复"
+    ),
+    confirmed_by: str = typer.Option("", "--confirmed-by", help="维护者确认人"),
+    reason: str = typer.Option("", "--reason", help="恢复原因"),
+    json_output: bool = typer.Option(False, "--json", help="输出脱敏 JSON"),
+) -> None:
+    """block_reuse 阻断的受保护恢复：只重放当前仍授权且上次已应用的路由交集。"""
+    try:
+        if not confirm:
+            raise LwaError(
+                "受保护恢复必须显式传入 --confirm",
+                code="missing_confirmation",
+            )
+        ws, config, registry = open_workspace_registry()
+        try:
+            gateway = _visibility_gateway(ws, config)
+            result = gateway.recover_blocked_routes(
+                confirmed_by=confirmed_by, reason=reason
+            )
+        finally:
+            registry.close()
+    except (LwaError, ValueError) as exc:
+        _emit_cli_error(exc, json_output)
+    payload = {"ok": True, **result}
+    text = (
+        "路由网关已执行受保护恢复并核实\n"
+        f"恢复清单摘要：{result.get('planDigest')}\n"
+        f"确认人：{result.get('confirmedBy') or confirmed_by}\n"
+        f"原因：{result.get('reason') or reason}"
     )
     _print_payload(payload, json_output, text)

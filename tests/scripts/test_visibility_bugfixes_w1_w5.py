@@ -335,7 +335,8 @@ def test_w01_store_revoked_history_host_ledger_and_uri_classification(
             reg_a, port=43001, instance_id="a1", reason="first", workspace_id="ws-a"
         )
         release_reservation(
-            reg_a, port=43001, verified_clear=True, confirmed_by="test", release_reason="done"
+            reg_a, port=43001, verified_clear=True, confirmed_by="test", release_reason="done",
+            release_evidence={"active_connections": 0, "backend_clear": True, "external_mapping": "confirmed_removed"},
         )
         reserve_resource(
             reg_b, port=43001, instance_id="b1", reason="other ws", workspace_id="ws-b"

@@ -74,6 +74,7 @@ def test_model_defaults_and_roundtrip() -> None:
         "version": 1,
         "private": ["lan", "tailscale"],
         "public": None,
+        "lanNetworks": None,
     }
     assert InstanceVisibilityPolicy.model_validate(dumped) == policy
 
@@ -123,8 +124,10 @@ def test_public_preset_requires_explicit_mode() -> None:
 def test_management_policy_single_choice_and_lan_networks() -> None:
     assert ManagementPolicy().scope == "local"
     assert ManagementPolicy(scope="tailscale").networks == []
-    lan = ManagementPolicy(scope="lan", networks=["192.168.1.50/24", "10.2.3.4/32"])
+    lan = ManagementPolicy(scope="lan", networks=["192.168.1.0/24", "10.2.3.4/32"])
     assert lan.networks == ["192.168.1.0/24", "10.2.3.4/32"]
+    with pytest.raises((ValueError, VisibilityPolicyError), match="主机位越界"):
+        ManagementPolicy(scope="lan", networks=["192.168.1.50/24"])
     for kwargs in (
         {"scope": "public"},
         {"scope": "lan"},
@@ -169,12 +172,14 @@ def test_application_default_forbids_public_and_workspace_defaults_local() -> No
 
 
 def test_normalize_lan_networks_canonical_and_unique() -> None:
-    assert normalize_lan_networks(["192.168.1.7/24", "10.0.0.0/8"]) == [
+    assert normalize_lan_networks(["192.168.1.0/24", "10.0.0.0/8"]) == [
         "192.168.1.0/24",
         "10.0.0.0/8",
     ]
+    with pytest.raises(ValueError, match="主机位越界.*192.168.1.0/24"):
+        normalize_lan_networks(["192.168.1.7/24", "10.0.0.0/8"])
     with pytest.raises(ValueError):
-        normalize_lan_networks(["192.168.1.0/24", "192.168.1.1/24"])
+        normalize_lan_networks(["192.168.1.0/24", "192.168.1.0/24"])
 
 
 def test_config_visibility_section_load_and_legacy_default() -> None:
@@ -526,6 +531,7 @@ def test_resource_reservations_survive_delete_and_block_reuse_until_release(
             verified_clear=False,
             confirmed_by="maintainer",
             release_reason="mapping removed",
+            release_evidence={"active_connections": 0, "backend_clear": True, "external_mapping": "confirmed_removed"},
         )
     with pytest.raises(ValueError):
         release_reservation(
@@ -536,6 +542,7 @@ def test_resource_reservations_survive_delete_and_block_reuse_until_release(
             verified_clear=True,
             confirmed_by="",
             release_reason="mapping removed",
+            release_evidence={"active_connections": 0, "backend_clear": True, "external_mapping": "confirmed_removed"},
         )
     released = release_reservation(
         registry,
@@ -545,6 +552,7 @@ def test_resource_reservations_survive_delete_and_block_reuse_until_release(
         verified_clear=True,
         confirmed_by="maintainer",
         release_reason="external mapping removed",
+        release_evidence={"active_connections": 0, "backend_clear": True, "external_mapping": "confirmed_removed"},
     )
     assert released["state"] == "released"
     assert 20001 not in reserved_ports(registry)
