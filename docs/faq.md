@@ -1086,3 +1086,17 @@ Python 容器若源码含 `frontend/`（或 `web/`、`client/`）的 `package.js
 仅注入 `VITE_BASE` 不会改写已编译产物。
 `buildEnv` 值禁止 CR、LF、NUL，变量名须合法。
 `buildEnv`、别名跟随开关和重复实例保留标记均会在 scan、更新、rebuild 的配置重建时保留。
+
+## 网络可见范围常见问题
+
+**为什么新工作区从 LAN 打不开管理页？** 新版默认仅本机回环（`management.scope=local`、`managerHost=127.0.0.1`）。先在本机使用 `lwa manager visibility set lan --network <cidr> --preview --json` 预览，再确认；远程管理需要可信内部 HTTPS 与证书。本机恢复始终使用 `http://127.0.0.1:<managerPort>/`。
+
+**为什么没有 public 选项？** 管理面与应用默认值都只允许私有范围；公网必须激活工作区出口后逐实例显式选择 `direct` 或 `loopback`，先预览再确认，且不检测上层代理。
+
+**为什么 builtin 下没有公网/别名/HTTPS？** `builtin` 只是受限的本机回环静态预览后端；安装并启用 Caddy 后可使用工作区专用路由与内部 HTTPS。
+
+**回环模式的地址能发给别人吗？** 不能。`loopback` 只在明确回环地址监听，供自有代理/隧道回源，页面会标注“不是互联网链接”；代理离线不会自动转为直接对外。
+
+**我改了配置，为什么外部还打不开？** LWA 只报告自身配置、路由与监听能确认的状态，不探测上层代理/外部网络，也不宣告公网必达；请按 `lwa doctor` 的提示排查自身网关，再由运维核对代理/DNS/防火墙/隧道。
+
+**如何回滚旧工作区迁移？** 先用 `lwa workspace visibility-migrate-preview --json` 查看状态；恢复用 `visibility-migrate-restore --confirm-old-ports-reopen`，它按一致快照恢复且不自动启动旧服务。

@@ -308,3 +308,15 @@ bash tests/gate.sh
 ## 许可
 
 [MIT](LICENSE)。
+
+## 网络可见范围（visibility v1）
+
+新建工作区默认仅本机回环可访问（管理面 `local`、应用默认无远程私有范围、公网出口关闭）。
+首次安装推荐 Caddy：它提供受工作区隔离的专用网关与内部 HTTPS；`builtin` 仅用于本机回环静态预览，不支持路径别名、内部 HTTPS、LAN/Tailscale 或公网专用入口。缺少 Caddy 时可按安装提示补装，或显式 `--static-gateway builtin` 使用受限备用模式。
+
+- 初始化：`lwa init --management-scope local|lan|tailscale [--management-network 192.168.1.0/24 ...] [--application-default lan --application-default tailscale]`
+- 导入：`lwa import app.zip --visibility local|lan|tailscale|lan+tailscale`（拒绝 `public`）
+- 管理面：`lwa manager visibility show|set ...` 与 `lwa access show|status|set|revoke|outlet ...`
+- 管理页：管理面、应用默认值、公网出口、实例私网、实例公网五处配置均可预览后确认。
+
+详细命令见 [docs/cli-reference.md](docs/cli-reference.md)，安全边界与限制见 [docs/security-boundary.md](docs/security-boundary.md) 与 [docs/known-limitations.md](docs/known-limitations.md)。

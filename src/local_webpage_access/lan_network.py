@@ -8,7 +8,7 @@ import re
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import SplitResult, urlsplit
@@ -19,12 +19,56 @@ _BENCHMARK = ipaddress.IPv4Network("198.18.0.0/15")
 _RANK = {"有线": 0, "Wi-Fi": 1, "其他": 2}
 
 
+def _prefix_network(address: str, prefixlen: int | None) -> str | None:
+    if prefixlen is None or not isinstance(prefixlen, int) or not 0 <= prefixlen <= 32:
+        return None
+    try:
+        ip = ipaddress.IPv4Address(address)
+    except ValueError:
+        return None
+    return str(ipaddress.IPv4Network(f"{ip}/{prefixlen}", strict=False))
+
+
+def _netmask_prefix(mask: str) -> int | None:
+    text = mask.strip().lower()
+    try:
+        if text.startswith("0x"):
+            value = int(text, 16)
+        else:
+            value = int(ipaddress.IPv4Address(text))
+    except ValueError:
+        return None
+    bits = f"{value:032b}"
+    if "01" in bits:
+        return None
+    return bits.count("1")
+
+
 @dataclass(frozen=True)
 class LanCandidate:
     interface: str
     address: str
     medium: str
     index: int = 0
+    # W06.01：前缀证据只来自真实接口信息，缺失掩码时保持 None，绝不猜 /24。
+    prefixlen: int | None = field(default=None, compare=False)
+    network: str | None = field(default=None, compare=False)
+    source: str = field(default="unknown", compare=False)
+    trusted: bool = field(default=False, compare=False)
+    unavailable_reason: str | None = field(default=None, compare=False)
+
+    def evidence(self) -> dict:
+        return {
+            "interface": self.interface,
+            "address": self.address,
+            "medium": self.medium,
+            "index": self.index,
+            "prefixlen": self.prefixlen,
+            "network": self.network,
+            "source": self.source,
+            "trusted": self.trusted,
+            "unavailableReason": self.unavailable_reason,
+        }
 
 
 def parse_lan_url(url: str | None) -> SplitResult | None:
@@ -120,7 +164,19 @@ def _linux_candidates() -> list[LanCandidate] | None:
         for info in row.get("addr_info", ()):
             if info.get("family") == "inet" and info.get("scope") == "global":
                 if not (info.get("deprecated") or info.get("tentative") or info.get("dadfailed")):
-                    candidates.append(LanCandidate(name, info.get("local", ""), medium))
+                    addr = info.get("local", "")
+                    prefix = info.get("prefixlen")
+                    if not isinstance(prefix, int):
+                        prefix = None
+                    network = _prefix_network(addr, prefix)
+                    candidates.append(LanCandidate(
+                        name, addr, medium,
+                        prefixlen=prefix,
+                        network=network,
+                        source="linux.ip-addr-json",
+                        trusted=network is not None,
+                        unavailable_reason=None if network is not None else "接口地址缺少掩码",
+                    ))
     return candidates
 
 
@@ -151,8 +207,25 @@ def _macos_candidates() -> list[LanCandidate] | None:
             continue
         if re.search(r"^\s+status: inactive\s*$", block, re.M):
             continue
-        for address in re.findall(r"^\s+inet\s+(\S+)", block, re.M):
-            candidates.append(LanCandidate(name, address, media.get(name, "其他")))
+        for match in re.finditer(
+            r"^\s+inet\s+(\S+)(?:\s+netmask\s+(0x[0-9a-fA-F]+|\d+\.\d+\.\d+\.\d+))?",
+            block,
+            re.M,
+        ):
+            address = match.group(1)
+            mask = match.group(2)
+            prefix = _netmask_prefix(mask) if mask else None
+            network = _prefix_network(address, prefix)
+            candidates.append(LanCandidate(
+                name,
+                address,
+                media.get(name, "其他"),
+                prefixlen=prefix,
+                network=network,
+                source="darwin.ifconfig",
+                trusted=network is not None,
+                unavailable_reason=None if network is not None else "接口缺少可信掩码",
+            ))
     return candidates
 
 
@@ -167,6 +240,7 @@ $result = @(foreach ($adapter in Get-NetAdapter -Physical | Where-Object Status 
             interface = $adapter.Name
             medium = [int]$adapter.NdisPhysicalMedium
             address = $address.IPAddress
+            prefixLength = [int]$address.PrefixLength
         }
     }
 })
@@ -180,10 +254,24 @@ def _windows_candidates() -> list[LanCandidate] | None:
         return None
     # MSFT_NetAdapter.NdisPhysicalMedium: 1/9 为无线 LAN，14 为 802.3。
     media = {1: "Wi-Fi", 9: "Wi-Fi", 14: "有线"}
-    return [
-        LanCandidate(row["interface"], row["address"], media.get(row["medium"], "其他"), row["index"])
-        for row in rows
-    ]
+    out = []
+    for row in rows:
+        address = row["address"]
+        prefix = row.get("prefixLength")
+        prefix = prefix if isinstance(prefix, int) else None
+        network = _prefix_network(address, prefix)
+        out.append(LanCandidate(
+            row["interface"],
+            address,
+            media.get(row["medium"], "其他"),
+            row["index"],
+            prefixlen=prefix,
+            network=network,
+            source="windows.Get-NetIPAddress",
+            trusted=network is not None,
+            unavailable_reason=None if network is not None else "Windows 接口缺少前缀长度",
+        ))
+    return out
 
 
 def _interface_order(name: str) -> tuple[str | int, ...]:
@@ -205,3 +293,11 @@ def _discover(platform: str, _interval: int) -> tuple[LanCandidate, ...] | None:
 def lan_candidates() -> tuple[LanCandidate, ...] | None:
     """返回排序后的 IPv4 候选。None 表示枚举不可用，空元组表示无可用接口。"""
     return _discover(sys.platform, int(time.monotonic() // 3))
+
+
+def lan_candidates_evidence() -> list[dict]:
+    """返回带前缀/来源/可信标记的原始候选证据（缺失掩码不猜测）。"""
+    candidates = lan_candidates()
+    if not candidates:
+        return []
+    return [candidate.evidence() for candidate in candidates]

@@ -165,6 +165,22 @@ def _normalize_target(target: str) -> str:
     return t
 
 
+def _active_public_instances(registry: Registry) -> list[str]:
+    """返回仍持有活跃/待处理公网授权的实例列表（新模型表不存在时为空）。"""
+    import sqlite3
+
+    try:
+        rows = registry._fetchall(
+            "SELECT instance_id FROM visibility_identities "
+            "WHERE state = 'active' AND public_mode IS NOT NULL "
+            "UNION SELECT instance_id FROM visibility_grants "
+            "WHERE scope = 'public' AND status IN ('pending','active','revoking')"
+        )
+    except (sqlite3.Error, AttributeError):
+        return []
+    return sorted({str(row["instance_id"]) for row in rows if row["instance_id"]})
+
+
 def _unloadable_running_static_manifests(workspace: Workspace, registry: Registry) -> list[str]:
     """返回「运行中」但 manifest 无法加载的静态实例 ID（BUG-516）。
 
@@ -282,6 +298,14 @@ def plan_switch(
     # BUG-516：损坏 manifest 的*运行中*静态实例切到 builtin 时无进程承接。
     # 仅在该场景 fail-closed；切到 caddy 或已停止实例不因此阻断。
     if to_backend == "builtin":
+        public_instances = _active_public_instances(registry)
+        if public_instances:
+            raise LwaError(
+                "以下实例仍有活跃公网授权，停用 Caddy 切到 builtin 会直接中断公开入口："
+                f"{', '.join(public_instances)}；请先撤回公网授权或关闭公网出口后再切换",
+                code="GATEWAY_PUBLIC_GRANTS_ACTIVE",
+                suggestion="执行 lwa access revoke <实例> 或 lwa access outlet off 后重试",
+            )
         unloadable = _unloadable_running_static_manifests(workspace, registry)
         if unloadable:
             raise LwaError(
@@ -699,8 +723,15 @@ def switch_gateway(
 
     try:
         # BUG-514：完整切换事务持跨进程锁，防止 CLI 与 API 并发交错。
-        with _switch_lock(workspace):
-            return _switch_gateway_locked(workspace, config, registry, plan, result, stages, review)
+        from local_webpage_access.visibility_service import visibility_operation_lock
+
+        # 与管理范围、出口变更共用同一外层锁，覆盖快照、写回和失败恢复。
+        # CLI 或常驻进程持有的 config 可能早于上一次授权收窄。
+        with visibility_operation_lock(workspace), _switch_lock(workspace):
+            fresh = load_config(workspace)
+            if fresh.staticGateway != config.staticGateway:
+                raise LwaError("网关后端在预检后已变更，请重新预览", code="GATEWAY_SWITCH_STALE")
+            return _switch_gateway_locked(workspace, fresh, registry, plan, result, stages, review)
     except Exception as exc:  # noqa: BLE001
         is_lock = isinstance(exc, LwaError) and exc.code == "GATEWAY_SWITCH_LOCKED"
         stage = "switch_lock" if is_lock else "failed"
@@ -734,6 +765,16 @@ def _switch_gateway_locked(
     review: bool,
 ) -> GatewaySwitchResult:
     """在切换锁内执行事务：快照 → 停旧 → 写 YAML → 启新 → 回写 → 访问复核 → 回滚。"""
+    if plan.to_backend == "builtin":
+        # 锁内复核：预检后可能刚出现活跃公网授权，绝不能在停 Caddy 时静默断开。
+        public_instances = _active_public_instances(registry)
+        if public_instances:
+            raise LwaError(
+                "以下实例仍有活跃公网授权，切到 builtin 会中断公开入口："
+                f"{', '.join(public_instances)}；请先撤回公网授权",
+                code="GATEWAY_PUBLIC_GRANTS_ACTIVE",
+                suggestion="执行 lwa access revoke <实例> 或 lwa access outlet off 后重试",
+            )
     try:
         snap = _take_snapshot(workspace, registry, plan.from_backend)
         stages.append({"stage": "snapshot", "ok": True})
@@ -808,6 +849,12 @@ def _switch_gateway_locked(
 
             synced = _sync_manifests_gateway(workspace, registry, "caddy")
             stages.append({"stage": "sync_manifests", "ok": True, "updated": synced})
+
+        # 新模型路由清单与实际切换后的网关状态保持一致。
+        with contextlib.suppress(Exception):
+            from local_webpage_access.visibility_routes import refresh_workspace_route_manifest
+
+            refresh_workspace_route_manifest(workspace, live_config, registry)
 
         # access 收尾
         access = run_access_pass(workspace, live_config, registry, review=review, dry_run=False)

@@ -9,7 +9,7 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
-from local_webpage_access.config import example_config_text
+from local_webpage_access.config import new_workspace_config_text
 from local_webpage_access.logging import get_logger
 from local_webpage_access.paths import Workspace
 from local_webpage_access.registry import Registry
@@ -28,6 +28,10 @@ def init_workspace(
     *,
     force: bool = False,
     static_gateway: str | None = None,
+    start_manager: bool = True,
+    management_scope: str | None = None,
+    management_networks: list[str] | None = None,
+    application_default_private: list[str] | None = None,
 ) -> str:
     """初始化工作区。
 
@@ -39,6 +43,37 @@ def init_workspace(
     Returns:
         初始化摘要文本（供 CLI 输出）。
     """
+    # W10.01：初始化可见范围参数在任何目录/配置写入前校验，非法参数不创建工作区。
+    from local_webpage_access.visibility_policy import ApplicationDefaultPolicy
+    from local_webpage_access.visibility_manager import parse_management_policy
+
+    management_target = None
+    default_target = None
+    if management_scope is not None or management_networks:
+        scope = management_scope or "lan"
+        management_target = parse_management_policy(
+            {"scope": scope, "networks": list(management_networks or [])}
+        )
+    if application_default_private is not None:
+        default_target = ApplicationDefaultPolicy(private=list(application_default_private))
+
+    if root.exists():
+        from local_webpage_access.visibility_store import classify_workspace
+
+        state = classify_workspace(root)
+        db_path = root / "registry" / "local-web.db"
+        db_without_config = not (root / "local-web.yml").is_file() and db_path.is_file() and (
+            Registry._is_legacy_workspace_db(db_path)
+        )
+        if state == "recovery_required" or (
+            state == "legacy" and (force or db_without_config)
+        ):
+            action = "init --force" if force else "init"
+            raise ValueError(
+                f"工作区状态为 {state}，禁止使用 {action} 覆盖配置并绕过迁移；"
+                "旧工作区请使用迁移预览/切换流程，恢复状态请先完成恢复诊断"
+            )
+
     root.mkdir(parents=True, exist_ok=True)
     ws = Workspace(root)
 
@@ -47,6 +82,19 @@ def init_workspace(
 
     # 2. 写入默认配置
     config_written = _write_default_config(ws, force=force, static_gateway=static_gateway)
+    if management_target is not None or default_target is not None:
+        from local_webpage_access.config import load_config as _load_vis_cfg
+        from local_webpage_access.config_edit import save_workspace_visibility
+
+        current = _load_vis_cfg(ws).visibility
+        if current is None:
+            raise ValueError("工作区配置缺少 visibility 段，无法应用初始化可见范围")
+        updates: dict[str, object] = {}
+        if management_target is not None:
+            updates["management"] = management_target
+        if default_target is not None:
+            updates["applicationDefault"] = default_target
+        save_workspace_visibility(ws, current.model_copy(update=updates))
 
     # 3. 复制默认模板（用于用户编辑）
     templates_written = _copy_default_templates(ws, force=force)
@@ -59,6 +107,17 @@ def init_workspace(
     reg.open()
     try:
         db_version = _schema_version_safe(reg)
+        from local_webpage_access.config import load_config as _load_cfg
+
+        _cfg = _load_cfg(ws)
+        if getattr(_cfg, "visibility", None) is not None:
+            from local_webpage_access.visibility_store import (
+                bind_workspace_host,
+                mark_workspace_model_ready,
+            )
+
+            mark_workspace_model_ready(reg)
+            bind_workspace_host(reg)
     finally:
         reg.close()
 
@@ -68,7 +127,8 @@ def init_workspace(
     from local_webpage_access.manager_service import maybe_start_manager
 
     config = load_config(ws)
-    manager_pid = maybe_start_manager(ws, config)
+    if start_manager:
+        manager_pid = maybe_start_manager(ws, config)
 
     log.info("工作区已初始化：%s", ws.root)
     return _format_summary(
@@ -92,7 +152,7 @@ def _write_default_config(
         log.debug("配置文件已存在，跳过：%s", ws.config_path)
         return False
     ws.config_path.write_text(
-        example_config_text(static_gateway=static_gateway),
+        new_workspace_config_text(static_gateway=static_gateway),
         encoding="utf-8",
     )
     log.info("已写入默认配置：%s", ws.config_path)

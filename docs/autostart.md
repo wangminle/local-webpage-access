@@ -294,3 +294,10 @@ lwa autostart status          # 单元 + 前台进程
 lwa autostart check           # 完备性
 curl -s http://127.0.0.1:<managerPort>/api/health   # version 字段确认运行版本
 ```
+
+## 网络可见范围与自启边界
+
+- 新模型下前台启动与自启使用相同的监听校验：`lwa manager start --host` 只接受 `127.0.0.1`（省略时默认回环）；通配、LAN 或 Tailscale 地址会在监听前报错，不会只给警告。
+- `builtin` 为受限后端，自启后仅本机回环静态预览；需要 LAN/Tailscale/公网专用入口时请安装并启用 Caddy 网关。
+- 迁移失败或恢复标记未清理时，新版管理服务会拒绝启动相关入口；按 `lwa workspace visibility-migrate-restore --confirm-old-ports-reopen` 或修复清单后再启动。
+- 修改管理面范围不会关闭本机回环恢复通道；远程失联时可在本机执行 `lwa manager visibility set local --preview` 并按提示确认恢复。

@@ -646,14 +646,37 @@ def _request_from_trusted_proxy_chain(request: Request) -> bool:
     if not getattr(request.app.state, "gateway_tls", False):
         return True  # 非反代部署：维持既有「peer 即客户端」语义
     forwarded = request.headers.get("x-forwarded-for")
-    if not forwarded:
-        return True  # 直连本机（无反代跳）
-    for hop in forwarded.split(","):
-        hop = hop.strip()
-        if not hop:
-            continue
-        if not _is_loopback_host(hop):
-            return False
+    real_ip = request.headers.get("x-real-ip")
+    forwarded_header = request.headers.get("forwarded")
+    forwarded_host = request.headers.get("x-forwarded-host")
+    forwarded_proto = request.headers.get("x-forwarded-proto")
+    if not (forwarded or real_ip or forwarded_header or forwarded_host or forwarded_proto):
+        return True  # 直连本机（无反代头）
+    if forwarded:
+        for hop in forwarded.split(","):
+            hop = hop.strip()
+            if not hop:
+                continue
+            if not _is_loopback_host(hop.strip('"').split(":")[0] if hop.count(":") == 1 else hop):
+                # 回退交给标准规范化（IPv6 带括号等）
+                if not _is_loopback_host(hop.strip('"').strip("[]")):
+                    return False
+    if real_ip:
+        for hop in real_ip.split(","):
+            hop = hop.strip()
+            if hop and not _is_loopback_host(hop.strip('"').strip("[]")):
+                return False
+    if forwarded_header:
+        for element in forwarded_header.split(","):
+            for part in element.split(";"):
+                key, sep, raw = part.partition("=")
+                if not sep or key.strip().lower() != "for":
+                    continue
+                token = raw.strip().strip('"').strip("[]")
+                if token.lower() == "unknown" or token.startswith("_"):
+                    return False
+                if not _is_loopback_host(token):
+                    return False
     return True
 
 
@@ -713,6 +736,29 @@ def _extract_token(request: Request) -> str | None:
     if qp:
         return qp.strip() or None
     return None
+
+
+def _refresh_visibility_from_disk(app: FastAPI, workspace: Workspace) -> None:
+    """配置文件变化时重读 visibility 段（仅该段，避免整体替换运行期配置）。
+
+    读失败（文件缺失/暂时损坏）时保留内存中的旧策略，不放宽也不抛错。
+    """
+    try:
+        stat = Path(workspace.config_path).stat()
+    except OSError:
+        return
+    stamp = (stat.st_mtime_ns, stat.st_size)
+    if getattr(app.state, "_visibility_config_stamp", None) == stamp:
+        return
+    try:
+        from local_webpage_access.config import load_config
+
+        fresh = load_config(workspace)
+    except Exception:  # noqa: BLE001
+        return
+    if getattr(fresh, "visibility", None) is not None:
+        app.state.config.visibility = fresh.visibility
+    app.state._visibility_config_stamp = stamp
 
 
 # ---- app 工厂 ---------------------------------------------------------------
@@ -958,6 +1004,20 @@ def create_app(
         code = _lwa_error_code(exc)
         return error_response(code, exc.message or str(exc), detail=exc.context or None)
 
+    from local_webpage_access.visibility_policy import VisibilityPolicyError as _VisPolicyError
+    from local_webpage_access.manager_visibility_routes import (
+        visibility_error_code as _vis_error_code,
+        visibility_error_status as _vis_error_status,
+    )
+
+    @app.exception_handler(_VisPolicyError)
+    async def _handle_visibility_policy_error(request: Request, exc: _VisPolicyError):  # noqa: ARG001
+        return error_response(
+            _vis_error_code(exc),
+            str(exc),
+            status_code=_vis_error_status(exc),
+        )
+
     @app.exception_handler(HTTPException)
     async def _handle_http_exception(request: Request, exc: HTTPException):  # noqa: ARG001
         if isinstance(exc.detail, dict) and "error" in exc.detail:
@@ -967,6 +1027,165 @@ def create_app(
             str(exc.detail),
             status_code=exc.status_code,
         )
+
+    # W05：新可见范围模型下，管理 HTML、静态资源、API 与健康端点都服从同一入口
+    # 范围（local/lan/tailscale），经网关转入或 WSL NAT 边界不得获得本机豁免。
+    # 中间件始终注册：长驻 manager 启动时可能还是旧模型，热迁移/配置写入新
+    # visibility 段后必须立即生效，不能等重启。
+    from local_webpage_access.visibility_runtime import uses_visibility_model as _uses_vis
+
+    try:
+        _st = Path(workspace.config_path).stat()
+        app.state._visibility_config_stamp = (_st.st_mtime_ns, _st.st_size)
+    except OSError:
+        app.state._visibility_config_stamp = None
+
+    def _management_manifest_hosts() -> list[str]:
+        try:
+            from local_webpage_access.visibility_routes import load_route_manifest
+
+            plan = load_route_manifest(workspace)
+        except Exception:  # noqa: BLE001
+            return []
+        if plan is None:
+            return []
+        hosts: list[str] = []
+        for route in plan.routes:
+            if getattr(route, "scope", None) != "management":
+                continue
+            for value in (*tuple(getattr(route, "hosts", ()) or ()), *tuple(getattr(route, "tls_names", ()) or ())):
+                text = str(value).strip()
+                if text and text not in hosts:
+                    hosts.append(text)
+            listen_host = str(getattr(route, "listen_host", "") or "").strip()
+            if listen_host and listen_host not in hosts:
+                hosts.append(listen_host)
+        return hosts
+
+    def _management_route_ready(scope: str) -> bool:
+        if scope == "local":
+            return True
+        try:
+            from local_webpage_access.visibility_apply import read_apply_state
+            from local_webpage_access.visibility_routes import load_route_manifest
+
+            plan = load_route_manifest(workspace)
+            state = read_apply_state(workspace) or {}
+        except Exception:  # noqa: BLE001
+            return False
+        if plan is None or state.get("block_reuse"):
+            return False
+        if not any(
+            route.scope == "management" and route.access_mode == scope
+            for route in plan.routes
+        ):
+            return False
+        return bool(
+            state.get("status") == "verified"
+            and state.get("applied_digest") == plan.digest()
+        )
+
+    @app.middleware("http")
+    async def _visibility_manager_scope_guard(request: Request, call_next):  # type: ignore[no-untyped-def]
+        from local_webpage_access.visibility_manager import (
+            ManagerRequestContext as _MgrCtx,
+            consume_management_probe,
+            evaluate_manager_request as _eval_mgr,
+        )
+
+        # CLI/Agent 在管理进程之外写入的 visibility 变更（尤其收窄/撤回管理范围）
+        # 必须即时生效，不能等到重启；旧模型热迁移到新模型后同样立即启用守卫。
+        _refresh_visibility_from_disk(app, workspace)
+        cfg: Config = app.state.config
+        if not _uses_vis(cfg):
+            return await call_next(request)
+        client_host = request.client.host if request.client is not None else ""
+        scoped_mgmt = getattr(getattr(cfg, "visibility", None), "management", None)
+        allowed_hosts = (
+            _management_manifest_hosts()
+            if getattr(scoped_mgmt, "scope", "local") != "local"
+            else []
+        )
+        ctx = _MgrCtx(
+            client_host=client_host,
+            host_header=request.headers.get("host", ""),
+            method=request.method,
+            origin=request.headers.get("origin"),
+            scheme=request.url.scheme,
+            path=request.url.path,
+            forwarded_for=request.headers.get("x-forwarded-for"),
+            forwarded_proto=request.headers.get("x-forwarded-proto"),
+            forwarded_host=request.headers.get("x-forwarded-host"),
+            forwarded=request.headers.get("forwarded"),
+            real_ip=request.headers.get("x-real-ip"),
+            fetch_site=request.headers.get("sec-fetch-site"),
+            token_valid=_verify_token(workspace, _extract_token(request)),
+            wsl_boundary=not getattr(app.state, "loopback_identity_trusted", True),
+        )
+        try:
+            if (
+                scoped_mgmt.scope in ("lan", "tailscale")
+                and consume_management_probe(
+                    workspace, ctx, request.headers.get("authorization", ""), cfg.managerTlsPort
+                )
+            ):
+                request.state.management_probe = True
+                return await call_next(request)
+            tailscale_verified: bool | None = None
+            if getattr(scoped_mgmt, "scope", "local") == "tailscale":
+                # 路径证据探测可能起子进程，放线程池，避免阻塞事件循环。
+                from starlette.concurrency import run_in_threadpool
+
+                from local_webpage_access.visibility_sources import tailscale_path_evidence
+
+                tailscale_verified = (await run_in_threadpool(tailscale_path_evidence)).allowed
+            decision = _eval_mgr(
+                cfg.visibility.management,
+                ctx,
+                allowed_hosts=allowed_hosts or None,
+                manager_port=int(getattr(cfg, "managerPort", 17800)),
+                management_tls_port=int(getattr(cfg, "managerTlsPort", 9443)),
+                tailscale_evidence_verified=tailscale_verified,
+                manage_route_ready=_management_route_ready(
+                    getattr(scoped_mgmt, "scope", "local")
+                ),
+            )
+            # 供可见范围 API 使用同一服务端核验会话身份（预览/确认一致）。
+            request.state.manager_decision = decision
+            request.state.manager_entry_host = request.headers.get("host", "")
+            request.state.manager_session = (
+                decision.source_ip,
+                decision.source_kind
+                if decision.source_kind in ("local", "lan", "tailscale")
+                else ("local" if decision.local_session else "lan"),
+            )
+        except Exception as exc:  # noqa: BLE001 — 策略异常时 fail-closed
+            return JSONResponse(
+                status_code=503,
+                content={"error": {"code": "visibility_scope_error", "message": str(exc)}},
+            )
+        if (
+            not decision.allowed
+            and decision.code == "unauthorized"
+            and decision.source_kind in {"lan", "tailscale"}
+            and request.method in {"GET", "HEAD"}
+            and (not request.url.path.startswith("/api/") or request.url.path == "/api/health")
+        ):
+            # 来源范围已通过：管理 HTML/静态资源与健康端点浏览器无法携带令牌，
+            # 与旧行为一致不要求令牌；/api/* 业务端点仍由 require_token 依赖强制。
+            return await call_next(request)
+        if not decision.allowed:
+            status = 401 if decision.code == "unauthorized" else 403
+            return JSONResponse(
+                status_code=status,
+                content={"error": {"code": decision.code, "message": decision.reason}},
+            )
+        return await call_next(request)
+
+    # W10.03：可见范围管理 API（先于 SPA catch-all 注册；沿用统一令牌/来源守卫）
+    from local_webpage_access.manager_visibility_routes import register_visibility_routes
+
+    register_visibility_routes(app, Depends(require_token))
 
     _register_routes(app)
 
@@ -1015,6 +1234,8 @@ def _register_routes(app: FastAPI) -> None:
             "ok": True,
             "version": getattr(app.state, "app_version", None) or _app_version(),
         }
+        if getattr(request.state, "management_probe", False):
+            return body
         # BUG-169：workspaceRoot 仅回环可见；局域网免鉴权客户端不得窥探绝对路径。
         # BUG-194：manager 从本机探活需拿 workspaceRoot 做归属校验。除回环外，
         # managerHost 配 LAN IP / 双栈 :: 时，本机经该地址自连的 client.host 等于
@@ -1024,9 +1245,7 @@ def _register_routes(app: FastAPI) -> None:
         # 仅在回环不可信时 token 可解锁（可信平台上维持「路径仅本机可见」）。
         local_ok = _is_localhost_client(request) or _is_self_connection(request, app.state.config)
         token_ok = _verify_token(ws, _extract_token(request))
-        if local_ok or (
-            token_ok and not getattr(app.state, "loopback_identity_trusted", True)
-        ):
+        if local_ok or (token_ok and not getattr(app.state, "loopback_identity_trusted", True)):
             body["workspaceRoot"] = str(ws.root.resolve())
         # BUG-236：已鉴权局域网客户端也应拿到完整 capabilities（供管理页降级 UI）
         auth_ok = local_ok or token_ok
@@ -1083,7 +1302,9 @@ def _register_routes(app: FastAPI) -> None:
     @app.get("/api/network-context", dependencies=[api], tags=["health"])
     def get_network_context() -> JSONResponse:
         """IMP-069：只读本机 Tailscale 快照；GET 不触发系统探测。"""
-        return JSONResponse(app.state.network_context.snapshot(), headers={"Cache-Control": "no-store"})
+        return JSONResponse(
+            app.state.network_context.snapshot(), headers={"Cache-Control": "no-store"}
+        )
 
     # ---- 顶部统计（WBS-22.05/06）----
     @app.get("/api/stats", dependencies=[api], tags=["stats"])
@@ -1158,6 +1379,7 @@ def _register_routes(app: FastAPI) -> None:
     @app.patch("/api/instances/{instance_id}/settings", dependencies=[api], tags=["instances"])
     def configure_instance(instance_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         from local_webpage_access.instance_settings import update_instance_settings
+
         ctx = _Ctx(app)
         try:
             manifest = update_instance_settings(ctx.workspace, ctx.registry, instance_id, payload)
@@ -1279,9 +1501,7 @@ def _register_routes(app: FastAPI) -> None:
                 status_code=code,
                 detail={"error": {"code": exc.code, "message": exc.message}},
             ) from exc
-        snap = instance_status(
-            ctx.workspace, ctx.config, ctx.registry, instance_id
-        )
+        snap = instance_status(ctx.workspace, ctx.config, ctx.registry, instance_id)
         return {"ok": True, **result, "instance": snap.to_dict()}
 
     # ---- IMP-037：网关后端原子切换（薄封装 switch_gateway）----
@@ -1894,9 +2114,7 @@ def _register_routes(app: FastAPI) -> None:
         elif result.needs_restart:
             from local_webpage_access.lifecycle import restart_instance
 
-            restart_instance(
-                ctx.workspace, ctx.config, ctx.registry, instance_id, **rev_kwargs
-            )
+            restart_instance(ctx.workspace, ctx.config, ctx.registry, instance_id, **rev_kwargs)
             restarted = True
 
         sync_status(ctx.workspace, ctx.config, ctx.registry, instance_id)
@@ -1981,9 +2199,7 @@ def _register_routes(app: FastAPI) -> None:
         elif result.needs_restart:
             from local_webpage_access.lifecycle import restart_instance
 
-            restart_instance(
-                ctx.workspace, ctx.config, ctx.registry, instance_id, **rev_kwargs
-            )
+            restart_instance(ctx.workspace, ctx.config, ctx.registry, instance_id, **rev_kwargs)
             restarted = True
 
         sync_status(ctx.workspace, ctx.config, ctx.registry, instance_id)
@@ -2100,7 +2316,9 @@ def _register_routes(app: FastAPI) -> None:
         # 的 error.detail.kind（禁止手工 HTTPException 把 kind 放错层）。
 
         ref = (str(payload.get("ref") or "").strip() or None) if payload.get("ref") else None
-        subdir = (str(payload.get("subdir") or "").strip() or None) if payload.get("subdir") else None
+        subdir = (
+            (str(payload.get("subdir") or "").strip() or None) if payload.get("subdir") else None
+        )
         name = payload.get("name") or None
         path_alias = payload.get("pathAlias") or None
         if path_alias is not None:
@@ -2208,9 +2426,7 @@ def _register_routes(app: FastAPI) -> None:
         elif result.needs_restart:
             from local_webpage_access.lifecycle import restart_instance
 
-            restart_instance(
-                ctx.workspace, ctx.config, ctx.registry, instance_id, **rev_kwargs
-            )
+            restart_instance(ctx.workspace, ctx.config, ctx.registry, instance_id, **rev_kwargs)
             restarted = True
 
         sync_status(ctx.workspace, ctx.config, ctx.registry, instance_id)
@@ -2760,29 +2976,50 @@ def run_manager(
     import uvicorn
 
     from local_webpage_access.config import tls_enabled
+    from local_webpage_access.visibility_runtime import (
+        assert_workspace_startable,
+        resolve_manager_bind,
+        uses_visibility_model,
+    )
 
-    bind_host = host or config.managerHost
-    if tls_enabled(config) and not _is_loopback_host(bind_host):
-        forced = "127.0.0.1"
-        if host is not None:
-            log.warning(
-                "HTTPS 模式下 manager 显式绑定 %s（--host 调试用途）——"
-                "明文管理面将直接暴露，token 可被在径嗅探；生产请移除 --host",
-                bind_host,
-            )
-        else:
-            log.info(
-                "gatewayTls=internal：manager 绑定收敛为回环 %s（LAN 经"
-                " https://<LAN-IP>:%d/ 反代访问）",
-                forced,
-                config.managerTlsPort,
-            )
-            bind_host = forced
+    if uses_visibility_model(config):
+        assert_workspace_startable(workspace, config)
+        bind_host = resolve_manager_bind(config, host=host, explicit_host=host is not None)
+    else:
+        bind_host = host or config.managerHost
+        if tls_enabled(config) and not _is_loopback_host(bind_host):
+            forced = "127.0.0.1"
+            if host is not None:
+                log.warning(
+                    "HTTPS 模式下 manager 显式绑定 %s（--host 调试用途）——"
+                    "明文管理面将直接暴露，token 可被在径嗅探；生产请移除 --host",
+                    bind_host,
+                )
+            else:
+                log.info(
+                    "gatewayTls=internal：manager 绑定收敛为回环 %s（LAN 经"
+                    " https://<LAN-IP>:%d/ 反代访问）",
+                    forced,
+                    config.managerTlsPort,
+                )
+                bind_host = forced
     bind_port = port if port is not None else config.managerPort
 
     reg = Registry(workspace.db_path)
     reg.open()
     try:
+        if uses_visibility_model(config):
+            from local_webpage_access.visibility_service import verify_workspace_host
+
+            host_check = verify_workspace_host(
+                reg, workspace=workspace, config=config
+            )
+            if host_check.get("restored"):
+                log.warning(
+                    "工作区主机身份变化：管理页启动前已暂停公网入口 %d 个（路由撤回=%s）",
+                    len(host_check.get("suspended") or []),
+                    host_check.get("routesWithdrawn"),
+                )
         token = ensure_token(workspace)
         from local_webpage_access.security import assert_no_critical, validate_manager_binding
 

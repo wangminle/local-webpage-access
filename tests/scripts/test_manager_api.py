@@ -2738,6 +2738,10 @@ def test_cli_manager_start_rejects_lan_binding_without_token(
         "local_webpage_access.manager_service.maybe_start_manager", lambda *args, **kwargs: None
     )
     init_workspace(workspace_root)
+    # W03 起 init 默认生成回环新模型；本用例验证旧通配模型的无 token LAN 守卫。
+    from local_webpage_access.config import example_config_text
+
+    (workspace_root / "local-web.yml").write_text(example_config_text(), encoding="utf-8")
     monkeypatch.chdir(workspace_root)
     monkeypatch.setattr("local_webpage_access.manager_api.ensure_token", lambda ws: "")
     monkeypatch.setattr("local_webpage_access.manager_api.read_token", lambda ws: None)

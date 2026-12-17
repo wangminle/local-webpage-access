@@ -1,0 +1,78 @@
+{
+  "schema": 1,
+  "description": "W00.04 isolated mixed visibility acceptance samples (no production data)",
+  "sites": {
+    "scratch": {
+      "marker": "LWA-SAMPLE-SCRATCH-7f3a9c1e",
+      "entry": "index.html",
+      "root_path_required": false,
+      "target_visibility": ["local"]
+    },
+    "album": {
+      "marker": "LWA-SAMPLE-ALBUM-2c8d4e6f",
+      "entry": "index.html",
+      "root_path_required": false,
+      "target_visibility": ["lan"]
+    },
+    "ledger": {
+      "marker": "LWA-SAMPLE-LEDGER-5a1b7d9c",
+      "entry": "index.html",
+      "root_path_required": false,
+      "target_visibility": ["tailscale"]
+    },
+    "demo": {
+      "marker": "LWA-SAMPLE-DEMO-9e2f6a4b",
+      "entry": "index.html",
+      "root_path_required": false,
+      "target_visibility": ["local", "public:direct"]
+    },
+    "blog": {
+      "marker": "LWA-SAMPLE-BLOG-4d7c1f8a",
+      "entry": "index.html",
+      "root_path_required": false,
+      "target_visibility": ["local", "public:loopback"]
+    },
+    "root-alpha": {
+      "marker": "LWA-SAMPLE-ROOT-ALPHA-6b0e3d2f",
+      "entry": "index.html",
+      "root_path_required": true,
+      "target_visibility": ["local"]
+    },
+    "root-beta": {
+      "marker": "LWA-SAMPLE-ROOT-BETA-1f5a8c7d",
+      "entry": "index.html",
+      "root_path_required": true,
+      "target_visibility": ["local"]
+    }
+  },
+  "legacy_variants": [
+    {
+      "name": "legacy-alias",
+      "kind": "static",
+      "gateway": "caddy",
+      "alias": "legacy-alias",
+      "source": "tests/fixtures/visibility_samples/scratch/index.html"
+    },
+    {
+      "name": "legacy-no-alias",
+      "kind": "static",
+      "gateway": "caddy",
+      "alias": null,
+      "source": "tests/fixtures/visibility_samples/scratch/index.html"
+    },
+    {
+      "name": "legacy-docker",
+      "kind": "docker-compose",
+      "gateway": "caddy",
+      "alias": "legacy-docker",
+      "source": "tests/fixtures/visibility_baseline/legacy-registry-schema8.sqlite"
+    },
+    {
+      "name": "legacy-builtin",
+      "kind": "static",
+      "gateway": "builtin",
+      "alias": null,
+      "source": "tests/fixtures/visibility_samples/scratch/index.html"
+    }
+  ]
+}

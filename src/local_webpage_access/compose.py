@@ -61,9 +61,7 @@ _SQLITE_URL_DIR = "/app/data"
 # 用 Compose env_file 的对象形式 required:false，缺失时不报错（WBS-20260708 阶段3.2 决策）。
 _ENV_LOCAL_BLOCK = "      - path: .env.local\n        required: false\n"
 
-_EXTRA_VOLUME_RE = re.compile(
-    r"^(?P<source>.+):(?P<target>/[^:\r\n]*)(?::(?P<mode>ro|rw))?$"
-)
+_EXTRA_VOLUME_RE = re.compile(r"^(?P<source>.+):(?P<target>/[^:\r\n]*)(?::(?P<mode>ro|rw))?$")
 
 # issue #11：LWA 管理键——每次重生成以新值覆盖（DATABASE_URL 走 BUG-491 特殊
 # 保留逻辑）。旧 .env 中的其余键视为**业务键**，迁移到 .env.local 而不是被
@@ -115,13 +113,8 @@ def _validate_extra_volume(entry: str, *, instance_id: str) -> str:
     source = match.group("source")
     source_normalized = source.replace("\\", "/")
     is_windows_abs = bool(re.fullmatch(r"[A-Za-z]:/.*", source_normalized))
-    if not (
-        source.startswith(("/", ".", "~", "$"))
-        or is_windows_abs
-    ):
-        raise ValueError(
-            f"实例 {instance_id} container.extraVolumes 只允许 bind 源路径：{entry!r}"
-        )
+    if not (source.startswith(("/", ".", "~", "$")) or is_windows_abs):
+        raise ValueError(f"实例 {instance_id} container.extraVolumes 只允许 bind 源路径：{entry!r}")
 
     return value
 
@@ -276,7 +269,8 @@ def generate_compose(
     # BUG-905 / CHK-430：未安装的 Flask 包，instance 与顶层包并列（/app/instance）。
     # 源码里已有的 instance/ 文件先种进宿主目录且不覆盖已有文件，避免空挂载遮住它们。
     flask_mount = _flask_instance_mount(
-        source_dir, source_subdir=getattr(manifest, "sourceSubdir", None),
+        source_dir,
+        source_subdir=getattr(manifest, "sourceSubdir", None),
         managed_data_path=data_volume.split(":", 1)[1],
     )
     if flask_mount is not None:
@@ -287,9 +281,7 @@ def generate_compose(
     for extra in container.extraVolumes:
         entry = _validate_extra_volume(extra, instance_id=manifest.id)
         rendered_volumes.append(json.dumps(entry, ensure_ascii=False))
-    volumes_block = "    volumes:\n" + "".join(
-        f"      - {volume}\n" for volume in rendered_volumes
-    )
+    volumes_block = "    volumes:\n" + "".join(f"      - {volume}\n" for volume in rendered_volumes)
 
     # issue #20：runAsNonRoot=True 时加 user: 防御层。Compose 的 user 覆盖
     # 镜像默认运行用户，即使后续 Dockerfile 模板变动意外丢 USER 也不会回到
@@ -304,8 +296,10 @@ def generate_compose(
     # 见 docs/https.md）；IPv6 需方括号。默认 0.0.0.0 保持既有通配发布。
     import ipaddress as _ipaddress
 
-    bind_host = getattr(config, "instanceBindHost", "0.0.0.0") or "0.0.0.0"
-    if bind_host in ("0.0.0.0", "::"):
+    from local_webpage_access.visibility_runtime import compose_publish_bind
+
+    bind_host = compose_publish_bind(config)
+    if bind_host is None:
         ports_line = '"${HOST_PORT}:${INTERNAL_PORT}"'
     else:
         try:
@@ -374,7 +368,16 @@ def _flask_scan_root(source_dir: Path, source_subdir: str | None) -> Path:
 def _find_instance_sqlite_py(scan_root: Path) -> Path | None:
     if not scan_root.is_dir():
         return None
-    skip = {".venv", "venv", "node_modules", ".git", "__pycache__", "site-packages", "dist", "build"}
+    skip = {
+        ".venv",
+        "venv",
+        "node_modules",
+        ".git",
+        "__pycache__",
+        "site-packages",
+        "dist",
+        "build",
+    }
     stack = [(scan_root, 0)]
     found: list[Path] = []
     while stack:
@@ -416,7 +419,16 @@ def _unique_flask_constructor_file(scan_root: Path) -> Path | None:
 
     if not scan_root.is_dir():
         return None
-    skip = {".venv", "venv", "node_modules", ".git", "__pycache__", "site-packages", "dist", "build"}
+    skip = {
+        ".venv",
+        "venv",
+        "node_modules",
+        ".git",
+        "__pycache__",
+        "site-packages",
+        "dist",
+        "build",
+    }
     stack = [(scan_root, 0)]
     found: list[Path] = []
     while stack:
@@ -452,12 +464,18 @@ def _unique_flask_constructor_file(scan_root: Path) -> Path | None:
                 alias.asname or alias.name
                 for node in ast.walk(tree)
                 if isinstance(node, ast.ImportFrom) and node.module in {"flask", "flask.app"}
-                for alias in node.names if alias.name == "Flask"
+                for alias in node.names
+                if alias.name == "Flask"
             }
             constructors = [
-                node for node in ast.walk(tree) if isinstance(node, ast.Call) and (
-                    isinstance(node.func, ast.Name) and node.func.id in names
-                    or isinstance(node.func, ast.Attribute) and node.func.attr == "Flask"
+                node
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Call)
+                and (
+                    isinstance(node.func, ast.Name)
+                    and node.func.id in names
+                    or isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "Flask"
                 )
             ]
             if not constructors:
@@ -492,7 +510,10 @@ def _instance_dir_for_py(scan_root: Path, py_file: Path) -> Path:
 
 
 def _flask_instance_mount(
-    source_dir: Path, *, source_subdir: str | None, managed_data_path: str = "/app/data",
+    source_dir: Path,
+    *,
+    source_subdir: str | None,
+    managed_data_path: str = "/app/data",
 ) -> tuple[str, Path | None] | None:
     """返回 ``(容器挂载点, 源码中的 instance 目录)``。"""
     scan_root = _flask_scan_root(source_dir, source_subdir)
@@ -762,9 +783,7 @@ def generate_env(
                     if reconciled != old_name:
                         query = parsed[2]
                         suffix = f"?{query}" if query else ""
-                        lines.append(
-                            f"DATABASE_URL=sqlite:////app/data/{reconciled}{suffix}"
-                        )
+                        lines.append(f"DATABASE_URL=sqlite:////app/data/{reconciled}{suffix}")
                         log.warning(
                             "实例 %s：.env 原 DATABASE_URL 指向缺失/空库 %s，已切换到"
                             "唯一非空候选 %s（BUG-599：存量错误 .env 不得绕过对账）",
@@ -776,8 +795,7 @@ def generate_env(
                         lines.append(f"DATABASE_URL={preserved_db_url}")
                 else:
                     log.info(
-                        "保留已有 DATABASE_URL（实例 %s，非规范管理形式，按手工配置"
-                        "原样保留）：%s",
+                        "保留已有 DATABASE_URL（实例 %s，非规范管理形式，按手工配置原样保留）：%s",
                         manifest.id,
                         preserved_db_url,
                     )
@@ -1071,8 +1089,7 @@ def ensure_env_local_secrets(docker_dir: Path, env_example: Path | None = None) 
         content = existing_text.rstrip("\n") + f"\nJWT_SECRET={jwt}\n"
     else:
         content = (
-            "# 由 lwa 自动生成（BUG-199）；可按 .env.example 补充其它密钥。\n"
-            f"JWT_SECRET={jwt}\n"
+            f"# 由 lwa 自动生成（BUG-199）；可按 .env.example 补充其它密钥。\nJWT_SECRET={jwt}\n"
         )
     _atomic_write_env(local_path, content)
     log.info("已生成业务密钥文件：%s（含 JWT_SECRET）", local_path)

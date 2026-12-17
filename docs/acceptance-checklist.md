@@ -215,3 +215,14 @@ python3 -m pytest tests/scripts/test_e2e_acceptance.py -v
 export LWA_RUN_DOCKER_TESTS=1
 python3 -m pytest tests/scripts/test_docker_integration.py -v
 ```
+
+## 可见范围验收清单（本地可复核项与未验项）
+
+- [ ] 新工作区默认仅本机回环管理；`lwa manager visibility set` 支持 local/lan/tailscale，预览→确认→回滚，本机恢复通道保留。
+- [ ] 管理页五处配置（管理面、应用默认、公网出口、实例私网、实例公网）可预览/确认；无 public 选项；旧预览/缺确认不写入。
+- [ ] 实例公网必须显式 direct/loopback；每实例独立端口与路由；撤回仅撤公网并保留私网与其他实例；回环地址标注非互联网链接。
+- [ ] 导入拒绝 public；包内声明被忽略；新应用默认不追溯。
+- [ ] 网关适配器/隔离 Caddy 测试通过；失败/重载异常/回滚/资源保留路径有自动化覆盖。
+- [ ] 旧工作区迁移预览只读指纹不变；整体切换、失败恢复、快照恢复测试通过。
+- [ ] 自动化门禁（Ruff + pytest + gate）与真实浏览器/管理页静态+状态机测试通过。
+- [ ] 需环境矩阵另行留证（未自动签收）：独立 LAN 设备、Tailscale 设备、Windows/WSL、真实 Docker 映射、真实外部 Caddy/隧道/公网观察点、跨机迁移恢复。

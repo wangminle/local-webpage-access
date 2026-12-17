@@ -47,6 +47,7 @@ class StaticGatewayChoice(StrEnum):
     caddy = "caddy"
     builtin = "builtin"
 
+
 app = typer.Typer(
     name="lwa",
     help=f"{PRODUCT_NAME} — 面向局域网小主机的本地网页部署基座",
@@ -94,7 +95,7 @@ def main_callback(
 
 @app.command()
 def version() -> None:
-    """显示版本号（与 Git commit 主题 ``V0.10.5-Build...`` 对齐）。"""
+    """显示版本号（与 Git commit 主题 ``V0.10.6-Build...`` 对齐）。"""
     from local_webpage_access.version_info import display_version
 
     typer.echo(display_version())
@@ -130,16 +131,42 @@ def init(
         "--no-install-docker",
         help="default 档：跳过 Docker 安装询问",
     ),
+    install_caddy: bool = typer.Option(
+        False,
+        "--install-caddy",
+        help="default 档：强制安装/升级 Caddy（不触发 Docker 安装或 full 档）",
+    ),
+    no_install_caddy: bool = typer.Option(
+        False,
+        "--no-install-caddy",
+        help="default 档：跳过 Caddy 安装询问",
+    ),
     static_gateway: StaticGatewayChoice | None = typer.Option(
         None,
         "--static-gateway",
         help="写入 local-web.yml 的 staticGateway（full 默认 caddy）",
+    ),
+    management_scope: str | None = typer.Option(
+        None,
+        "--management-scope",
+        help="管理面范围：local（默认）/ lan / tailscale；禁止 public。lan 需配合 --management-network",
+    ),
+    management_network: list[str] = typer.Option(
+        [],
+        "--management-network",
+        help="管理面 LAN 网段（可重复指定，如 192.168.1.0/24）；仅 --management-scope lan 可用",
+    ),
+    application_default: list[str] = typer.Option(
+        [],
+        "--application-default",
+        help="新实例私有默认范围，可重复指定 lan / tailscale；禁止 public，不追溯已有实例",
     ),
 ) -> None:
     f"""初始化 {PRODUCT_NAME} 工作区（目录 / 配置 / SQLite registry）。"""
     from pathlib import Path
 
     from local_webpage_access.host_bootstrap import (
+        maybe_offer_caddy_install,
         maybe_offer_docker_install,
         resolve_profile,
         run_full_bootstrap,
@@ -159,10 +186,50 @@ def init(
             err=True,
         )
         raise typer.Exit(code=2)
+    if install_caddy and no_install_caddy:
+        typer.secho(
+            "--install-caddy 与 --no-install-caddy 互斥",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=2)
 
     gateway = static_gateway.value if static_gateway is not None else None
     if gateway is None and profile == "full":
         gateway = "caddy"
+
+    # W10.01：可见范围参数先校验；非法/公开请求在任何写入前非零退出。
+    init_management_scope = management_scope
+    init_management_networks = list(management_network)
+    if init_management_networks:
+        if init_management_scope is None:
+            init_management_scope = "lan"
+        elif init_management_scope != "lan":
+            typer.secho(
+                "--management-network 仅可与 --management-scope lan 一起使用",
+                fg=typer.colors.RED,
+                err=True,
+            )
+            raise typer.Exit(code=2)
+    if init_management_scope is not None:
+        try:
+            from local_webpage_access.visibility_manager import parse_management_policy
+
+            parse_management_policy(
+                {"scope": init_management_scope, "networks": init_management_networks}
+            )
+        except ValueError as exc:
+            typer.secho(f"管理范围参数非法：{exc}", fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=2) from exc
+    init_application_default = list(application_default)
+    if init_application_default:
+        try:
+            from local_webpage_access.visibility_policy import ApplicationDefaultPolicy
+
+            ApplicationDefaultPolicy(private=init_application_default)
+        except ValueError as exc:
+            typer.secho(f"应用默认私有范围非法（禁止 public）：{exc}", fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=2) from exc
 
     try:
         ws = Path(workspace).resolve()
@@ -186,7 +253,15 @@ def init(
         if reuse_tip:
             typer.secho(reuse_tip, fg=typer.colors.YELLOW, err=True)
 
-        summary = init_workspace(ws, force=force, static_gateway=gateway)
+        summary = init_workspace(
+            ws,
+            force=force,
+            static_gateway=gateway,
+            start_manager=False,
+            management_scope=init_management_scope,
+            management_networks=init_management_networks,
+            application_default_private=init_application_default or None,
+        )
         typer.secho(f"已初始化工作区：{ws}", fg=typer.colors.GREEN)
         typer.echo(summary)
 
@@ -200,6 +275,26 @@ def init(
             if not boot.ok:
                 raise typer.Exit(code=boot.exit_code or 1)
         else:
+            # W03.06：默认档先完成 Caddy 安装选择/复检（独立于 Docker），再启动依赖网关的服务
+            caddy_result = None
+            if gateway != "builtin":
+                caddy_flag: bool | None
+                if install_caddy:
+                    caddy_flag = True
+                elif no_install_caddy:
+                    caddy_flag = False
+                else:
+                    caddy_flag = None
+                caddy_result = maybe_offer_caddy_install(install_caddy=caddy_flag)
+                for msg in caddy_result.messages:
+                    typer.echo(msg)
+                if caddy_result.attempted and (
+                    caddy_result.script_ok is False or caddy_result.recheck_ok is False
+                ):
+                    raise typer.Exit(code=1)
+                if install_caddy and caddy_result.status not in ("ok", "installed"):
+                    raise typer.Exit(code=1)
+
             flag: bool | None
             if install_docker:
                 flag = True
@@ -213,6 +308,14 @@ def init(
             # BUG-197：安装失败或复检失败时非零退出
             if offer.attempted and (offer.script_ok is False or offer.recheck_ok is False):
                 raise typer.Exit(code=1)
+
+            from local_webpage_access.config import load_config as _load_config
+            from local_webpage_access.manager_service import maybe_start_manager
+            from local_webpage_access.paths import Workspace as _WsInit
+
+            _init_cfg = _load_config(_WsInit(ws))
+            if _init_cfg.managerEnabled:
+                maybe_start_manager(_WsInit(ws), _init_cfg)
 
         # IMP-061.02：Linux systemd 环境收尾引导安装自启（TTY 询问；非 TTY 仅提示）
         from local_webpage_access import autostart as asm

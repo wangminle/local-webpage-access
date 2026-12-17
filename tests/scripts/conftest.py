@@ -57,6 +57,12 @@ def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool:
 
 
 @pytest.fixture(autouse=True)
+def _isolate_visibility_ledger(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """任何经过实例生命周期的测试都不得读写真实主机的端口保留账本。"""
+    monkeypatch.setenv("LWA_HOST_STATE_DIR", str(tmp_path / "isolated-host-state"))
+
+
+@pytest.fixture(autouse=True)
 def _no_host_tailscale(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
     """TLS 渲染不依赖开发机的真实 tailnet；探测模块自身的测试独立模拟 CLI。"""
     from local_webpage_access import tailscale_network

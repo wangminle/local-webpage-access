@@ -313,9 +313,7 @@ def manager_entry_url(config: Config, lan_ip: str | None) -> str | None:
     return f"http://{format_http_host(lan_ip)}:{config.managerPort}/"
 
 
-def build_lan_url(
-    lan_ip: str | None, port: int, *, config: Config | None = None
-) -> str | None:
+def build_lan_url(lan_ip: str | None, port: int, *, config: Config | None = None) -> str | None:
     """生成局域网访问 URL。无法确定 IP 时返回 ``None``。
 
     W07：提供 ``config`` 且 TLS 开启时合成 https（网关入口语义；实例
@@ -395,6 +393,9 @@ class PortAllocator:
         """
         exclude = exclude or set()
         allocated = self.allocated_ports()
+        from local_webpage_access.visibility_store import reserved_ports
+
+        allocated |= reserved_ports(self.registry)
 
         for port in self.candidate_ports():
             if port in allocated or port in exclude:
@@ -431,13 +432,19 @@ class PortAllocator:
 
 
 def _keep_lan_url(
-    url: str | None, *, scheme: str, port: int | None, path: str,
+    url: str | None,
+    *,
+    scheme: str,
+    port: int | None,
+    path: str,
 ) -> str | None:
     parsed = parse_lan_url(url)
     if (
-        port is not None and parsed is not None
+        port is not None
+        and parsed is not None
         and not is_benchmark_ip(parsed.hostname)
-        and parsed.scheme == scheme and (parsed.port or (443 if scheme == "https" else 80)) == port
+        and parsed.scheme == scheme
+        and (parsed.port or (443 if scheme == "https" else 80)) == port
         and (parsed.path or "/") == path
     ):
         return url
@@ -463,13 +470,17 @@ def build_network_entry(
     lan_url = build_lan_url(lan_ip, host_port)
     route_url = (
         build_route_url(lan_ip, entry_port, path_alias, config=config)
-        if path_alias is not None else None
+        if path_alias is not None
+        else None
     )
     if lan_ip is None and previous is not None:
         lan_url = _keep_lan_url(previous.lanUrl, scheme="http", port=host_port, path="/")
         if path_alias is not None:
             route_url = _keep_lan_url(
-                previous.routeUrl, scheme=entry_scheme(config), port=entry_port, path=f"/{path_alias}/"
+                previous.routeUrl,
+                scheme=entry_scheme(config),
+                port=entry_port,
+                path=f"/{path_alias}/",
             )
     return {
         "host": getattr(config, "instanceBindHost", "0.0.0.0") or "0.0.0.0",

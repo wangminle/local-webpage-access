@@ -268,3 +268,453 @@ def access_record_observation(
         log.error(str(exc), extra=exc.context)
         typer.secho(str(exc), fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1)
+
+
+# ---- W07/W08/W10：可见范围、公网出口与只读状态查询 -------------------------
+
+
+def _visibility_gateway(ws, config):
+    """返回可见范围网关适配器（测试可替换本函数）。"""
+    from local_webpage_access.visibility_gateway_adapter import StaticVisibilityGateway
+
+    return StaticVisibilityGateway(ws, config)
+
+
+def _visibility_probes(ws, config):
+    """只读运行配置/监听核实器；未分配本工作区 admin 端口时返回 (None, None)。"""
+    from local_webpage_access.admin_port import read_admin_port
+    from local_webpage_access.static_gateway import StaticGateway
+
+    if read_admin_port(ws) is None:
+        return None, None
+    gateway = StaticGateway(ws, config)
+    if gateway.detect_backend() != "caddy":
+        return None, None
+    try:
+        if not gateway._admin_alive():
+            return None, None
+    except Exception:  # noqa: BLE001
+        return None, None
+    admin_base = gateway._admin_base_url()
+
+    def _loader():
+        import json as _json
+        import urllib.request as _req
+
+        with _req.urlopen(f"{admin_base}/config/", timeout=3) as response:
+            return _json.loads(response.read().decode("utf-8"))
+
+    def _listeners(plan):
+        import socket as _socket
+
+        missing = []
+        seen = set()
+        for route in plan.routes:
+            key = (route.listen_host, int(route.listen_port))
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                with _socket.create_connection((route.listen_host, int(route.listen_port)), timeout=0.4):
+                    pass
+            except OSError:
+                missing.append(f"{route.listen_host}:{route.listen_port}")
+        return missing
+
+    return _loader, _listeners
+
+
+def _manifest_host_ports(ws, registry) -> dict[str, int]:
+    from local_webpage_access.models import InstanceManifest
+
+    ports: dict[str, int] = {}
+    for row in registry.list_instances():
+        iid = str(row.get("id") or "")
+        if not iid:
+            continue
+        path = ws.app_manifest_path(iid)
+        if not path.is_file():
+            continue
+        try:
+            manifest = InstanceManifest.load(path)
+        except Exception:  # noqa: BLE001
+            continue
+        port = None
+        if manifest.network is not None:
+            port = manifest.network.hostPort
+        if port is None and manifest.static is not None:
+            port = manifest.static.hostPort
+        if port is None and manifest.container is not None:
+            port = manifest.container.hostPort
+        if port is not None:
+            ports[iid] = int(port)
+    return ports
+
+
+def _emit_cli_error(exc: Exception, json_output: bool) -> None:
+    import json as json_mod
+
+    code = getattr(exc, "code", None) or "visibility_error"
+    if json_output:
+        typer.echo(
+            json_mod.dumps(
+                {"ok": False, "error": {"code": code, "message": str(exc)}},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+    else:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+    raise typer.Exit(code=1)
+
+
+def _print_payload(payload: dict, json_output: bool, text: str) -> None:
+    if json_output:
+        import json as json_mod
+
+        typer.echo(json_mod.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        typer.echo(text)
+
+
+@app.command("show")
+def access_show(
+    instance_id: str | None = typer.Argument(None, help="可选实例 ID；省略显示整个工作区"),
+    json_output: bool = typer.Option(False, "--json", help="输出脱敏 JSON"),
+) -> None:
+    """只读查询可见范围、授权、运行状态与最近失败（不改变授权/不触发访问）。"""
+    from local_webpage_access.visibility_status import (
+        collect_visibility_snapshot,
+        format_visibility_snapshot_text,
+    )
+
+    try:
+        ws, config, reg = open_workspace_registry()
+        try:
+            loader, listener = _visibility_probes(ws, config)
+            snapshot = collect_visibility_snapshot(
+                ws,
+                config=config,
+                registry=reg,
+                runtime_loader=loader,
+                listener_checker=listener,
+                host_ports=_manifest_host_ports(ws, reg),
+            )
+        finally:
+            reg.close()
+    except (LwaError, ValueError) as exc:
+        _emit_cli_error(exc, json_output)
+    if instance_id is not None:
+        entry = (snapshot.get("instances") or {}).get(instance_id)
+        if entry is None:
+            _emit_cli_error(LwaError(f"实例 {instance_id} 不存在"), json_output)
+        payload = {"ok": True, **entry}
+        text = (
+            f"实例 {instance_id}：{entry.get('statusLabel') or entry.get('status')}\n"
+            f"原因：{entry.get('reason')}"
+        )
+        if entry.get("possiblyPublic"):
+            text += "\n风险：公网入口可能仍未清理，请核实运行网关配置"
+        for url in entry.get("recommendedUrls") or []:
+            text += f"\n可用地址（{url['kind']}）：{url['url']}"
+    else:
+        payload = {"ok": True, **snapshot}
+        text = format_visibility_snapshot_text(snapshot)
+    _print_payload(payload, json_output, text)
+
+
+@app.command("status")
+def access_status(
+    json_output: bool = typer.Option(False, "--json", help="输出脱敏 JSON 快照"),
+) -> None:
+    """只读工作区可见范围状态快照（等同 `lwa access show --json` 的文本/JSON）。"""
+    access_show(None, json_output)
+
+
+@app.command("outlet")
+def access_outlet(
+    enable: bool = typer.Option(False, "--enable", help="激活工作区公网出口（不公开任何应用）"),
+    disable: bool = typer.Option(False, "--disable", help="停用公网出口并撤回全部公开实例"),
+    preview_only: bool = typer.Option(False, "--preview", help="只预览影响与确认摘要"),
+    preview_digest: str | None = typer.Option(None, "--preview-digest", help="预览确认摘要"),
+    confirm: bool = typer.Option(False, "--confirm", help="确认停用出口影响"),
+    json_output: bool = typer.Option(False, "--json", help="输出脱敏 JSON"),
+) -> None:
+    """查询、激活或停用工作区逻辑公网出口。"""
+    from local_webpage_access.visibility_publish import (
+        apply_outlet_change,
+        outlet_status,
+        preview_outlet_change,
+    )
+
+    if enable and disable:
+        typer.secho("--enable 与 --disable 不能同时使用", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2)
+    try:
+        ws, config, reg = open_workspace_registry()
+        try:
+            if not enable and not disable:
+                status = outlet_status(reg, config)
+                payload = {"ok": True, **status}
+                deps = ", ".join(d["instance_id"] for d in status["dependencies"]) or "无"
+                text = (
+                    f"公网出口：{'已激活' if status['enabled'] else '未激活'}\n"
+                    f"依赖公开实例：{deps}\n"
+                    f"自身网关能力：{'就绪' if status['capability']['ready'] else '不可用'}"
+                )
+                _print_payload(payload, json_output, text)
+                return
+            gateway = _visibility_gateway(ws, config)
+            preview = preview_outlet_change(
+                ws, reg, enable, config=config, gateway=gateway
+            )
+            if preview_only:
+                payload = {"ok": True, "preview": preview}
+                text = (
+                    f"出口变更预览：{preview['currentEnabled']} -> {preview['targetEnabled']}\n"
+                    f"依赖实例：{', '.join(d['instance_id'] for d in preview['dependencies']) or '无'}\n"
+                    f"需要确认：{preview['requiresConfirmation']}\n"
+                    f"确认摘要：{preview['confirmationDigest']}"
+                )
+                _print_payload(payload, json_output, text)
+                return
+            if not preview_digest:
+                raise LwaError(
+                    "缺少预览确认摘要；请先用 --preview 获取 --preview-digest 后再执行",
+                    code="missing_confirmation",
+                )
+            result = apply_outlet_change(
+                ws,
+                reg,
+                enable,
+                preview_digest=preview_digest,
+                confirmed=confirm,
+                config=config,
+                gateway=gateway,
+            )
+        finally:
+            reg.close()
+    except (LwaError, ValueError) as exc:
+        _emit_cli_error(exc, json_output)
+    payload = {"ok": True, **result}
+    text = (
+        f"公网出口：{'已激活' if result.get('enabled') else '未激活'}\n"
+        f"已撤回：{', '.join(result.get('revoked') or []) or '无'}\n"
+        f"失败：{', '.join((result.get('failed') or {}).keys()) or '无'}"
+    )
+    if result.get("possiblyPublic"):
+        text += "\n风险：部分实例撤回失败，可能仍公开，请重试或停机排查"
+    if result.get("note"):
+        text += f"\n{result['note']}"
+    _print_payload(payload, json_output, text)
+
+
+@app.command("set")
+def access_set(
+    instance_id: str = typer.Argument(..., help="实例 ID"),
+    preset: str | None = typer.Argument(
+        None, help="私网预设：local / lan / tailscale / lan+tailscale；public 须配合 --mode"
+    ),
+    private: list[str] | None = typer.Option(None, "--private", help="私网范围（可重复：lan / tailscale）"),
+    mode: str | None = typer.Option(None, "--mode", help="公网接入方式：direct / loopback（必须显式）"),
+    listen_host: str | None = typer.Option(None, "--listen-host", help="公网专用监听地址"),
+    listen_port: int | None = typer.Option(None, "--listen-port", help="公网专用监听端口"),
+    address_family: str | None = typer.Option(None, "--family", help="地址族 ipv4 / ipv6"),
+    preview_only: bool = typer.Option(False, "--preview", help="只预览并输出确认摘要"),
+    preview_digest: str | None = typer.Option(None, "--preview-digest", help="预览确认摘要"),
+    confirm: bool = typer.Option(False, "--confirm", help="确认缩减/切换/新增公网入口"),
+    operation_id: str | None = typer.Option(None, "--operation-id", help="幂等操作 ID"),
+    json_output: bool = typer.Option(False, "--json", help="输出脱敏 JSON"),
+) -> None:
+    """预览/申请/切换实例可见范围；公网必须显式方式并先预览确认。"""
+    from local_webpage_access.visibility_policy import (
+        InstanceVisibilityPolicy,
+        parse_instance_visibility,
+    )
+    from local_webpage_access.visibility_publish import apply_publish, preview_publish
+    from local_webpage_access.visibility_service import (
+        apply_policy_change,
+        preview_instance_policy,
+    )
+    from local_webpage_access.visibility_store import get_instance_state
+
+    try:
+        ws, config, reg = open_workspace_registry()
+        try:
+            state = get_instance_state(reg, instance_id)
+            if state is None or state.get("state") != "active":
+                raise LwaError(f"实例 {instance_id} 缺少有效可见范围身份")
+            current_private = list(state.get("private_scope") or [])
+            gateway = _visibility_gateway(ws, config)
+            if private is not None:
+                target_private = list(private)
+            elif preset in {"local", "lan", "tailscale", "lan+tailscale", "tailscale+lan"}:
+                target_private = list(parse_instance_visibility(preset).private)
+            elif preset == "public":
+                if not mode:
+                    raise ValueError("public 预设必须显式选择 --mode direct 或 --mode loopback")
+                if private is not None or preset == "public":
+                    target_private = current_private
+            elif preset is None:
+                if not mode:
+                    raise ValueError("请提供私网预设（local/lan/tailscale）或 public --mode")
+                target_private = current_private
+            else:
+                raise ValueError(f"未知可见范围预设：{preset!r}")
+            if private is None and preset in {"local", "lan", "tailscale", "lan+tailscale", "tailscale+lan"} and mode:
+                raise ValueError("私网预设与 --mode 公网参数不能混用")
+            if mode:
+                if listen_host is None or listen_port is None:
+                    raise ValueError("公网申请必须提供 --listen-host 与 --listen-port")
+                preview = preview_publish(
+                    ws,
+                    reg,
+                    instance_id,
+                    mode=mode,
+                    listen_host=listen_host,
+                    listen_port=listen_port,
+                    address_family=address_family,
+                    private=target_private,
+                    config=config,
+                    gateway=gateway,
+                )
+                if preview_only:
+                    payload = {"ok": True, "preview": preview}
+                    text = (
+                        f"公网预览：{preview.get('mode')} {preview.get('listen_host')}:{preview.get('listen_port')}\n"
+                        f"需要确认：{preview.get('requires_confirmation')}；阻塞：{preview.get('blocked')}\n"
+                        f"确认摘要：{preview.get('confirmation_digest')}"
+                    )
+                    _print_payload(payload, json_output, text)
+                    return
+                if not preview_digest:
+                    raise LwaError(
+                        "缺少预览确认摘要；请先用 --preview 获取 --preview-digest 后再执行",
+                        code="missing_confirmation",
+                    )
+                result = apply_publish(
+                    ws,
+                    reg,
+                    instance_id,
+                    mode=mode,
+                    listen_host=listen_host,
+                    listen_port=listen_port,
+                    address_family=address_family,
+                    private=target_private,
+                    preview_digest=preview_digest,
+                    confirmed=confirm,
+                    gateway=gateway,
+                    config=config,
+                    operation_id=operation_id,
+                )
+            else:
+                target = InstanceVisibilityPolicy(private=target_private, public=None)
+                existing_public = state.get("public_mode") is not None
+                # 将 local/私网预设视为撤销现有公网；preview 会列出 removed 并要求确认。
+                preview = preview_instance_policy(
+                    reg,
+                    instance_id,
+                    target,
+                    config=config,
+                    gateway=gateway,
+                )
+                if preview_only:
+                    payload = {"ok": True, "preview": preview}
+                    text = (
+                        f"私网预览：private={target_private}\n"
+                        f"需要确认：{preview.get('requires_confirmation')}；阻塞：{preview.get('blocked')}\n"
+                        f"确认摘要：{preview.get('confirmation_digest')}"
+                    )
+                    _print_payload(payload, json_output, text)
+                    return
+                if not preview_digest:
+                    raise LwaError(
+                        "缺少预览确认摘要；请先用 --preview 获取 --preview-digest 后再执行",
+                        code="missing_confirmation",
+                    )
+                result = apply_policy_change(
+                    reg,
+                    instance_id,
+                    target,
+                    gateway=gateway,
+                    preview_digest=preview_digest,
+                    confirmed=confirm,
+                    operation_id=operation_id,
+                    config=config,
+                )
+                result["public"] = False
+                if existing_public:
+                    result["removedPublic"] = True
+        finally:
+            reg.close()
+    except (LwaError, ValueError) as exc:
+        _emit_cli_error(exc, json_output)
+    payload = {"ok": True, **result}
+    text = (
+        f"实例 {instance_id} 可见范围已更新\n"
+        f"操作：{result.get('operation_id')}\n"
+        f"策略修订：{result.get('policy_revision')}\n"
+        f"核实：{'已核实' if result.get('verified') else '未核实'}"
+    )
+    if result.get("mode"):
+        text += f"\n接入方式：{result['mode']} {result.get('listen_host')}:{result.get('listen_port')}"
+    if result.get("warning"):
+        text += f"\n提示：{result['warning']}"
+    _print_payload(payload, json_output, text)
+
+
+@app.command("revoke")
+def access_revoke(
+    instance_id: str = typer.Argument(..., help="实例 ID"),
+    preview_only: bool = typer.Option(False, "--preview", help="只预览撤回影响"),
+    preview_digest: str | None = typer.Option(None, "--preview-digest", help="预览确认摘要"),
+    confirm: bool = typer.Option(False, "--confirm", help="确认撤回公网授权"),
+    operation_id: str | None = typer.Option(None, "--operation-id", help="幂等操作 ID"),
+    json_output: bool = typer.Option(False, "--json", help="输出脱敏 JSON"),
+) -> None:
+    """只撤回实例公网授权，保留 LAN/Tailscale 私网与其他实例。"""
+    from local_webpage_access.visibility_publish import (
+        preview_revoke_public,
+        revoke_public_instance,
+    )
+
+    try:
+        ws, config, reg = open_workspace_registry()
+        try:
+            gateway = _visibility_gateway(ws, config)
+            if preview_only:
+                preview = preview_revoke_public(reg, instance_id, config=config, gateway=gateway)
+                payload = {"ok": True, "preview": preview}
+                text = (
+                    f"撤回预览：实例 {instance_id}\n"
+                    f"需要确认：{preview.get('requires_confirmation')}\n"
+                    f"确认摘要：{preview.get('confirmation_digest')}"
+                )
+                _print_payload(payload, json_output, text)
+                return
+            if not preview_digest:
+                raise LwaError(
+                    "缺少预览确认摘要；请先用 --preview 获取 --preview-digest 后再执行",
+                    code="missing_confirmation",
+                )
+            result = revoke_public_instance(
+                reg,
+                instance_id,
+                preview_digest=preview_digest,
+                confirmed=confirm,
+                gateway=gateway,
+                config=config,
+                operation_id=operation_id,
+            )
+        finally:
+            reg.close()
+    except (LwaError, ValueError) as exc:
+        _emit_cli_error(exc, json_output)
+    payload = {"ok": True, **result}
+    text = (
+        f"实例 {instance_id} 公网授权已撤回\n"
+        f"操作：{result.get('operation_id')}\n"
+        f"保留私网：{', '.join(result.get('private') or []) or '无'}\n"
+        f"{result.get('note') or ''}"
+    )
+    _print_payload(payload, json_output, text)

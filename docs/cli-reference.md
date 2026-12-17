@@ -139,3 +139,66 @@
 | `lwa mcp --workspace <绝对路径>` | 启动 stdio MCP 适配器；需要安装 `[mcp]` 可选依赖 |
 
 在仓库根目录执行 `python -m pip install -e '.[mcp]'` 安装 MCP 依赖。Agent 通道只允许本机回环且要求有效 token，部署流程、鉴权和源目录授权见 [Agent 指南](agent-guide.md)。
+
+## 网络可见范围命令（正式契约）
+
+所有写命令支持 `--preview` 查看影响与确认摘要；实际写入需携带预览返回的 `--preview-digest <digest>`，缩减/切换/发布/停用等高风险操作还需 `--confirm`。非交互缺少摘要或确认时返回非零退出码且不写入。`--json` 输出 `{"ok": true, ...}` 或 `{"ok": false, "error": {"code": "...", "message": "..."}}`。
+
+### 初始化与导入
+
+```bash
+lwa init -w <dir> --management-scope local|lan|tailscale [--management-network 192.168.1.0/24 --management-network 10.0.0.5/32]
+lwa init -w <dir> --application-default lan --application-default tailscale
+lwa import app.zip --visibility local|lan|tailscale|lan+tailscale
+```
+
+- 管理面禁止 `public`；`--management-network` 可重复且仅 `scope=lan` 可用；非法参数在创建目录/配置前以退出码 2 拒绝。
+- `--application-default` 仅接受 `lan`/`tailscale`，不追溯已有实例。
+- `lwa import --visibility public` 在导入开始前以退出码 2 拒绝；导入后需逐实例发布。`--visibility` 不可与 `--update` 同用。
+
+### 管理面可见范围
+
+```bash
+lwa manager visibility show --json
+lwa manager visibility set lan --network 192.168.1.0/24 --preview --json
+lwa manager visibility set lan --network 192.168.1.0/24 --preview-digest <digest> --confirm --json
+```
+
+- `set` 接受 `local` / `lan` / `tailscale`（拒绝 `public`）；`--session-source` / `--session-kind` 可声明当前会话来源以评估失联风险。
+- 输出包含 `localRecoveryUrl` 与本机恢复提示；变更不会关闭回环管理。
+
+### 实例、出口与状态
+
+```bash
+lwa access show [instance_id] [--json]       # 只读快照/实例状态
+lwa access status --json                     # 工作区只读快照
+lwa access outlet --json                     # 查询出口开关
+lwa access outlet --enable --preview --json
+lwa access outlet --enable --preview-digest <digest> --json
+lwa access outlet --disable --preview --json
+lwa access outlet --disable --preview-digest <digest> --confirm --json
+lwa access set demo local|lan|tailscale|lan+tailscale --preview --json
+lwa access set demo --private lan --private tailscale --preview --json
+lwa access set demo --private lan --preview-digest <digest> --json
+lwa access set demo public --mode loopback --listen-host 127.0.0.1 --listen-port 41000 --preview --json
+lwa access set demo --mode loopback --listen-host 127.0.0.1 --listen-port 41000 --private lan   --preview-digest <digest> --confirm --json
+lwa access revoke demo --preview --json
+lwa access revoke demo --preview-digest <digest> --confirm --json
+```
+
+- 公网发布必须显式 `--mode direct|loopback` 并提供 `--listen-host` / `--listen-port`（可选 `--family ipv4|ipv6`）；缺少方式或方式改变/扩大范围需重新预览并确认，旧预览摘要不可复用。
+- `loopback` 只在明确回环地址监听供自有代理/隧道回源，不是互联网链接；`direct` 按明确非回环地址监听，实际协议为 `http`，不宣称公网必达或可信证书。
+- `revoke` 仅撤回公网授权并保留 LAN/Tailscale 私网与其他实例；切换 `local` 会撤销全部远程入口但保留本机回环。
+- 操作可带 `--operation-id` 幂等重放；同一 ID 参数不同返回冲突，不重复发布。
+- 现有 `lwa access lan set` / `refresh` / `review` / `record-observation` 保持原有职责：选址、刷新与复核不会擅自修改授权或公开实例。
+
+### 旧工作区迁移
+
+```bash
+lwa workspace visibility-migrate-preview --json
+lwa workspace visibility-migrate-apply --preview-digest <digest> --backup-confirmed --json
+lwa workspace visibility-migrate-restore --confirm-old-ports-reopen --json
+```
+
+- 预览严格只读，核对配置、registry、manifest 与生成文件指纹；存在活动 WAL 或未完成恢复标记时给出阻断项。
+- 整体切换不会自动创建公网授权；新应用默认仅私有。失败后进入恢复流程，恢复需确认重开旧端口且不自动启动旧服务。

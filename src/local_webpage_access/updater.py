@@ -740,7 +740,10 @@ def verify_manager_version(
     """
     import time
 
-    from local_webpage_access.manager_service import _fetch_health
+    from local_webpage_access.manager_service import (
+        _effective_manager_host,
+        _fetch_health,
+    )
     from local_webpage_access.version_info import (
         display_version,
         normalize_version_label,
@@ -749,8 +752,9 @@ def verify_manager_version(
     want = normalize_version_label(expected if expected is not None else display_version())
     deadline = time.monotonic() + timeout
     last_actual: str | None = None
+    probe_host = _effective_manager_host(config)
     while time.monotonic() <= deadline:
-        data = _fetch_health(config.managerHost, config.managerPort, timeout=0.5)
+        data = _fetch_health(probe_host, config.managerPort, timeout=0.5)
         if data and data.get("ok"):
             raw = data.get("version")
             if raw is None or str(raw).strip() == "":
@@ -793,11 +797,14 @@ def _service_ready(name: str, ws: Workspace, config: Config) -> bool:
 
             return bool(is_gateway_running(ws, config))
         if name == "manager":
-            from local_webpage_access.manager_service import health_matches_workspace
+            from local_webpage_access.manager_service import (
+                _effective_manager_host,
+                health_matches_workspace,
+            )
 
             # issue #32 取舍：端口上的健康响应属于其他工作区时不算本工作区就绪
             return health_matches_workspace(
-                config.managerHost, config.managerPort, ws.root, timeout=0.5
+                _effective_manager_host(config), config.managerPort, ws.root, timeout=0.5
             )
     except Exception:  # noqa: BLE001 - 探测异常按未就绪处理，交给轮询
         return False

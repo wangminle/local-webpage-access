@@ -1,0 +1,1583 @@
+"""W04：确定性网关路由清单与分面渲染（本地 / 管理 / 私网 / 公网）。
+
+路由清单是纯数据：给定工作区、入口、接入方式、监听地址/端口、地址族、实例身份
+和策略版本，重复编译得到完全相同的清单与摘要。渲染器不再 glob 导入磁盘 `conf`
+目录，残留片段不会形成路由；各入口只渲染属于该入口的实例路由。
+
+本模块不读写数据库，也不直接触碰 Caddy 进程；应用与核实见
+:mod:`local_webpage_access.visibility_apply`。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import json
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Iterable, Literal
+
+from local_webpage_access.paths import validate_path_alias
+from local_webpage_access.ports import format_http_host
+from local_webpage_access.visibility_policy import (
+    VisibilityPolicyError,
+    digest_payload,
+    normalize_lan_networks,
+    validate_listen_target,
+)
+
+RouteScope = Literal["local", "management", "private", "public"]
+RouteProtocol = Literal["http", "https"]
+SCOPES: tuple[str, ...] = ("local", "management", "private", "public")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+# 区分“未指定 override（保留现有授权）”与“显式清空公网授权（None）”。
+_KEEP = object()
+
+
+class RouteConflictError(VisibilityPolicyError):
+    """路由清单冲突或未命中的路由引用。"""
+
+
+@dataclass(frozen=True)
+class RouteEntry:
+    """单条确定性路由；一条记录对应一个入口上的一个实例/别名或管理入口。"""
+
+    entry_id: str
+    workspace_id: str
+    scope: RouteScope
+    access_mode: str
+    address_family: str
+    listen_host: str
+    listen_port: int
+    protocol: RouteProtocol = "http"
+    upstream_host: str = "127.0.0.1"
+    upstream_port: int | None = None
+    instance_id: str | None = None
+    instance_identity: str | None = None
+    policy_revision: int | str = 0
+    route_version: int | str = 0
+    aliases: tuple[str, ...] = ()
+    hosts: tuple[str, ...] = ()
+    tls: str = "off"
+    tls_names: tuple[str, ...] = ()
+    source: str = "workspace"
+    path_prefix: str = "/"
+    # 来源许可 CIDR（LAN 授权网段 / Tailscale 地址段）；空表示不额外限制。
+    allowed_sources: tuple[str, ...] = ()
+    # proxy = 反代到上游实例；static = 本地静态文件服务（统一清单渲染）。
+    serve: str = "proxy"
+    root: str | None = None
+    spa_fallback: bool = False
+
+    def excludes_self(self) -> bool:
+        address = ipaddress.ip_address(self.listen_host.strip("[]"))
+        return bool(self.allowed_sources) and not any(
+            address in ipaddress.ip_network(cidr, strict=False) for cidr in self.allowed_sources
+        )
+
+    def canonical(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["aliases"] = list(self.aliases)
+        data["hosts"] = list(self.hosts)
+        data["tls_names"] = list(self.tls_names)
+        data["allowed_sources"] = list(self.allowed_sources)
+        return data
+
+    def listen_key(self) -> tuple[str, str, int, str]:
+        return (self.access_mode, self.address_family, self.listen_host, int(self.listen_port))
+
+    def route_key(self) -> tuple[Any, ...]:
+        return (
+            self.scope,
+            self.access_mode,
+            self.address_family,
+            self.listen_host,
+            int(self.listen_port),
+            self.protocol,
+            self.tls,
+            tuple(self.aliases),
+            tuple(self.hosts),
+            self.instance_identity or "",
+            self.instance_id or "",
+            str(self.policy_revision),
+            str(self.route_version),
+            self.entry_id,
+        )
+
+
+@dataclass(frozen=True)
+class RoutePlan:
+    """工作区路由清单；摘要写入运行配置注释以便核实实际加载版本。"""
+
+    workspace_id: str
+    routes: tuple[RouteEntry, ...]
+    policy_revision: int = 0
+    warnings: tuple[str, ...] = field(default_factory=tuple)
+
+    def digest(self) -> str:
+        return digest_payload(
+            {
+                "workspace_id": self.workspace_id,
+                "policy_revision": self.policy_revision,
+                "routes": [
+                    route.canonical() for route in sorted(self.routes, key=RouteEntry.route_key)
+                ],
+            }
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "workspace_id": self.workspace_id,
+            "policy_revision": self.policy_revision,
+            "digest": self.digest(),
+            "warnings": list(self.warnings),
+            "routes": [
+                route.canonical() for route in sorted(self.routes, key=RouteEntry.route_key)
+            ],
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> RoutePlan:
+        routes = []
+        for raw in payload.get("routes", []):
+            data = dict(raw)
+            data["aliases"] = tuple(data.get("aliases") or ())
+            data["hosts"] = tuple(data.get("hosts") or ())
+            data["tls_names"] = tuple(data.get("tls_names") or ())
+            data["allowed_sources"] = tuple(data.get("allowed_sources") or ())
+            allowed_fields = set(RouteEntry.__dataclass_fields__)
+            routes.append(RouteEntry(**{k: v for k, v in data.items() if k in allowed_fields}))
+        return cls(
+            workspace_id=str(payload.get("workspace_id") or ""),
+            routes=tuple(routes),
+            policy_revision=int(payload.get("policy_revision") or 0),
+            warnings=tuple(payload.get("warnings") or ()),
+        )
+
+    def by_scope(self, scope: RouteScope) -> list[RouteEntry]:
+        return [route for route in self.routes if route.scope == scope]
+
+    def digest_marker(self) -> str:
+        return f"visibility-plan:{self.digest()}"
+
+
+def _normalize_alias(value: str) -> str:
+    validate_path_alias(value)
+    return value
+
+
+def _is_loopback_host(host: str) -> bool:
+    raw = (host or "").strip().strip("[]")
+    if raw.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(raw).is_loopback
+    except ValueError:
+        return False
+
+
+def _normalize_sources(sources: Iterable[str]) -> tuple[str, ...]:
+    normalized: list[str] = []
+    for item in sources:
+        raw = str(item or "").strip()
+        if not raw:
+            continue
+        try:
+            network = ipaddress.ip_network(raw, strict=False)
+        except ValueError as exc:
+            raise RouteConflictError(f"来源许可不是合法网段/IP：{raw!r}") from exc
+        if network.prefixlen == 0:
+            raise RouteConflictError("来源许可禁止使用通配网段 0.0.0.0/0 或 ::/0")
+        normalized.append(str(network))
+    return tuple(sorted(set(normalized)))
+
+
+def _is_host_or_ip(value: str) -> bool:
+    import re
+
+    raw = str(value or "")
+    if not raw or raw != raw.strip() or "/" in raw or len(raw) > 255:
+        return False
+    if any(ch.isspace() or ch in "{}\"'`#;\\" for ch in raw):
+        return False
+    candidate = raw[1:-1] if raw.startswith("[") and raw.endswith("]") else raw
+    try:
+        ipaddress.ip_address(candidate)
+        return True
+    except ValueError:
+        # 仅允许普通 DNS 主机名（标签字母数字连字符，不以连字符开头结尾）。
+        if ".." in candidate or candidate.startswith(".") or candidate.endswith("."):
+            return False
+        return re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*", candidate) is not None
+
+
+def _validate_entry(entry: RouteEntry) -> None:
+    if entry.scope not in SCOPES:
+        raise RouteConflictError(f"未知路由作用域：{entry.scope!r}")
+    if entry.protocol not in ("http", "https"):
+        raise RouteConflictError(f"未知协议：{entry.protocol!r}")
+    if entry.protocol == "https" and entry.tls == "off":
+        raise RouteConflictError("https 路由必须启用并计算证书配置")
+    if entry.serve not in ("proxy", "static"):
+        raise RouteConflictError(f"未知入口类型：{entry.serve!r}")
+    if not entry.entry_id:
+        raise RouteConflictError("路由缺少 entry_id")
+    if entry.workspace_id == "":
+        raise RouteConflictError("路由缺少 workspace_id")
+    if entry.listen_host in ("0.0.0.0", "::", "[::]"):
+        raise RouteConflictError(
+            f"路由 {entry.entry_id} 使用通配监听地址 {entry.listen_host}；必须明确地址/范围"
+        )
+    try:
+        address = ipaddress.ip_address(entry.listen_host.strip("[]"))
+    except ValueError as exc:
+        raise RouteConflictError(f"监听地址不是合法 IP：{entry.listen_host!r}") from exc
+    derived_family = "ipv4" if isinstance(address, ipaddress.IPv4Address) else "ipv6"
+    if entry.address_family != derived_family:
+        raise RouteConflictError(
+            f"地址族 {entry.address_family!r} 与监听地址 {entry.listen_host!r} 不匹配"
+        )
+    if not 1 <= int(entry.listen_port) <= 65535:
+        raise RouteConflictError(f"监听端口越界：{entry.listen_port}")
+    if entry.scope == "public" and not entry.listen_host:
+        raise RouteConflictError("公网路由缺少监听地址")
+    if entry.upstream_port is not None and not 1 <= int(entry.upstream_port) <= 65535:
+        raise RouteConflictError(f"上游端口越界：{entry.upstream_port}")
+    if entry.serve == "proxy" and entry.upstream_port is None:
+        raise RouteConflictError(f"反向代理路由 {entry.entry_id} 缺少上游端口")
+    if entry.serve == "static":
+        if entry.scope != "local":
+            raise RouteConflictError("静态文件服务只能属于本机回环 local 作用域")
+        if not entry.root:
+            raise RouteConflictError("静态文件路由缺少站点根目录")
+        if entry.aliases:
+            raise RouteConflictError("静态文件路由不支持路径别名")
+    if entry.scope == "local":
+        if not _is_loopback_host(entry.listen_host):
+            raise RouteConflictError("local 作用域必须仅监听回环地址")
+        if entry.aliases:
+            raise RouteConflictError("local 作用域不得挂载应用别名")
+    for host in entry.hosts:
+        if not _is_host_or_ip(host):
+            raise RouteConflictError(f"路由 Host/SAN 非法或不得为 CIDR 网段：{host!r}")
+    for tls_name in entry.tls_names:
+        if not _is_host_or_ip(tls_name):
+            raise RouteConflictError(f"路由 TLS 名称非法：{tls_name!r}")
+    if entry.scope in ("private", "public") and entry.aliases:
+        if len(entry.aliases) != len(set(entry.aliases)):
+            raise RouteConflictError(f"路由 {entry.entry_id} 存在重复别名")
+        for alias in entry.aliases:
+            _normalize_alias(alias)
+    if entry.scope == "management" and entry.aliases:
+        raise RouteConflictError("管理路由不得挂载应用别名")
+    if entry.scope == "management" and entry.instance_id:
+        raise RouteConflictError("发布应用不得产生管理路由")
+    if entry.scope == "public" and not entry.instance_identity:
+        raise RouteConflictError("公网路由缺少实例身份，拒绝未授权入口")
+    if entry.scope == "public" and not entry.instance_id:
+        raise RouteConflictError("公网路由缺少实例 ID")
+    if entry.allowed_sources:
+        _normalize_sources(entry.allowed_sources)
+    if entry.scope == "management" and entry.access_mode != "local" and not entry.allowed_sources:
+        raise RouteConflictError("远程管理路由缺少来源许可网段")
+
+
+def validate_route_plan(plan: RoutePlan) -> None:
+    """校验清单冲突：重复路由、监听冲突、别名跨入口/跨实例冲突。"""
+    seen_ids: set[str] = set()
+    seen_routes: set[tuple[Any, ...]] = set()
+    alias_owner: dict[tuple[Any, ...], tuple[str, str]] = {}
+    # 预收集全部私网别名（不依赖路由排序，保证公网路由在前时也能挡住复用）。
+    private_alias_texts: set[str] = {
+        alias
+        for item in plan.routes
+        if item.scope == "private"
+        for alias in item.aliases
+    }
+    # 同一实际监听地址:端口只能有一个 Caddy site block：同 scope/access_mode/protocol/tls
+    # 的多别名条目允许合并在同一块，其它组合（lan vs tailscale、私网别名 vs 公网、
+    # 管理 vs 应用、local 静态 vs 代理）一律拒绝，避免 caddy adapt ambiguous site。
+    listener_owner: dict[tuple[str, str, int], tuple[str, str, str, str, str]] = {}
+
+    def _claim_listener(entry: RouteEntry, *, allow_group: bool) -> None:
+        key = (entry.address_family, entry.listen_host, int(entry.listen_port))
+        group = (entry.scope, entry.access_mode, entry.protocol, entry.tls)
+        prior = listener_owner.get(key)
+        if prior is not None:
+            prior_id, prior_scope, prior_mode, prior_proto, prior_tls = prior
+            if not allow_group or (prior_scope, prior_mode, prior_proto, prior_tls) != group:
+                raise RouteConflictError(
+                    f"监听冲突：{entry.entry_id} 与 {prior_id} 共享地址端口 "
+                    f"{entry.listen_host}:{entry.listen_port}（作用域/接入方式或协议不同）"
+                )
+        else:
+            listener_owner[key] = (entry.entry_id, *group)
+
+    for entry in plan.routes:
+        _validate_entry(entry)
+        if entry.entry_id in seen_ids:
+            raise RouteConflictError(f"重复的 entry_id：{entry.entry_id}")
+        seen_ids.add(entry.entry_id)
+        route_key = entry.route_key()
+        if route_key in seen_routes:
+            raise RouteConflictError(f"重复路由：{entry.entry_id}")
+        seen_routes.add(route_key)
+        if entry.scope == "management":
+            _claim_listener(entry, allow_group=False)
+        elif entry.scope in ("private", "local"):
+            _claim_listener(entry, allow_group=True)
+            listener_key = (
+                entry.scope,
+                entry.access_mode,
+                entry.listen_host,
+                int(entry.listen_port),
+            )
+            for alias in entry.aliases:
+                key = (*listener_key, alias)
+                prior = alias_owner.get(key)
+                if prior is not None:
+                    raise RouteConflictError(
+                        f"别名 /{alias}/ 冲突：{prior[0]} 与 {entry.scope}:{entry.entry_id}"
+                    )
+                alias_owner[key] = (
+                    f"{entry.scope}:{entry.entry_id}",
+                    entry.instance_identity or "",
+                )
+                # private_alias_texts 已预先由全部私网条目填充
+        else:
+            for alias in entry.aliases:
+                if alias in private_alias_texts:
+                    raise RouteConflictError(f"公网路由不得复用别名 /{alias}/")
+                key = ("public", "", alias)
+                prior = alias_owner.get(key)
+                if prior is not None:
+                    raise RouteConflictError(f"公网路由不得复用别名 /{alias}/（已属于 {prior[0]}）")
+                alias_owner[key] = (f"public:{entry.entry_id}", entry.instance_identity or "")
+            _claim_listener(entry, allow_group=False)
+
+    # 管理端口不能与任何实例共享端口（含不同地址族/地址），避免发布应用产生管理路由。
+    management_ports = {entry.listen_port for entry in plan.routes if entry.scope == "management"}
+    for entry in plan.routes:
+        if entry.scope != "management" and entry.listen_port in management_ports:
+            raise RouteConflictError(
+                f"实例路由 {entry.entry_id} 不得使用管理端口 {entry.listen_port}"
+            )
+    # 监听地址与上游地址完全相同（同为回环且同端口）即自反代死循环，拒绝。
+    for entry in plan.routes:
+        if entry.serve != "proxy" or entry.upstream_port is None:
+            continue
+        if (
+            int(entry.listen_port) == int(entry.upstream_port)
+            and entry.upstream_host == entry.listen_host
+        ):
+            raise RouteConflictError(
+                f"路由 {entry.entry_id} 监听地址与上游地址相同（{entry.listen_host}:{entry.listen_port}），拒绝自反代"
+            )
+        if entry.scope == "management" and int(entry.listen_port) == int(entry.upstream_port):
+            raise RouteConflictError(
+                f"管理入口监听端口与上游端口相同（{entry.listen_port}），拒绝自反代"
+            )
+        if (
+            int(entry.listen_port) == int(entry.upstream_port)
+            and _is_loopback_host(entry.listen_host)
+            and _is_loopback_host(entry.upstream_host)
+        ):
+            raise RouteConflictError(
+                f"路由 {entry.entry_id} 回环监听与上游端口相同（{entry.listen_port}），拒绝自反代"
+            )
+    # 同一实际入口内的别名不得前缀相似造成串站。
+    grouped_aliases: dict[tuple[Any, ...], list[str]] = {}
+    for key, (owner, _identity) in alias_owner.items():
+        if key[0] == "public":
+            group_key: tuple[Any, ...] = ("public",)
+            alias = str(key[2])
+        else:
+            # (scope, access_mode, listen_host, listen_port, alias)
+            group_key = tuple(key[:4])
+            alias = str(key[4])
+        grouped_aliases.setdefault(group_key, []).append(alias)
+        _ = owner
+    for aliases in grouped_aliases.values():
+        for a in aliases:
+            for b in aliases:
+                if a != b and (a.startswith(b + "-") or b.startswith(a + "-")):
+                    raise RouteConflictError(f"别名 /{a}/ 与 /{b}/ 前缀相似，禁止同时发布")
+
+
+def compile_route_plan(
+    workspace_id: str, entries: Iterable[RouteEntry | dict[str, Any]]
+) -> RoutePlan:
+    """规范化条目并返回确定性清单；输入顺序不影响结果。"""
+    canonical_entries: list[RouteEntry] = []
+    for item in entries:
+        if isinstance(item, RouteEntry):
+            entry = item
+            if entry.workspace_id and entry.workspace_id != workspace_id:
+                raise RouteConflictError(
+                    f"路由 {entry.entry_id} 的 workspace_id={entry.workspace_id!r} 不属于 {workspace_id!r}"
+                )
+        else:
+            data = dict(item)
+            if not data.get("workspace_id"):
+                data["workspace_id"] = workspace_id
+            elif data["workspace_id"] != workspace_id:
+                raise RouteConflictError(
+                    f"路由 {data.get('entry_id')} 的 workspace_id={data['workspace_id']!r} 不属于 {workspace_id!r}"
+                )
+            for key in ("aliases", "hosts", "tls_names", "allowed_sources"):
+                if key in data and data[key] is not None:
+                    data[key] = tuple(sorted(set(data[key])))
+            allowed_fields = set(RouteEntry.__dataclass_fields__)
+            entry = RouteEntry(**{k: v for k, v in data.items() if k in allowed_fields})
+        canonical_entries.append(
+            RouteEntry(
+                entry_id=entry.entry_id,
+                workspace_id=entry.workspace_id or workspace_id,
+                scope=entry.scope,
+                access_mode=entry.access_mode,
+                address_family=entry.address_family,
+                listen_host=entry.listen_host,
+                listen_port=int(entry.listen_port),
+                protocol=entry.protocol,
+                upstream_host=entry.upstream_host,
+                upstream_port=int(entry.upstream_port) if entry.upstream_port is not None else None,
+                instance_id=entry.instance_id,
+                instance_identity=entry.instance_identity,
+                policy_revision=entry.policy_revision,
+                route_version=entry.route_version,
+                aliases=tuple(sorted(set(entry.aliases))),
+                hosts=tuple(sorted(set(entry.hosts))),
+                tls=entry.tls,
+                tls_names=tuple(sorted(set(entry.tls_names))),
+                source=entry.source,
+                path_prefix=entry.path_prefix,
+                allowed_sources=tuple(sorted(set(entry.allowed_sources))),
+                serve=entry.serve,
+                root=entry.root,
+                spa_fallback=bool(entry.spa_fallback),
+            )
+        )
+    plan = RoutePlan(
+        workspace_id=workspace_id,
+        routes=tuple(sorted(canonical_entries, key=RouteEntry.route_key)),
+    )
+    validate_route_plan(plan)
+    return plan
+
+
+def _management_entries(
+    workspace_id: str,
+    management: Any,
+    warnings: list[str],
+) -> list[RouteEntry]:
+    raw_items = management if isinstance(management, list) else ([management] if management else [])
+    entries: list[RouteEntry] = []
+    for raw in raw_items:
+        if not isinstance(raw, dict):
+            continue
+        scope = str(raw.get("scope", "local"))
+        if scope == "public":
+            raise RouteConflictError("管理面禁止 public 路由")
+        if scope == "local":
+            # 本地管理保留管理后端回环直连，不生成管理网关反代路由（避免自反代）。
+            continue
+        listen_host = str(raw.get("listenHost") or "")
+        if not listen_host:
+            raise RouteConflictError("远程管理路由缺少真实本机监听地址")
+        if "/" in listen_host:
+            raise RouteConflictError(f"管理监听地址不得为网段：{listen_host!r}")
+        address_family = raw.get("addressFamily") or (
+            "ipv6" if ":" in str(listen_host) else "ipv4"
+        )
+        port = int(raw.get("listenPort", raw.get("manager_port", 17800)))
+        protocol = raw.get("protocol", "http")
+        tls = raw.get("tls", "off")
+        hosts = tuple(raw.get("hosts") or ())
+        tls_names = tuple(raw.get("tls_names") or hosts)
+        allowed_sources = tuple(raw.get("allowed_sources") or ())
+        entry_id = str(
+            raw.get("entry_id")
+            or ("management" if len(raw_items) == 1 and raw.get("single") else "")
+            or f"management:{scope}:{listen_host}"
+        )
+        entries.append(
+            RouteEntry(
+                entry_id=entry_id,
+                workspace_id=workspace_id,
+                scope="management",
+                access_mode=scope,
+                address_family=address_family,
+                listen_host=listen_host,
+                listen_port=port,
+                protocol=protocol,
+                upstream_host="127.0.0.1",
+                upstream_port=int(raw.get("upstreamPort", raw.get("manager_port", 17800))),
+                hosts=hosts,
+                tls=tls,
+                tls_names=tls_names,
+                allowed_sources=allowed_sources,
+                source="workspace.management",
+            )
+        )
+    _ = warnings
+    return entries
+
+
+def compile_workspace_plan(
+    workspace_id: str,
+    *,
+    apps: Iterable[dict[str, Any]],
+    management: Any = None,
+    policy_revision: int = 0,
+    warnings: Iterable[str] = (),
+) -> RoutePlan:
+    """由应用授权数据编译工作区清单。
+
+    ``apps`` 每项字段：``instance_id``、``instance_identity``、``policy_revision``、
+    ``route_version``、``host_port``、可选 ``alias``、``private``（lan/tailscale）、
+    ``private_routes``（逐入口绑定，含 listenHost/listenPort/protocol/tls/tls_names/
+    allowed_sources/tls_names）、可选 ``private_bind``（兼容旧调用）、
+    ``local_static``（统一清单的本机静态文件服务）、``public``。
+    """
+    plan_warnings = list(warnings)
+    entries: list[RouteEntry] = _management_entries(workspace_id, management, plan_warnings)
+    for app in sorted(apps, key=lambda item: str(item.get("instance_id", ""))):
+        instance_id = str(app.get("instance_id") or "")
+        if not instance_id:
+            continue
+        host_port = int(app.get("host_port") or 0)
+        revision = app.get("policy_revision", 0)
+        version = app.get("route_version", 0)
+        local_static = app.get("local_static")
+        if local_static and host_port > 0:
+            root = str(local_static.get("root") or "")
+            if root:
+                entries.append(
+                    RouteEntry(
+                        entry_id=f"local:{instance_id}",
+                        workspace_id=workspace_id,
+                        scope="local",
+                        access_mode="local",
+                        address_family=str(local_static.get("addressFamily") or "ipv4"),
+                        listen_host=str(local_static.get("listenHost") or "127.0.0.1"),
+                        listen_port=int(local_static.get("listenPort") or host_port),
+                        protocol=str(local_static.get("protocol") or "http"),
+                        upstream_port=None,
+                        instance_id=instance_id,
+                        instance_identity=app.get("instance_identity"),
+                        policy_revision=revision,
+                        route_version=version,
+                        hosts=tuple(local_static.get("hosts") or ()),
+                        tls=str(local_static.get("tls") or "off"),
+                        tls_names=tuple(local_static.get("tls_names") or ()),
+                        source="instance.local.static",
+                        serve="static",
+                        root=root,
+                        spa_fallback=bool(local_static.get("spa_fallback", False)),
+                    )
+                )
+        identity = app.get("instance_identity")
+        if not instance_id or not identity:
+            continue
+        if host_port <= 0:
+            continue
+        alias = app.get("alias")
+        private_routes = app.get("private_routes")
+        if private_routes is None:
+            private = [item for item in (app.get("private") or []) if item in ("lan", "tailscale")]
+            gateway_bind = app.get("private_bind") or {}
+            private_routes = [{**gateway_bind, "scope": scope} for scope in private]
+        for binding in private_routes or []:
+            scope = str(binding.get("scope") or "")
+            if scope not in ("lan", "tailscale"):
+                continue
+            listen_host = str(binding.get("listenHost") or "")
+            listen_port = int(binding.get("listenPort") or 0)
+            if not listen_host or listen_port <= 0:
+                raise RouteConflictError(f"私网 {scope} 入口缺少监听地址/端口")
+            family = binding.get("addressFamily") or (
+                "ipv6" if ":" in listen_host else "ipv4"
+            )
+            allowed_sources = tuple(binding.get("allowed_sources") or ())
+            route_alias = binding.get("alias", alias)
+            aliases = (str(route_alias),) if route_alias else ()
+            entries.append(
+                RouteEntry(
+                    entry_id=(
+                        "private:"
+                        f"{scope}:{instance_id}:{family}:{listen_host}:{listen_port}:"
+                        f"{route_alias if route_alias else 'entry'}"
+                    ),
+                    workspace_id=workspace_id,
+                    scope="private",
+                    access_mode=scope,
+                    address_family=str(family),
+                    listen_host=listen_host,
+                    listen_port=listen_port,
+                    protocol=str(binding.get("protocol") or "http"),
+                    upstream_host=str(binding.get("upstreamHost") or "127.0.0.1"),
+                    upstream_port=host_port,
+                    instance_id=instance_id,
+                    instance_identity=str(identity),
+                    policy_revision=revision,
+                    route_version=version,
+                    aliases=aliases,
+                    hosts=tuple(binding.get("hosts") or ()),
+                    tls=str(binding.get("tls") or "off"),
+                    tls_names=tuple(binding.get("tls_names") or ()),
+                    allowed_sources=allowed_sources,
+                    source=f"instance.private.{scope}",
+                )
+            )
+        public = app.get("public")
+        if public:
+            mode = public.get("mode")
+            family, listen_host, listen_port = validate_listen_target(
+                str(mode),
+                str(public.get("listenHost") or public.get("listen_host") or ""),
+                public.get("listenPort", public.get("listen_port", 0)),
+                public.get("addressFamily") or public.get("address_family"),
+            )
+            entries.append(
+                RouteEntry(
+                    entry_id=f"public:{instance_id}",
+                    workspace_id=workspace_id,
+                    scope="public",
+                    access_mode=str(mode),
+                    address_family=family,
+                    listen_host=listen_host,
+                    listen_port=listen_port,
+                    protocol=str(public.get("protocol") or "http"),
+                    upstream_host=str(public.get("upstreamHost") or "127.0.0.1"),
+                    upstream_port=host_port,
+                    instance_id=instance_id,
+                    instance_identity=str(identity),
+                    policy_revision=revision,
+                    route_version=version,
+                    aliases=tuple(public.get("aliases") or ()),
+                    hosts=tuple(public.get("hosts") or ()),
+                    source="instance.public",
+                )
+            )
+    plan = RoutePlan(
+        workspace_id=workspace_id,
+        routes=tuple(sorted(entries, key=RouteEntry.route_key)),
+        policy_revision=policy_revision,
+        warnings=tuple(plan_warnings),
+    )
+    validate_route_plan(plan)
+    return plan
+
+
+# ---- 渲染 -------------------------------------------------------------------
+
+
+def _quote(value: str) -> str:
+    return "`" + value.replace("`", "") + "`"
+
+
+def render_alias_rules(
+    alias: str,
+    upstream_port: int,
+    upstream_host: str = "127.0.0.1",
+    *,
+    instance_id: str | None = None,
+    instance_identity: str | None = None,
+) -> str:
+    """复用前缀语义渲染单别名的 Caddy 规则（不引入全局 assets/SPA 兜底）。"""
+    validate_path_alias(alias)
+    identity_lines = _render_identity_directives(
+        instance_id=instance_id, instance_identity=instance_identity
+    )
+    identity = "".join(f"\t{line}\n" for line in identity_lines)
+    return (
+        f"handle_path /{alias}/* {{\n"
+        f"{identity}"
+        f"\treverse_proxy {upstream_host}:{upstream_port} {{\n"
+        f"\t\theader_up X-Real-IP {{remote_host}}\n"
+        f"\t}}\n"
+        f"}}\n"
+        f"handle /{alias} {{\n"
+        f"\tredir * /{alias}/ permanent\n"
+        f"}}\n"
+    )
+
+
+def _render_identity_directives(
+    *, instance_id: str | None, instance_identity: str | None
+) -> list[str]:
+    lines: list[str] = []
+    if instance_id:
+        lines.append(f"vars lwa_instance_id {_quote(str(instance_id))}")
+    if instance_identity:
+        lines.append(f"vars lwa_instance_identity {_quote(str(instance_identity))}")
+    return lines
+
+
+def _entry_addresses(entry: RouteEntry) -> list[str]:
+    port = int(entry.listen_port)
+    host = format_http_host(entry.listen_host)
+    hostless = f"{entry.protocol}://:{port}"
+
+    def _add(target: list[str], address: str) -> None:
+        if address not in target:
+            target.append(address)
+
+    def _host_address(value: str) -> str:
+        raw = str(value or "").strip().strip("[]")
+        return f"{entry.protocol}://{format_http_host(raw)}:{port}"
+
+    if entry.scope == "management":
+        # 管理入口必须显式接收任意 Host 后由站点内 Host 匹配器返回 403/421，
+        # 不能让未授权 Host 跳过整个站点块得到 Caddy 空 200；同时保留显式
+        # 地址供内部 CA 计算证书 subjects（不能只留无主机名地址）。
+        addresses: list[str] = []
+        if entry.protocol == "https":
+            for candidate in (entry.listen_host, *entry.hosts, *entry.tls_names):
+                raw = str(candidate or "").strip().strip("[]")
+                if raw and _is_host_or_ip(raw):
+                    _add(addresses, _host_address(raw))
+        _add(addresses, hostless)
+        return addresses
+
+    if entry.scope in ("local", "private", "public") and not entry.hosts:
+        # 无显式 Host 的入口按独立监听地址/端口授权，不把客户端 Host 限定为
+        # 监听 IP（local 需同时支持 localhost/127.0.0.1；专用入口允许外部 Host）；
+        # bind 指令仍把实际 socket 收敛到明确的本机地址。HTTPS 额外保留显式
+        # 地址，确保 caddy adapt 生成带 subjects 的内部证书签发策略。
+        addresses = []
+        if entry.protocol == "https":
+            for candidate in (entry.listen_host, *entry.tls_names):
+                raw = str(candidate or "").strip().strip("[]")
+                if raw and _is_host_or_ip(raw):
+                    _add(addresses, _host_address(raw))
+        _add(addresses, hostless)
+        return addresses
+
+    addresses = [f"{entry.protocol}://{host}:{port}"]
+    for name in entry.hosts:
+        if not _is_host_or_ip(name):
+            continue
+        _add(addresses, _host_address(str(name)))
+    return addresses
+
+
+def _indent_lines(lines: Iterable[str], level: int = 1) -> list[str]:
+    prefix = "\t" * level
+    out: list[str] = []
+    for line in lines:
+        out.append(prefix + line if line else line)
+    return out
+
+
+def _split_caddy_blocks(text: str) -> list[list[str]]:
+    """按顶层空行/块括号切分 Caddy 片段块，便于嵌套缩进。"""
+    blocks: list[list[str]] = []
+    current: list[str] = []
+    depth = 0
+    for raw in text.splitlines():
+        current.append(raw)
+        depth += raw.count("{") - raw.count("}")
+        if depth <= 0 and raw.strip() == "}":
+            blocks.append(current)
+            current = []
+            depth = 0
+    if current:
+        blocks.append(current)
+    return blocks
+
+
+def _render_static_directives(entry: RouteEntry) -> list[str]:
+    lines = [f"\troot * {_quote(str(entry.root or ''))}"]
+    lines.extend(
+        f"\t{line}"
+        for line in _render_identity_directives(
+            instance_id=entry.instance_id, instance_identity=entry.instance_identity
+        )
+    )
+    if entry.spa_fallback:
+        lines.append("\ttry_files {path} /index.html")
+    lines.append("\tfile_server")
+    lines.append("\tencode gzip")
+    return lines
+
+
+def _render_group(entries: list[RouteEntry], access_log: Path | str | None) -> list[str]:
+    first = entries[0]
+    lines: list[str] = []
+    address_list: list[str] = []
+    for entry in entries:
+        for address in _entry_addresses(entry):
+            if address not in address_list:
+                address_list.append(address)
+    addresses = ", ".join(address_list)
+    lines.append(f"{addresses} {{")
+    lines.append(f"\tbind {first.listen_host}")
+    if first.protocol == "https":
+        if first.tls == "internal":
+            lines.append("\ttls internal")
+        elif first.tls_names:
+            lines.append("\ttls internal")
+        else:
+            raise RouteConflictError(f"HTTPS 路由 {first.entry_id} 缺少证书/信任链配置")
+    if access_log is not None:
+        lines.append("\tlog {")
+        lines.append(f"\t\toutput file {_quote(str(access_log))} {{")
+        lines.append("\t\t\troll_size 10mb")
+        lines.append("\t\t\troll_keep 3")
+        lines.append("\t\t}")
+        lines.append("\t\tformat json")
+        lines.append("\t}")
+
+    static_entries = [entry for entry in entries if entry.serve == "static"]
+    if static_entries:
+        if len(entries) != 1:
+            raise RouteConflictError("静态文件入口不得与代理入口共享监听")
+        lines.extend(_render_static_directives(static_entries[0]))
+        lines.append("}")
+        return lines
+
+    # 统一来源许可：同一监听的私网/管理入口必须只在已授权来源网段内可达。
+    allowed_sources: list[str] = []
+    for entry in entries:
+        for network in entry.allowed_sources:
+            if network not in allowed_sources:
+                allowed_sources.append(network)
+    inner: list[list[str]] = []
+
+    if first.scope == "management":
+        upstream_port = first.upstream_port
+        if upstream_port is None:
+            raise RouteConflictError(f"管理路由 {first.entry_id} 缺少上游端口")
+        inner.append(["handle {", f"\treverse_proxy 127.0.0.1:{upstream_port}", "}"])
+    else:
+        alias_entries = sorted(
+            [entry for entry in entries if entry.aliases],
+            key=lambda item: (item.aliases, item.entry_id),
+        )
+        plain_entries = sorted(
+            [entry for entry in entries if not entry.aliases],
+            key=lambda item: item.entry_id,
+        )
+        for entry in alias_entries:
+            if entry.upstream_port is None:
+                raise RouteConflictError(f"路由 {entry.entry_id} 缺少上游端口")
+            for alias in entry.aliases:
+                inner.extend(
+                    _split_caddy_blocks(
+                        render_alias_rules(
+                            alias,
+                            entry.upstream_port,
+                            entry.upstream_host,
+                            instance_id=entry.instance_id,
+                            instance_identity=entry.instance_identity,
+                        )
+                    )
+                )
+        for entry in plain_entries:
+            if entry.upstream_port is None:
+                raise RouteConflictError(f"路由 {entry.entry_id} 缺少上游端口")
+            proxy_block = ["handle {"]
+            proxy_block.extend(
+                f"\t{line}"
+                for line in _render_identity_directives(
+                    instance_id=entry.instance_id,
+                    instance_identity=entry.instance_identity,
+                )
+            )
+            proxy_block.extend(
+                [
+                    f"\treverse_proxy {entry.upstream_host}:{entry.upstream_port}",
+                    "}",
+                ]
+            )
+            inner.append(proxy_block)
+        # 未命中别名/兜底显式 404（有 no-alias handle 时其优先但保留安全默认）。
+        inner.append(["handle {", "\trespond 404", "}"])
+
+    management_hosts: list[str] = []
+    if first.scope == "management":
+        for entry in entries:
+            raw_hosts = entry.hosts or entry.tls_names or (entry.listen_host,)
+            for value in raw_hosts:
+                raw = str(value or "").strip().strip("[]")
+                if raw and _is_host_or_ip(raw):
+                    formatted = format_http_host(raw)
+                    if formatted not in management_hosts:
+                        management_hosts.append(formatted)
+        if not management_hosts:
+            raw = str(first.listen_host or "").strip().strip("[]")
+            if raw and _is_host_or_ip(raw):
+                management_hosts.append(format_http_host(raw))
+
+    if allowed_sources:
+        if first.scope == "management" and first.excludes_self():
+            # 单客户端 /32 等策略可能排除服务端自身。仅透传带单次凭据的
+            # 本机健康请求，管理后端另行校验凭据；普通来源列表保持不变。
+            lines.extend([
+                "\t@lwa_self_health {",
+                f"\t\tremote_ip {first.listen_host}",
+                "\t\tmethod GET",
+                "\t\tpath /api/health",
+                '\t\theader Authorization "LwaProbe *"',
+                "\t}",
+                "\thandle @lwa_self_health {",
+                f"\t\treverse_proxy 127.0.0.1:{first.upstream_port}",
+                "\t}",
+            ])
+        if management_hosts:
+            # 同时限制 Host 与来源网段：任一不满足都落到下方显式 403，
+            # 避免无主机名站点把未授权 Host 透传给管理后端。
+            lines.append("\t@lwa_allowed {")
+            lines.append(f"\t\thost {' '.join(management_hosts)}")
+            lines.append(f"\t\tremote_ip {' '.join(allowed_sources)}")
+            lines.append("\t}")
+        else:
+            lines.append(f"\t@lwa_allowed remote_ip {' '.join(allowed_sources)}")
+        lines.append("\thandle @lwa_allowed {")
+        for block in inner:
+            # 嵌套 handle 需要缩进两级
+            lines.extend(_indent_lines(block, 2))
+        lines.append("\t}")
+        lines.append("\thandle {")
+        lines.append("\t\trespond 403")
+        lines.append("\t}")
+    elif management_hosts:
+        lines.append(f"\t@lwa_host host {' '.join(management_hosts)}")
+        lines.append("\thandle @lwa_host {")
+        for block in inner:
+            lines.extend(_indent_lines(block, 2))
+        lines.append("\t}")
+        lines.append("\thandle {")
+        lines.append("\t\trespond 403")
+        lines.append("\t}")
+    else:
+        for block in inner:
+            lines.extend(_indent_lines(block, 1))
+    lines.append("}")
+    return lines
+
+
+def render_scope_routes(
+    plan: RoutePlan,
+    scope: RouteScope,
+    *,
+    access_log: Path | str | None = None,
+) -> list[str]:
+    """只渲染指定作用域：本地/管理/私网/公网彼此隔离，不加载其他作用域条目。"""
+    validate_route_plan(plan)
+    if scope not in SCOPES:
+        raise RouteConflictError(f"未知渲染作用域：{scope!r}")
+    selected = plan.by_scope(scope)
+    if scope == "management":
+        if any(entry.aliases for entry in selected):
+            raise RouteConflictError("管理入口不得包含应用别名")
+    elif scope == "private":
+        if any(entry.scope == "management" for entry in selected):
+            raise RouteConflictError("私网入口不得包含管理路由")
+    elif scope == "public":
+        for entry in selected:
+            if entry.scope == "management":
+                raise RouteConflictError("公网入口不得包含管理路由")
+            private_aliases = {alias for item in plan.by_scope("private") for alias in item.aliases}
+            if private_aliases.intersection(entry.aliases):
+                raise RouteConflictError("私有别名不得混入公开入口")
+    groups: dict[tuple[Any, ...], list[RouteEntry]] = {}
+    for entry in selected:
+        # 同一实际地址/端口的条目必须合并为一个 site block（access_mode 不参与分组，
+        # 否则 lan/tailscale 同地址会渲染成两个重复 site 触发 ambiguous site）。
+        key = (
+            entry.address_family,
+            entry.listen_host,
+            int(entry.listen_port),
+            entry.protocol,
+            entry.tls,
+        )
+        groups.setdefault(key, []).append(entry)
+    lines: list[str] = []
+    for key in sorted(groups, key=lambda item: str(item)):
+        group = sorted(groups[key], key=lambda item: (item.aliases, item.entry_id))
+        lines.extend(_render_group(group, access_log))
+        lines.append("")
+    return lines
+
+
+def render_local_routes(plan: RoutePlan, *, access_log: Path | str | None = None) -> list[str]:
+    return render_scope_routes(plan, "local", access_log=access_log)
+
+
+def render_management_routes(plan: RoutePlan, *, access_log: Path | str | None = None) -> list[str]:
+    return render_scope_routes(plan, "management", access_log=access_log)
+
+
+def render_private_routes(plan: RoutePlan, *, access_log: Path | str | None = None) -> list[str]:
+    return render_scope_routes(plan, "private", access_log=access_log)
+
+
+def render_public_routes(plan: RoutePlan, *, access_log: Path | str | None = None) -> list[str]:
+    return render_scope_routes(plan, "public", access_log=access_log)
+
+
+def render_plan_config(
+    plan: RoutePlan,
+    *,
+    admin_port: int | None = None,
+    access_log: Path | str | None = None,
+    global_options: Iterable[str] = (),
+) -> str:
+    """按清单渲染完整 Caddyfile；包含摘要注释供运行配置核实。"""
+    validate_route_plan(plan)
+    lines: list[str] = []
+    options = list(dict.fromkeys(str(option).strip() for option in global_options if str(option).strip()))
+    if any(route.protocol == "https" for route in plan.routes):
+        for option in ("auto_https disable_redirects", "skip_install_trust"):
+            if option not in options:
+                options.append(option)
+    if admin_port is not None or options:
+        lines.append("{")
+        if admin_port is not None:
+            lines.append(f"\tadmin 127.0.0.1:{int(admin_port)}")
+        lines.extend(f"\t{option}" for option in options)
+        lines.append("}")
+        lines.append("")
+    lines.append(f"# {plan.digest_marker()}")
+    for scope in SCOPES:
+        scope_lines = render_scope_routes(plan, scope, access_log=access_log)
+        if scope_lines:
+            lines.append(f"# ---- visibility scope: {scope} ----")
+            lines.extend(scope_lines)
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def write_route_manifest(workspace: Any, plan: RoutePlan) -> Path:
+    """把确定性清单落盘到工作区（原子写）；仅供核对/取证，不作为运行编译真源。"""
+    root = getattr(workspace, "root", workspace)
+    path = Path(root) / "static-gateway" / "visibility-routes.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(
+        json.dumps(plan.to_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    tmp.replace(path)
+    return path
+
+
+def load_route_manifest(workspace: Any) -> RoutePlan | None:
+    root = getattr(workspace, "root", workspace)
+    path = Path(root) / "static-gateway" / "visibility-routes.json"
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    plan = RoutePlan.from_dict(payload)
+    validate_route_plan(plan)
+    return plan
+
+
+def _lan_route_addresses(
+    networks: list[str], lan_evidence: Iterable[Any] | None
+) -> list[str]:
+    from local_webpage_access import visibility_sources
+
+    if lan_evidence is None:
+        from local_webpage_access.lan_network import lan_candidates
+
+        candidates = lan_candidates() or []
+    else:
+        candidates = list(lan_evidence)
+    info = visibility_sources.source_interfaces_for_networks(networks, candidates)
+    addresses: list[str] = []
+    for item in sorted(
+        info.get("matchingInterfaces") or [],
+        key=lambda entry: (str(entry.get("interface", "")), str(entry.get("address", ""))),
+    ):
+        addr = str(item.get("address") or "")
+        if not addr:
+            continue
+        try:
+            ipaddress.ip_address(addr)
+        except ValueError:
+            continue
+        if addr not in addresses:
+            addresses.append(addr)
+    return addresses
+
+
+def _tailscale_route_state(
+    tailscale_snapshot: dict[str, Any] | None,
+) -> tuple[bool, list[str], str | None]:
+    from local_webpage_access import tailscale_network, visibility_sources
+
+    snapshot = (
+        tailscale_snapshot
+        if tailscale_snapshot is not None
+        else tailscale_network.cached_tls_snapshot()
+    )
+    decision = visibility_sources.tailscale_path_evidence(snapshot)
+    if not decision.allowed:
+        return False, [], decision.reason
+    addresses: list[str] = []
+    for candidate in (
+        (snapshot or {}).get("selectedIp"),
+        (snapshot or {}).get("ipv4"),
+        (snapshot or {}).get("ipv6"),
+    ):
+        if not candidate:
+            continue
+        raw = str(candidate).strip().strip("[]")
+        try:
+            ipaddress.ip_address(raw)
+        except ValueError:
+            continue
+        if raw not in addresses:
+            addresses.append(raw)
+    if not addresses:
+        return False, [], "Tailscale 已核实路径缺少本机地址"
+    return True, addresses, None
+
+
+def _hash_offset(instance_id: str, scope: str, start: int, size: int) -> int:
+    digest = hashlib.sha256(f"{instance_id}:{scope}".encode("utf-8")).digest()
+    return start + (int.from_bytes(digest[:4], "big") % size)
+
+
+def _allocate_private_gateway_port(
+    registry: Any,
+    config: Any,
+    instance_id: str,
+    scope: str,
+    *,
+    forbidden: set[int],
+) -> int:
+    """为无别名私网入口分配独立稳定端口；不改写 registry，仅避让已占用/保留端口。"""
+    pool = getattr(config, "portPool", None)
+    start = int(getattr(pool, "start", 22000))
+    end = int(getattr(pool, "end", 22050))
+    if end < start:
+        raise RouteConflictError("端口池范围非法，无法分配私网受限端口")
+    busy = set(forbidden)
+    try:
+        allocated = registry.allocated_ports()
+        if callable(allocated):
+            allocated = allocated()
+        busy.update(int(port) for port in (allocated or []))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from local_webpage_access.visibility_store import reserved_ports
+
+        busy.update(int(port) for port in reserved_ports(registry))
+    except Exception:  # noqa: BLE001
+        pass
+    size = end - start + 1
+    offset = _hash_offset(instance_id, scope, 0, size)
+    for step in range(size):
+        port = start + ((offset + step) % size)
+        if port in busy:
+            continue
+        return int(port)
+    raise RouteConflictError("端口池已耗尽，无法为无别名私网入口分配受限网关端口")
+
+
+def _effective_outlet_enabled(workspace: Any, config: Any) -> bool:
+    """以运行时策略与磁盘最新配置共同判定公网出口是否有效。
+
+    停用出口会先写盘再逐实例撤回；网关适配器可能仍持有旧的 config 对象。
+    只要磁盘新配置已关闭出口，就不能再从残留授权编译出任何公网路由。
+    配置存在但损坏时 fail-closed（视为关闭），避免旧授权复活。
+    """
+    visibility = getattr(config, "visibility", None)
+    if visibility is None:
+        return False
+    passed = bool(getattr(getattr(visibility, "outlet", None), "enabled", False))
+    if not passed:
+        return False
+    config_path = getattr(workspace, "config_path", None)
+    try:
+        exists = config_path is not None and Path(config_path).is_file()
+    except (OSError, TypeError):
+        exists = False
+    if not exists:
+        return passed
+    try:
+        from local_webpage_access.config import load_config
+
+        disk = load_config(workspace)
+    except Exception:  # noqa: BLE001 — 损坏配置不得放行旧公网授权
+        return False
+    disk_visibility = getattr(disk, "visibility", None)
+    if disk_visibility is None:
+        return False
+    return passed and bool(getattr(getattr(disk_visibility, "outlet", None), "enabled", False))
+
+
+def compile_workspace_routes_from_state(
+    workspace: Any,
+    config: Any,
+    registry: Any,
+    *,
+    override_instance_id: str | None = None,
+    override_private: list[str] | None = None,
+    override_public: dict[str, Any] | None | object = _KEEP,
+    override_route_version: int | None = None,
+    override_alias: str | None = None,
+    lan_evidence: Iterable[Any] | None = None,
+    tailscale_snapshot: dict[str, Any] | None = None,
+    local_static_overrides: dict[str, dict[str, Any]] | None = None,
+) -> RoutePlan:
+    """从配置、registry 授权和实例 manifest 编译新模型工作区的路由清单。
+
+    仅读取当前授权、主机网络证据与 manifest，不信任旧 ``visibility-routes.json``
+    或残留 ``static-gateway/*.conf``；冷启动/自愈也走本函数。``config`` 必须是
+    新模型（含 ``visibility``）。
+    """
+    from local_webpage_access import visibility_sources
+    from local_webpage_access.models import InstanceManifest
+    from local_webpage_access.visibility_runtime import uses_visibility_model
+
+    if not uses_visibility_model(config):
+        raise RouteConflictError("旧模型不使用可见范围路由清单")
+    root = getattr(workspace, "root", workspace)
+    ws = workspace if hasattr(workspace, "app_manifest_path") else None
+    visibility = getattr(config, "visibility", None)
+    management_policy = getattr(visibility, "management", None)
+    scope = getattr(management_policy, "scope", "local")
+    networks = list(getattr(management_policy, "networks", []) or [])
+    try:
+        authorized_networks = normalize_lan_networks(networks) if networks else []
+    except ValueError:
+        authorized_networks = []
+    tls_mode = "internal" if getattr(config, "gatewayTls", "off") == "internal" else "off"
+    manager_port = int(getattr(config, "managerPort", 17800))
+    warnings: list[str] = []
+
+    management: Any = None
+    if scope == "lan":
+        if tls_mode != "internal":
+            warnings.append("LAN 远程管理需要 gatewayTls=internal；已跳过远程管理路由")
+        else:
+            addresses = _lan_route_addresses(authorized_networks, lan_evidence)
+            if not addresses:
+                warnings.append("缺少已授权 LAN 网段的本机接口证据；未生成 LAN 管理路由")
+            else:
+                management = [
+                    {
+                        "scope": "lan",
+                        "listenHost": addr,
+                        "addressFamily": "ipv6" if ":" in addr else "ipv4",
+                        "listenPort": int(getattr(config, "managerTlsPort", 9443)),
+                        "protocol": "https",
+                        "tls": "internal",
+                        "hosts": (addr,),
+                        "tls_names": (addr,),
+                        "allowed_sources": tuple(authorized_networks),
+                        "upstreamPort": manager_port,
+                    }
+                    for addr in addresses
+                ]
+    elif scope == "tailscale":
+        if tls_mode != "internal":
+            warnings.append("Tailscale 远程管理需要 gatewayTls=internal；已跳过远程管理路由")
+        else:
+            allowed, addresses, reason = _tailscale_route_state(tailscale_snapshot)
+            if not allowed:
+                warnings.append(f"Tailscale 路径未核实（{reason}）；未生成 Tailscale 管理路由")
+            else:
+                management = [
+                    {
+                        "scope": "tailscale",
+                        "listenHost": addr,
+                        "addressFamily": "ipv6" if ":" in addr else "ipv4",
+                        "listenPort": int(getattr(config, "managerTlsPort", 9443)),
+                        "protocol": "https",
+                        "tls": "internal",
+                        "hosts": (addr,),
+                        "tls_names": (addr,),
+                        "allowed_sources": (
+                            (str(visibility_sources.TAILSCALE_V4),)
+                            if ":" not in addr
+                            else (str(visibility_sources.TAILSCALE_V6),)
+                        ),
+                        "upstreamPort": manager_port,
+                    }
+                    for addr in addresses
+                ]
+    elif scope == "public":
+        raise RouteConflictError("管理面禁止 public 路由")
+
+    workspace_id = ""
+    get_ws_id = getattr(registry, "get_or_create_workspace_id", None)
+    if callable(get_ws_id):
+        workspace_id = str(get_ws_id())
+    static_gateway_port = int(getattr(config, "staticGatewayPort", 8080) or 8080)
+    gateway_port = (
+        int(getattr(config, "gatewayTlsPort", 8443)) if tls_mode == "internal" else static_gateway_port
+    )
+    protocol = "https" if tls_mode == "internal" else "http"
+    outlet_enabled = _effective_outlet_enabled(workspace, config)
+    forbidden_ports: set[int] = {manager_port, gateway_port}
+    if tls_mode == "internal":
+        forbidden_ports.add(int(getattr(config, "managerTlsPort", 9443)))
+    apps: list[dict[str, Any]] = []
+    overrides = dict(local_static_overrides or {})
+    seen_override: set[str] = set()
+    for row in registry.list_instances():
+        instance_id = str(row.get("id") or "")
+        if not instance_id:
+            continue
+        state = registry._fetchone(
+            "SELECT * FROM visibility_identities WHERE instance_id = ?", (instance_id,)
+        )
+        manifest = None
+        if ws is not None:
+            manifest_path = ws.app_manifest_path(instance_id)
+            if manifest_path.is_file():
+                try:
+                    manifest = InstanceManifest.load(manifest_path)
+                except Exception:  # noqa: BLE001
+                    manifest = None
+        host_port: int | None = None
+        alias: str | None = None
+        local_static: dict[str, Any] | None = None
+        if manifest is not None:
+            if manifest.network is not None:
+                host_port = manifest.network.hostPort
+                if (
+                    str(manifest.network.routeMode).lower() == "name"
+                    and manifest.network.routeHost
+                ):
+                    alias = manifest.network.routeHost
+            if host_port is None and manifest.static is not None:
+                host_port = manifest.static.hostPort
+                if alias is None and str(manifest.static.routeMode).lower() == "name":
+                    alias = manifest.static.routeHost
+            if host_port is None and manifest.container is not None:
+                host_port = manifest.container.hostPort
+                if alias is None and str(manifest.container.routeMode).lower() == "name":
+                    alias = manifest.container.routeHost
+            static_cfg = getattr(manifest, "static", None)
+            if (
+                static_cfg is not None
+                and getattr(static_cfg, "enabled", True)
+                and static_cfg.hostPort
+                and ws is not None
+            ):
+                local_static = {
+                    "listenHost": "127.0.0.1",
+                    "listenPort": int(static_cfg.hostPort),
+                    "root": str(ws.app_public(instance_id)),
+                    "spa_fallback": bool(getattr(getattr(manifest, "entry", None), "build", None)),
+                }
+                if host_port is None:
+                    host_port = int(static_cfg.hostPort)
+        if instance_id in overrides:
+            override_local = overrides[instance_id]
+            local_static = {
+                "listenHost": str(override_local.get("listenHost") or "127.0.0.1"),
+                "listenPort": int(override_local.get("listenPort") or host_port or 0),
+                "root": str(override_local.get("root") or (local_static or {}).get("root") or ""),
+                "spa_fallback": bool(
+                    override_local.get("spa_fallback", (local_static or {}).get("spa_fallback", False))
+                ),
+            }
+            if local_static["listenPort"] > 0 and not host_port:
+                host_port = int(local_static["listenPort"])
+            seen_override.add(instance_id)
+        active_state = state is not None and state["state"] == "active"
+        effective_route_version = int(state["route_version"]) if state is not None else 0
+        if instance_id == override_instance_id and override_route_version is not None:
+            effective_route_version = int(override_route_version)
+        if not active_state:
+            if local_static is not None and host_port:
+                apps.append(
+                    {
+                        "instance_id": instance_id,
+                        "host_port": int(host_port),
+                        "local_static": local_static,
+                        "route_version": effective_route_version,
+                    }
+                )
+            continue
+        grants = registry._fetchall(
+            "SELECT * FROM visibility_grants WHERE instance_id = ? "
+            "AND status IN ('pending','active','revoking') ORDER BY scope, grant_id",
+            (instance_id,),
+        )
+        private = [
+            str(grant["scope"]) for grant in grants if grant["scope"] in ("lan", "tailscale")
+        ]
+        public = None
+        for grant in grants:
+            if grant["scope"] != "public" or not grant["listen_host"]:
+                continue
+            forbidden_ports.add(int(grant["listen_port"]))
+            if outlet_enabled:
+                public = {
+                    "mode": grant["public_mode"],
+                    "protocol": grant["protocol"] or "http",
+                    "addressFamily": grant["address_family"],
+                    "listenHost": grant["listen_host"],
+                    "listenPort": grant["listen_port"],
+                }
+            break
+        if not outlet_enabled and any(g["scope"] == "public" for g in grants):
+            warnings.append(
+                f"公网出口已停用：忽略实例 {instance_id} 的残留公网授权，不生成公开路由"
+            )
+        if instance_id == override_instance_id:
+            if override_private is not None:
+                private = [item for item in override_private if item in ("lan", "tailscale")]
+            if override_public is not _KEEP:
+                public = override_public  # type: ignore[assignment]
+            if override_alias is not None:
+                alias = override_alias
+            if not outlet_enabled:
+                public = None
+        if host_port is None:
+            continue
+        if host_port:
+            forbidden_ports.add(int(host_port))
+        effective_alias = alias
+        if instance_id == override_instance_id and override_alias is not None:
+            effective_alias = override_alias
+        private_routes: list[dict[str, Any]] = []
+        lan_addresses: list[str] | None = None
+        tailscale_addresses: list[str] | None = None
+        tailscale_reason: str | None = None
+        for priv_scope in private:
+            if priv_scope == "lan":
+                if lan_addresses is None:
+                    lan_addresses = _lan_route_addresses(authorized_networks, lan_evidence)
+                addresses = lan_addresses
+                allowed_sources = tuple(authorized_networks)
+                if not addresses:
+                    warnings.append(
+                        f"LAN 私有入口缺少可信本机接口证据：{instance_id}（保持本机回环）"
+                    )
+                    continue
+                if not allowed_sources:
+                    warnings.append(f"LAN 私有入口未授权网段：{instance_id}")
+                    continue
+            else:
+                if tailscale_addresses is None:
+                    ok, tailscale_addresses, tailscale_reason = _tailscale_route_state(
+                        tailscale_snapshot
+                    )
+                    if not ok:
+                        tailscale_addresses = []
+                addresses = tailscale_addresses
+                if not addresses:
+                    warnings.append(
+                        f"Tailscale 私有入口路径未核实：{instance_id}（{tailscale_reason or '无可用地址'}）"
+                    )
+                    continue
+            for addr in addresses:
+                if effective_alias:
+                    port = gateway_port
+                else:
+                    port = _allocate_private_gateway_port(
+                        registry,
+                        config,
+                        instance_id,
+                        priv_scope,
+                        forbidden=forbidden_ports,
+                    )
+                    forbidden_ports.add(port)
+                if priv_scope == "tailscale":
+                    allowed_sources = (
+                        (str(visibility_sources.TAILSCALE_V4),)
+                        if ":" not in addr
+                        else (str(visibility_sources.TAILSCALE_V6),)
+                    )
+                private_routes.append(
+                    {
+                        "scope": priv_scope,
+                        "listenHost": addr,
+                        "listenPort": port,
+                        "addressFamily": "ipv6" if ":" in addr else "ipv4",
+                        "protocol": protocol,
+                        "tls": tls_mode,
+                        "tls_names": (addr,),
+                        "allowed_sources": allowed_sources,
+                        "alias": effective_alias,
+                    }
+                )
+        apps.append(
+            {
+                "instance_id": instance_id,
+                "instance_identity": str(state["identity"]),
+                "policy_revision": int(state["policy_revision"]),
+                "route_version": effective_route_version,
+                "host_port": int(host_port),
+                "alias": effective_alias,
+                "private": private,
+                "private_routes": private_routes,
+                "public": public,
+                "local_static": local_static,
+            }
+        )
+    for iid, override_local in sorted(overrides.items()):
+        if iid in seen_override:
+            continue
+        port = int(override_local.get("listenPort") or 0)
+        root_path = str(override_local.get("root") or "")
+        if port <= 0 or not root_path:
+            continue
+        apps.append(
+            {
+                "instance_id": iid,
+                "host_port": port,
+                "local_static": {
+                    "listenHost": str(override_local.get("listenHost") or "127.0.0.1"),
+                    "listenPort": port,
+                    "root": root_path,
+                    "spa_fallback": bool(override_local.get("spa_fallback", False)),
+                },
+                "route_version": 0,
+            }
+        )
+    return compile_workspace_plan(
+        workspace_id or str(Path(root)),
+        apps=apps,
+        management=management,
+        policy_revision=0,
+        warnings=warnings,
+    )
+
+
+def refresh_workspace_route_manifest(workspace: Any, config: Any, registry: Any) -> RoutePlan | None:
+    """从当前状态重新编译并写入 visibility-routes.json（旧模型不处理）。"""
+    from local_webpage_access.visibility_runtime import uses_visibility_model
+
+    if not uses_visibility_model(config):
+        return None
+    plan = compile_workspace_routes_from_state(workspace, config, registry)
+    write_route_manifest(workspace, plan)
+    return plan
+
+
+__all__ = [
+    "RouteConflictError",
+    "RouteEntry",
+    "RoutePlan",
+    "SCOPES",
+    "compile_route_plan",
+    "compile_workspace_plan",
+    "compile_workspace_routes_from_state",
+    "load_route_manifest",
+    "render_alias_rules",
+    "render_local_routes",
+    "render_management_routes",
+    "render_plan_config",
+    "refresh_workspace_route_manifest",
+    "render_private_routes",
+    "render_public_routes",
+    "render_scope_routes",
+    "validate_route_plan",
+    "write_route_manifest",
+]

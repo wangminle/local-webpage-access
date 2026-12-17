@@ -73,6 +73,11 @@ verify() {
 main() {
   [[ "$(uname -s)" == "Darwin" ]] || die "本脚本仅支持 macOS"
   if already_good; then exit 0; fi
+  if [[ "${LWA_CADDY_PRESERVE_SYSTEM_SERVICE:-0}" == "1" ]]; then
+    if command -v pgrep >/dev/null 2>&1 && pgrep -x caddy >/dev/null 2>&1; then
+      die "检测到正在运行的 Caddy 进程；默认推荐流程不覆盖/接管已有服务，请交由运维处理"
+    fi
+  fi
   install_brew
   verify
 }

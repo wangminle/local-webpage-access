@@ -29,6 +29,7 @@ from local_webpage_access.logging import get_logger, now_iso
 from local_webpage_access.models import DesiredState, InstanceManifest, Status
 from local_webpage_access.paths import Workspace
 from local_webpage_access.registry.dao import Registry
+from local_webpage_access.visibility_service import operation_locked
 
 log = get_logger("rollback")
 
@@ -269,6 +270,7 @@ def _validate_target(
     return dict(row)
 
 
+@operation_locked
 def rollback_instance(
     workspace: Workspace,
     config: Any,
@@ -360,6 +362,65 @@ def rollback_instance(
             )
         _ensure_revision_locked(registry, instance_id, expected_revision)
         observed_revision = registry.get_revision(instance_id)
+        # W02.05：版本回滚会重启容器并重放旧生成物；先持久化撤回意图/端口别名保留，
+        # 防止切换/窗口期旧入口目标被复用（撤回优先，失败恢复也不丢审计）。
+        from local_webpage_access.visibility_runtime import uses_visibility_model
+        from local_webpage_access.visibility_service import (
+            create_restored_authorization_context,
+            verify_workspace_host,
+        )
+        from local_webpage_access.visibility_store import (
+            current_host_identity,
+            get_instance_state,
+            get_workspace_host_identity,
+            list_grants,
+            reserve_alias_retraction,
+            reserve_public_retraction,
+        )
+
+        if uses_visibility_model(config):
+            host_check = verify_workspace_host(registry, workspace=workspace, config=config)
+            state_vis = get_instance_state(registry, instance_id)
+            if host_check.get("restored") and state_vis:
+                create_restored_authorization_context(
+                    registry,
+                    instance_id,
+                    source_identity=state_vis.get("source_identity"),
+                    snapshot={"public": bool(host_check.get("suspended"))},
+                    default_private=list(state_vis.get("private_scope") or []),
+                    workspace_id=state_vis.get("workspace_id"),
+                    host_identity=current_host_identity(),
+                    stored_host_identity=get_workspace_host_identity(registry),
+                )
+                state_vis = get_instance_state(registry, instance_id)
+            if state_vis and state_vis.get("state") == "active":
+                for grant in list_grants(registry, instance_id=instance_id):
+                    if grant.get("scope") == "public" and grant.get("status") in (
+                        "pending",
+                        "active",
+                        "revoking",
+                    ):
+                        reserve_public_retraction(
+                            registry,
+                            instance_id,
+                            mode=grant.get("public_mode"),
+                            address_family=grant.get("address_family") or "ipv4",
+                            listen_host=grant.get("listen_host") or "",
+                            listen_port=int(grant.get("listen_port") or 0),
+                            reason="version rollback in progress",
+                        )
+                alias_name = None
+                if manifest.static is not None and manifest.static.routeMode == "name":
+                    alias_name = manifest.static.routeHost
+                elif manifest.container is not None and manifest.container.routeMode == "name":
+                    alias_name = manifest.container.routeHost
+                if alias_name:
+                    reserve_alias_retraction(
+                        registry,
+                        instance_id,
+                        str(alias_name),
+                        reason="version rollback in progress",
+                    )
         current_files = _read_generated(docker_dir)
         current_image = manifest.container.imageId
         if not current_image:
@@ -378,6 +439,31 @@ def rollback_instance(
             # 目标镜像打回 :latest，compose up 直接使用留档镜像，不再构建
             rebuild_txn.tag_image(target_ref, f"{repo}:{rebuild_txn.LATEST_TAG}")
             runtime.up(instance_id)
+            if uses_visibility_model(config):
+                from local_webpage_access.static_gateway import StaticGateway
+
+                static = StaticGateway(workspace, config)
+                if static.detect_backend() == "caddy":
+                    from local_webpage_access.visibility_gateway_adapter import (
+                        StaticVisibilityGateway,
+                    )
+
+                    route_result = StaticVisibilityGateway(
+                        workspace, config
+                    ).sync_workspace_routes()
+                    if not route_result.get("ok") or route_result.get("status") != "verified":
+                        raise HostingError(
+                            f"回滚后的可见范围路由未通过核实：{route_result}",
+                            instance_id=instance_id,
+                        )
+                else:
+                    # builtin 后端无 Caddy 路由可同步，只按新状态刷新清单文件；
+                    # 不能调用仅支持 Caddy 的 sync_workspace_routes 导致回滚必败。
+                    from local_webpage_access.visibility_routes import (
+                        refresh_workspace_route_manifest,
+                    )
+
+                    refresh_workspace_route_manifest(workspace, config, registry)
             verification = hosting_mod._evaluate_container_verification(
                 host_port, manifest, workspace, registry, instance_id
             )

@@ -179,6 +179,17 @@ def _health_check_host(bind_host: str) -> str:
     return bind_host
 
 
+def _effective_manager_host(config: Config) -> str:
+    from local_webpage_access.visibility_runtime import (
+        resolve_manager_bind,
+        uses_visibility_model,
+    )
+
+    if uses_visibility_model(config):
+        return resolve_manager_bind(config)
+    return config.managerHost
+
+
 def _fetch_health(
     host: str, port: int, *, timeout: float = 1.0, token: str | None = None
 ) -> dict[str, Any] | None:
@@ -232,9 +243,7 @@ def health_matches_workspace(
     """
     from local_webpage_access.manager_api import read_token_for_root
 
-    data = _fetch_health(
-        host, port, timeout=timeout, token=read_token_for_root(workspace_root)
-    )
+    data = _fetch_health(host, port, timeout=timeout, token=read_token_for_root(workspace_root))
     if not data or not data.get("ok"):
         return False
     remote = data.get("workspaceRoot")
@@ -255,7 +264,7 @@ def is_running(workspace: Workspace, config: Config) -> bool:
     if state is None or not state.enabled:
         return False
     port = state.port or config.managerPort
-    host = state.host or config.managerHost
+    host = state.host or _effective_manager_host(config)
     if not health_matches_workspace(host, port, workspace.root, state=state):
         return False
     if state.pid is None:
@@ -383,9 +392,7 @@ def _read_lock_payload(fd: int) -> tuple[int | None, bool]:
 
 def _write_lock_payload(fd: int) -> None:
     """以新协议写入自身 PID（PID 行 + ``flock`` 标记行，首行兼容旧版解析）。"""
-    file_lock.write_lock_payload(
-        fd, f"{os.getpid()}\n{_LOCK_PROTOCOL_MARKER}\n".encode()
-    )
+    file_lock.write_lock_payload(fd, f"{os.getpid()}\n{_LOCK_PROTOCOL_MARKER}\n".encode())
 
 
 def _open_lock_file(path: Path) -> tuple[int, bool]:
@@ -498,8 +505,7 @@ def manager_start_lock(workspace: Workspace, *, timeout: float = 5.0) -> Iterato
     deadline = time.monotonic() + timeout
     attempts = _LOCK_TAKEOVER_ATTEMPTS
     replaced_msg = (
-        f"管理页启动锁 {path} 在交接期间被反复重建，无法稳定持有；"
-        "请检查是否仍有旧版本进程在运行"
+        f"管理页启动锁 {path} 在交接期间被反复重建，无法稳定持有；请检查是否仍有旧版本进程在运行"
     )
 
     def recycle(current_fd: int) -> None:
@@ -644,8 +650,7 @@ def manager_instance_lock(workspace: Workspace) -> Iterator[None]:
     fd: int | None = None
     attempts = _LOCK_TAKEOVER_ATTEMPTS
     replaced_msg = (
-        f"管理页单实例锁 {path} 在交接期间被反复重建，无法稳定持有；"
-        "请检查是否仍有旧版本进程在运行"
+        f"管理页单实例锁 {path} 在交接期间被反复重建，无法稳定持有；请检查是否仍有旧版本进程在运行"
     )
 
     def recycle(current_fd: int) -> None:
@@ -756,10 +761,18 @@ def manager_instance_lock(workspace: Workspace) -> Iterator[None]:
                 os.close(fd)
 
 
-def _wait_for_health(config: Config, *, timeout: float = MANAGER_START_TIMEOUT) -> bool:
+def _wait_for_health(
+    config: Config,
+    *,
+    timeout: float = MANAGER_START_TIMEOUT,
+    host: str | None = None,
+    port: int | None = None,
+) -> bool:
     deadline = time.monotonic() + timeout
+    check_host = host or _effective_manager_host(config)
+    check_port = port if port is not None else config.managerPort
     while time.monotonic() < deadline:
-        if health_ok(config.managerHost, config.managerPort, timeout=0.5):
+        if health_ok(check_host, check_port, timeout=0.5):
             return True
         time.sleep(0.1)
     return False
@@ -778,7 +791,10 @@ def start_manager(workspace: Workspace, config: Config, *, source: str = "manual
 
     # BUG-235：能力缓存改由子进程 run_service_main 以真实身份写入，父 CLI 不得冒充
 
-    bind_host = config.managerHost
+    try:
+        bind_host = _effective_manager_host(config)
+    except ValueError as exc:
+        raise LifecycleError(str(exc)) from exc
     bind_port = config.managerPort
 
     with manager_start_lock(workspace):
@@ -819,9 +835,7 @@ def start_manager(workspace: Workspace, config: Config, *, source: str = "manual
             host=bind_host,
             port=bind_port,
             last_start_error=state.last_start_error if state else None,
-            consecutive_start_failures=(
-                state.consecutive_start_failures if state else 0
-            ),
+            consecutive_start_failures=(state.consecutive_start_failures if state else 0),
         )
         write_state(workspace, state)
 
@@ -847,7 +861,7 @@ def start_manager(workspace: Workspace, config: Config, *, source: str = "manual
         state.pid = pid
         state.started_at = now_iso()
         write_state(workspace, state)
-        if not _wait_for_health(config):
+        if not _wait_for_health(config, host=bind_host, port=bind_port):
             # IMP-064.02：健康检查失败只写失败观测（lastStartError + 计数），
             # 杀残留进程、清 pid、抛原异常——绝不把 enabled 写回 False。
             state.pid = None
@@ -986,7 +1000,7 @@ def foreign_manager_hint(workspace: Workspace, config: Config) -> str | None:
     """
     if is_running(workspace, config):
         return None
-    if not health_ok(config.managerHost, config.managerPort):
+    if not health_ok(_effective_manager_host(config), config.managerPort):
         return None
     return (
         f"本工作区管理页未在运行，但端口 {config.managerPort} 仍有健康响应"
@@ -1042,15 +1056,13 @@ def manager_status(workspace: Workspace, config: Config) -> dict[str, Any]:
         "configured": config.managerEnabled,
         "pid": state.pid if state else None,
         "startedAt": state.started_at if state else None,
-        "host": (state.host if state else None) or config.managerHost,
+        "host": (state.host if state else None) or _effective_manager_host(config),
         "port": (state.port if state else None) or config.managerPort,
         # IMP-064.05：透出失败观测（无失败时为 None/0）
         "lastStartError": (
             state.last_start_error.to_dict() if state and state.last_start_error else None
         ),
-        "consecutiveStartFailures": (
-            state.consecutive_start_failures if state else 0
-        ),
+        "consecutiveStartFailures": (state.consecutive_start_failures if state else 0),
         "lastStartErrorNote": failure_note(state) if state else None,
     }
 
@@ -1077,7 +1089,7 @@ def _lock_held_exit_code(workspace: Workspace, config: Config) -> int:
     """
     state = read_state(workspace)
     if health_matches_workspace(
-        config.managerHost, config.managerPort, workspace.root, state=state
+        _effective_manager_host(config), config.managerPort, workspace.root, state=state
     ):
         return 0
     return MANAGER_LOCK_FAILURE_EXIT_CODE
@@ -1146,7 +1158,7 @@ def run_service_main() -> int:
                     enabled=True,
                     pid=os.getpid(),
                     started_at=now_iso(),
-                    host=config.managerHost,
+                    host=_effective_manager_host(config),
                     port=config.managerPort,
                     bind_version=_manager_bind_version(),
                     bind_revision=_manager_bind_revision(),

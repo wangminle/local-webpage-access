@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from local_webpage_access.errors import ConfigError
 from local_webpage_access.paths import Workspace
+from local_webpage_access.visibility_policy import WorkspaceVisibilityPolicy
 
 MANAGER_PORT_DEFAULT = 17800
 PORT_POOL_START_DEFAULT = 18000
@@ -362,9 +363,7 @@ class AgentConfig(BaseModel):
     def _validate_absolute(cls, v: list[Path]) -> list[Path]:
         for item in v:
             if not item.is_absolute():
-                raise ValueError(
-                    f"agent.allowedSourceRoots 必须是绝对路径，得到 {str(item)!r}"
-                )
+                raise ValueError(f"agent.allowedSourceRoots 必须是绝对路径，得到 {str(item)!r}")
         return v
 
 
@@ -436,6 +435,8 @@ class Config(BaseModel):
     # IMP-033：安装档位与运行身份（缺省 default；full 由 setup --full 写入）
     profile: str = "default"
     serviceUser: str | None = None
+    # W01：可见范围策略段（缺省 None=旧工作区，不自动启用新模型）
+    visibility: WorkspaceVisibilityPolicy | None = None
 
     @field_validator("staticGateway")
     @classmethod
@@ -445,8 +446,7 @@ class Config(BaseModel):
         allowed = {"caddy", "builtin"}
         if v not in allowed:
             hint = (
-                "（nginx 从未实现；旧配置在加载时自动按 builtin 兼容，"
-                "如需路径别名请改为 caddy）"
+                "（nginx 从未实现；旧配置在加载时自动按 builtin 兼容，如需路径别名请改为 caddy）"
                 if v == "nginx"
                 else ""
             )
@@ -526,9 +526,7 @@ class Config(BaseModel):
         try:
             normalized = str(ipaddress.ip_address(v.strip()))
         except ValueError as exc:
-            raise ValueError(
-                f"instanceBindHost 必须是合法 IP 地址，得到 {v!r}"
-            ) from exc
+            raise ValueError(f"instanceBindHost 必须是合法 IP 地址，得到 {v!r}") from exc
         allowed = {"0.0.0.0", "127.0.0.1"}
         if normalized not in allowed:
             raise ValueError(
@@ -602,8 +600,7 @@ class Config(BaseModel):
             # Caddy 抢不到端口，落端口池则与实例直连冲突。
             if plain == self.managerPort:
                 raise ValueError(
-                    f"gatewayPlainPort({plain}) 不能与管理页端口"
-                    f"({self.managerPort}) 相同",
+                    f"gatewayPlainPort({plain}) 不能与管理页端口({self.managerPort}) 相同",
                 )
             if plain in tls_ports.values():
                 raise ValueError(
@@ -655,6 +652,9 @@ class Config(BaseModel):
         # BUG-653：mode="json" 把 Path 等不可 YAML 表示的类型转成原生标量，
         # 避免 allowedSourceRoots 配置后 save/网关切换写回失败。
         data = self.model_dump(mode="json")
+        # 旧工作区不凭空写入 visibility 段（避免旧工作区被误判为新模型）。
+        if data.get("visibility") is None:
+            data.pop("visibility", None)
         return yaml.safe_dump(data, allow_unicode=True, sort_keys=False, default_flow_style=False)
 
     def save(self, path: Path) -> None:
@@ -741,6 +741,39 @@ def example_config_text(*, static_gateway: str | None = None) -> str:
             text,
             count=1,
         )
+    return text
+
+
+_NEW_VISIBILITY_YAML = """\
+
+# 可见范围策略（新模型：管理面与实例默认仅本机回环；公网须逐实例显式授权）
+visibility:
+  version: 1
+  management:
+    scope: local
+  applicationDefault:
+    private: []
+  outlet:
+    enabled: false
+"""
+
+
+def new_workspace_config_text(*, static_gateway: str | None = None) -> str:
+    """新建工作区配置：默认本机回环监听 + 版本 1 可见范围策略。"""
+    import re
+
+    text = example_config_text(static_gateway=static_gateway)
+    text = re.sub(r"(?m)^managerHost:\s*\S+", "managerHost: 127.0.0.1", text, count=1)
+    text = re.sub(
+        r"(?m)^instanceBindHost:\s*\S+",
+        "instanceBindHost: 127.0.0.1",
+        text,
+        count=1,
+    )
+    if "\nvisibility:" not in text:
+        if not text.endswith("\n"):
+            text += "\n"
+        text += _NEW_VISIBILITY_YAML
     return text
 
 
@@ -886,6 +919,7 @@ __all__ = [
     "default_config",
     "load_config",
     "example_config_text",
+    "new_workspace_config_text",
     "CONFIG_EXAMPLE",
     "MANAGER_PORT_DEFAULT",
     "PORT_POOL_START_DEFAULT",

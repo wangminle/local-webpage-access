@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -607,6 +608,29 @@ def test_registry_concurrent_reads_thread_safe(registry: Registry) -> None:
         counts = list(ex.map(_read_many, range(40)))
 
     assert all(c == 30 for c in counts)
+
+
+def test_transaction_state_is_checked_after_connection_lock(registry: Registry) -> None:
+    observed: list[bool] = []
+    entered = threading.Event()
+
+    def nested_write() -> None:
+        with registry.txn() as tx:
+            observed.append(tx.in_transaction)
+            tx.execute("UPDATE instances SET name = 'nested' WHERE id = 'demo'")
+            entered.set()
+
+    registry.upsert_from_manifest(_static_manifest())
+    with registry.txn() as tx:
+        tx.execute("UPDATE instances SET name = 'outer' WHERE id = 'demo'")
+        thread = threading.Thread(target=nested_write)
+        thread.start()
+        time.sleep(0.05)
+        assert not entered.is_set()
+    thread.join(timeout=2)
+    assert not thread.is_alive()
+    assert observed == [True]
+    assert registry.get_instance("demo")["name"] == "nested"  # type: ignore[index]
 
 
 def test_registry_close_waits_for_connection_lock(registry: Registry) -> None:

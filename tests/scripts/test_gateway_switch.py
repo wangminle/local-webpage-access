@@ -419,10 +419,12 @@ def test_switch_fails_when_switch_lock_held(
     try_acquire_exclusive(fd)
 
     # 快进单调时钟，避免真实等待 SWITCH_LOCK_TIMEOUT（15s）
-    ticks = iter([0.0, 100.0])
+    from itertools import count
+
+    ticks = count(0.0, 100.0)
     monkeypatch.setattr(
         "local_webpage_access.gateway_switch.time.monotonic",
-        lambda: next(ticks, 100.0),
+        lambda: next(ticks),
     )
 
     try:
@@ -702,3 +704,23 @@ def test_cli_switch_dry_run_precheck_failure_shows_error(
     assert "caddy" in res.output.lower()
     # 不应打印误导性的 dry-run 成功预览
     assert "[dry-run] builtin -> caddy" not in res.output
+
+
+def test_switch_does_not_restore_stale_outlet(workspace, registry, switch_fakes):
+    from local_webpage_access.config import load_config
+    from local_webpage_access.gateway_switch import switch_gateway
+    from local_webpage_access.visibility_policy import default_workspace_visibility
+
+    stale = _caddy_config()
+    stale.visibility = default_workspace_visibility()
+    stale.visibility.outlet.enabled = True
+    latest = stale.model_copy(deep=True)
+    latest.visibility.outlet.enabled = False
+    latest.save(workspace.config_path)
+    result = switch_gateway(workspace, stale, registry, "builtin", review=False)
+    assert result.ok, result.error
+    assert not load_config(workspace).visibility.outlet.enabled
+    from local_webpage_access.visibility_routes import load_route_manifest
+
+    assert load_route_manifest(workspace) is not None
+    assert not load_route_manifest(workspace).by_scope("public")

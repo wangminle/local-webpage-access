@@ -1,0 +1,1575 @@
+"""可见范围变更服务：预览、确认、应用、撤回与恢复（WBS W02）。
+
+本模块把 W01 的纯策略/存储与网关副作用分开：
+
+* 预览只读 registry 与配置，计算增删入口、影响对象、当前修订与确认摘要；
+* 应用在锁外/短事务内复核预览摘要、实例身份、源身份、接入方式/协议/地址族/
+  地址/端口/策略版本和当前修订，再调用网关适配器，成功核实后才提交策略修订；
+* 网关调用前后不持有长 SQLite 写事务；锁顺序约定为
+  主机保留账本锁 → 配置锁 → 网关变更锁 → 短 DB 事务（W02.06）；
+* 撤回优先：旧公开端口/别名在切换或删除前写入保留记录，跨重启与实例删除保留。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import functools
+import inspect
+import json
+import threading
+import time
+import uuid
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+from local_webpage_access.file_lock import (
+    ensure_lockable,
+    release_exclusive,
+    try_acquire_exclusive,
+    write_lock_payload,
+)
+from local_webpage_access.logging import get_logger, now_iso
+from local_webpage_access.visibility_policy import (
+    InstanceVisibilityPolicy,
+    PublicGrant,
+    VisibilityBlockedError,
+    VisibilityConflictError,
+    VisibilityPolicyError,
+    digest_payload,
+    forbidden_port_reason,
+    parse_instance_visibility,
+    validate_listen_target,
+)
+from local_webpage_access.visibility_store import (
+    ACTIVE_STATES,
+    begin_public_retraction,
+    bind_workspace_host,
+    create_operation,
+    current_host_identity,
+    ensure_instance_identity,
+    get_instance_state,
+    get_operation,
+    get_workspace_host_identity,
+    list_grants,
+    mark_public_retracted,
+    mark_workspace_model_ready,
+    reserve_public_retraction,
+    reserve_resource,
+    reserved_ports,
+    set_instance_policy,
+    update_operation,
+)
+
+log = get_logger("visibility_service")
+
+_UNCONFIRMED_BINDING = object()
+
+
+class VisibilityServiceCode:
+    STALE_PREVIEW = "stale_preview"
+    MISSING_CONFIRMATION = "missing_confirmation"
+    CONFIRMATION_REQUIRED = "confirmation_required"
+    SOURCE_CHANGE_CONFIRM = "visibility_source_change_requires_confirm"
+    CONTINUE_PUBLIC_CONFIRM = "visibility_continue_public_requires_confirm"
+    REVIEW_REQUIRED = "review_required"
+
+
+def _error(message: str, *, code: str) -> VisibilityBlockedError:
+    exc = VisibilityBlockedError(message)
+    exc.code = code  # type: ignore[attr-defined]
+    return exc
+
+
+# ---- workspace / host identity ----------------------------------------------
+
+
+
+_operation_thread_locks: dict[str, threading.RLock] = {}
+_operation_lock_guard = threading.Lock()
+_operation_lock_local = threading.local()
+
+
+def _workspace_from_context(gateway: Any = None, workspace: Any = None, registry: Any = None) -> Any:
+    ws = workspace or getattr(gateway, "ws", None) or getattr(gateway, "workspace", None)
+    if ws is not None:
+        return ws
+    if registry is not None:
+        db_path = getattr(registry, "db_path", None)
+        if db_path is not None:
+            from local_webpage_access.paths import Workspace
+
+            return Workspace(Path(db_path).parent.parent)
+    return None
+
+
+def operation_locked(fn: Any) -> Any:
+    """可见范围写操作统一入口：按工作区串行化（经网关/配置锁之前获取）。"""
+
+    sig = inspect.signature(fn)
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            bound = sig.bind_partial(*args, **kwargs)
+            values = bound.arguments
+        except TypeError:
+            values = kwargs
+        ws = _workspace_from_context(
+            gateway=values.get("gateway"),
+            workspace=values.get("workspace"),
+            registry=values.get("registry"),
+        )
+        if ws is None:
+            return fn(*args, **kwargs)
+        with visibility_operation_lock(ws):
+            return fn(*args, **kwargs)
+
+    return wrapper
+_OPERATION_LOCK_TIMEOUT = 30.0
+
+
+@contextlib.contextmanager
+def visibility_operation_lock(
+    workspace: Any, *, timeout: float = _OPERATION_LOCK_TIMEOUT
+) -> Iterator[None]:
+    """工作区级可见范围操作锁；约定位于网关变更锁之前、DB 事务之外。"""
+    lock_path = Path(workspace.run) / "visibility-operation.lock"
+    key = str(lock_path.resolve())
+    active = getattr(_operation_lock_local, "active", None)
+    if active is None:
+        active = set()
+        _operation_lock_local.active = active
+    active_identities = getattr(_operation_lock_local, "active_identities", None)
+    if active_identities is None:
+        active_identities = set()
+        _operation_lock_local.active_identities = active_identities
+    if key in active:
+        # 同线程嵌套（publish -> apply_policy_change、管理应用回滚等）直接进入，
+        # 避免同一进程再次 flock 自己造成死锁。
+        yield
+        return
+    with _operation_lock_guard:
+        tlock = _operation_thread_locks.get(key)
+        if tlock is None:
+            tlock = threading.RLock()
+            _operation_thread_locks[key] = tlock
+    if not tlock.acquire(timeout=timeout):
+        raise _error("等待可见范围操作锁超时", code="visibility_lock_busy")
+    fd: int | None = None
+    acquired = False
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os_open_lock(lock_path)
+        stat = __import__("os").fstat(fd)
+        identity = (stat.st_dev, stat.st_ino)
+        if identity in active_identities:
+            # 工作区改名后新旧路径指向同一锁文件；按 inode 识别同线程重入。
+            yield
+            return
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                ensure_lockable(fd)
+                try_acquire_exclusive(fd)
+                write_lock_payload(fd, f"{__import__('os').getpid()}\n{time.time():.3f}\n".encode())
+                acquired = True
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise _error("等待可见范围操作锁超时", code="visibility_lock_busy")
+                time.sleep(0.05)
+        active.add(key)
+        active_identities.add(identity)
+        try:
+            yield
+        finally:
+            active.discard(key)
+            active_identities.discard(identity)
+    finally:
+        if acquired and fd is not None:
+            release_exclusive(fd)
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                __import__("os").close(fd)
+        tlock.release()
+
+
+def _withdraw_public_routes(
+    registry: Any,
+    *,
+    workspace: Any = None,
+    config: Any = None,
+    gateway: Any = None,
+) -> dict[str, Any]:
+    """暂停公网后重新编译并下发路由，实际解除旧监听（不只是改数据库状态）。"""
+    ws = _workspace_from_context(gateway=gateway, workspace=workspace, registry=registry)
+    if ws is None:
+        return {"withdrawn": False, "reason": "workspace_unavailable"}
+    try:
+        if config is None:
+            from local_webpage_access.config import load_config
+            from local_webpage_access.paths import Workspace
+
+            config = load_config(ws if not isinstance(ws, Path) else Workspace(ws))
+        from pathlib import Path as _Path
+        from local_webpage_access.paths import Workspace
+
+        ws_obj = ws if not isinstance(ws, _Path) else Workspace(ws)
+        if getattr(config, "visibility", None) is None:
+            return {"withdrawn": False, "reason": "legacy_workspace"}
+        if gateway is None:
+            from local_webpage_access.visibility_gateway_adapter import StaticVisibilityGateway
+
+            gateway = StaticVisibilityGateway(ws_obj, config)
+        from local_webpage_access.visibility_apply import read_apply_state, _write_state
+
+        pending_state = read_apply_state(ws_obj) or {}
+        if pending_state.get("stage") in {"withdraw_failed", "withdraw_retry"}:
+            pending_state.update(
+                {
+                    "status": "retrying",
+                    "stage": "withdraw_retry",
+                    "block_reuse": False,
+                    "updated_at": now_iso(),
+                }
+            )
+            _write_state(ws_obj, pending_state)
+        sync = getattr(gateway, "sync_workspace_routes", None)
+        if callable(sync):
+            result = sync()
+            return {"withdrawn": True, "result": result}
+        target = getattr(gateway, "static", gateway)
+        if not hasattr(target, "ws"):
+            return {"withdrawn": False, "reason": "gateway_not_supported"}
+        from local_webpage_access.visibility_apply import apply_route_plan
+        from local_webpage_access.visibility_routes import compile_workspace_routes_from_state
+
+        plan = compile_workspace_routes_from_state(ws_obj, config, registry)
+        result = apply_route_plan(target, plan)
+        return {"withdrawn": True, "result": result}
+    except Exception as exc:  # noqa: BLE001 — 保持已保存的暂停状态并报告撤回失败
+        try:
+            from local_webpage_access.visibility_apply import _write_state, read_apply_state
+
+            state = read_apply_state(ws) or {}
+            state.update(
+                {
+                    "status": "unknown",
+                    "stage": "withdraw_failed",
+                    "error": str(exc),
+                    "block_reuse": True,
+                    "updated_at": now_iso(),
+                }
+            )
+            _write_state(ws, state)
+        except Exception:  # noqa: BLE001
+            log.exception("记录公网撤回失败状态时发生异常")
+        return {"withdrawn": False, "error": str(exc)}
+
+
+def _route_withdraw_pending(
+    registry: Any, *, workspace: Any = None, gateway: Any = None
+) -> bool:
+    ws = _workspace_from_context(gateway=gateway, workspace=workspace, registry=registry)
+    if ws is None:
+        return False
+    try:
+        from local_webpage_access.visibility_apply import read_apply_state
+
+        state = read_apply_state(ws) or {}
+    except Exception:  # noqa: BLE001
+        return True
+    return state.get("stage") in {"withdraw_failed", "withdraw_retry"}
+
+
+@operation_locked
+def verify_workspace_host(
+    registry: Any,
+    *,
+    host_identity: str | None = None,
+    workspace: Any = None,
+    config: Any = None,
+    gateway: Any = None,
+    withdraw_routes: bool | None = None,
+) -> dict[str, Any]:
+    """核对工作区所属主机；身份变化时暂停全部公网入口并实际撤下网关路由。"""
+    stored = get_workspace_host_identity(registry)
+    current = host_identity or current_host_identity()
+    if stored is None:
+        bind_workspace_host(registry, current)
+        return {"bound": True, "restored": False, "suspended": []}
+    if stored == current:
+        route_result = None
+        if _route_withdraw_pending(registry, workspace=workspace, gateway=gateway):
+            route_result = _withdraw_public_routes(
+                registry, workspace=workspace, config=config, gateway=gateway
+            )
+        return {
+            "bound": True,
+            "restored": False,
+            "suspended": [],
+            "routesWithdrawn": bool(route_result and route_result.get("withdrawn")),
+            "routeWithdrawResult": route_result,
+            "withdrawRetried": route_result is not None,
+        }
+    suspended: list[dict[str, Any]] = []
+    rows = registry._fetchall(
+        "SELECT instance_id FROM visibility_identities WHERE state = 'active' "
+        "AND (public_mode IS NOT NULL OR instance_id IN ("
+        "SELECT instance_id FROM visibility_grants WHERE scope = 'public' "
+        "AND status IN ('pending','active','revoking')))"
+    )
+    for row in rows:
+        suspended.append(
+            suspend_public_for_review(
+                registry,
+                str(row["instance_id"]),
+                reason="workspace_host_identity_changed",
+            )
+        )
+    route_result: dict[str, Any] | None = None
+    pending_withdrawal = _route_withdraw_pending(
+        registry, workspace=workspace, gateway=gateway
+    )
+    should_withdraw = withdraw_routes if withdraw_routes is not None else bool(
+        (suspended or pending_withdrawal) and (workspace is not None or gateway is not None)
+    )
+    if (suspended or pending_withdrawal) and should_withdraw:
+        route_result = _withdraw_public_routes(
+            registry, workspace=workspace, config=config, gateway=gateway
+        )
+    return {
+        "bound": False,
+        "restored": True,
+        "suspended": suspended,
+        "routesWithdrawn": bool(route_result and route_result.get("withdrawn")),
+        "routeWithdrawResult": route_result,
+        "withdrawRetried": pending_withdrawal,
+    }
+
+
+@operation_locked
+def suspend_public_for_review(
+    registry: Any,
+    instance_id: str,
+    *,
+    reason: str,
+    workspace: Any = None,
+    config: Any = None,
+    gateway: Any = None,
+) -> dict[str, Any]:
+    """暂停实例公网入口（撤销公开授权、保留旧端口、记录待复核操作）。"""
+    state = get_instance_state(registry, instance_id)
+    if not state or state.get("state") not in ACTIVE_STATES:
+        return {"instance_id": instance_id, "suspended": False, "reason": "no_active_identity"}
+    identity = state["identity"]
+    public_grants = [
+        g
+        for g in list_grants(registry, instance_id=instance_id)
+        if g["instance_identity"] == identity and g["scope"] == "public"
+    ]
+    op_id = f"review-{instance_id}-{identity[:8]}-{uuid.uuid4().hex[:6]}"
+    reservations = []
+    for grant in public_grants:
+        port = grant.get("listen_port")
+        if isinstance(port, int) and port > 0:
+            reservations.append(
+                reserve_resource(
+                    registry,
+                    port=port,
+                    address_family=grant.get("address_family") or "ipv4",
+                    listen_host=grant.get("listen_host") or "",
+                    instance_id=instance_id,
+                    instance_identity=identity,
+                    purpose="public",
+                    reason=f"{reason} ({op_id})",
+                    workspace_id=state["workspace_id"],
+                )
+            )
+    now = now_iso()
+    with registry.txn() as tx:
+        tx.execute(
+            "UPDATE visibility_grants SET status = 'revoked', updated_at = ? "
+            "WHERE instance_identity = ? AND scope = 'public' "
+            "AND status IN ('pending','active','revoking')",
+            (now, identity),
+        )
+        tx.execute(
+            "UPDATE visibility_identities SET public_mode = NULL, policy_revision = policy_revision + 1, "
+            "operation_stage = 'review_required', updated_at = ? WHERE instance_id = ?",
+            (now, instance_id),
+        )
+    create_operation(
+        registry,
+        operation_id=op_id,
+        kind="visibility.review",
+        payload={
+            "event": "suspend_public",
+            "instance_id": instance_id,
+            "instance_identity": identity,
+            "reason": reason,
+        },
+        workspace_id=state["workspace_id"],
+        instance_id=instance_id,
+        instance_identity=identity,
+        stage="awaiting_review",
+        status="pending",
+    )
+    withdraw = None
+    if public_grants and (workspace is not None or gateway is not None):
+        withdraw = _withdraw_public_routes(
+            registry, workspace=workspace, config=config, gateway=gateway
+        )
+    return {
+        "instance_id": instance_id,
+        "suspended": bool(public_grants),
+        "operation_id": op_id,
+        "reservations": reservations,
+        "reason": reason,
+        "routesWithdrawn": bool(withdraw and withdraw.get("withdrawn")),
+        "routeWithdrawResult": withdraw,
+    }
+
+
+# ---- import initial visibility ----------------------------------------------
+
+
+def resolve_initial_visibility(config: Any, *, explicit: Any = None) -> InstanceVisibilityPolicy:
+    """导入/投递初始策略：仅显式私有选择或工作区私有默认；拒绝公网。"""
+    if explicit is not None:
+        policy = parse_instance_visibility(explicit)
+        if policy.public is not None:
+            raise VisibilityPolicyError(
+                "导入时只接受私有可见范围或工作区默认；公网授权须导入后单独发布"
+            )
+        return policy
+    workspace_policy = getattr(config, "visibility", None)
+    if workspace_policy is not None:
+        return InstanceVisibilityPolicy(private=list(workspace_policy.applicationDefault.private))
+    return InstanceVisibilityPolicy()
+
+
+def _claim_paths(data: Any, prefix: str = "") -> list[str]:
+    found: list[str] = []
+    if not isinstance(data, dict):
+        return found
+    for key, value in data.items():
+        path = f"{prefix}.{key}" if prefix else str(key)
+        lowered = str(key).lower()
+        if lowered in {
+            "visibility",
+            "public",
+            "publish",
+            "publishmode",
+            "visibilitymode",
+            "visibilitypreset",
+            "outlet",
+        }:
+            found.append(path)
+        if lowered in {"lwa", "lwavisibility", "localweb"} and isinstance(value, dict):
+            found.extend(_claim_paths(value, path))
+        elif lowered == "lwa" and value is not None:
+            found.append(path)
+    return found
+
+
+def detect_package_visibility_claims(root: Path) -> list[str]:
+    """只读检查包内常见声明文件中的可见范围/发布声明，返回忽略提示。"""
+    claims: list[str] = []
+    candidates = (
+        "local-web.json",
+        "lwa.json",
+        "lwa-visibility.json",
+        "lwa.visibility.json",
+        "package.json",
+        "local-web.yml",
+        "lwa.yml",
+    )
+    for name in candidates:
+        path = root / name
+        if not path.is_file():
+            continue
+        try:
+            if path.stat().st_size > 256 * 1024:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if name.endswith((".yml", ".yaml")):
+                import yaml
+
+                data = yaml.safe_load(text)
+            else:
+                data = json.loads(text)
+        except Exception:  # noqa: BLE001 — 包声明损坏只忽略，不影响导入
+            continue
+        for claim in _claim_paths(data):
+            claims.append(f"忽略包内声明的可见范围（{name}: {claim}）")
+    return claims
+
+
+@operation_locked
+def initialize_import_visibility(
+    workspace: Any,
+    config: Any,
+    registry: Any,
+    instance_id: str,
+    *,
+    explicit: Any = None,
+    source_identity: str | None = None,
+    package_root: Path | None = None,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """在实例首次启动前写入初始私有策略与来源身份；不追溯已有实例。"""
+    if getattr(config, "visibility", None) is None and explicit is None:
+        return None, []
+    policy = resolve_initial_visibility(config, explicit=explicit)
+    warnings: list[str] = []
+    if package_root is not None:
+        warnings.extend(detect_package_visibility_claims(package_root))
+    host_check = verify_workspace_host(registry, workspace=workspace, config=config)
+    if host_check.get("restored"):
+        warnings.append("工作区主机身份与记录不一致：已暂停公网入口并要求复核")
+    workspace_id = None
+    if workspace is not None:
+        try:
+            workspace_id = registry.get_or_create_workspace_id()
+        except Exception:  # noqa: BLE001
+            workspace_id = None
+    state = ensure_instance_identity(
+        registry,
+        instance_id,
+        workspace_id=workspace_id,
+        source_identity=source_identity,
+        default_private=list(policy.private),
+    )
+    mark_workspace_model_ready(registry)
+    with contextlib.suppress(Exception):
+        registry.add_event(
+            instance_id,
+            "visibility",
+            f"初始私有可见范围：{policy.preset}（来源身份 {str(source_identity or '未知')[:12]}）",
+        )
+        for warning in warnings:
+            registry.add_event(instance_id, "visibility", warning)
+    return state, warnings
+
+
+# ---- preview / apply --------------------------------------------------------
+
+
+def _current_public_binding(
+    registry: Any, instance_id: str, identity: str
+) -> dict[str, Any] | None:
+    grants = [
+        g
+        for g in list_grants(registry, instance_id=instance_id)
+        if g["instance_identity"] == identity and g["scope"] == "public"
+    ]
+    if not grants:
+        return None
+    grant = grants[0]
+    if not grant.get("listen_host") or not grant.get("listen_port"):
+        return None
+    return {
+        "mode": grant.get("public_mode"),
+        "protocol": grant.get("protocol") or "http",
+        "address_family": grant.get("address_family"),
+        "listen_host": grant.get("listen_host"),
+        "listen_port": int(grant["listen_port"]),
+    }
+
+
+def _normalize_requested_binding(
+    policy: InstanceVisibilityPolicy,
+    public_binding: dict[str, Any] | None,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    if policy.public is None:
+        return None, []
+    grant = policy.public
+    raw = dict(public_binding or {})
+    mode = raw.get("mode") or grant.mode
+    if mode != grant.mode:
+        return None, [f"监听绑定方式 {mode!r} 与策略声明 {grant.mode!r} 不一致"]
+    protocol = raw.get("protocol", grant.protocol)
+    if protocol != "http":
+        return None, ["专用公网入口仅支持 http"]
+    family = raw.get("address_family", raw.get("addressFamily", grant.addressFamily))
+    host = raw.get("listen_host", raw.get("listenHost", grant.listenHost))
+    port = raw.get("listen_port", raw.get("listenPort", grant.listenPort))
+    if host is None or port is None:
+        return None, ["公网授权缺少专用监听地址/端口（listenHost/listenPort）"]
+    try:
+        family, host, port = validate_listen_target(mode, str(host), port, family)
+    except (TypeError, ValueError) as exc:
+        return None, [str(exc)]
+    return {
+        "mode": mode,
+        "protocol": "http",
+        "address_family": family,
+        "listen_host": host,
+        "listen_port": int(port),
+    }, []
+
+
+def _same_binding(a: dict[str, Any] | None, b: dict[str, Any] | None) -> bool:
+    if a is None or b is None:
+        return a is b
+    return (
+        a.get("mode") == b.get("mode")
+        and a.get("protocol", "http") == b.get("protocol", "http")
+        and a.get("address_family") == b.get("address_family")
+        and a.get("listen_host") == b.get("listen_host")
+        and int(a.get("listen_port", 0)) == int(b.get("listen_port", 0))
+    )
+
+
+def _gateway_port_conflict(
+    gateway: Any, binding: dict[str, Any], *, instance_id: str
+) -> str | None:
+    if gateway is None:
+        return None
+    checker = getattr(gateway, "port_conflict", None)
+    if not callable(checker):
+        return None
+    try:
+        reason = checker(
+            instance_id=instance_id,
+            address_family=binding["address_family"],
+            listen_host=binding["listen_host"],
+            listen_port=binding["listen_port"],
+        )
+    except TypeError:
+        reason = checker(binding)
+    return str(reason) if reason else None
+
+
+def _effective_admin_port(
+    config: Any,
+    gateway: Any = None,
+    workspace: Any = None,
+) -> int | None:
+    """解析本工作区实际 Caddy admin 端口（run/admin-port），缺失回退 2019。"""
+    from local_webpage_access.admin_port import LEGACY_ADMIN_PORT, read_admin_port
+
+    candidates = [
+        workspace,
+        getattr(gateway, "ws", None),
+        getattr(gateway, "workspace", None),
+    ]
+    for ws in candidates:
+        if ws is None:
+            continue
+        try:
+            port = read_admin_port(ws)
+        except Exception:  # noqa: BLE001 — 读取失败不阻断，仍受默认端口保护
+            port = None
+        if isinstance(port, int) and not isinstance(port, bool):
+            return port
+    return LEGACY_ADMIN_PORT
+
+
+def _merged_instance_ports(registry: Any, provided: Any = ()) -> set[int]:
+    """合并调用方传入与 registry 登记的所有实例端口（防止公网入口撞后端端口）。"""
+    import sqlite3
+
+    ports: set[int] = set()
+    for item in provided or ():
+        try:
+            value = int(item)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= value <= 65535:
+            ports.add(value)
+    queries = (
+        "SELECT port AS p FROM ports",
+        "SELECT host_port AS p FROM containers WHERE host_port IS NOT NULL",
+        "SELECT host_port AS p FROM static_sites WHERE host_port IS NOT NULL",
+    )
+    for sql in queries:
+        try:
+            rows = registry._fetchall(sql)
+        except (sqlite3.Error, AttributeError):
+            continue
+        for row in rows:
+            try:
+                value = int(row["p"])
+            except (TypeError, ValueError, KeyError):
+                continue
+            if 1 <= value <= 65535:
+                ports.add(value)
+    return ports
+
+
+def preview_instance_policy(
+    registry: Any,
+    instance_id: str,
+    requested: InstanceVisibilityPolicy | dict[str, Any] | str,
+    *,
+    config: Any = None,
+    existing_instance_ports: Any = (),
+    public_binding: dict[str, Any] | None = None,
+    gateway: Any = None,
+) -> dict[str, Any]:
+    """只读预览变更：返回增删入口、影响对象、当前修订与确认摘要。"""
+    if not registry.instance_exists(instance_id):
+        raise VisibilityBlockedError(f"实例 {instance_id} 不在 registry 中")
+    state = get_instance_state(registry, instance_id)
+    if not state or state.get("state") not in ACTIVE_STATES:
+        raise VisibilityBlockedError(f"实例 {instance_id} 缺少有效可见范围身份")
+    policy = parse_instance_visibility(requested)
+    identity = state["identity"]
+    current_private = list(state.get("private_scope") or [])
+    current_public = _current_public_binding(registry, instance_id, identity)
+    if state.get("public_mode") and current_public is None:
+        # 旧记录缺少方式/绑定不得自动直开
+        blocked_note = "旧公开记录缺少接入方式或监听绑定，须先撤回/复核"
+    else:
+        blocked_note = None
+    new_public, binding_errors = _normalize_requested_binding(policy, public_binding)
+    blocked_reasons = list(binding_errors)
+    if blocked_note:
+        blocked_reasons.append(blocked_note)
+
+    target_private = list(policy.private)
+    added: list[dict[str, Any]] = []
+    removed: list[dict[str, Any]] = []
+    for scope in target_private:
+        if scope not in current_private:
+            added.append({"kind": "private", "scope": scope})
+    for scope in current_private:
+        if scope not in target_private:
+            removed.append({"kind": "private", "scope": scope})
+
+    public_changed = not _same_binding(current_public, new_public)
+    if public_changed:
+        if current_public is not None:
+            removed.append({"kind": "public", **current_public})
+        if new_public is not None:
+            added.append({"kind": "public", **new_public})
+
+    if new_public is not None and public_changed and not blocked_reasons:
+        assert config is not None or config is None
+        reason = forbidden_port_reason(
+            new_public["listen_port"],
+            config=config,
+            purpose="public",
+            admin_port=_effective_admin_port(
+                config,
+                gateway,
+                _workspace_from_context(gateway=gateway, registry=registry),
+            ),
+            existing_instance_ports=_merged_instance_ports(registry, existing_instance_ports),
+            reserved_ports=reserved_ports(registry),
+        )
+        if reason:
+            blocked_reasons.append(reason)
+        gw_reason = _gateway_port_conflict(gateway, new_public, instance_id=instance_id)
+        if gw_reason:
+            blocked_reasons.append(gw_reason)
+
+    requires_confirmation = bool(removed) or any(item.get("kind") == "public" for item in added)
+    summary_payload = {
+        "instance_id": instance_id,
+        "instance_identity": identity,
+        "policy_revision": int(state["policy_revision"]),
+        "source_identity": state.get("source_identity"),
+        "target_policy": policy.model_dump(mode="json"),
+        "public_binding": new_public,
+        "current_private": current_private,
+        "current_public_binding": current_public,
+        "added": added,
+        "removed": removed,
+    }
+    digest = digest_payload(summary_payload)
+    return {
+        "instance_id": instance_id,
+        "instance_identity": identity,
+        "policy_version": policy.version,
+        "policy_revision": int(state["policy_revision"]),
+        "route_version": int(state["route_version"]),
+        "source_identity": state.get("source_identity"),
+        "current_policy": {
+            "version": policy.version,
+            "private": current_private,
+            "public": ({"mode": current_public["mode"]} if current_public is not None else None),
+        },
+        "current_public_binding": current_public,
+        "target_policy": policy.model_dump(mode="json"),
+        "public_binding": new_public,
+        "added": added,
+        "removed": removed,
+        "requires_confirmation": requires_confirmation,
+        "blocked": bool(blocked_reasons),
+        "blocked_reasons": blocked_reasons,
+        "confirmation_digest": digest,
+        "impact": {
+            "instance_id": instance_id,
+            "instance_identity": identity,
+            "private_scopes": target_private,
+            "public": new_public,
+        },
+    }
+
+
+def _rollback_verified(gateway: Any, plan: dict[str, Any]) -> bool:
+    """仅当网关显式返回已核实的安全回滚结果时才允许释放新端口保留。"""
+    rollback = getattr(gateway, "rollback_visibility", None)
+    if not callable(rollback):
+        return False
+    try:
+        result = rollback(plan)
+    except Exception:  # noqa: BLE001 — 回滚失败/未知不得当作成功
+        return False
+    return result is True or (
+        isinstance(result, dict)
+        and result.get("verified") is True
+        and result.get("ok", True) is True
+        and result.get("rolledBack", True) is True
+        and result.get("block_reuse", False) is False
+        and result.get("status") != "unknown"
+    )
+
+
+def _release_failed_new_reservation(
+    registry: Any,
+    binding: dict[str, Any] | None,
+    *,
+    op_id: str,
+    reason: str,
+) -> None:
+    """网关未成功且已回滚时，清理本次新写出的端口保留，避免永久锁死端口。"""
+    if not binding:
+        return
+    from local_webpage_access.visibility_store import release_reservation
+
+    with contextlib.suppress(Exception):
+        release_reservation(
+            registry,
+            port=int(binding.get("listen_port") or 0),
+            address_family=binding.get("address_family") or "ipv4",
+            listen_host=binding.get("listen_host") or "",
+            verified_clear=True,
+            confirmed_by="visibility-service",
+            release_reason=f"{op_id}: {reason}（已回滚，未生效）",
+        )
+
+
+@operation_locked
+def apply_policy_change(
+    registry: Any,
+    instance_id: str,
+    requested: InstanceVisibilityPolicy | dict[str, Any] | str,
+    *,
+    gateway: Any,
+    preview_digest: str | None = None,
+    confirmation_digest: str | None = None,
+    expected_revision: int | None = None,
+    confirmed: bool = False,
+    public_binding: dict[str, Any] | None = None,
+    operation_id: str | None = None,
+    config: Any = None,
+    existing_instance_ports: Any = (),
+    source_identity: str | None = None,
+    alias: str | None = None,
+) -> dict[str, Any]:
+    """复核预览并应用策略变更；网关成功且核实后才提交新授权修订。"""
+    digest_arg = preview_digest or confirmation_digest
+    if not digest_arg:
+        raise _error(
+            "应用可见范围变更缺少预览确认摘要（请先预览并携带 confirmation_digest）",
+            code=VisibilityServiceCode.MISSING_CONFIRMATION,
+        )
+    policy = parse_instance_visibility(requested)
+    normalized_raw_binding = dict(public_binding or {})
+    payload = {
+        "instance_id": instance_id,
+        "requested": policy.model_dump(mode="json"),
+        "public_binding": normalized_raw_binding,
+        "preview_digest": digest_arg,
+        "expected_revision": expected_revision,
+    }
+    request_hash = digest_payload(payload)
+    op_id = operation_id or f"vis-{instance_id}-{uuid.uuid4().hex[:12]}"
+
+    existing_op = get_operation(registry, op_id) if operation_id else None
+    if existing_op is not None:
+        if existing_op["request_hash"] != request_hash:
+            raise VisibilityConflictError(f"操作 {op_id} 已存在但请求参数不同")
+        if existing_op["status"] == "succeeded":
+            result = dict(existing_op.get("result") or {})
+            result["operation_id"] = op_id
+            result["idempotent"] = True
+            return result
+        if existing_op["status"] in ("pending", "running"):
+            raise _error(f"操作 {op_id} 正在进行中，不能并发重试", code="operation_in_progress")
+
+    state = get_instance_state(registry, instance_id)
+    if not state:
+        raise VisibilityBlockedError(f"实例 {instance_id} 缺少可见范围身份")
+    if source_identity is not None and state.get("source_identity") != source_identity:
+        raise VisibilityConflictError("实例来源身份已变化，旧预览/确认不能应用")
+    if existing_op is None:
+        create_operation(
+            registry,
+            operation_id=op_id,
+            kind="visibility.set",
+            payload=payload,
+            request_hash=request_hash,
+            instance_id=instance_id,
+            instance_identity=state.get("identity"),
+            expected_revision=expected_revision,
+            stage="previewed",
+            status="pending",
+        )
+    else:
+        update_operation(registry, op_id, stage="previewed", status="pending")
+
+    try:
+        fresh = preview_instance_policy(
+            registry,
+            instance_id,
+            policy,
+            config=config,
+            existing_instance_ports=existing_instance_ports,
+            public_binding=public_binding,
+            gateway=gateway,
+        )
+        if fresh["confirmation_digest"] != digest_arg:
+            raise _error(
+                "预览已过期或确认摘要与当前实例/策略不一致，请重新预览",
+                code=VisibilityServiceCode.STALE_PREVIEW,
+            )
+        if expected_revision is not None and int(fresh["policy_revision"]) != int(
+            expected_revision
+        ):
+            raise _error(
+                f"策略修订冲突：期望 {expected_revision}，当前 {fresh['policy_revision']}",
+                code=VisibilityServiceCode.STALE_PREVIEW,
+            )
+        if fresh["blocked"]:
+            raise _error("变更被阻止：" + "；".join(fresh["blocked_reasons"]), code="blocked")
+        if fresh["requires_confirmation"] and not confirmed:
+            raise _error(
+                "缩减可见范围、切换或新增公网入口需要显式确认",
+                code=VisibilityServiceCode.CONFIRMATION_REQUIRED,
+            )
+        if gateway is None:
+            raise VisibilityBlockedError("可见范围变更尚未接入路由网关")
+
+        state = get_instance_state(registry, instance_id)
+        assert state is not None
+        identity = state["identity"]
+        old_binding = fresh["current_public_binding"]
+        new_binding = fresh["public_binding"]
+        public_changed = not _same_binding(old_binding, new_binding)
+        route_version = int(state["route_version"]) + 1
+        plan = {
+            "operation_id": op_id,
+            "instance_id": instance_id,
+            "instance_identity": identity,
+            "workspace_id": state["workspace_id"],
+            "policy_revision": int(state["policy_revision"]),
+            "route_version": route_version,
+            "target_policy": policy.model_dump(mode="json"),
+            "target_binding": new_binding,
+            "previous_binding": old_binding,
+            "added": fresh["added"],
+            "removed": fresh["removed"],
+            "alias": alias,
+        }
+        apply_fn = getattr(gateway, "apply_visibility", None)
+        verify_fn = getattr(gateway, "verify_visibility", None)
+
+        def _verify_result(candidate: dict[str, Any], result: Any) -> bool:
+            if not callable(verify_fn):
+                return False
+            try:
+                verdict = verify_fn(candidate, result)
+                if verdict is not True and not (
+                    isinstance(verdict, dict)
+                    and verdict.get("ok", verdict.get("verified")) is True
+                    and verdict.get("verified", True) is True
+                ):
+                    return False
+                old = candidate.get("previous_binding")
+                listener_check = getattr(gateway, "verify_retracted_listener", None)
+                if old and not candidate.get("target_binding") and callable(listener_check):
+                    return listener_check(old) is True
+                return True
+            except Exception:  # noqa: BLE001 — 核实失败时不可提交授权或释放保留
+                return False
+
+        def _capture_rollback(reason: str) -> bool:
+            rollback_ok = _rollback_verified(gateway, plan)
+            if rollback_ok and public_changed and new_binding is not None:
+                _release_failed_new_reservation(
+                    registry, new_binding, op_id=op_id, reason=reason
+                )
+            return rollback_ok
+
+        if not callable(apply_fn):
+            update_operation(
+                registry,
+                op_id,
+                stage="gateway_missing",
+                status="failed",
+                error={"code": "gateway_missing", "message": "网关缺少 apply_visibility 适配器"},
+            )
+            raise VisibilityBlockedError("网关缺少 apply_visibility 适配器")
+
+        # ---- 撤旧优先：公网模式切换必须先持久化并应用撤旧计划，核实原监听关闭 ----
+        # 纯撤回（new_binding=None）走单阶段目标计划：失败时保留活动授权作为残留，
+        # 以便停用出口重试仍能发现并继续撤回；编译器会按有效出口状态屏蔽公网路由。
+        if public_changed and old_binding is not None and new_binding is not None:
+            update_operation(registry, op_id, stage="revoking", status="running")
+            reserve_public_retraction(
+                registry,
+                instance_id,
+                mode=old_binding.get("mode"),
+                address_family=old_binding.get("address_family") or "ipv4",
+                listen_host=old_binding.get("listen_host") or "",
+                listen_port=int(old_binding.get("listen_port") or 0),
+                reason=f"public entry changed/retracted ({op_id})",
+            )
+            begin_public_retraction(registry, instance_id, operation_stage="retracting")
+            retract_policy = InstanceVisibilityPolicy(
+                private=list(state.get("private_scope") or []), public=None
+            )
+            retract_plan = {
+                "operation_id": f"{op_id}:retract",
+                "parent_operation_id": op_id,
+                "phase": "retract",
+                "instance_id": instance_id,
+                "instance_identity": identity,
+                "workspace_id": state["workspace_id"],
+                "policy_revision": int(state["policy_revision"]),
+                "route_version": route_version,
+                "target_policy": retract_policy.model_dump(mode="json"),
+                "target_binding": None,
+                "previous_binding": old_binding,
+                "added": [],
+                "removed": [
+                    {
+                        "kind": "public",
+                        "mode": old_binding.get("mode"),
+                        "listen_host": old_binding.get("listen_host"),
+                        "listen_port": old_binding.get("listen_port"),
+                    }
+                ],
+                "alias": alias,
+            }
+            try:
+                retract_result = apply_fn(retract_plan)
+            except Exception as exc:  # noqa: BLE001
+                done = _rollback_verified(gateway, retract_plan)
+                update_operation(
+                    registry,
+                    op_id,
+                    stage="retract_failed",
+                    status="rolled_back" if done else "failed",
+                    error={"code": "gateway_error", "message": f"撤旧失败：{exc}"},
+                )
+                raise VisibilityBlockedError(f"网关应用失败（撤旧）：{exc}") from exc
+            # 撤旧阶段自身也必须核实（含适配器显式旧监听关闭核实）
+            retract_ok = _verify_result(retract_plan, retract_result)
+            if not retract_ok:
+                done = _rollback_verified(gateway, retract_plan)
+                update_operation(
+                    registry,
+                    op_id,
+                    stage="retract_verify_failed",
+                    status="rolled_back" if done else "failed",
+                    error={
+                        "code": "retract_verify_failed",
+                        "message": "撤旧后旧公网入口未能核实关闭",
+                    },
+                )
+                raise VisibilityBlockedError("撤旧后旧公网入口未能核实关闭，已停止启用新入口")
+            mark_public_retracted(registry, instance_id)
+            update_operation(registry, op_id, stage="retracted", status="running")
+
+        if public_changed and new_binding is not None:
+            try:
+                reserve_resource(
+                    registry,
+                    port=int(new_binding["listen_port"]),
+                    address_family=new_binding["address_family"],
+                    listen_host=new_binding["listen_host"],
+                    instance_id=instance_id,
+                    instance_identity=identity,
+                    purpose="public",
+                    reason=f"active public grant ({op_id})",
+                    workspace_id=state["workspace_id"],
+                )
+            except VisibilityConflictError:
+                update_operation(
+                    registry,
+                    op_id,
+                    stage="reserved_conflict",
+                    status="rejected",
+                    error={"code": "port_conflict", "message": "专用端口仍被保留或占用"},
+                )
+                raise
+        update_operation(registry, op_id, stage="applying", status="running")
+
+        try:
+            gateway_result = apply_fn(plan)
+        except Exception as exc:  # noqa: BLE001 — 网关失败必须记录并保持安全状态
+            rollback_ok = _capture_rollback("gateway apply failed")
+            update_operation(
+                registry,
+                op_id,
+                stage="apply_failed",
+                status="rolled_back" if rollback_ok else "failed",
+                error={"code": "gateway_error", "message": str(exc)},
+            )
+            if rollback_ok:
+                raise VisibilityBlockedError(f"网关应用失败：{exc}") from exc
+            raise VisibilityBlockedError(
+                f"网关应用失败且回滚结果未知（保留新端口占用待核对）：{exc}"
+            ) from exc
+
+        update_operation(registry, op_id, stage="verifying", status="running")
+        if callable(verify_fn):
+            verified = _verify_result(plan, gateway_result)
+            if not verified:
+                rollback_ok = _capture_rollback("gateway verify failed")
+                update_operation(
+                    registry,
+                    op_id,
+                    stage="verify_failed",
+                    status="rolled_back" if rollback_ok else "failed",
+                    error={"code": "verify_failed", "message": "网关应用后核实失败"},
+                )
+                if rollback_ok:
+                    raise VisibilityBlockedError("网关应用后核实失败，已回退路由")
+                raise VisibilityBlockedError("网关应用后核实失败且回滚结果未知，保留端口占用")
+        else:
+            rollback_ok = _capture_rollback("gateway verification unavailable")
+            update_operation(
+                registry,
+                op_id,
+                stage="verification_unavailable",
+                status="rolled_back" if rollback_ok else "failed",
+                error={
+                    "code": "verification_unavailable",
+                    "message": "网关缺少 verify_visibility 核实能力，未提交新授权",
+                },
+            )
+            raise VisibilityBlockedError("网关缺少核实能力，已回退路由且未提交新授权")
+
+        try:
+            new_state = set_instance_policy(
+                registry,
+                instance_id,
+                policy,
+                expected_revision=int(state["policy_revision"]),
+                public_binding=new_binding if policy.public is not None else None,
+                route_version=route_version,
+                operation_stage="verified" if verified else "applied_unverified",
+            )
+        except VisibilityConflictError as exc:
+            rollback_ok = _capture_rollback("revision conflict")
+            update_operation(
+                registry,
+                op_id,
+                stage="revision_conflict",
+                status="rolled_back" if rollback_ok else "failed",
+                error={"code": "revision_conflict", "message": str(exc)},
+            )
+            raise
+
+        add, removed = fresh["added"], fresh["removed"]
+        result = {
+            "operation_id": op_id,
+            "instance_id": instance_id,
+            "instance_identity": identity,
+            "policy_revision": int(new_state["policy_revision"]),
+            "route_version": int(new_state["route_version"]),
+            "added": add,
+            "removed": removed,
+            "public_binding": new_binding,
+            "verified": verified,
+            "gateway": gateway_result if isinstance(gateway_result, dict) else None,
+            "idempotent": False,
+        }
+        update_operation(
+            registry,
+            op_id,
+            stage="verified" if verified else "applied_unverified",
+            status="succeeded",
+            result=result,
+        )
+        with contextlib.suppress(Exception):
+            summary = _change_summary(removed, add)
+            registry.add_event(instance_id, "visibility", f"可见范围已更新：{summary}")
+        return result
+    except VisibilityPolicyError as exc:
+        op = get_operation(registry, op_id)
+        if op is not None and op["status"] in ("pending", "running"):
+            code = getattr(exc, "code", None) or "rejected"
+            update_operation(
+                registry,
+                op_id,
+                stage="rejected" if code != "gateway_error" else "apply_failed",
+                status="rejected"
+                if isinstance(exc, (VisibilityConflictError, VisibilityBlockedError))
+                else "failed",
+                error={"code": code, "message": str(exc)},
+            )
+        raise
+
+
+def _change_summary(removed: list[dict[str, Any]], added: list[dict[str, Any]]) -> str:
+    def _fmt(items: list[dict[str, Any]], prefix: str) -> list[str]:
+        out = []
+        for item in items:
+            if item.get("kind") == "private":
+                out.append(f"{prefix}私网 {item['scope']}")
+            else:
+                out.append(
+                    f"{prefix}公网 {item.get('mode')}@{item.get('listen_host')}:{item.get('listen_port')}"
+                )
+        return out
+
+    parts = _fmt(removed, "-") + _fmt(added, "+")
+    return "、".join(parts) if parts else "无变化"
+
+
+def revoke_public_visibility(
+    registry: Any,
+    instance_id: str,
+    *,
+    gateway: Any,
+    config: Any = None,
+    existing_instance_ports: Any = (),
+    confirmed: bool = False,
+    expected_revision: int | None = None,
+    operation_id: str | None = None,
+) -> dict[str, Any]:
+    """撤回实例公网授权（保留私网集合），返回应用结果。"""
+    state = get_instance_state(registry, instance_id)
+    if not state:
+        raise VisibilityBlockedError(f"实例 {instance_id} 缺少可见范围身份")
+    target = InstanceVisibilityPolicy(
+        private=list(state.get("private_scope") or []),
+        public=None,
+    )
+    preview = preview_instance_policy(
+        registry,
+        instance_id,
+        target,
+        config=config,
+        existing_instance_ports=existing_instance_ports,
+        gateway=gateway,
+    )
+    return apply_policy_change(
+        registry,
+        instance_id,
+        target,
+        gateway=gateway,
+        preview_digest=preview["confirmation_digest"],
+        expected_revision=expected_revision,
+        confirmed=confirmed,
+        config=config,
+        existing_instance_ports=existing_instance_ports,
+        operation_id=operation_id,
+    )
+
+
+def publish_public_visibility(
+    registry: Any,
+    instance_id: str,
+    *,
+    mode: str,
+    listen_host: str,
+    listen_port: int,
+    address_family: str | None = None,
+    private: list[str] | None = None,
+    gateway: Any,
+    config: Any = None,
+    existing_instance_ports: Any = (),
+    confirmed: bool = False,
+    expected_revision: int | None = None,
+    operation_id: str | None = None,
+) -> dict[str, Any]:
+    """为实例增加/切换公网授权（显式 direct/loopback + 监听元组）。"""
+    state = get_instance_state(registry, instance_id)
+    if not state:
+        raise VisibilityBlockedError(f"实例 {instance_id} 缺少可见范围身份")
+    target_private = list(state.get("private_scope") or []) if private is None else list(private)
+    target = InstanceVisibilityPolicy(
+        private=target_private,
+        public=PublicGrant(mode=mode, protocol="http"),
+    )
+    binding = {
+        "address_family": address_family,
+        "listen_host": listen_host,
+        "listen_port": listen_port,
+    }
+    preview = preview_instance_policy(
+        registry,
+        instance_id,
+        target,
+        config=config,
+        existing_instance_ports=existing_instance_ports,
+        public_binding=binding,
+        gateway=gateway,
+    )
+    return apply_policy_change(
+        registry,
+        instance_id,
+        target,
+        gateway=gateway,
+        preview_digest=preview["confirmation_digest"],
+        expected_revision=expected_revision,
+        confirmed=confirmed,
+        public_binding=binding,
+        config=config,
+        existing_instance_ports=existing_instance_ports,
+        operation_id=operation_id,
+    )
+
+
+# ---- update / source-change guards (W02.03) ---------------------------------
+
+
+def precheck_update_visibility(
+    registry: Any,
+    instance_id: str,
+    new_source_identity: str | None,
+    *,
+    source_change_confirmed: bool = False,
+    continue_public_confirmed: bool = False,
+    workspace: Any = None,
+    config: Any = None,
+    gateway: Any = None,
+) -> dict[str, Any]:
+    """原地更新/换源前检查：公开实例换源须分别确认换源与继续公开。"""
+    state = get_instance_state(registry, instance_id)
+    if not state or state.get("state") not in ACTIVE_STATES:
+        return {"public": False, "source_changed": False, "binding": None}
+    stored_source = state.get("source_identity")
+    # 来源身份缺失/变化都视为来源变化：首次确认前不得视为“安全继承”。
+    source_changed = bool(
+        new_source_identity is not None
+        and (stored_source is None or new_source_identity != stored_source)
+    )
+    if state.get("public_mode") is None:
+        return {"public": False, "source_changed": source_changed, "binding": None}
+    if not stored_source:
+        # 缺少来源身份的公开实例 fail-closed：先暂停公网并登记复核，拒绝直接更新。
+        suspend_public_for_review(
+            registry,
+            instance_id,
+            reason="source_identity_missing",
+            workspace=workspace,
+            config=config,
+            gateway=gateway,
+        )
+        raise _error(
+            "公开实例缺少来源身份，已暂停公网入口并要求复核",
+            code=VisibilityServiceCode.REVIEW_REQUIRED,
+        )
+    if not new_source_identity:
+        raise _error(
+            "公开实例更新缺少可核实的来源身份，拒绝视为同源更新",
+            code=VisibilityServiceCode.SOURCE_CHANGE_CONFIRM,
+        )
+    binding = _current_public_binding(registry, instance_id, state["identity"])
+    if binding is None:
+        raise _error(
+            "实例处于公开状态但缺少有效授权绑定，须先撤回/复核再更新",
+            code="public_binding_missing",
+        )
+    if source_changed:
+        if not source_change_confirmed:
+            raise _error(
+                "公开实例换源需要显式确认来源变更（allow-source-change）",
+                code=VisibilityServiceCode.SOURCE_CHANGE_CONFIRM,
+            )
+        if not continue_public_confirmed:
+            raise _error(
+                "公开实例换源后继续公开需要单独确认（confirm_continue_public）",
+                code=VisibilityServiceCode.CONTINUE_PUBLIC_CONFIRM,
+            )
+    else:
+        with contextlib.suppress(Exception):
+            registry.add_event(
+                instance_id,
+                "visibility",
+                "实例处于公开状态：本次更新仅替换内容，不改变公开授权与端口绑定，待核对生效路由",
+            )
+    return {"public": True, "source_changed": source_changed, "binding": binding}
+
+
+def record_update_source_identity(
+    registry: Any, instance_id: str, source_identity: str | None
+) -> None:
+    if not source_identity:
+        return
+    state = get_instance_state(registry, instance_id)
+    if not state or state.get("state") not in ACTIVE_STATES:
+        return
+    if state.get("source_identity") == source_identity:
+        return
+    with registry.txn() as tx:
+        tx.execute(
+            "UPDATE visibility_identities SET source_identity = ?, updated_at = ? "
+            "WHERE instance_id = ? AND identity = ?",
+            (source_identity, now_iso(), instance_id, state["identity"]),
+        )
+
+
+# ---- restore / clone / rollback (W02.05) ------------------------------------
+
+
+def create_restored_authorization_context(
+    registry: Any,
+    instance_id: str,
+    *,
+    source_identity: str | None = None,
+    snapshot: dict[str, Any] | None = None,
+    default_private: list[str] | None = None,
+    workspace_id: str | None = None,
+    host_identity: str | None = None,
+    stored_host_identity: str | None = None,
+    source_instance_id: str | None = None,
+) -> dict[str, Any]:
+    """克隆/重导/跨机/备份恢复：生成新身份与新授权上下文，绝不复活旧公开授权。"""
+    snapshot = snapshot or {}
+    snapshot_public = bool(
+        snapshot.get("public")
+        or snapshot.get("public_mode")
+        or snapshot.get("public_grants")
+        or snapshot.get("publicGrant")
+    )
+    host_mismatch = bool(
+        host_identity is not None
+        and stored_host_identity is not None
+        and host_identity != stored_host_identity
+    ) or (host_identity is not None and stored_host_identity is None)
+    workspace_id = workspace_id or registry.get_or_create_workspace_id()
+    state = ensure_instance_identity(
+        registry,
+        instance_id,
+        workspace_id=workspace_id,
+        source_identity=source_identity,
+        default_private=list(default_private or []),
+        force_new=True,
+    )
+    review_required = snapshot_public or host_mismatch
+    op_id: str | None = None
+    if review_required:
+        op_id = f"restore-review-{instance_id}-{state['identity'][:8]}-{uuid.uuid4().hex[:6]}"
+        create_operation(
+            registry,
+            operation_id=op_id,
+            kind="visibility.review",
+            payload={
+                "event": "restore",
+                "instance_id": instance_id,
+                "instance_identity": state["identity"],
+                "source_instance_id": source_instance_id,
+                "snapshot_public_discarded": snapshot_public,
+                "host_mismatch": host_mismatch,
+            },
+            workspace_id=workspace_id,
+            instance_id=instance_id,
+            instance_identity=state["identity"],
+            stage="awaiting_review",
+            status="pending",
+        )
+        with registry.txn() as tx:
+            tx.execute(
+                "UPDATE visibility_identities SET operation_stage = 'review_required', updated_at = ? "
+                "WHERE instance_id = ?",
+                (now_iso(), instance_id),
+            )
+            state = get_instance_state(registry, instance_id) or state
+    return {
+        "state": state,
+        "instance_identity": state["identity"],
+        "ignored_public": snapshot_public,
+        "host_mismatch": host_mismatch,
+        "review_required": review_required,
+        "operation_id": op_id,
+    }
+
+
+# ---- async callback / lock helpers (W02.06) ---------------------------------
+
+
+def complete_visibility_callback(
+    registry: Any,
+    operation_id: str,
+    *,
+    expected_revision: int,
+    expected_route_version: int,
+    verified: bool = True,
+    result: dict[str, Any] | None = None,
+    error: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """异步回调：仅当实例修订/路由版本仍匹配时才可收口，旧回调不能覆盖新撤回。"""
+    op = get_operation(registry, operation_id)
+    if op is None:
+        raise VisibilityBlockedError(f"操作不存在：{operation_id}")
+    instance_id = op.get("instance_id")
+    state = get_instance_state(registry, instance_id) if instance_id else None
+    if (
+        state is None
+        or int(state["policy_revision"]) != int(expected_revision)
+        or int(state["route_version"]) != int(expected_route_version)
+    ):
+        with contextlib.suppress(Exception):
+            update_operation(
+                registry,
+                operation_id,
+                stage="stale_callback",
+                status="rejected",
+                error={
+                    "code": "stale_callback",
+                    "message": "操作版本已变化，旧回调被拒绝",
+                },
+            )
+        raise VisibilityConflictError("操作版本已变化，旧回调不能覆盖新状态")
+    if not verified:
+        return update_operation(
+            registry,
+            operation_id,
+            stage="verify_failed",
+            status="failed",
+            error=error or {"code": "verify_failed", "message": "回调核实失败"},
+        )
+    return update_operation(
+        registry,
+        operation_id,
+        stage="verified",
+        status="succeeded",
+        result=result or {"verified": True},
+    )
+
+
+def os_open_lock(lock_path: Path) -> int:
+    import os
+
+    return os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
+
+
+__all__ = [
+    "VisibilityServiceCode",
+    "apply_policy_change",
+    "complete_visibility_callback",
+    "create_restored_authorization_context",
+    "detect_package_visibility_claims",
+    "initialize_import_visibility",
+    "operation_locked",
+    "precheck_update_visibility",
+    "preview_instance_policy",
+    "publish_public_visibility",
+    "record_update_source_identity",
+    "resolve_initial_visibility",
+    "revoke_public_visibility",
+    "suspend_public_for_review",
+    "verify_workspace_host",
+    "visibility_operation_lock",
+]

@@ -1004,6 +1004,18 @@ def regenerate_after_move(
         gw = StaticGateway(workspace, config)
         gw._sync_main_config()  # noqa: SLF001 — 生成器重生主 Caddyfile
         actions.append("caddy_sync_main")
+        try:
+            from local_webpage_access.visibility_routes import refresh_workspace_route_manifest
+
+            reg_doc = Registry(workspace.db_path)
+            if getattr(config, "visibility", None) is not None and workspace.db_path.is_file():
+                reg_doc.open()
+                try:
+                    refresh_workspace_route_manifest(workspace, config, reg_doc)
+                finally:
+                    reg_doc.close()
+        except Exception as exc:  # noqa: BLE001
+            actions.append(f"manifest_sync_failed:{exc}")
     except Exception as exc:  # noqa: BLE001
         log.warning("Caddy 主配置重生失败：%s", exc)
         actions.append(f"caddy_sync_failed:{exc}")
@@ -1018,6 +1030,39 @@ def restore_instances(
     snapshot: MigrateSnapshot,
 ) -> list[str]:
     started: list[str] = []
+    # 跨机恢复：主机身份变化时为仍存活的实例生成新身份与新授权上下文，
+    # 不复活旧主机上的公开授权（由后续启动前核对/暂停兜底）。
+    try:
+        from local_webpage_access.visibility_store import (
+            get_instance_state,
+            get_workspace_host_identity,
+            current_host_identity,
+        )
+
+        stored_host = get_workspace_host_identity(registry)
+        live_host = current_host_identity()
+        if stored_host is not None and stored_host != live_host:
+            from local_webpage_access.visibility_service import (
+                create_restored_authorization_context,
+            )
+
+            rows = registry._fetchall(
+                "SELECT instance_id FROM visibility_identities WHERE state = 'active'"
+            )
+            for row in rows:
+                iid = str(row["instance_id"])
+                state = get_instance_state(registry, iid) or {}
+                create_restored_authorization_context(
+                    registry,
+                    iid,
+                    source_identity=state.get("source_identity"),
+                    default_private=list(state.get("private_scope") or []),
+                    workspace_id=state.get("workspace_id"),
+                    host_identity=live_host,
+                    stored_host_identity=stored_host,
+                )
+    except Exception as exc:  # noqa: BLE001 — 记录并继续由启动前核对暂停旧公网
+        log.warning("跨机恢复授权上下文处理失败：%s", exc)
     try:
         from local_webpage_access import autostart as asm
 
@@ -1196,7 +1241,10 @@ def run_migrate(
         if not lock_ws.root.exists():
             raise MigrateError("回滚目标工作区不存在")
         with migrate_lock(lock_ws):
-            return _rollback_migrate(old, new, force_quiesce=force_quiesce)
+            from local_webpage_access.visibility_service import visibility_operation_lock
+
+            with visibility_operation_lock(lock_ws):
+                return _rollback_migrate(old, new, force_quiesce=force_quiesce)
 
     old_r = old.resolve()
     new_r = new.resolve()
@@ -1263,7 +1311,9 @@ def run_migrate(
             ws = Workspace(new_r)
 
     lock_ws = ws if ws.root.exists() else Workspace(old_r)
-    with migrate_lock(lock_ws) as lock_holder:
+    from local_webpage_access.visibility_service import visibility_operation_lock
+
+    with migrate_lock(lock_ws) as lock_holder, visibility_operation_lock(lock_ws):
         # 评审-组6：rollback 把目录搬回 OLD 后，锁释放路径也要跟回 OLD
         def callback(old_ws):
             lock_holder.__setitem__(0, lock_path(Workspace(old_ws)))
@@ -1470,6 +1520,18 @@ def _run_migrate_locked(
 
         # REGENERATE
         if phase == MigratePhase.REGENERATE.value:
+            # 跨机复制/改名后的工作区在重新生成主 Caddyfile 之前先核对主机身份；
+            # 主机变化时暂停旧公网并撤回路由，避免旧监听在重组配置时被重新带入。
+            try:
+                from local_webpage_access.visibility_runtime import uses_visibility_model
+                from local_webpage_access.visibility_service import verify_workspace_host
+
+                if uses_visibility_model(config):
+                    verify_workspace_host(
+                        reg, workspace=ws, config=config, withdraw_routes=True
+                    )
+            except Exception as exc:  # noqa: BLE001
+                log.warning("工作区迁移主机身份核对失败：%s", exc)
             actions = regenerate_after_move(
                 ws, config, snapshot=snapshot, moved_from=old_r
             )

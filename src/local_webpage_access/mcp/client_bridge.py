@@ -132,11 +132,15 @@ class AgentBridge:
 
     def _loopback_base_url(self) -> tuple[str | None, dict[str, Any] | None]:
         """回环基址；manager 只绑 LAN 地址时返回 ``manager_unavailable`` 错误。"""
-        from local_webpage_access.manager_service import _health_check_host
+        from local_webpage_access.manager_service import (
+            _effective_manager_host,
+            _health_check_host,
+        )
         from local_webpage_access.ports import format_http_host
 
         config = self._config()
-        probe_host = _health_check_host(config.managerHost)
+        effective_host = _effective_manager_host(config)
+        probe_host = _health_check_host(effective_host)
         if probe_host not in _LOOPBACK_HOSTS:
             return None, _error(
                 AgentErrorCode.manager_unavailable,

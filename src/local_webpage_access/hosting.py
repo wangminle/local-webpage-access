@@ -138,8 +138,6 @@ def stop_instance(
     runtime = manifest.runtime.value
 
     if runtime == "shared-static":
-        gateway = StaticGateway(workspace, config)
-        gateway.disable(instance_id)
         # 注意：不释放端口，start 恢复时复用（与容器路径一致，BUG-045）。
         # 此前 stop 这里会调用 allocator.release_instance，导致 ports 表归属被清空，
         # 但 static_sites.host_port 与 manifest.static.hostPort 仍保留旧值，
@@ -155,6 +153,9 @@ def stop_instance(
         if manifest.static is not None:
             manifest.static.enabled = False
         manifest.touch()
+        # 新模型网关同步会按磁盘 manifest/registry 重新编译路由：必须先持久化
+        # disabled/stopped 状态再调用 disable，否则 _sync_main_config 读回仍
+        # enabled=True 的旧状态，会把刚删掉的静态站重新编译复活。
         manifest.save(workspace.app_manifest_path(instance_id))
         registry.upsert_from_manifest(manifest)
         registry.update_status(
@@ -163,6 +164,8 @@ def stop_instance(
             desired_state=DesiredState.STOPPED.value,
         )
         registry.set_static_enabled(instance_id, False)
+        gateway = StaticGateway(workspace, config)
+        gateway.disable(instance_id)
         if pending:
             registry.add_event(
                 instance_id,

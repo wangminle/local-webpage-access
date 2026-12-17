@@ -24,7 +24,9 @@ import os
 import re
 import shutil
 import tempfile
+from typing import Any
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -86,6 +88,8 @@ class ImportResult:
     # IMP-001：剥离摘要。None 表示未经过剥离阶段（如 update_zip 内部复用解压）；
     # 否则为 :class:`~local_webpage_access.security.ZipSanitizeResult`。
     sanitized: ZipSanitizeResult | None = None
+    visibility: dict | None = None
+    visibility_warnings: list[str] = dataclass_field(default_factory=list)
 
 
 @dataclass
@@ -143,6 +147,7 @@ class UpdateResult:
     source_dir_changed: bool = False
     prev_source_dir: str | None = None
     new_source_dir: str | None = None
+    visibility_public: bool = False
 
 
 def _container_rebuild_pending(workspace: Workspace, manifest: InstanceManifest) -> bool:
@@ -157,6 +162,34 @@ def _container_rebuild_pending(workspace: Workspace, manifest: InstanceManifest)
     from local_webpage_access.lifecycle import _compute_source_fingerprint
 
     return deployed != _compute_source_fingerprint(manifest.appPath)
+
+
+def _visibility_update_guard(
+    registry: Any,
+    instance_id: str,
+    new_source_identity: str | None,
+    *,
+    source_change_confirmed: bool,
+    continue_public_confirmed: bool,
+    workspace: Any = None,
+    config: Any = None,
+) -> dict[str, Any]:
+    from local_webpage_access.visibility_policy import VisibilityPolicyError
+    from local_webpage_access.visibility_service import precheck_update_visibility
+
+    try:
+        return precheck_update_visibility(
+            registry,
+            instance_id,
+            new_source_identity,
+            source_change_confirmed=source_change_confirmed,
+            continue_public_confirmed=continue_public_confirmed,
+            workspace=workspace,
+            config=config,
+        )
+    except VisibilityPolicyError as exc:
+        code = getattr(exc, "code", None) or "visibility_blocked"
+        raise ZipImportError(str(exc), instance_id=instance_id, code=code) from exc
 
 
 # ---- slug 工具 --------------------------------------------------------------
@@ -420,6 +453,7 @@ class Importer:
         path_alias: str | None = None,
         on_conflict: str = "rename",
         id_basis: str | None = None,
+        visibility: Any = None,
     ) -> ImportResult:
         """导入一个 zip 包，返回 :class:`ImportResult`。
 
@@ -449,6 +483,7 @@ class Importer:
                 path_alias=path_alias,
                 on_conflict=on_conflict,
                 id_basis=id_basis,
+                visibility=visibility,
             )
 
     def _import_zip_locked(
@@ -459,10 +494,17 @@ class Importer:
         path_alias: str | None = None,
         on_conflict: str = "rename",
         id_basis: str | None = None,
+        visibility: Any = None,
+        _source_identity: str | None = None,
     ) -> ImportResult:
         src = Path(zip_path).resolve()
         validate_zip(src)
         zip_hash = compute_zip_hash(src)
+        initial_policy = None
+        if getattr(self.config, "visibility", None) is not None or visibility is not None:
+            from local_webpage_access.visibility_service import resolve_initial_visibility
+
+            initial_policy = resolve_initial_visibility(self.config, explicit=visibility)
 
         base = slug_basis_for_id(name=name, path_stem=id_basis or src.stem)
         slug = slugify(base)
@@ -470,7 +512,11 @@ class Importer:
 
         # IMP-006：路径别名在写盘前校验，避免半成品写入后才发现冲突。
         if path_alias is not None:
-            existing = set(self.registry.list_route_hosts().keys())
+            from local_webpage_access.visibility_store import reserved_aliases
+
+            existing = set(self.registry.list_route_hosts().keys()) | set(
+                reserved_aliases(self.registry).keys()
+            )
             validate_path_alias(path_alias, existing_aliases=existing)
             # CHK-178/P2：别名统一入口仅在 Caddy 后端可用；builtin 多端口模式
             # 无 :staticGatewayPort 入口，导入了也访问不到。与 set_instance_path_alias
@@ -590,6 +636,26 @@ class Importer:
                 source_size_bytes=source_size,
                 data_size_bytes=data_size,
             )
+            visibility_state = None
+            visibility_warnings: list[str] = []
+            if initial_policy is not None:
+                from local_webpage_access.visibility_service import (
+                    initialize_import_visibility,
+                )
+                from local_webpage_access.visibility_store import source_identity_for
+
+                source_ident = _source_identity or source_identity_for(
+                    "zip", path=str(src.resolve())
+                )
+                visibility_state, visibility_warnings = initialize_import_visibility(
+                    self.ws,
+                    self.config,
+                    self.registry,
+                    instance_id,
+                    explicit=initial_policy.model_dump(mode="json"),
+                    source_identity=source_ident,
+                    package_root=current_dir,
+                )
             event_msg = (
                 f"导入完成，sha256={zip_hash[:12]}，识别为 {detection.form}"
                 if not detection.pending
@@ -684,6 +750,8 @@ class Importer:
                 app_dir=app_dir,
                 zip_hash=zip_hash,
                 sanitized=sanitized,
+                visibility=visibility_state,
+                visibility_warnings=visibility_warnings,
             )
         except Exception as exc:
             log.error("导入 %s 失败，清理半成品：%s", instance_id, exc)
@@ -716,6 +784,8 @@ class Importer:
         force_kind_change: bool = False,
         expected_revision: int | None = None,
         ignore_alias_guard: bool = False,
+        allow_source_change: bool = False,
+        confirm_continue_public: bool = False,
     ) -> UpdateResult:
         """用新 zip 原地更新已存在的实例（IMP-009）。
 
@@ -773,7 +843,21 @@ class Importer:
                         f"请用 lwa import --from-git --update {instance_id} 从远端更新",
                         instance_id=instance_id,
                     )
-            return self._update_zip_locked(
+            from local_webpage_access.visibility_store import source_identity_for
+
+            # W02.03：zip 原地更新必须以本次传入的规范化 zip 来源路径计算身份；
+            # 旧的内部 original.zip 路径对同一实例恒定不变，会让换源守卫永不触发。
+            new_source_identity = source_identity_for("zip", path=str(Path(zip_path).resolve()))
+            guard = _visibility_update_guard(
+                self.registry,
+                instance_id,
+                new_source_identity,
+                source_change_confirmed=allow_source_change,
+                continue_public_confirmed=confirm_continue_public,
+                workspace=self.ws,
+                config=self.config,
+            )
+            result = self._update_zip_locked(
                 zip_path,
                 instance_id,
                 restart=restart,
@@ -784,6 +868,14 @@ class Importer:
                 expected_revision=expected_revision,
                 ignore_alias_guard=ignore_alias_guard,
             )
+            result.visibility_public = bool(guard.get("public"))
+            if not result.dry_run and not result.skipped:
+                from local_webpage_access.visibility_service import (
+                    record_update_source_identity,
+                )
+
+                record_update_source_identity(self.registry, instance_id, new_source_identity)
+            return result
 
     def _update_zip_locked(
         self,
@@ -1213,7 +1305,8 @@ class Importer:
                     # 数据层不执行命令，只记录已配置命令需要在后续显式重建执行。
                     manifest.hostBuildPending = bool(
                         getattr(old_manifest, "hostBuildPending", False)
-                        or manifest.hostBuild or manifest.preSync
+                        or manifest.hostBuild
+                        or manifest.preSync
                     )
                 else:
                     manifest.hostBuild = None
@@ -1380,6 +1473,7 @@ class Importer:
         name: str | None = None,
         path_alias: str | None = None,
         on_conflict: str = "rename",
+        visibility: Any = None,
     ) -> ImportResult:
         """从本机文件夹源导入实例（IMP-047）。
 
@@ -1397,6 +1491,7 @@ class Importer:
                 name=name,
                 path_alias=path_alias,
                 on_conflict=on_conflict,
+                visibility=visibility,
             )
 
     def _import_from_dir_locked(
@@ -1406,6 +1501,7 @@ class Importer:
         name: str | None = None,
         path_alias: str | None = None,
         on_conflict: str = "rename",
+        visibility: Any = None,
     ) -> ImportResult:
         from local_webpage_access.folder_source import (
             compute_source_hash,
@@ -1423,12 +1519,16 @@ class Importer:
         tmp_zip = Path(tmp_zip_path)
         try:
             pack_source_dir(resolved_dir, dest_zip=tmp_zip)
+            from local_webpage_access.visibility_store import source_identity_for
+
             result = self._import_zip_locked(
                 tmp_zip,
                 name=name or resolved_dir.name,
                 path_alias=path_alias,
                 on_conflict=on_conflict,
                 id_basis=resolved_dir.name,
+                visibility=visibility,
+                _source_identity=source_identity_for("folder", path=str(resolved_dir)),
             )
         finally:
             with contextlib.suppress(OSError):
@@ -1465,6 +1565,7 @@ class Importer:
         allow_source_dir_change: bool = False,
         expected_revision: int | None = None,
         ignore_alias_guard: bool = False,
+        confirm_continue_public: bool = False,
     ) -> UpdateResult:
         """从关联文件夹源更新实例（IMP-047）。
 
@@ -1519,6 +1620,7 @@ class Importer:
                 allow_source_dir_change=allow_source_dir_change,
                 expected_revision=expected_revision,
                 ignore_alias_guard=ignore_alias_guard,
+                confirm_continue_public=confirm_continue_public,
             )
 
     def _update_from_dir_locked(
@@ -1534,6 +1636,7 @@ class Importer:
         allow_source_dir_change: bool = False,
         expected_revision: int | None = None,
         ignore_alias_guard: bool = False,
+        confirm_continue_public: bool = False,
     ) -> UpdateResult:
         from local_webpage_access.folder_source import (
             compute_source_hash,
@@ -1637,6 +1740,18 @@ class Importer:
             ) from exc
 
         new_sync_hash = compute_source_hash(source_dir)
+        from local_webpage_access.visibility_store import source_identity_for
+
+        new_source_identity = source_identity_for("folder", path=str(source_dir))
+        guard = _visibility_update_guard(
+            self.registry,
+            instance_id,
+            new_source_identity,
+            source_change_confirmed=allow_source_dir_change,
+            continue_public_confirmed=confirm_continue_public,
+            workspace=self.ws,
+            config=self.config,
+        )
 
         from local_webpage_access.lifecycle import instance_lock
 
@@ -1739,6 +1854,9 @@ class Importer:
                 )
             updated_manifest.touch()
             updated_manifest.save(manifest_path)
+            from local_webpage_access.visibility_service import record_update_source_identity
+
+            record_update_source_identity(self.registry, instance_id, new_source_identity)
             if switching_to_folder or changing_source_dir:
                 # 返回值与磁盘身份保持一致（skipped 分支的 result.manifest
                 # 仍是旧身份，调用方按其展示会误导）
@@ -1756,7 +1874,7 @@ class Importer:
             result.source_dir_changed = True
             result.prev_source_dir = prev_source_dir
             result.new_source_dir = str(source_dir)
-
+        result.visibility_public = bool(guard.get("public"))
         return result
 
     # ---- GitHub 源导入与更新（IMP-065）---------------------------------------
@@ -1771,6 +1889,7 @@ class Importer:
         path_alias: str | None = None,
         on_conflict: str = "error",
         clone_url: str | None = None,
+        visibility: Any = None,
     ) -> ImportResult:
         """从 GitHub 仓库一键导入实例（IMP-065 §17.2）。
 
@@ -1803,6 +1922,7 @@ class Importer:
                 path_alias=path_alias,
                 on_conflict=on_conflict,
                 clone_url=clone_url,
+                visibility=visibility,
             )
 
     def _import_from_git_locked(
@@ -1815,6 +1935,7 @@ class Importer:
         path_alias: str | None = None,
         on_conflict: str = "error",
         clone_url: str | None = None,
+        visibility: Any = None,
     ) -> ImportResult:
         from local_webpage_access import git_source
         from local_webpage_access.folder_source import pack_source_dir
@@ -1854,12 +1975,16 @@ class Importer:
                             f"仓库 {target.url} 中不存在子目录 {subdir!r}；请核对 --subdir",
                         )
                 pack_source_dir(pack_root, dest_zip=tmp_zip)
+                from local_webpage_access.visibility_store import source_identity_for
+
                 result = self._import_zip_locked(
                     tmp_zip,
                     name=name or target.repo,
                     path_alias=path_alias,
                     on_conflict=on_conflict,
                     id_basis=target.repo,
+                    visibility=visibility,
+                    _source_identity=source_identity_for("git", repo=target.url, subdir=subdir),
                 )
 
                 # 写回 git 身份（§17.2.1：staging 恒不落 sourceDirPath）。
@@ -1913,6 +2038,7 @@ class Importer:
         ref: str | None = None,
         subdir: str | None = None,
         allow_source_change: bool = False,
+        confirm_continue_public: bool = False,
     ) -> UpdateResult:
         """从 GitHub 远端更新 git 源实例（IMP-065 §17.2.3 / 065.15–18）。
 
@@ -1969,6 +2095,7 @@ class Importer:
                 ref=ref,
                 subdir=subdir,
                 allow_source_change=allow_source_change,
+                confirm_continue_public=confirm_continue_public,
             )
 
     def _update_from_git_locked(
@@ -1987,6 +2114,7 @@ class Importer:
         ref: str | None = None,
         subdir: str | None = None,
         allow_source_change: bool = False,
+        confirm_continue_public: bool = False,
     ) -> UpdateResult:
         from local_webpage_access import git_source
         from local_webpage_access.folder_source import pack_source_dir
@@ -2058,8 +2186,20 @@ class Importer:
                 stored_subdir = subdir
 
         target = git_source.parse_github_url(url) if url is not None else None
+        guard: dict[str, Any] = {"public": False}
         if switching_to_git:
             assert target is not None  # 切源路径 url 必传（上方已校验）
+            from local_webpage_access.visibility_store import source_identity_for
+
+            guard = _visibility_update_guard(
+                self.registry,
+                instance_id,
+                source_identity_for("git", repo=target.url, subdir=stored_subdir),
+                source_change_confirmed=allow_source_change,
+                continue_public_confirmed=confirm_continue_public,
+                workspace=self.ws,
+                config=self.config,
+            )
         else:
             # 非切源路径：上方校验已保证 git 身份字段齐全（否则已 raise 或转入切源）
             assert stored_url and stored_ref and stored_kind and stored_commit
@@ -2072,14 +2212,22 @@ class Importer:
                 )
             if target is None:
                 target = git_source.parse_github_url(stored_url)
+            from local_webpage_access.visibility_store import source_identity_for
+
+            guard = _visibility_update_guard(
+                self.registry,
+                instance_id,
+                source_identity_for("git", repo=target.url, subdir=stored_subdir),
+                source_change_confirmed=allow_source_change,
+                continue_public_confirmed=confirm_continue_public,
+                workspace=self.ws,
+                config=self.config,
+            )
 
             # 显式重复传入同一 ref/subdir 不是换源；仍应探测远端 OID 并走同提交短路。
             retargeted = bool(
                 (ref is not None and ref != getattr(old_manifest, "sourceGitRef", None))
-                or (
-                    subdir is not None
-                    and subdir != getattr(old_manifest, "sourceGitSubdir", None)
-                )
+                or (subdir is not None and subdir != getattr(old_manifest, "sourceGitSubdir", None))
             )
             if stored_kind == "commit" and not retargeted:
                 remote_oid = stored_commit
@@ -2196,6 +2344,13 @@ class Importer:
                 updated.sourceSyncHash = None
             updated.touch()
             updated.save(manifest_path)
+            from local_webpage_access.visibility_service import record_update_source_identity
+
+            record_update_source_identity(
+                self.registry,
+                instance_id,
+                source_identity_for("git", repo=target.url, subdir=stored_subdir),
+            )
             # 内存结果与磁盘身份保持一致（与 import_from_git 同约定：git 路径
             # 消费方多，不留陈旧 commit/ref 的 in-memory manifest）。_update_zip_locked
             # 返回的 manifest 在 apply_detection_to_manifest 透传的仍是旧 commit。
@@ -2215,6 +2370,7 @@ class Importer:
                     "update",
                     f"git 源更新：{stored_url}（{new_kind} {new_ref} @ {new_commit[:12]}）",
                 )
+        result.visibility_public = bool(guard.get("public"))
         return result
 
     @staticmethod
@@ -2504,9 +2660,7 @@ class Importer:
                 alias,
             )
             return exempt
-        self._assert_alias_no_absolute_spa_assets(
-            current_dir, alias=alias, instance_id=instance_id
-        )
+        self._assert_alias_no_absolute_spa_assets(current_dir, alias=alias, instance_id=instance_id)
         return None
 
     def _assert_alias_no_absolute_spa_assets(
@@ -2603,8 +2757,10 @@ def _is_vite_source_entry(current_dir: Path, *, alias: str | None = None) -> boo
             parsed = urlsplit(src)
         except ValueError:
             continue
-        if parsed.scheme or parsed.netloc or not re.fullmatch(
-            r"/src/main\.[cm]?[jt]sx?", parsed.path
+        if (
+            parsed.scheme
+            or parsed.netloc
+            or not re.fullmatch(r"/src/main\.[cm]?[jt]sx?", parsed.path)
         ):
             continue
         if (index.parent / parsed.path.lstrip("/")).is_file():
@@ -3116,9 +3272,7 @@ def apply_detection_to_manifest(
     # 身份保留才不会把「源码已换、镜像仍旧」误判为「未变」而走轻量 start。
     # 深拷贝避免与旧 manifest 共享可变结构。
     fresh.lastOperation = copy.deepcopy(getattr(manifest, "lastOperation", None))
-    fresh.deploymentFingerprints = copy.deepcopy(
-        getattr(manifest, "deploymentFingerprints", None)
-    )
+    fresh.deploymentFingerprints = copy.deepcopy(getattr(manifest, "deploymentFingerprints", None))
     # issue #23：buildHooks / preStart 是用户在 manifest 的显式配置，不从
     # zip 推导；build_manifest_from_detection 默认 [] / None，不透传会让
     # scan / import --update / rebuild --sync / update_from_git（汇入

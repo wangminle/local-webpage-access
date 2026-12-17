@@ -1,0 +1,1 @@
+document.body.dataset.asset = "LWA-SAMPLE-ROOT-BETA-ASSET-9d1e";

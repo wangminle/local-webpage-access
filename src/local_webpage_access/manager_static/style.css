@@ -1128,3 +1128,45 @@ table.instances td:first-child { padding-left: 16px; }
 @media (prefers-reduced-motion: reduce) {
   .address-toggle-track::after { transition: none; }
 }
+
+/* W11：网络可见范围面板 */
+.visibility-panel { margin-bottom: 16px; }
+.visibility-panel .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.visibility-fieldset {
+  margin: 12px 0;
+  padding: 10px 12px;
+  border: 1px solid #dfe3e9;
+  border-radius: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.visibility-fieldset legend { padding: 0 6px; font-weight: 600; }
+.visibility-fieldset label { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; }
+.visibility-fieldset input[type="text"],
+.visibility-fieldset input[type="number"],
+.visibility-fieldset select {
+  min-height: 30px;
+  padding: 3px 6px;
+  border: 1px solid #cfd6e0;
+  border-radius: 6px;
+  font-size: 13px;
+}
+.visibility-instance-row {
+  width: 100%;
+  padding: 8px 0;
+  border-top: 1px dashed #e5e9ef;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.visibility-instance-row:first-of-type { border-top: 0; }
+.visibility-preview { width: 100%; font-size: 12px; color: #4b5563; }
+.visibility-public-risk { width: 100%; color: #b42318; font-weight: 600; }
+@media (max-width: 720px) {
+  .visibility-fieldset { align-items: stretch; flex-direction: column; }
+  .visibility-fieldset label { width: 100%; }
+  .visibility-instance-row { align-items: stretch; flex-direction: column; }
+}

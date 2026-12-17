@@ -167,8 +167,7 @@ def reject_alias_if_absolute_spa_assets(
         sample = ", ".join(scan.warn_paths[:3])
         more = "…" if len(scan.warn_paths) > 3 else ""
         log.warning(
-            "入口 HTML 含提示型绝对路径引用（别名 /%s/ 下可能 404，不拦截）："
-            "%s%s（实例 %s）",
+            "入口 HTML 含提示型绝对路径引用（别名 /%s/ 下可能 404，不拦截）：%s%s（实例 %s）",
             alias,
             sample,
             more,
@@ -397,6 +396,56 @@ def _raise_verify(
     raise err
 
 
+def _visibility_alias_probe_hosts(
+    workspace: Workspace,
+    config: Config,
+    alias: str,
+    instance_id: str,
+    *,
+    port: int,
+    scheme: str,
+) -> list[str]:
+    """新模型别名实际监听的入口地址（LAN / Tailscale / 公网专用入口）。
+
+    路径别名在新模型编译为私网/公网专用入口路由，只绑定真实网卡地址，
+    回环 127.0.0.1 不再监听；旧模型无 visibility 段时保持原有回环探测。
+    """
+    from local_webpage_access.visibility_runtime import uses_visibility_model
+
+    if not uses_visibility_model(config):
+        return []
+    db_path = getattr(workspace, "db_path", None)
+    if db_path is None or not db_path.is_file():
+        return []
+    try:
+        from local_webpage_access.visibility_routes import compile_workspace_routes_from_state
+
+        reg = Registry(db_path)
+        try:
+            # compile 会读取/初始化 workspace_id（必要时写入 workspace_meta），
+            # 不能使用只读连接；新模型配置下 open() 不会触发旧库降级保护。
+            reg.open()
+            plan = compile_workspace_routes_from_state(workspace, config, reg)
+        finally:
+            reg.close()
+    except Exception as exc:  # noqa: BLE001 — 无法编译时交给原有回环探测如实失败
+        log.debug("别名活验证读取可见范围路由失败：%s", exc)
+        return []
+    hosts: list[str] = []
+    for route in plan.routes:
+        if alias not in route.aliases:
+            continue
+        route_instance = str(route.instance_id or "")
+        if instance_id and route_instance and route_instance != str(instance_id):
+            continue
+        if route.protocol != scheme or int(route.listen_port) != int(port):
+            continue
+        host = str(route.listen_host).strip().strip("[]")
+        if host and host not in hosts:
+            hosts.append(host)
+    return hosts
+
+
 def verify_alias_live(
     config: Config,
     alias: str,
@@ -417,7 +466,7 @@ def verify_alias_live(
     D7 / BUG-758）时入口返回任意非 5xx 即通过，跳过 HTML 与资源探针，
     结果记 ``passed(api-only)``。
     """
-    from local_webpage_access.ports import entry_scheme, lan_entry_port
+    from local_webpage_access.ports import entry_scheme, format_http_host, lan_entry_port
 
     port = lan_entry_port(config)
     if port is None:
@@ -433,9 +482,34 @@ def verify_alias_live(
         from local_webpage_access.static_gateway import make_https_ssl_context
 
         ssl_ctx = make_https_ssl_context(workspace)
-    base = f"{scheme}://127.0.0.1:{port}"
-    entry_url = f"{base}/{alias}/"
-    ok, code, ctype, body = _http_probe_alias_resource(entry_url, ssl_context=ssl_ctx)
+    candidate_hosts: list[str] = []
+    if workspace is not None:
+        candidate_hosts = _visibility_alias_probe_hosts(
+            workspace, config, alias, instance_id, port=port, scheme=scheme
+        )
+    bases: list[str] = []
+    for candidate_host in candidate_hosts:
+        candidate_base = f"{scheme}://{format_http_host(candidate_host)}:{port}"
+        if candidate_base not in bases:
+            bases.append(candidate_base)
+    if not bases:
+        bases.append(f"{scheme}://127.0.0.1:{port}")
+    attempts: list[tuple[str, str, tuple[bool, int | None, str | None, bytes]]] = []
+    selected: tuple[str, str, tuple[bool, int | None, str | None, bytes]] | None = None
+    for candidate_base in bases:
+        candidate_url = f"{candidate_base}/{alias}/"
+        probe_result = _http_probe_alias_resource(candidate_url, ssl_context=ssl_ctx)
+        attempts.append((candidate_base, candidate_url, probe_result))
+        probe_ok, probe_code = probe_result[0], probe_result[1]
+        if probe_ok or (
+            not serves_ui and probe_code is not None and probe_code < 500
+        ):
+            selected = (candidate_base, candidate_url, probe_result)
+            break
+    if selected is None:
+        base, entry_url, (ok, code, ctype, body) = attempts[0]
+    else:
+        base, entry_url, (ok, code, ctype, body) = selected
     if not serves_ui:
         # D7 / BUG-758/836：纯 API 服务没有 HTML 入口——任何非 5xx 响应（含
         # 401/404 等鉴权或路由语义）即视为别名可用；连接失败与 5xx 仍按分类失败。
@@ -462,13 +536,9 @@ def verify_alias_live(
     live_html = body.decode("utf-8", "replace")
     # BUG-678：始终以本次别名 HTTP 响应做守卫与探针；传入的直达 HTML 只能加严，
     # 不得覆盖实际入口（直达正常、别名仍引用 /assets/... 时会误盖章）。
-    reject_alias_if_absolute_spa_assets(
-        html=live_html, alias=alias, instance_id=instance_id
-    )
+    reject_alias_if_absolute_spa_assets(html=live_html, alias=alias, instance_id=instance_id)
     if entry_html:
-        reject_alias_if_absolute_spa_assets(
-            html=entry_html, alias=alias, instance_id=instance_id
-        )
+        reject_alias_if_absolute_spa_assets(html=entry_html, alias=alias, instance_id=instance_id)
     html = live_html
     paths, coverage = _collect_alias_live_probe_paths_with_coverage(html, alias)
     for path in paths:
@@ -502,10 +572,7 @@ def verify_alias_live(
 
 def _alias_previously_verified(manifest: InstanceManifest, alias: str) -> bool:
     """issue #21：别名是否通过过至少一次活验证（标记匹配当前别名）。"""
-    return bool(
-        manifest.aliasLiveVerifiedAt
-        and manifest.aliasLiveVerifiedFor == alias
-    )
+    return bool(manifest.aliasLiveVerifiedAt and manifest.aliasLiveVerifiedFor == alias)
 
 
 def _stamp_alias_guard(manifest: InstanceManifest, result: str) -> None:
@@ -771,8 +838,9 @@ def _apply_gateway_alias(
 ) -> tuple[bool, bool]:
     """运行中实例同步 Caddy 别名片段。返回 (alias_entry_enabled, gateway_reloaded)。
 
-    须在 manifest/registry 落盘**之前**调用：reload 失败时回滚别名片段并抛
-    :class:`GatewayError`，调用方不得持久化新别名。
+    旧模型须在 manifest/registry 落盘**之前**调用：reload 失败时回滚别名片段并抛
+    :class:`GatewayError`，调用方不得持久化新别名。新模型在专用分支中先落盘，
+    再通过统一清单同步与失败恢复，不经过这里的片段导入流程。
 
     静态站点（``runtime=shared-static``）仅在 ``gateway.is_enabled`` 时同步，
     与既有行为一致；容器实例（``runtime=docker-compose``，IMP-014）由 Docker
@@ -883,21 +951,23 @@ def set_instance_path_alias(
     ``require_desired_alias``：锁内重读后若期望别名已变（用户并发 clear），则中止。
     """
     from local_webpage_access.lifecycle import instance_lock
+    from local_webpage_access.visibility_service import visibility_operation_lock
 
     if alias is not None:
         alias = alias.strip() or None
 
-    with path_alias_lock(workspace):
-        with instance_lock(workspace, instance_id):
-            return _set_instance_path_alias_locked(
-                workspace,
-                config,
-                registry,
-                instance_id,
-                alias,
-                skip_compat_check=skip_compat_check,
-                require_desired_alias=require_desired_alias,
-            )
+    with visibility_operation_lock(workspace):
+        with path_alias_lock(workspace):
+            with instance_lock(workspace, instance_id):
+                return _set_instance_path_alias_locked(
+                    workspace,
+                    config,
+                    registry,
+                    instance_id,
+                    alias,
+                    skip_compat_check=skip_compat_check,
+                    require_desired_alias=require_desired_alias,
+                )
 
 
 def _enrich_alias_rejection_with_findings(
@@ -913,14 +983,16 @@ def _enrich_alias_rejection_with_findings(
     """
     findings = getattr(manifest, "compatibilityFindings", None) or []
     related = [
-        f
-        for f in findings
-        if getattr(f, "checkId", "") == "CHK-P03" and getattr(f, "file", None)
+        f for f in findings if getattr(f, "checkId", "") == "CHK-P03" and getattr(f, "file", None)
     ]
     if not related:
         return exc
     # LwaError.__str__ 自带 [CODE] 前缀；拼接须用原始 message，避免双重前缀。
-    lines = [exc.message or str(exc), "", "—— 预检线索（advisory，导入期静态扫描，不改变上述拒绝原因）——"]
+    lines = [
+        exc.message or str(exc),
+        "",
+        "—— 预检线索（advisory，导入期静态扫描，不改变上述拒绝原因）——",
+    ]
     for f in related[:3]:
         loc = f"{f.file}:{f.line}" if f.line else str(f.file)
         lines.append(f"  · {f.title}（{loc}）")
@@ -1027,6 +1099,151 @@ def _append_lwa_build_hint(
     return enriched
 
 
+def _set_visibility_alias_locked(
+    workspace: Workspace,
+    config: Config,
+    registry: Registry,
+    manifest: InstanceManifest,
+    alias: str | None,
+    *,
+    current: str | None,
+    host_port: int | None,
+    html: str | None,
+    html_verified: bool,
+    html_warnings: tuple[str, ...],
+    skip_compat_check: bool,
+    release_failed_retraction: Any,
+) -> PathAliasResult:
+    from local_webpage_access.visibility_gateway_adapter import StaticVisibilityGateway
+    from local_webpage_access.visibility_routes import refresh_workspace_route_manifest
+
+    previous = manifest.model_copy(deep=True)
+    mpath = workspace.app_manifest_path(manifest.id)
+    runtime = manifest.runtime.value
+    gateway = StaticGateway(workspace, config)
+    should_apply = bool(
+        host_port is not None
+        and gateway.detect_backend() == "caddy"
+        and (runtime == Runtime.DOCKER_COMPOSE.value or gateway.is_enabled(manifest.id))
+    )
+    apply_attempted = False
+
+    def persist(value: InstanceManifest) -> None:
+        value.save(mpath)
+        registry.upsert_from_manifest(value)
+
+    def apply_latest() -> None:
+        nonlocal apply_attempted
+        apply_attempted = True
+        StaticVisibilityGateway(workspace, config).sync_workspace_routes()
+
+    def restore_previous(*, keep_desired: bool) -> bool:
+        restored = previous.model_copy(deep=True)
+        if keep_desired:
+            restored.desiredAlias = alias
+        try:
+            persist(restored)
+            if apply_attempted:
+                apply_latest()
+            return True
+        except Exception as rollback_exc:  # noqa: BLE001
+            log.error("别名变更失败后恢复旧路由失败：%s", rollback_exc)
+            with contextlib.suppress(Exception):
+                from local_webpage_access.visibility_apply import _write_state, read_apply_state
+
+                state = read_apply_state(workspace) or {}
+                state.update(
+                    {
+                        "status": "unknown",
+                        "stage": "alias_rollback_failed",
+                        "error": str(rollback_exc),
+                        "block_reuse": True,
+                        "updated_at": now_iso(),
+                    }
+                )
+                _write_state(workspace, state)
+            return False
+
+    _apply_manifest_alias(manifest, config, alias)
+    manifest.desiredAlias = alias
+    live_verified = False
+    compat_skipped = False
+    verify_outcome: AliasLiveVerifyResult | None = None
+    gateway_reloaded = False
+    try:
+        persist(manifest)
+        if should_apply:
+            apply_latest()
+            gateway_reloaded = True
+        else:
+            refresh_workspace_route_manifest(workspace, config, registry)
+        if alias is not None and gateway_reloaded:
+            if skip_compat_check:
+                compat_skipped = True
+                registry.add_event(
+                    manifest.id,
+                    "path-alias",
+                    f"别名 /{alias}/ 活验证已跳过（--skip-compat-check）",
+                )
+            else:
+                contract = getattr(manifest, "capabilityContract", None) or {}
+                verify_outcome = verify_alias_live(
+                    config,
+                    alias,
+                    entry_html=html if html_verified else None,
+                    instance_id=manifest.id,
+                    workspace=workspace,
+                    serves_ui=bool(contract.get("servesUi", True)),
+                )
+                live_verified = True
+    except Exception as exc:
+        if restore_previous(keep_desired=isinstance(exc, RecognitionError)):
+            release_failed_retraction("visibility alias apply/verification failed")
+        raise
+
+    if alias is not None and live_verified:
+        manifest.aliasLiveVerifiedAt = now_iso()
+        manifest.aliasLiveVerifiedFor = alias
+    if alias is not None:
+        if live_verified:
+            _stamp_alias_guard(
+                manifest,
+                "passed(api-only)" if (verify_outcome and verify_outcome.api_only) else "passed",
+            )
+            if verify_outcome is not None:
+                manifest.aliasProbeCoverage = verify_outcome.coverage.to_dict()
+        elif compat_skipped:
+            _stamp_alias_guard(manifest, "skipped(显式跳过)")
+        elif html is None:
+            _stamp_alias_guard(manifest, "skipped(实例未运行)")
+        elif html_verified:
+            _stamp_alias_guard(manifest, "passed")
+    try:
+        manifest.save(mpath)
+    except Exception:
+        if restore_previous(keep_desired=False):
+            release_failed_retraction("visibility alias final save failed")
+        raise
+    registry.add_event(
+        manifest.id,
+        "path-alias",
+        f"路径别名：{current or '(无)'} → {alias or '(无)'}",
+    )
+    route_url = manifest.network.routeUrl if manifest.network else None
+    return PathAliasResult(
+        instance_id=manifest.id,
+        alias=alias,
+        route_url=route_url,
+        alias_entry_enabled=bool(alias and gateway_reloaded),
+        gateway_reloaded=gateway_reloaded,
+        unchanged=False,
+        html_verified=html_verified,
+        html_warnings=html_warnings,
+        live_verified=live_verified,
+        compat_check_skipped=compat_skipped,
+    )
+
+
 def _set_instance_path_alias_locked(
     workspace: Workspace,
     config: Config,
@@ -1087,7 +1304,11 @@ def _set_instance_path_alias_locked(
 
     if alias is not None:
         # 锁内再查一次，消除 TOCTOU（BUG-167）
-        existing = set(registry.list_route_hosts(exclude_instance=instance_id).keys())
+        from local_webpage_access.visibility_store import reserved_aliases
+
+        # 保留账本（含本工作区/本实例自己的未核实保留与主机账本）一律不得复用。
+        reserved_names = set(reserved_aliases(registry).keys())
+        existing = set(registry.list_route_hosts(exclude_instance=instance_id).keys()) | reserved_names
         validate_path_alias(alias, existing_aliases=existing)
         # IMP-022（WBS-20260708 阶段4.1）：路径别名依赖 Caddy 统一入口
         # （:{staticGatewayPort} 的 import 块），builtin 多端口模式无统一入口，
@@ -1140,17 +1361,72 @@ def _set_instance_path_alias_locked(
     fragment_path = workspace.app_alias_config(instance_id)
     had_fragment = fragment_path.is_file()
     previous_fragment = fragment_path.read_text(encoding="utf-8") if had_fragment else None
+    retraction_created = False
+    if current and current != alias:
+        from local_webpage_access.visibility_store import (
+            release_reservation,
+            reserve_alias_retraction,
+            reserved_aliases,
+        )
+
+        was_reserved = current in reserved_aliases(registry)
+        reserve_alias_retraction(
+            registry,
+            instance_id,
+            current,
+            reason=f"alias changed/cleared: {current} -> {alias or '(none)'}",
+        )
+        retraction_created = not was_reserved
+
+        def _release_failed_retraction(reason: str) -> None:
+            if not retraction_created:
+                return
+            with contextlib.suppress(Exception):
+                release_reservation(
+                    registry,
+                    port=0,
+                    alias=current,
+                    verified_clear=True,
+                    confirmed_by="visibility-service",
+                    release_reason=f"alias change failed and rolled back; old alias retained ({reason})",
+                )
+
+    else:
+        def _release_failed_retraction(reason: str) -> None:  # noqa: ARG001
+            return
+
+    from local_webpage_access.visibility_runtime import uses_visibility_model
+
+    if uses_visibility_model(config):
+        return _set_visibility_alias_locked(
+            workspace,
+            config,
+            registry,
+            manifest,
+            alias,
+            current=current,
+            host_port=host_port,
+            html=html,
+            html_verified=html_verified,
+            html_warnings=html_warnings,
+            skip_compat_check=skip_compat_check,
+            release_failed_retraction=_release_failed_retraction,
+        )
 
     # 运行中 + Caddy：先网关重载，成功后再活验证与落盘
-    alias_entry_enabled, gateway_reloaded = _apply_gateway_alias(
-        workspace,
-        config,
-        instance_id,
-        alias,
-        host_port,
-        previous_alias=current,
-        runtime=runtime.value,
-    )
+    try:
+        alias_entry_enabled, gateway_reloaded = _apply_gateway_alias(
+            workspace,
+            config,
+            instance_id,
+            alias,
+            host_port,
+            previous_alias=current,
+            runtime=runtime.value,
+        )
+    except Exception:
+        _release_failed_retraction("gateway reload failed")
+        raise
 
     live_verified = False
     compat_skipped = False
@@ -1186,6 +1462,7 @@ def _set_instance_path_alias_locked(
                     had_fragment=had_fragment,
                     previous_fragment=previous_fragment,
                 )
+                _release_failed_retraction("live verification failed")
                 if alias is not None:
                     manifest.desiredAlias = alias
                     with contextlib.suppress(Exception):
@@ -1206,7 +1483,8 @@ def _set_instance_path_alias_locked(
     if alias is not None:
         if live_verified:
             _stamp_alias_guard(
-                manifest, "passed(api-only)" if (verify_outcome and verify_outcome.api_only) else "passed"
+                manifest,
+                "passed(api-only)" if (verify_outcome and verify_outcome.api_only) else "passed",
             )
             if verify_outcome is not None:
                 manifest.aliasProbeCoverage = verify_outcome.coverage.to_dict()
@@ -1238,6 +1516,7 @@ def _set_instance_path_alias_locked(
                 )
             except Exception as rollback_exc:  # noqa: BLE001
                 log.warning("manifest 保存失败后的别名回滚也失败：%s", rollback_exc)
+            _release_failed_retraction("manifest save failed")
         raise
 
     # 持久化别名到对应子表：静态站点 / 容器实例（IMP-014 容器别名落 containers 表）
@@ -1251,6 +1530,10 @@ def _set_instance_path_alias_locked(
         "path-alias",
         f"路径别名：{current or '(无)'} → {alias or '(无)'}",
     )
+    with contextlib.suppress(Exception):
+        from local_webpage_access.visibility_routes import refresh_workspace_route_manifest
+
+        refresh_workspace_route_manifest(workspace, config, registry)
 
     route_url = manifest.network.routeUrl if manifest.network else None
 

@@ -75,6 +75,20 @@ class DockerOfferResult:
 
 
 @dataclass
+class CaddyOfferResult:
+    """init/setup 共用的 Caddy 检测、选择、安装与复检结果（W03.06）。"""
+
+    messages: list[str]
+    status: str = "missing"  # ok|missing|outdated|skipped|installed|failed
+    attempted: bool = False
+    script_ok: bool | None = None
+    recheck_ok: bool | None = None
+    version: str | None = None
+    binary: str | None = None
+    restricted: bool = False
+
+
+@dataclass
 class FullBootstrapResult:
     ok: bool
     planned: list[InstallPlanItem]
@@ -148,21 +162,13 @@ def resolve_install_script(kind: InstallKind, plat: str | None = None) -> Path:
                 if path.is_file():
                     data = path.read_bytes()
                     digest = hashlib.sha256(data).hexdigest()
-                    cache = (
-                        Path.home()
-                        / ".cache"
-                        / "lwa"
-                        / "install-scripts"
-                        / f"{name}.{digest}"
-                    )
+                    cache = Path.home() / ".cache" / "lwa" / "install-scripts" / f"{name}.{digest}"
                     cache.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                     os.chmod(cache.parent, 0o700)
                     cached = _verified_cached_script(cache, digest)
                     if cached is not None:
                         return cached
-                    tmp = cache.with_name(
-                        f".{cache.name}.{os.getpid()}.{os.urandom(8).hex()}.tmp"
-                    )
+                    tmp = cache.with_name(f".{cache.name}.{os.getpid()}.{os.urandom(8).hex()}.tmp")
                     fd = os.open(
                         tmp,
                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
@@ -421,9 +427,7 @@ def _default_subprocess_run(
             if _group_alive():
                 _signal_group(signal.SIGKILL)
             reap_deadline = time.monotonic() + 5.0
-            while (
-                proc.poll() is None or _group_alive()
-            ) and time.monotonic() < reap_deadline:
+            while (proc.poll() is None or _group_alive()) and time.monotonic() < reap_deadline:
                 time.sleep(0.02)
         returncode = proc.wait()
     finally:
@@ -687,7 +691,9 @@ def run_full_bootstrap(
                     exit_code=1,
                     service_user=service_user,
                 )
-        log_path = _bootstrap_log_path(workspace_root) if runner is None and workspace_root else None
+        log_path = (
+            _bootstrap_log_path(workspace_root) if runner is None and workspace_root else None
+        )
         run = runner or (lambda cmd: _default_subprocess_run(cmd, log_path=log_path))
         for idx, item in enumerate(planned):
             messages.append(f"执行：bash {item.script}")
@@ -954,7 +960,9 @@ def _request_manager_capability_refresh(workspace_root: Path, messages: list[str
         config = load_config(ws)
     except Exception:  # noqa: BLE001
         return False
-    host = _health_check_host(str(getattr(config, "managerHost", "") or "0.0.0.0"))
+    from local_webpage_access.manager_service import _effective_manager_host
+
+    host = _health_check_host(_effective_manager_host(config))
     port = int(getattr(config, "managerPort", 0) or 17800)
     # BUG-628：IPv6 字面量须加方括号（managerHost=:: 时 _health_check_host 得
     # ::1，裸拼 host:port 因冒号歧义产生非法 URL，重探静默失败提前返回旧报告）。
@@ -1083,6 +1091,196 @@ def _persist_full_config(workspace_root: Path, service_user: str, *, ready: bool
         )
 
 
+_CADDY_RECOMMEND_PROMPT = (
+    "强烈推荐安装 Caddy，以使用路径别名、HTTPS 和远程访问控制。现在安装吗？[Y/n] "
+)
+
+
+def _system_caddy_service_active(
+    platform: str | None = None,
+    runner: SubprocessRunner = _default_runner,
+) -> str | None:
+    """Linux 已有系统 caddy.service 时返回说明；默认推荐流程不得停用/接管。"""
+    try:
+        script_plat = _script_platform(platform)
+    except FileNotFoundError:
+        return None
+    if script_plat != "linux" or shutil.which("systemctl") is None:
+        return None
+    for action in ("is-active", "is-enabled"):
+        try:
+            result = runner(["systemctl", action, "caddy.service"])
+        except Exception:  # noqa: BLE001
+            continue
+        value = (result.stdout or "").strip()
+        if result.returncode == 0 and value in ("active", "enabled", "enabled-runtime"):
+            return f"检测到已有系统 caddy.service（{action}={value}），默认推荐流程不接管或停止已有服务"
+    return None
+
+
+def maybe_offer_caddy_install(
+    *,
+    platform: str | None = None,
+    install_caddy: bool | None = None,
+    confirm: Callable[[str], bool] | None = None,
+    runner: Callable[..., subprocess.CompletedProcess] | None = None,
+    detect_runner: SubprocessRunner = _default_runner,
+) -> CaddyOfferResult:
+    """init 与 setup 共用的 Caddy 检测/选择/安装/复检流程。
+
+    * 已满足最低版本：跳过安装，仅核对路径；不接管/重载已有服务；
+    * 缺失：交互默认选中"是"（回车安装）；非交互/JSON 默认不弹问题不隐式安装；
+    * 版本过低：先说明升级影响并单独确认；
+    * 显式 ``install_caddy`` True/False 供脚本使用；只装 Caddy，不触发 Docker/full。
+    默认推荐流程不直接沿用 Linux 脚本停用系统 caddy.service 的副作用。
+    """
+    messages: list[str] = []
+    plat = _script_platform(platform)
+    state = detect_caddy(runner=detect_runner)
+    binary = shutil.which("caddy")
+    if state.status == "ok":
+        messages.append(
+            f"Caddy 已满足最低要求（{state.version or '?'}"
+            f"{'，路径 ' + binary if binary else ''}），跳过安装。"
+        )
+        return CaddyOfferResult(
+            messages=messages,
+            status="ok",
+            version=state.version,
+            binary=binary,
+        )
+    script = resolve_install_script("caddy", plat)
+    if install_caddy is False:
+        messages.append(f"已跳过 Caddy 安装（当前 {state.status}）。需要时执行：bash {script}")
+        return CaddyOfferResult(
+            messages=messages,
+            status="skipped",
+            version=state.version,
+            binary=binary,
+            restricted=True,
+        )
+
+    if state.status == "outdated":
+        impact = (
+            f"检测到 Caddy {state.version} 低于最低要求 {MIN_CADDY_VERSION}。"
+            "升级可能影响本机其他使用 Caddy 的服务，默认推荐流程不会接管或停止已有服务。"
+        )
+        prompt = impact + f"是否执行升级脚本（{script}）？[y/N] "
+        default_yes = False
+    else:
+        impact = f"未检测到 Caddy（需要 ≥ {MIN_CADDY_VERSION}）。"
+        prompt = _CADDY_RECOMMEND_PROMPT
+        default_yes = True
+
+    do_install = install_caddy is True
+    if install_caddy is None:
+        if _stdin_is_interactive():
+            if confirm is not None:
+                do_install = bool(confirm(prompt))
+            else:
+                raw = input(prompt).strip().lower()
+                if raw == "":
+                    do_install = default_yes
+                else:
+                    do_install = raw in {"y", "yes"}
+        else:
+            messages.append(
+                f"非交互终端：跳过 Caddy 安装询问（当前 {state.status}）。"
+                f"需要时可执行：bash {script} 或 lwa setup --install-caddy"
+            )
+            return CaddyOfferResult(
+                messages=messages,
+                status="skipped",
+                version=state.version,
+                binary=binary,
+                restricted=True,
+            )
+    if not do_install:
+        messages.append(f"已跳过 Caddy 安装（当前 {state.status}）。需要时执行：bash {script}")
+        return CaddyOfferResult(
+            messages=messages,
+            status="skipped",
+            version=state.version,
+            binary=binary,
+            restricted=True,
+        )
+
+    conflict = _system_caddy_service_active(platform, detect_runner)
+    if conflict:
+        messages.append(conflict + "；已停止安装，请交由运维处理。")
+        return CaddyOfferResult(
+            messages=messages,
+            status="failed",
+            version=state.version,
+            binary=binary,
+            restricted=True,
+        )
+    if state.status == "outdated" and binary:
+        try:
+            system_dirs = {Path("/usr/bin").resolve(), Path("/usr/sbin").resolve()}
+            if Path(binary).resolve().parent in system_dirs:
+                messages.append(
+                    f"检测到系统目录中的旧版 Caddy {state.version or 'unknown'}（{binary}）；"
+                    "默认推荐流程不直接覆盖系统包二进制，请使用发行版包管理器升级或交由运维处理。"
+                )
+                return CaddyOfferResult(
+                    messages=messages,
+                    status="failed",
+                    version=state.version,
+                    binary=binary,
+                    restricted=True,
+                )
+        except OSError:
+            pass
+    if state.status == "outdated":
+        messages.append(impact)
+
+    messages.append(f"执行：bash {script}")
+    run = runner or _default_subprocess_run
+    cmd = ["bash", str(script)]
+    if runner is None:
+        import os as _os
+
+        env = dict(_os.environ)
+        env["LWA_CADDY_PRESERVE_SYSTEM_SERVICE"] = "1"
+        result = run(cmd, env=env)
+    else:
+        result = run(cmd)
+    if result.returncode != 0:
+        messages.append(
+            f"Caddy 安装脚本失败（exit {result.returncode}）" + _script_failure_detail(result)
+        )
+        return CaddyOfferResult(
+            messages=messages,
+            status="failed",
+            attempted=True,
+            script_ok=False,
+            recheck_ok=False,
+            version=state.version,
+            binary=binary,
+            restricted=True,
+        )
+    after = detect_caddy(runner=detect_runner)
+    recheck = after.status == "ok"
+    if not recheck:
+        messages.append(
+            f"安装脚本已执行，但复检未通过：caddy={after.status}"
+            f"（{after.version or after.detail or '未知'}）"
+        )
+    else:
+        messages.append(f"Caddy 安装并复检通过：{after.version}（路径 {shutil.which('caddy')}）。")
+    return CaddyOfferResult(
+        messages=messages,
+        status="installed" if recheck else "failed",
+        attempted=True,
+        script_ok=True,
+        recheck_ok=recheck,
+        version=after.version,
+        binary=shutil.which("caddy"),
+        restricted=not recheck,
+    )
+
+
 def maybe_offer_docker_install(
     *,
     platform: str | None = None,
@@ -1193,6 +1391,7 @@ def format_script_catalog(*, full: bool = False, plat: str | None = None) -> str
 
 __all__ = [
     "BootstrapProfile",
+    "CaddyOfferResult",
     "ComponentNeed",
     "DockerEngineState",
     "DockerOfferResult",
@@ -1202,6 +1401,7 @@ __all__ = [
     "detect_docker_compose",
     "detect_docker_engine",
     "format_script_catalog",
+    "maybe_offer_caddy_install",
     "maybe_offer_docker_install",
     "plan_full_install",
     "resolve_install_script",

@@ -283,3 +283,15 @@ swap=4GB
 * **宿主备选 Node 工具链（DEV-171 / #153）**：`local-web.yml` 的 `nodeFallbackPaths` 接受 Node **可执行文件绝对路径**列表，文件名必须为 `node`，例如 `/usr/local/opt/node@22/bin/node`。默认 Node 已满足项目 `engines.node` 时不切换；失配时逐个执行候选 `node --version`，选择最高兼容版本，并把其父目录前置到该项目安装、宿主前端 build 与 `hostBuild`/`preSync` 的 `PATH`，不改变系统默认 Node 或其他项目。候选不存在、不可执行、版本不可读或均不兼容时不静默忽略，已知默认 Node 失配时，前端构建与 `hostBuild`/`preSync` 均在执行前阻断，只有显式 `nodeEnginesIgnore: true` 才允许继续；该开关不覆盖已找到的兼容备选，自定义预构建命令保持原样，不自动拼接包管理器忽略参数。LWA 不自动安装 Node，也不修改 nvm/fnm 的全局版本；容器镜像选择保持独立。
 * **Node 容器镜像选择**：pnpm 安装命令按版本感知生成——`packageManager` 声明优先（剥离 corepack `+sha512` 后缀），无声明时按 `pnpm-lock.yaml` 的 `lockfileVersion` 精确映射生成该锁的 pnpm 世代末版：5.0~5.3 钉 pnpm 6（`6.35.1`）、5.4 钉 pnpm 7（`7.33.7`）、6.0 钉 pnpm 8（`8.15.9`）；`>=9`（corepack 默认 pnpm 可读）、不可读或 `<5`（无可靠映射）保持现状不钉。统一钉 8 对 5.3/5.4 锁会报 `ERR_PNPM_FROZEN_LOCKFILE_WITH_OUTDATED_LOCKFILE`（BUG-966/CHK-485）；钉版形式始终带 `corepack enable &&` 前缀以保证镜像内生成 pnpm shim（BUG-984）。`engines.node` 判定用真实完整版本与区间交集：默认镜像精确版本（如 24.22.1）不满足但与默认 major 线或 22/20/18 线有交集时自动选镜像——交集在线内有上界钉次版本标签（`>=24.0.0 <24.10.0` → `node:24.9-alpine`），延伸到线尾用 moving tag（`>=22.12.0 <23` → `node:22-alpine`）；均无交集保持默认镜像并告警，容器内 engines 校验如实失败（BUG-967）。**宿主构建的 engines 失配默认明确阻断**（不默认忽略）：报错提示兼容 Node 版本，或显式在 `local-web.yml` 设 `nodeEnginesIgnore: true` 后才受控忽略（yarn 1 追加 `--ignore-engines`；pnpm 解除项目 `engine-strict=true`；过旧 Node 缺真实 API 的风险自担）；容器构建不受该开关影响。**Yarn berry（≥2，存在 `.yarn/releases/` 或 yarn.lock 含 `__metadata`）项目在 Node 24 镜像内 fetch 阶段存在上游确定性崩溃**（`The onCancel handler was attached after the promise settled`，yarn/Node24 兼容问题，同源码同锁在 node:22 下通过）：engines 未排除 22 时自动改用 `node:22-alpine`（BUG-987）；若项目 engines 显式排除 22（如 `>=24`），构建仍会失败，需等待上游修复或放宽 engines。依赖中含原生编译包（`sqlite3`、`bcrypt`、`node-sass`、`canvas`、`grpc` 等 node-gyp 类）时自动在镜像依赖层补 `python3`/`make`/`g++`（BUG-986）；识别基于包名边界匹配，`sqlite3-cli` 这类名称相近但非原生编译的包不误判。alpine 的 apk 层默认把仓库主机替换为 `buildMirrors.apkMirror`（china 预置 = 阿里云，`preset: none`/`enabled: false` 不替换；非法主机名不注入）——官方 dl-cdn 在慢网络宿主上确定性撞构建超时（BUG-988）；容器构建超时默认 1800 秒，可用 `local-web.yml` 的 `buildTimeout`（60~21600）调高，与 `hostBuildTimeout` 解耦。
 * **冗余清理**：运行中、期望运行、构建/排队/验证/取消中等过渡态以及配置不可读的实例始终跳过，`allowConfigLoss` 和 `force` 不绕过这条保护。请先停止，或明确选择单实例删除；`redundancyAcknowledged` 实例不会进入冗余候选。
+
+## 可见范围首版已知限制
+
+- **builtin 受限**：`builtin` 仅本机回环静态预览，不支持路径别名、内部 HTTPS、LAN/Tailscale 或公网专用入口；需要远程/公网入口请安装并启用 Caddy。
+- **管理面无公网选项**：管理面只支持 `local` / `lan` / `tailscale`，不提供 `public` 管理路由。
+- **不检测上层代理**：LWA 不探测、不登记代理/域名/隧道/凭据，也不验证外部网络可达性；`loopback` 回源地址不是互联网链接，`direct` 监听不代表公网必达。
+- **无自动公网 DNS/证书**：不接管 80/443、DNS、防火墙、SSH 或 Tailscale 策略；公开前自检中的未知项保持 `unknown`，不会默认通过。
+- **IPv6 与双栈**：授权 IPv4 LAN 不会隐式增加 IPv6 监听；实际双栈环境仍按显式地址族设置。
+- **Tailscale 证据**：无法确认本机路径/地址归属或处于离线/地址变化时按失败关闭处理，不回退为全网开放；受限平台/用户态环境可能无法启用。
+- **WSL/Windows 跨边界**：经 NAT/转发后来源不可确认时不会获得本机豁免，也不会新增全网转发；相关实机验证需按环境矩阵单独留证。
+- **旧工作区迁移**：不会自动迁移旧工作区；迁移前需只读预览、备份确认；整体恢复需明确确认重开旧端口且不自动启动旧服务。
+- **外部代理/隧道/公网观察点**：项目不修改外部基础设施；真实 LAN 设备、独立 Tailscale 设备、VPS、外部 Caddy、隧道与公网观察点需在受控验收环境单独复核，未验平台不视为已支持。

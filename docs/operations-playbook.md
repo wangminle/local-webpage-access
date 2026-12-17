@@ -725,3 +725,12 @@ cd /abs/NEW && lwa workspace relocate --verify
 - 用 `lwa configure <id>` 查看 buildEnv/别名跟随/重复保留配置；构建参数修改后手动 rebuild。
 - 有意部署的重复实例可执行 `lwa configure <id> --acknowledge-redundancy` 保留；反向选项可撤销。
 - 批量清理前先停止待删实例。`--allow-config-loss` 仅允许损失独立配置，不会突破运行态保护；管理页同样适用。
+
+## 可见范围运维与恢复
+
+- **状态核对**：`lwa access show --json` / `lwa access status --json` 并列显示目标策略、实际路由、运行监听与最近失败，区分已生效、已保存未生效、状态未知、撤回未完成；`lwa doctor` 仅检查 LWA 自身网关/监听/证书，外部可达性保持未知。
+- **管理页远程失联**：本机访问 `http://127.0.0.1:<managerPort>/`，或在有权限终端执行 `lwa manager visibility set local --preview --json` 再携带摘要确认（若本机凭证可用）；不要修改外部代理来绕过鉴权。
+- **重载/网关失败**：保存成功但网关重载失败时，页面/CLI 会显示目标与实际不一致，端口/别名保持占用；排查工作区 Caddy 归属与配置后重试。撤回失败显示“可能仍公开”，需重试或停机排查，不会自动恢复已撤销路由。
+- **单实例撤回**：`lwa access revoke <id> --preview --json` 后确认，仅撤销公网，LAN/Tailscale 私网与其他实例不受影响；如需整体关闭，`lwa access outlet --disable --preview` 预览依赖并确认，重新启用不会复活旧授权。
+- **迁移与恢复**：旧工作区先 `lwa workspace visibility-migrate-preview --json` 核对项目清单、阻断项与替代入口；备份后 `visibility-migrate-apply --preview-digest <digest> --backup-confirmed`。失败进入恢复流程，使用 `visibility-migrate-restore --confirm-old-ports-reopen` 按快照整套恢复，恢复前确认新版服务已停止且不混跑两代服务。
+- **清理**：试验结束撤回测试发布、停止临时网关/浏览器进程，并核对端口、别名与资源保留记录；真实代理/防火墙/DNS 变更不在本项目自动执行范围内。

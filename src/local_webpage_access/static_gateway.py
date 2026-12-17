@@ -174,6 +174,7 @@ def _bootstrap_config_text(admin_port: int | None = None) -> str:
 
 # ---- HTTPS 首版交付（2026-09-18 WBS W02/W08）--------------------------------
 
+
 def caddy_data_root(workspace: Workspace) -> Path:
     """Caddy 数据目录（internal CA 归属工作区，D2）。
 
@@ -368,11 +369,18 @@ def _ensure_workspace_root_ca(workspace: Workspace, binary: str) -> Path:
         _run_openssl(
             binary,
             [
-                "req", "-x509", "-new", "-sha256",
-                "-key", str(key_tmp),
-                "-days", str(_ROOT_CERT_DAYS),
-                "-config", str(cnf),
-                "-out", str(crt_tmp),
+                "req",
+                "-x509",
+                "-new",
+                "-sha256",
+                "-key",
+                str(key_tmp),
+                "-days",
+                str(_ROOT_CERT_DAYS),
+                "-config",
+                str(cnf),
+                "-out",
+                str(crt_tmp),
             ],
             cwd=work,
         )
@@ -475,7 +483,8 @@ def _replace_entry_certificate_files(replacements: list[tuple[Path, Path]]) -> N
             content = destination.read_bytes()
             mode = stat.S_IMODE(destination.stat().st_mode) & 0o777
             originals[destination.name] = {
-                "data": base64.b64encode(content).decode("ascii"), "mode": mode,
+                "data": base64.b64encode(content).decode("ascii"),
+                "mode": mode,
             }
         except FileNotFoundError:
             originals[destination.name] = None
@@ -544,15 +553,25 @@ def _sign_entry_leaf(
         _run_openssl(
             binary,
             [
-                "x509", "-req", "-sha256",
-                "-in", str(csr),
-                "-CA", str(root_crt),
-                "-CAkey", str(root_key),
-                "-set_serial", "0x" + secrets.token_hex(16),
-                "-days", str(_ENTRY_CERT_DAYS),
-                "-extfile", str(ext),
-                "-extensions", "v3_leaf",
-                "-out", str(crt_tmp),
+                "x509",
+                "-req",
+                "-sha256",
+                "-in",
+                str(csr),
+                "-CA",
+                str(root_crt),
+                "-CAkey",
+                str(root_key),
+                "-set_serial",
+                "0x" + secrets.token_hex(16),
+                "-days",
+                str(_ENTRY_CERT_DAYS),
+                "-extfile",
+                str(ext),
+                "-extensions",
+                "v3_leaf",
+                "-out",
+                str(crt_tmp),
             ],
             cwd=work,
         )
@@ -788,6 +807,9 @@ class StaticGateway:
         # BUG-944：本次渲染是否重签了多 SAN 入口证书——证书文件变了而 Caddyfile 文本
         # 未变时 Caddy 会把 reload 当作「配置未变化」跳过，须 ``caddy reload --force``。
         self._entry_cert_renewed = False
+        # W04 新模型：enable 过程中 manifest 尚未落盘时，把当前生成的静态站点
+        # 覆盖项并入统一清单渲染，确保文件服务不会因时序丢失。
+        self._visibility_site_overrides: dict[str, dict[str, Any]] = {}
 
     # ---- 后端探测 -----------------------------------------------------------
 
@@ -796,9 +818,12 @@ class StaticGateway:
 
         IMP-033：仅 Full Profile **禁止**静默降级 builtin；default 档即使配置
         ``staticGateway=caddy``，缺少二进制时仍按 BUG-003 的兼容承诺降级。
+        新模型下回退 builtin 只保留本机回环静态预览，且内部 HTTPS 不可用。
         """
         from local_webpage_access.capability import load_profile_state
+        from local_webpage_access.config import tls_enabled
         from local_webpage_access.errors import GatewayError
+        from local_webpage_access.visibility_runtime import uses_visibility_model
 
         configured = self.config.staticGateway
         profile = getattr(self.config, "profile", None) or "default"
@@ -807,6 +832,7 @@ class StaticGateway:
             if state.get("profile") == "full" and state.get("overall") == "ready":
                 profile = "full"
         strict = profile == "full"
+        new_model = uses_visibility_model(self.config)
 
         if configured == "builtin":
             if profile == "full":
@@ -823,7 +849,15 @@ class StaticGateway:
                     "配置 staticGateway=caddy 但未找到 caddy 可执行文件"
                     "（Full/严格模式禁止降级 builtin）",
                 )
-            log.warning("配置 staticGateway=caddy 但未找到 caddy 可执行文件，降级 builtin")
+            if new_model and tls_enabled(self.config):
+                raise GatewayError(
+                    "未找到 caddy 可执行文件：新模型受限 builtin 预览不支持内部 HTTPS；"
+                    "请安装 Caddy 后重试"
+                )
+            log.warning(
+                "配置 staticGateway=caddy 但未找到 caddy 可执行文件，%s",
+                "新模型回退 builtin 仅提供本机回环静态预览" if new_model else "降级 builtin",
+            )
             return "builtin"
         # 未知/历史值（IMP-067 后 nginx 已在加载层映射 builtin，正常不可达）
         if strict:
@@ -951,43 +985,81 @@ class StaticGateway:
         用户自定义模板）时兜底在 ``file_server`` 前注入。
         """
         template = self._load_template()
+        from local_webpage_access.visibility_runtime import uses_visibility_model
+
+        new_model = uses_visibility_model(self.config)
+        if new_model and "{bind_directive}" not in template:
+            raise GatewayError(
+                "新模型要求自定义站点模板包含 {bind_directive} 占位符以保证仅回环监听",
+                instance_id=instance_id,
+            )
         # 评审-组3：用户改过的模板含多余 {} 时 str.format 抛裸异常，
         # 统一转 GatewayError 并带实例上下文
         try:
             content = template.format(
-            host_port=host_port,
-            bind_directive=self._site_bind_directive(),
-            root=_caddy_quote(str(root).replace("\\", "/")),
-            site_id=instance_id,
-            rate_limit_block=self._rate_limit_directive(instance_id),
-            spa_fallback_block=_spa_fallback_block(spa_fallback),
-            access_log=_caddy_quote(str(self.ws.logs / "static-access.log").replace("\\", "/")),
-        )
+                host_port=host_port,
+                bind_directive=self._site_bind_directive(),
+                root=_caddy_quote(str(root).replace("\\", "/")),
+                site_id=instance_id,
+                rate_limit_block=self._rate_limit_directive(instance_id),
+                spa_fallback_block=_spa_fallback_block(spa_fallback),
+                access_log=_caddy_quote(str(self.ws.logs / "static-access.log").replace("\\", "/")),
+            )
         except (KeyError, ValueError, IndexError) as exc:
             raise GatewayError(
                 f"站点模板渲染失败（检查模板占位符）：{exc}",
                 instance_id=instance_id,
             ) from exc
+        if new_model:
+            wildcard_markers = ("bind 0.0.0.0", "bind ::", "bind [::]")
+            if any(marker in content for marker in wildcard_markers):
+                raise GatewayError(
+                    "渲染后的站点配置含通配 bind，新模型拒绝全网直连",
+                    instance_id=instance_id,
+                )
+            if "bind 127.0.0.1" not in content:
+                raise GatewayError(
+                    "渲染后的站点配置缺少回环 bind，无法保证仅本机访问",
+                    instance_id=instance_id,
+                )
         if spa_fallback and "try_files" not in content:
             content = _inject_spa_fallback(content)
         path = self.site_config_path(instance_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
+        if new_model:
+            self._visibility_site_overrides[instance_id] = {
+                "listenHost": "127.0.0.1",
+                "listenPort": int(host_port),
+                "root": str(root),
+                "spa_fallback": bool(spa_fallback),
+            }
         log.info("已生成站点配置：%s", path)
         return path
 
     def _site_bind_directive(self) -> str:
         """W06：instanceBindHost 收敛时站点块显式 bind（否则通配全接口）。
 
-        返回带缩进的完整指令行（含换行）；用户自定义模板若未包含
-        ``{bind_directive}`` 占位符则不生效（format 忽略未用 kwarg）。
+        新模型强制回环并在模板缺少占位符时拒绝（W03.03）。
         """
+        from local_webpage_access.visibility_runtime import (
+            resolve_static_bind,
+            uses_visibility_model,
+        )
+
+        if uses_visibility_model(self.config):
+            try:
+                bind = resolve_static_bind(self.config)
+            except ValueError as exc:
+                raise GatewayError(str(exc)) from exc
+            return f"\tbind {bind}\n"
         bind = getattr(self.config, "instanceBindHost", "0.0.0.0") or "0.0.0.0"
         if bind in ("0.0.0.0", "::"):
             return ""
         return f"\tbind {bind}\n"
 
     def remove_site_config(self, instance_id: str) -> None:
+        self._visibility_site_overrides.pop(instance_id, None)
         path = self.site_config_path(instance_id)
         if path.exists():
             path.unlink()
@@ -1156,6 +1228,13 @@ class StaticGateway:
         stopped_builtin = self._stop_live_builtin_if_any(instance_id)
 
         backend = self.detect_backend()
+        if backend == "builtin":
+            from local_webpage_access.visibility_runtime import assert_builtin_preview_allowed
+
+            try:
+                assert_builtin_preview_allowed(self.config, alias=alias)
+            except ValueError as exc:
+                raise GatewayError(str(exc), instance_id=instance_id) from exc
         try:
             self.generate_site_config(instance_id, host_port, root, spa_fallback=spa_fallback)
             # IMP-006：别名片段仅在 Caddy 模式下生成；builtin 多端口模式无统一入口。
@@ -1176,9 +1255,7 @@ class StaticGateway:
                     self._start_builtin(instance_id, host_port, root, spa_fallback=True)
                 else:
                     self._start_builtin(instance_id, host_port, root)
-                if wait_health and not self._wait_until_healthy(
-                    host_port, instance_id=instance_id
-                ):
+                if wait_health and not self._wait_until_healthy(host_port, instance_id=instance_id):
                     raise GatewayError(
                         f"静态站点启动后健康检查失败（端口 {host_port}）",
                         instance_id=instance_id,
@@ -1517,7 +1594,8 @@ class StaticGateway:
         在 :meth:`enable` 失败回滚或 :meth:`disable` 删除片段后调用。
         经 :meth:`write_main_config` **无条件写回**（不回滚到可能含悬空 import
         的旧版本），保证主 Caddyfile 永不 import 已删文件。
-        reload 失败仅记 WARN：配置已正确落盘，下次 ``caddy start``/reload 会加载它。
+        reload 失败在旧模型仅记 WARN：配置已正确落盘，下次 ``caddy start``/reload 会加载它。
+        新模型改走统一清单适配器并核实运行态，失败直接抛出，不能伪报撤回成功。
 
         BUG-783（S2 审计 P1-3）：本路径与 :meth:`reload_all` 同受独立端口分配与
         归属保护——先 ``ensure_admin_port``（组装结果随之渲染 ``admin`` 指令、
@@ -1526,6 +1604,15 @@ class StaticGateway:
         独立端口同样只写盘不 reload——绝不把重组结果推给共享 :2019 上"谁在听"。
         """
         if self.detect_backend() != "caddy":
+            return
+        from local_webpage_access.visibility_runtime import uses_visibility_model
+
+        if uses_visibility_model(self.config):
+            from local_webpage_access.visibility_gateway_adapter import StaticVisibilityGateway
+
+            result = StaticVisibilityGateway(self.ws, self.config).sync_workspace_routes()
+            if not result.get("ok") or result.get("status") != "verified":
+                raise GatewayError(f"可见范围路由同步未通过核实：{result}")
             return
         try:
             ensure_admin_port(self.ws)
@@ -1555,6 +1642,64 @@ class StaticGateway:
                 stderr.strip(),
             )
 
+    def _assemble_visibility_config(self) -> str:
+        """W04：新模型从当前配置/身份/授权/证据重新编译确定性清单并渲染。
+
+        冷启动与自愈不得直接信任旧 ``visibility-routes.json`` 或残留 ``sites/*.conf``；
+        静态文件服务纳入同一清单（local 作用域），不依赖公网发布适配器。
+        """
+        from local_webpage_access.visibility_routes import (
+            RoutePlan,
+            compile_workspace_routes_from_state,
+            render_plan_config,
+        )
+
+        plan = RoutePlan(workspace_id=str(self.ws.root), routes=())
+        if self.ws.db_path.is_file():
+            from local_webpage_access.registry import Registry
+
+            reg = Registry(self.ws.db_path)
+            try:
+                reg.open()
+                plan = compile_workspace_routes_from_state(
+                    self.ws,
+                    self.config,
+                    reg,
+                    local_static_overrides=self._visibility_site_overrides,
+                )
+            except Exception as exc:  # noqa: BLE001 — 无法编译时保持最小安全配置
+                log.warning("编译可见范围路由清单失败，使用空清单：%s", exc)
+            finally:
+                reg.close()
+        elif self._visibility_site_overrides:
+            # 极少数首次启用尚未建库场景：至少保留当前内存中的静态站点。
+            from local_webpage_access.visibility_routes import compile_workspace_plan
+
+            apps = [
+                {
+                    "instance_id": iid,
+                    "host_port": int(info.get("listenPort") or 0),
+                    "local_static": dict(info),
+                }
+                for iid, info in sorted(self._visibility_site_overrides.items())
+            ]
+            try:
+                plan = compile_workspace_plan(str(self.ws.root), apps=apps)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("编译静态站点清单失败：%s", exc)
+        options: list[str] = []
+        if tls_enabled(self.config):
+            options.extend(["auto_https disable_redirects", "skip_install_trust"])
+        admin_port = read_admin_port(self.ws) or LEGACY_ADMIN_PORT
+        access_log = self.ws.logs / "static-access.log"
+        access_log.parent.mkdir(parents=True, exist_ok=True)
+        return render_plan_config(
+            plan,
+            admin_port=admin_port,
+            access_log=access_log,
+            global_options=options,
+        )
+
     def _assemble_main_config(self) -> str:
         """汇总所有已生成的站点配置为 Caddyfile。
 
@@ -1569,6 +1714,10 @@ class StaticGateway:
         的歧义。无别名或端口关闭时不追加该块，保持端口不被占用。
         """
         lines: list[str] = []
+        from local_webpage_access.visibility_runtime import uses_visibility_model
+
+        if uses_visibility_model(self.config):
+            return self._assemble_visibility_config()
         self._entry_cert_renewed = False
         # 全局选项块（Caddyfile 首块，唯一）：
         # BUG-783：已分配独立 admin 端口的工作区必须渲染 ``admin 127.0.0.1:<port>``
@@ -1581,9 +1730,7 @@ class StaticGateway:
         #   会额外监听明文 :80，非 root 的 Linux 上 permission denied 导致
         #   整份配置加载失败。
         admin_port = read_admin_port(self.ws)
-        if tls_enabled(self.config) or (
-            admin_port is not None and admin_port != LEGACY_ADMIN_PORT
-        ):
+        if tls_enabled(self.config) or (admin_port is not None and admin_port != LEGACY_ADMIN_PORT):
             lines.append("{")
             if admin_port is not None and admin_port != LEGACY_ADMIN_PORT:
                 lines.append(f"\tadmin 127.0.0.1:{admin_port}")
@@ -1599,7 +1746,7 @@ class StaticGateway:
         aliases = sorted(self.ws.static_aliases.glob("*.conf"))
         port = self.config.staticGatewayPort
         # W04：TLS 开启时默认明文入口关闭——staticGatewayPort 块不再生成
-        #（保留明文须显式配置 gatewayPlainPort，见 _tls_blocks）。
+        # （保留明文须显式配置 gatewayPlainPort，见 _tls_blocks）。
         if aliases and port is not None and not tls_enabled(self.config):
             lines.append("")
             lines.append(f"# IMP-006 路径别名统一入口（端口 {port}，去前缀反向代理）")
@@ -1876,6 +2023,11 @@ class StaticGateway:
             except Exception as exc:  # noqa: BLE001
                 log.warning("legacy admin 迁移探测失败（不阻断启动）：%s", exc)
         main = self.main_config_path()
+        from local_webpage_access.visibility_runtime import uses_visibility_model
+
+        if uses_visibility_model(self.config):
+            # W04.06：新模型启动前按当前授权重新渲染主配置，绝不复用旧版本生成物。
+            _atomic_write_text(main, self._assemble_main_config())
         if main.is_file() and main.read_text(encoding="utf-8").strip():
             config_path = main
         else:
@@ -2096,19 +2248,13 @@ class StaticGateway:
                 else:
                     log.info("pidfile 丢失但已认领本工作区 master，继续执行 POST /stop")
             if not stopped:
-                stopped = self._post_admin_stop(
-                    self._admin_stop_url(), self._admin_config_url()
-                )
+                stopped = self._post_admin_stop(self._admin_stop_url(), self._admin_config_url())
                 if stopped:
                     self._clear_stale_caddy_pid()
                 else:
                     log.warning("Caddy master 未在预期时间内退出")
         assigned = read_admin_port(self.ws)
-        if (
-            assigned is not None
-            and assigned != LEGACY_ADMIN_PORT
-            and self._legacy_admin_alive()
-        ):
+        if assigned is not None and assigned != LEGACY_ADMIN_PORT and self._legacy_admin_alive():
             # 迁移收尾同样是尽力而为：失败不得把「已停」翻成「停止失败」。
             try:
                 if self._legacy_master_is_ours():
@@ -2156,9 +2302,7 @@ class StaticGateway:
 
     def _legacy_admin_alive(self, *, timeout: float = _ADMIN_PROBE_TIMEOUT) -> bool:
         """legacy :2019 admin 是否在线（BUG-783 迁移判定用）。"""
-        return self._url_reachable(
-            f"http://127.0.0.1:{LEGACY_ADMIN_PORT}/config/", timeout=timeout
-        )
+        return self._url_reachable(f"http://127.0.0.1:{LEGACY_ADMIN_PORT}/config/", timeout=timeout)
 
     def _legacy_master_is_ours(self) -> bool:
         """legacy :2019 上的 master 是否确属本工作区（BUG-176 校验 + 命令行路径实证）。
@@ -2410,9 +2554,7 @@ class StaticGateway:
         cmdline_path = Path(f"/proc/{pid}/cmdline")
         if sys.platform.startswith("linux") and cmdline_path.is_file():
             try:
-                return cmdline_path.read_bytes().replace(b"\0", b" ").decode(
-                    "utf-8", "replace"
-                )
+                return cmdline_path.read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
             except OSError:
                 return ""
         try:
@@ -2472,9 +2614,7 @@ class StaticGateway:
         path = self.caddy_pid_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(f"{pid}\n", encoding="utf-8")
-        log.info(
-            "已认领本工作区 Caddy master（pid=%s）并重建 pidfile（issue #43）", pid
-        )
+        log.info("已认领本工作区 Caddy master（pid=%s）并重建 pidfile（issue #43）", pid)
         return pid
 
     def _clear_stale_caddy_pid(self) -> None:
@@ -2600,9 +2740,7 @@ class StaticGateway:
         out: list[tuple[int, str]] = []
         for line in result.stdout.splitlines():
             line = line.strip()
-            if not line or (
-                "http.server" not in line and "builtin_static_server" not in line
-            ):
+            if not line or ("http.server" not in line and "builtin_static_server" not in line):
                 continue
             if apps_prefix not in line:
                 continue
@@ -2668,9 +2806,19 @@ class StaticGateway:
         # BUG-186：打开前按大小滚动，避免 gateway.log 无限增长
         log_fh = open_append(log_path)
 
-        module = (
-            "local_webpage_access.builtin_static_server" if spa_fallback else "http.server"
+        from local_webpage_access.visibility_runtime import (
+            resolve_static_bind,
+            uses_visibility_model,
         )
+
+        if uses_visibility_model(self.config):
+            try:
+                bind_host = resolve_static_bind(self.config, backend="builtin")
+            except ValueError as exc:
+                raise GatewayError(str(exc), instance_id=instance_id) from exc
+        else:
+            bind_host = getattr(self.config, "instanceBindHost", "0.0.0.0") or "0.0.0.0"
+        module = "local_webpage_access.builtin_static_server" if spa_fallback else "http.server"
         cmd = [
             sys.executable,
             "-u",
@@ -2680,8 +2828,7 @@ class StaticGateway:
             "--directory",
             str(root),
             "--bind",
-            # W06：实例直连绑定跟随 instanceBindHost（收敛场景 127.0.0.1）
-            getattr(self.config, "instanceBindHost", "0.0.0.0") or "0.0.0.0",
+            bind_host,
         ]
         if spa_fallback:
             cmd.append("--spa-fallback")
@@ -2779,9 +2926,9 @@ class StaticGateway:
         if proc is None and self._pid_alive(pid):
             identity_path = expected_path or self.ws.apps
             if not (
-            pid_cmdline_contains(pid, "http.server", str(identity_path))
-            or pid_cmdline_contains(pid, "builtin_static_server", str(identity_path))
-        ):
+                pid_cmdline_contains(pid, "http.server", str(identity_path))
+                or pid_cmdline_contains(pid, "builtin_static_server", str(identity_path))
+            ):
                 log.warning(
                     "静态服务 PID %d 身份不匹配，拒绝终止并清理陈旧 pidfile",
                     pid,

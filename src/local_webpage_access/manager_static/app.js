@@ -570,6 +570,26 @@
       data: function () {
         return {
           version: "",
+          visibility: {
+            loading: false,
+            error: "",
+            snapshot: null,
+            managerPort: 17800,
+            outletEnabled: false,
+            management: { scope: "local", networksText: "", preview: null, error: "" },
+            defaults: { "private": [], preview: null, error: "" },
+            outletPreview: null,
+            outletError: "",
+            instancePrivate: {},
+            instanceMode: {},
+            instanceHost: {},
+            instancePort: {},
+            instancePreview: {},
+            instancePrivatePreview: {},
+            instanceError: {},
+            revokePreview: {},
+            preflight: {},
+          },
           stats: {
             counts: { total: 0, running: 0, stopped: 0, pending: 0, failed: 0, gateway_down: 0, config_invalid: 0 },
             typeDistribution: {},
@@ -804,6 +824,330 @@
         },
       },
       methods: {
+        // ---- W11：网络可见范围五处配置（管理面/应用默认/公网出口/实例私网/实例公网）----
+        loadVisibility: function () {
+          var self = this;
+          if (!this.visibility) return Promise.resolve();
+          this.visibility.loading = true;
+          this.visibility.error = "";
+          return apiFetch(this, "/api/visibility")
+            .then(function (data) {
+              self.visibility.loading = false;
+              self.visibility.snapshot = data;
+              if (data.management) {
+                self.visibility.management.scope = data.management.scope || "local";
+                self.visibility.management.networksText = (data.management.networks || []).join(", ");
+              }
+              if (data.applicationDefault) {
+                self.visibility.defaults["private"] = (data.applicationDefault.private || []).slice();
+              }
+              self.visibility.outletEnabled = !!(data.outlet && data.outlet.enabled);
+              return data;
+            })
+            .catch(function (e) {
+              self.visibility.loading = false;
+              self.visibility.error = loadErrorText(e);
+            });
+        },
+        visibilityInstances: function () {
+          var snap = this.visibility && this.visibility.snapshot;
+          if (!snap || !snap.instances) return [];
+          var out = [];
+          Object.keys(snap.instances).forEach(function (id) {
+            out.push(snap.instances[id]);
+          });
+          return out;
+        },
+        visibilityTargetInstances: function () {
+          return this.visibilityInstances().filter(function (inst) {
+            return inst && inst.managed;
+          });
+        },
+        visibilityGatewayText: function () {
+          var snap = this.visibility && this.visibility.snapshot;
+          var gw = snap && snap.gateway;
+          if (!gw) return "";
+          if (gw.restricted) {
+            return "实际网关受限：" + ((gw.reasons || []).join("；") || (gw.restrictions || []).join("；"));
+          }
+          return "实际网关：" + (gw.actualGateway || gw.expectedGateway || "");
+        },
+        visibilityPrivateList: function (instanceId) {
+          if (this.visibility.instancePrivate[instanceId]) {
+            return this.visibility.instancePrivate[instanceId].slice();
+          }
+          var inst = (this.visibility.snapshot && this.visibility.snapshot.instances || {})[instanceId] || {};
+          return ((inst.authorized && inst.authorized["private"]) || []).slice();
+        },
+        hasVisibilityPrivate: function (instanceId, scope) {
+          return this.visibilityPrivateList(instanceId).indexOf(scope) >= 0;
+        },
+        visibilityToggleInstancePrivate: function (instanceId, scope, checked) {
+          var list = this.visibilityPrivateList(instanceId).filter(function (item) {
+            return item !== scope;
+          });
+          if (checked) list.push(scope);
+          list.sort();
+          this.visibility.instancePrivate[instanceId] = list;
+        },
+        visibilityParseNetworks: function () {
+          var text = (this.visibility.management.networksText || "").replace(/，/g, ",");
+          return text.split(",").map(function (item) { return item.trim(); }).filter(function (item) { return !!item; });
+        },
+        visibilityPreviewManagement: function () {
+          var self = this;
+          var scope = this.visibility.management.scope;
+          var target = { scope: scope, networks: scope === "lan" ? this.visibilityParseNetworks() : [] };
+          this.visibility.management.error = "";
+          return apiFetch(this, "/api/visibility/management/preview", {
+            method: "POST",
+            body: JSON.stringify({ target: target }),
+          }).then(function (data) {
+            self.visibility.management.preview = Object.assign({ target: target }, data.preview || {});
+          }).catch(function (e) {
+            self.visibility.management.error = loadErrorText(e);
+          });
+        },
+        visibilityApplyManagement: function () {
+          var self = this;
+          var preview = this.visibility.management.preview;
+          if (!preview) return;
+          this.visibility.management.error = "";
+          return apiFetch(this, "/api/visibility/management/apply", {
+            method: "POST",
+            body: JSON.stringify({
+              target: preview.target,
+              previewDigest: preview.confirmationDigest,
+              confirmed: true,
+            }),
+          }).then(function (data) {
+            var lost = (data && data.sessionLost) || preview.losesSessionAccess;
+            self.visibility.management.preview = null;
+            self.toast(
+              lost
+                ? "管理范围已更新；当前远程会话可能已失联，请使用本机回环恢复通道"
+                : "管理范围已更新；本机回环恢复通道始终保留",
+              lost ? "warn" : "ok"
+            );
+            self.loadVisibility();
+          }).catch(function (e) {
+            self.visibility.management.error = loadErrorText(e);
+          });
+        },
+        visibilityPreviewDefaults: function () {
+          var self = this;
+          this.visibility.defaults.error = "";
+          return apiFetch(this, "/api/visibility/defaults/preview", {
+            method: "POST",
+            body: JSON.stringify({ "private": this.visibility.defaults["private"].slice() }),
+          }).then(function (data) {
+            self.visibility.defaults.preview = data.preview || null;
+          }).catch(function (e) {
+            self.visibility.defaults.error = loadErrorText(e);
+          });
+        },
+        visibilityApplyDefaults: function () {
+          var self = this;
+          var preview = this.visibility.defaults.preview;
+          if (!preview) return;
+          this.visibility.defaults.error = "";
+          return apiFetch(this, "/api/visibility/defaults/apply", {
+            method: "POST",
+            body: JSON.stringify({
+              "private": preview.target ? preview.target["private"] : this.visibility.defaults["private"],
+              previewDigest: preview.confirmationDigest,
+            }),
+          }).then(function () {
+            self.visibility.defaults.preview = null;
+            self.toast("应用默认私网范围已保存（仅新实例生效，不追溯）", "ok");
+            self.loadVisibility();
+          }).catch(function (e) {
+            self.visibility.defaults.error = loadErrorText(e);
+          });
+        },
+        visibilityPreviewOutlet: function (enabled) {
+          var self = this;
+          this.visibility.outletError = "";
+          return apiFetch(this, "/api/visibility/outlet/preview", {
+            method: "POST",
+            body: JSON.stringify({ enabled: !!enabled }),
+          }).then(function (data) {
+            self.visibility.outletPreview = { enabled: !!enabled, preview: data.preview || {} };
+          }).catch(function (e) {
+            self.visibility.outletError = loadErrorText(e);
+          });
+        },
+        visibilityApplyOutlet: function () {
+          var self = this;
+          var pending = this.visibility.outletPreview;
+          if (!pending) return;
+          this.visibility.outletError = "";
+          return apiFetch(this, "/api/visibility/outlet/apply", {
+            method: "POST",
+            body: JSON.stringify({
+              enabled: !!pending.enabled,
+              previewDigest: pending.preview.confirmationDigest,
+              confirmed: true,
+            }),
+          }).then(function (data) {
+            self.visibility.outletPreview = null;
+            if (data.possiblyPublic) {
+              self.toast("出口已停用，但部分实例撤回失败，可能仍公开，请重试", "error");
+            } else if (data.enabled) {
+              self.toast("公网出口已激活（空出口，未公开任何应用）", "ok");
+            } else {
+              self.toast("公网出口已停用并撤回关联实例", "ok");
+            }
+            self.loadVisibility();
+          }).catch(function (e) {
+            self.visibility.outletError = loadErrorText(e);
+          });
+        },
+        visibilityInstanceBody: function (instanceId, includeConfirm) {
+          var mode = this.visibility.instanceMode[instanceId] || "";
+          var body = { "private": this.visibilityPrivateList(instanceId) };
+          if (mode) {
+            body.mode = mode;
+            body.listenHost = (this.visibility.instanceHost[instanceId] || "").trim();
+            body.listenPort = Number(this.visibility.instancePort[instanceId] || 0);
+          }
+          if (includeConfirm) body.confirmed = true;
+          return body;
+        },
+        visibilityPreviewInstancePrivate: function (instanceId) {
+          var self = this;
+          this.visibility.instanceError[instanceId] = "";
+          return apiFetch(this, "/api/visibility/instances/" + encodeURIComponent(instanceId) + "/preview", {
+            method: "POST",
+            body: JSON.stringify({ "private": this.visibilityPrivateList(instanceId) }),
+          }).then(function (data) {
+            self.visibility.instancePrivatePreview[instanceId] = data.preview || null;
+          }).catch(function (e) {
+            self.visibility.instanceError[instanceId] = loadErrorText(e);
+          });
+        },
+        visibilityApplyInstancePrivate: function (instanceId) {
+          var self = this;
+          var preview = this.visibility.instancePrivatePreview[instanceId];
+          if (!preview) return;
+          var digest = preview.confirmation_digest || preview.confirmationDigest;
+          this.visibility.instanceError[instanceId] = "";
+          return apiFetch(this, "/api/visibility/instances/" + encodeURIComponent(instanceId) + "/apply", {
+            method: "POST",
+            body: JSON.stringify({
+              "private": this.visibilityPrivateList(instanceId),
+              previewDigest: digest,
+              confirmed: true,
+            }),
+          }).then(function () {
+            self.visibility.instancePrivatePreview[instanceId] = null;
+            self.toast("实例 " + instanceId + " 私网范围已更新；地址切换未改授权", "ok");
+            self.loadVisibility();
+          }).catch(function (e) {
+            self.visibility.instanceError[instanceId] = loadErrorText(e);
+          });
+        },
+        visibilityPreflight: function (instanceId) {
+          var self = this;
+          var mode = this.visibility.instanceMode[instanceId] || "direct";
+          this.visibility.instanceError[instanceId] = "";
+          return apiFetch(this, "/api/visibility/preflight", {
+            method: "POST",
+            body: JSON.stringify({ instanceId: instanceId, mode: mode, protocol: "http" }),
+          }).then(function (data) {
+            self.visibility.preflight[instanceId] = data;
+          }).catch(function (e) {
+            self.visibility.instanceError[instanceId] = loadErrorText(e);
+          });
+        },
+        visibilityPreviewInstance: function (instanceId) {
+          var self = this;
+          var mode = this.visibility.instanceMode[instanceId] || "";
+          this.visibility.instanceError[instanceId] = "";
+          if (!mode) {
+            this.visibility.instanceError[instanceId] = "公网发布必须显式选择直连（direct）或仅回环（loopback）方式";
+            return Promise.resolve();
+          }
+          return apiFetch(this, "/api/visibility/instances/" + encodeURIComponent(instanceId) + "/preview", {
+            method: "POST",
+            body: JSON.stringify(this.visibilityInstanceBody(instanceId, false)),
+          }).then(function (data) {
+            self.visibility.instancePreview[instanceId] = data.preview || null;
+          }).catch(function (e) {
+            self.visibility.instanceError[instanceId] = loadErrorText(e);
+          });
+        },
+        visibilityApplyInstance: function (instanceId) {
+          var self = this;
+          var preview = this.visibility.instancePreview[instanceId];
+          if (!preview) return;
+          var digest = preview.confirmation_digest || preview.confirmationDigest;
+          var body = this.visibilityInstanceBody(instanceId, true);
+          body.previewDigest = digest;
+          if (!body.mode) {
+            this.visibility.instanceError[instanceId] = "旧预览缺少接入方式，请重新预览";
+            return Promise.resolve();
+          }
+          this.visibility.instanceError[instanceId] = "";
+          return apiFetch(this, "/api/visibility/instances/" + encodeURIComponent(instanceId) + "/apply", {
+            method: "POST",
+            body: JSON.stringify(body),
+          }).then(function () {
+            self.visibility.instancePreview[instanceId] = null;
+            self.visibility.preflight[instanceId] = null;
+            self.toast("实例 " + instanceId + " 可见范围已更新并核实", "ok");
+            self.loadVisibility();
+          }).catch(function (e) {
+            self.visibility.instanceError[instanceId] = loadErrorText(e);
+          });
+        },
+        visibilityCopyLoopback: function (instanceId) {
+          var self = this;
+          var preview = this.visibility.instancePreview[instanceId];
+          var guide = preview && preview.loopback_guide;
+          if (!guide || !guide.origin) return;
+          var nav = (typeof navigator !== "undefined" && navigator) || null;
+          if (nav && nav.clipboard && typeof nav.clipboard.writeText === "function") {
+            nav.clipboard.writeText(guide.origin).then(function () {
+              self.toast("已复制回环回源地址（不是互联网链接）", "ok");
+            }).catch(function () {
+              self.toast("复制失败，请手动选择：" + guide.origin, "error");
+            });
+          } else {
+            self.toast("回环回源地址：" + guide.origin, "ok");
+          }
+        },
+        visibilityPreviewRevoke: function (instanceId) {
+          var self = this;
+          this.visibility.instanceError[instanceId] = "";
+          return apiFetch(this, "/api/visibility/instances/" + encodeURIComponent(instanceId) + "/revoke", {
+            method: "POST",
+            body: JSON.stringify({ preview: true }),
+          }).then(function (data) {
+            self.visibility.revokePreview[instanceId] = data.preview || null;
+          }).catch(function (e) {
+            self.visibility.instanceError[instanceId] = loadErrorText(e);
+          });
+        },
+        visibilityApplyRevoke: function (instanceId) {
+          var self = this;
+          var preview = this.visibility.revokePreview[instanceId];
+          if (!preview) return;
+          this.visibility.instanceError[instanceId] = "";
+          return apiFetch(this, "/api/visibility/instances/" + encodeURIComponent(instanceId) + "/revoke", {
+            method: "POST",
+            body: JSON.stringify({
+              previewDigest: preview.confirmation_digest || preview.confirmationDigest,
+              confirmed: true,
+            }),
+          }).then(function () {
+            self.visibility.revokePreview[instanceId] = null;
+            self.toast("实例 " + instanceId + " 公网授权已撤回；私网授权保留", "ok");
+            self.loadVisibility();
+          }).catch(function (e) {
+            self.visibility.instanceError[instanceId] = loadErrorText(e);
+          });
+        },
         // ---- IMP-069：地址模式仅消费缓存；点击不触发系统探测 ----
         networkAvailable: function () {
           return this.networkContext.available && this.networkContext.selectedIp && nowFn() < this.networkExpiresAt;
@@ -927,6 +1271,7 @@
           if (this._timer) { clearIntervalFn(this._timer); this._timer = null; }
           apiFetch(this, "/api/health").then(function (data) {
             self.version = data.version || "";
+            if (typeof self.loadVisibility === "function") self.loadVisibility();
             self.capability = {
               profile: data.profile,
               overall: data.overall,
@@ -1921,6 +2266,7 @@
       template: ROOT_TEMPLATE,
       mounted: function () {
         this.requireToken();
+        if (typeof this.loadVisibility === "function") this.loadVisibility();
         if (doc) {
           doc.addEventListener("visibilitychange", this.onNetworkVisibility);
           doc.addEventListener("keydown", this.onKeydown);
@@ -2013,7 +2359,86 @@
     "  </div>",
     "</section>",
     // 实例列表
-    '<main class="main"><section class="panel">',
+    '<main class="main">',
+    '<section class="panel visibility-panel" data-visibility-panel aria-label="网络可见范围">',
+    '  <div class="panel-head"><h2>网络可见范围</h2><button class="btn btn-sm btn-ghost" type="button" @click="loadVisibility">{{ visibility.loading ? "加载中…" : "刷新状态" }}</button></div>',
+    '  <p class="detail-hint">默认仅本机回环；管理面与应用均不提供 public 选项。发布应用不会产生管理路由。</p>',
+    '  <p class="remove-dialog-error" role="alert" v-if="visibility.error">{{ visibility.error }}</p>',
+    '  <div class="capability-banner" v-if="visibility.snapshot && visibility.snapshot.gateway && visibility.snapshot.gateway.restricted" role="status" data-overall="degraded">{{ visibilityGatewayText() }}</div>',
+    '  <fieldset class="visibility-fieldset" data-section="management"><legend>1. 工作区管理面</legend>',
+    '    <label>范围 <select v-model="visibility.management.scope" aria-label="管理范围"><option value="local">local（仅本机）</option><option value="lan">lan（指定网段）</option><option value="tailscale">tailscale</option></select></label>',
+    '    <label v-if="visibility.management.scope === \'lan\'">LAN 网段 <input type="text" v-model="visibility.management.networksText" placeholder="192.168.1.0/24, 10.0.0.5/32" aria-label="LAN 网段" /></label>',
+    '    <button class="btn btn-sm" type="button" @click="visibilityPreviewManagement">预览影响</button>',
+    '    <button class="btn btn-sm btn-primary" type="button" :disabled="!visibility.management.preview" @click="visibilityApplyManagement">确认应用管理范围</button>',
+    '    <p class="detail-hint" v-if="visibility.management.preview">当前会话失联风险：{{ visibility.management.preview.losesSessionAccess ? "是" : "否" }}；确认摘要：{{ visibility.management.preview.confirmationDigest }}</p>',
+    '    <p class="path-alias-error" v-if="visibility.management.error">{{ visibility.management.error }}</p>',
+    '    <p class="detail-hint">本机恢复通道：<code>http://127.0.0.1:{{ visibility.managerPort || 17800 }}/</code>（变更不关闭回环管理）</p>',
+    '  </fieldset>',
+    '  <fieldset class="visibility-fieldset" data-section="defaults"><legend>2. 工作区应用默认值（仅私有、仅新实例、不追溯）</legend>',
+    '    <label><input type="checkbox" value="lan" v-model="visibility.defaults.private" /> LAN</label>',
+    '    <label><input type="checkbox" value="tailscale" v-model="visibility.defaults.private" /> Tailscale</label>',
+    '    <button class="btn btn-sm" type="button" @click="visibilityPreviewDefaults">预览默认值</button>',
+    '    <button class="btn btn-sm btn-primary" type="button" :disabled="!visibility.defaults.preview" @click="visibilityApplyDefaults">确认应用默认值</button>',
+    '    <p class="detail-hint">inbox 投递与后续新导入采用该默认值；已有实例不改。界面与 API 均拒绝 public 默认值。</p>',
+    '    <p class="path-alias-error" v-if="visibility.defaults.error">{{ visibility.defaults.error }}</p>',
+    '  </fieldset>',
+    '  <fieldset class="visibility-fieldset" data-section="outlet"><legend>3. 工作区公网出口</legend>',
+    '    <p>状态：<strong>{{ visibility.outletEnabled ? "已激活" : "未激活" }}</strong>；依赖实例：{{ ((visibility.snapshot && visibility.snapshot.outlet && visibility.snapshot.outlet.dependencies) || []).length }} 个</p>',
+    '    <button class="btn btn-sm" type="button" @click="visibilityPreviewOutlet(!visibility.outletEnabled)">预览{{ visibility.outletEnabled ? "停用" : "激活" }}出口</button>',
+    '    <button class="btn btn-sm btn-primary" type="button" :disabled="!visibility.outletPreview" @click="visibilityApplyOutlet">确认{{ visibility.outletPreview && visibility.outletPreview.enabled ? "激活" : "停用" }}出口</button>',
+    '    <p class="detail-hint" v-if="visibility.outletPreview">将影响 {{ (visibility.outletPreview.preview.dependencies || []).map(function(d){return d.instance_id;}).join(", ") || "无" }}；{{ visibility.outletPreview.preview.reenableRule }}</p>',
+    '    <p class="path-alias-error" v-if="visibility.outletError">{{ visibility.outletError }}</p>',
+    '    <p class="detail-hint">只检查自身网关能力；不检测、不登记任何上层代理/域名/凭据。空出口不公开应用，重新启用不复活旧授权。</p>',
+    '  </fieldset>',
+    '  <fieldset class="visibility-fieldset" data-section="instance-private"><legend>4. 实例私网设置（独立于公网发布与地址显示）</legend>',
+    '    <p class="detail-hint">允许来源多选；从集合切回单项不会静默丢授权，地址显示切换不改变策略。未授权链接不可点击。</p>',
+    '    <div class="visibility-instance-row" v-for="inst in visibilityTargetInstances()" :key="\'priv-\' + inst.instanceId" :data-instance-id="inst.instanceId" data-instance-section="private">',
+    '      <div><strong>{{ inst.instanceId }}</strong> <span class="cell-muted">{{ inst.statusLabel }} · {{ inst.reason }}</span>；已授权私网：{{ ((inst.authorized && inst.authorized["private"]) || []).join(", ") || "无" }}</div>',
+    '      <label><input type="checkbox" :checked="hasVisibilityPrivate(inst.instanceId, \'lan\')" @change="visibilityToggleInstancePrivate(inst.instanceId, \'lan\', $event.target.checked)" /> LAN</label>',
+    '      <label><input type="checkbox" :checked="hasVisibilityPrivate(inst.instanceId, \'tailscale\')" @change="visibilityToggleInstancePrivate(inst.instanceId, \'tailscale\', $event.target.checked)" /> Tailscale</label>',
+    '      <button class="btn btn-sm" type="button" @click="visibilityPreviewInstancePrivate(inst.instanceId)">预览私网变更</button>',
+    '      <button class="btn btn-sm btn-primary" type="button" :disabled="!visibility.instancePrivatePreview[inst.instanceId]" @click="visibilityApplyInstancePrivate(inst.instanceId)">确认应用私网变更</button>',
+    '      <div class="visibility-preview" v-if="visibility.instancePrivatePreview[inst.instanceId]">',
+    '        <p v-if="visibility.instancePrivatePreview[inst.instanceId].blocked">阻塞原因：{{ (visibility.instancePrivatePreview[inst.instanceId].blocked_reasons || []).join("；") }}</p>',
+    '        <p>确认摘要：{{ visibility.instancePrivatePreview[inst.instanceId].confirmation_digest }}；变更：{{ (visibility.instancePrivatePreview[inst.instanceId].added || []).length }} 增 / {{ (visibility.instancePrivatePreview[inst.instanceId].removed || []).length }} 撤</p>',
+    '      </div>',
+    '      <p class="path-alias-error" v-if="visibility.instanceError[inst.instanceId]">{{ visibility.instanceError[inst.instanceId] }}</p>',
+    '    </div>',
+    '  </fieldset>',
+    '  <fieldset class="visibility-fieldset" data-section="instance-public"><legend>5. 实例公网发布（逐实例授权）</legend>',
+    '    <p class="detail-hint">公网必须显式二选一（loopback 仅回环回源 / direct 直接对外），预览后确认；不检测上层代理。切换方式或扩大范围必须重新预览确认，旧预览不可复用。撤回公网保留私网授权。</p>',
+    '    <div class="visibility-instance-row" v-for="inst in visibilityTargetInstances()" :key="\'pub-\' + inst.instanceId" :data-instance-id="inst.instanceId" data-instance-section="public">',
+    '      <div><strong>{{ inst.instanceId }}</strong> <span class="cell-muted">{{ inst.statusLabel }} · {{ inst.reason }}</span></div>',
+    '      <label>接入方式（必须二选一） <select v-model="visibility.instanceMode[inst.instanceId]" :aria-label="\'实例 \' + inst.instanceId + \' 公网接入方式\'"><option value="">请选择接入方式</option><option value="loopback">loopback（仅回环，供自带代理/隧道回源）</option><option value="direct">direct（直接对外监听）</option></select></label>',
+    '      <template v-if="visibility.instanceMode[inst.instanceId]">',
+    '        <input type="text" v-model="visibility.instanceHost[inst.instanceId]" :placeholder="visibility.instanceMode[inst.instanceId] === \'loopback\' ? \'回环地址，如 127.0.0.1\' : \'明确非回环地址，如 203.0.113.10（禁止通配）\'" :aria-label="\'实例 \' + inst.instanceId + \' 公网监听地址\'" />',
+    '        <input type="number" v-model.number="visibility.instancePort[inst.instanceId]" placeholder="网关专用端口" :aria-label="\'实例 \' + inst.instanceId + \' 公网监听端口\'" />',
+    '        <span class="detail-hint" v-if="visibility.instanceMode[inst.instanceId] === \'direct\'">实际协议：http；对外监听由地址与端口决定，不隐式增加 IPv6/全网卡，不宣称公网必达或可信证书</span>',
+    '        <span class="detail-hint" v-else>仅在指定回环地址监听；不是互联网链接，代理缺失不会转为直接对外</span>',
+    '      </template>',
+    '      <button class="btn btn-sm" type="button" @click="visibilityPreflight(inst.instanceId)">公开前自检</button>',
+    '      <button class="btn btn-sm" type="button" @click="visibilityPreviewInstance(inst.instanceId)">预览公网发布/切换</button>',
+    '      <button class="btn btn-sm btn-primary" type="button" :disabled="!visibility.instancePreview[inst.instanceId]" @click="visibilityApplyInstance(inst.instanceId)">确认应用公网发布</button>',
+    '      <button class="btn btn-sm btn-warn" type="button" @click="visibilityPreviewRevoke(inst.instanceId)">预览单独撤回公网</button>',
+    '      <button class="btn btn-sm btn-danger" type="button" :disabled="!visibility.revokePreview[inst.instanceId]" @click="visibilityApplyRevoke(inst.instanceId)">确认只撤回公网</button>',
+    '      <div class="visibility-preview" v-if="visibility.preflight[inst.instanceId]">',
+    '        <p>公开前自检（全部通过：{{ visibility.preflight[inst.instanceId].allPassed ? "是" : "否，未知项不会默认通过" }}）</p>',
+    '        <ul><li v-for="chk in visibility.preflight[inst.instanceId].checks" :key="chk.name">{{ chk.name }}：{{ chk.status }} — {{ chk.message }}</li></ul>',
+    '      </div>',
+    '      <div class="visibility-preview" v-if="visibility.instancePreview[inst.instanceId]">',
+    '        <p v-if="visibility.instancePreview[inst.instanceId].blocked">阻塞原因：{{ (visibility.instancePreview[inst.instanceId].blocked_reasons || []).join("；") }}</p>',
+    '        <p>确认摘要：{{ visibility.instancePreview[inst.instanceId].confirmation_digest }}；需要确认：{{ visibility.instancePreview[inst.instanceId].requires_confirmation ? "是" : "否" }}；目标方式：{{ visibility.instancePreview[inst.instanceId].mode }}</p>',
+    '        <p v-if="visibility.instancePreview[inst.instanceId].mode === \'direct\'">实际协议：{{ visibility.instancePreview[inst.instanceId].protocol }}；对外监听：{{ visibility.instancePreview[inst.instanceId].listen_host }}:{{ visibility.instancePreview[inst.instanceId].listen_port }}（{{ visibility.instancePreview[inst.instanceId].address_family }}）</p>',
+    '        <p v-if="visibility.instancePreview[inst.instanceId].warnings">提示：{{ (visibility.instancePreview[inst.instanceId].warnings || []).join("；") }}</p>',
+    '        <p v-if="visibility.instancePreview[inst.instanceId].loopback_guide">回源地址（仅回环，不是互联网链接）：<code>{{ visibility.instancePreview[inst.instanceId].loopback_guide.origin }}</code> <button class="btn btn-sm" type="button" @click="visibilityCopyLoopback(inst.instanceId)">复制回源地址</button></p>',
+    '        <ul v-if="visibility.instancePreview[inst.instanceId].security_checks"><li v-for="chk in visibility.instancePreview[inst.instanceId].security_checks" :key="chk.name">{{ chk.name }}：{{ chk.status }} — {{ chk.message }}</li></ul>',
+    '      </div>',
+    '      <p class="path-alias-error" v-if="visibility.instanceError[inst.instanceId]">{{ visibility.instanceError[inst.instanceId] }}</p>',
+    '      <p class="visibility-public-risk" v-if="inst.possiblyPublic" role="alert">可能仍公开：{{ inst.reason }}</p>',
+    '    </div>',
+    '  </fieldset>',
+    '</section>',
+    '<section class="panel">',
     '  <div class="panel-head">',
     "    <h2>实例</h2>",
     '    <div class="filter">',

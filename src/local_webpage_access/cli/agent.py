@@ -77,7 +77,11 @@ def _collect_connection_info(workspace: str) -> dict[str, Any]:
     from local_webpage_access.agent.contracts import AGENT_CONTRACT_VERSION
     from local_webpage_access.agent.discovery import AGENT_API_BASE
     from local_webpage_access.agent.auth import LOOPBACK_HOSTS
-    from local_webpage_access.manager_service import _fetch_health, _health_check_host
+    from local_webpage_access.manager_service import (
+        _effective_manager_host,
+        _fetch_health,
+        _health_check_host,
+    )
     from local_webpage_access.version_info import resolve_version
 
     ws, config, reg = _open_agent_workspace(workspace)
@@ -90,7 +94,7 @@ def _collect_connection_info(workspace: str) -> dict[str, Any]:
     # Agent API 仅接受回环请求（authenticate_local_owner）；bind 通配/回环时可连，
     # 绑定到具体 LAN 地址时回环不可达，属不兼容配置。BUG-694：`localhost` 绑定
     # 同样回环可达，与 MCP bridge 共用 LOOPBACK_HOSTS 判定口径。
-    bind_host = config.managerHost
+    bind_host = _effective_manager_host(config)
     loopback_reachable = _health_check_host(bind_host) in LOOPBACK_HOSTS
     health = _fetch_health("127.0.0.1", port) if loopback_reachable else None
 

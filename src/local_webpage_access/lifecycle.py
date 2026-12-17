@@ -33,11 +33,12 @@ from local_webpage_access.file_lock import (
     try_acquire_exclusive,
     write_lock_payload,
 )
-from local_webpage_access.logging import get_logger
+from local_webpage_access.logging import get_logger, now_iso
 from local_webpage_access.models import InstanceManifest, Status
 from local_webpage_access.paths import Workspace
 from local_webpage_access.registry import Registry
 from local_webpage_access.security import is_os_metadata_name
+from local_webpage_access.visibility_service import operation_locked
 
 log = get_logger("lifecycle")
 
@@ -422,6 +423,18 @@ def start_instance(
     from local_webpage_access.hosting import host_instance, start_container
     from local_webpage_access.reconcile_circuit import clear_circuit
 
+    from local_webpage_access.visibility_runtime import (
+        assert_workspace_startable,
+        uses_visibility_model,
+    )
+
+    if uses_visibility_model(config):
+        assert_workspace_startable(workspace, config)
+        from local_webpage_access.visibility_service import verify_workspace_host
+
+        verify_workspace_host(
+            registry, workspace=workspace, config=config
+        )
     with instance_lock(workspace, instance_id):
         _ensure_revision_locked(registry, instance_id, expected_revision)
         manifest = _load(workspace, instance_id)
@@ -2673,6 +2686,7 @@ def cancel_build(
     return queue.cancel_build(instance_id)
 
 
+@operation_locked
 def remove_instance(
     workspace: Workspace,
     config: Config,
@@ -2910,12 +2924,14 @@ def remove_instance(
                     detail="no manifest or runtime",
                 )
 
-        # 2.5 BUG-268 / IMP-041：全 runtime 清理路径别名（容器 stop 不走 disable）。
+        # 2.5 BUG-268 / IMP-041：全 runtime 清理路径别名片段（容器 stop 不走 disable）。
+        # 这里只删片段文件，不在授权仍有效时重载主配置；主配置与公网路由的
+        # 重新编译/重载放到 registry 删除之后，确保同事务撤回结果已落库。
         had_alias = workspace.app_alias_config(instance_id).is_file()
         try:
             from local_webpage_access.static_gateway import StaticGateway
 
-            StaticGateway(workspace, config).cleanup_instance_routes(instance_id)
+            StaticGateway(workspace, config).remove_alias_config(instance_id)
             _log_remove_stage(
                 registry,
                 instance_id,
@@ -2936,7 +2952,7 @@ def remove_instance(
                 detail=str(exc),
             )
 
-        # 3. 删除 registry 记录（级联）
+        # 3. 删除 registry 记录（级联；与撤回记录同一事务）
         registry.delete_instance(instance_id)
         _log_remove_stage(
             registry,
@@ -2946,6 +2962,86 @@ def remove_instance(
             purge=purge,
             force=force,
         )
+
+        # 3.1 W02.04：删除后按新状态重新编译并实际应用路由，成功核实后才收口。
+        try:
+            from local_webpage_access.static_gateway import StaticGateway
+            from local_webpage_access.visibility_runtime import uses_visibility_model
+
+            static = StaticGateway(workspace, config)
+            if uses_visibility_model(config) and static.detect_backend() == "caddy":
+                from local_webpage_access.visibility_gateway_adapter import StaticVisibilityGateway
+
+                sync_result = StaticVisibilityGateway(workspace, config).sync_workspace_routes()
+                if not sync_result.get("ok") or sync_result.get("status") != "verified":
+                    raise LifecycleError(
+                        f"删除后的网关路由未通过核实：{sync_result}",
+                        instance_id=instance_id,
+                    )
+            else:
+                static.cleanup_instance_routes(instance_id)
+                if uses_visibility_model(config):
+                    from local_webpage_access.visibility_routes import refresh_workspace_route_manifest
+
+                    refresh_workspace_route_manifest(workspace, config, registry)
+            from local_webpage_access.visibility_store import (
+                get_instance_state,
+                list_operations,
+                update_operation,
+            )
+
+            deleted = get_instance_state(registry, instance_id)
+            if deleted is not None:
+                for operation in list_operations(registry, instance_id=instance_id):
+                    if (
+                        operation.get("kind") == "visibility.retract_on_delete"
+                        and operation.get("instance_identity") == deleted.get("identity")
+                        and operation.get("status") in {"pending", "running"}
+                    ):
+                        update_operation(
+                            registry,
+                            operation["operation_id"],
+                            stage="retracted_verified",
+                            status="succeeded",
+                            result={"route_reload": "verified", "instance_id": instance_id},
+                        )
+            _log_remove_stage(
+                registry,
+                instance_id,
+                "route_reload",
+                "ok",
+                purge=purge,
+                force=force,
+            )
+        except Exception as exc:  # noqa: BLE001 — 实例已删但路由状态未知，保留证据并显式报错
+            if getattr(config, "visibility", None) is not None:
+                with contextlib.suppress(Exception):
+                    from local_webpage_access.visibility_apply import _write_state, read_apply_state
+
+                    state = read_apply_state(workspace) or {}
+                    state.update(
+                        {
+                            "status": "unknown",
+                            "stage": "remove_route_failed",
+                            "error": str(exc),
+                            "block_reuse": True,
+                            "updated_at": now_iso(),
+                        }
+                    )
+                    _write_state(workspace, state)
+            _log_remove_stage(
+                registry,
+                instance_id,
+                "route_reload",
+                "fail",
+                purge=purge,
+                force=force,
+                detail=str(exc),
+            )
+            raise LifecycleError(
+                f"实例 {instance_id} 已删除，但网关路由撤回未能核实：{exc}",
+                instance_id=instance_id,
+            ) from exc
 
         # 3.5 清理浏览量统计（BUG-090）
         try:
@@ -3318,6 +3414,18 @@ def _sync_alias_port(
     try:
         gateway.generate_alias_config(instance_id, alias, host_port, runtime=manifest.runtime.value)
         gateway.reload_all()
+        with contextlib.suppress(Exception):
+            from local_webpage_access.registry import Registry as _Registry
+            from local_webpage_access.visibility_routes import (
+                refresh_workspace_route_manifest,
+            )
+
+            _reg = _Registry(workspace.db_path)
+            _reg.open()
+            try:
+                refresh_workspace_route_manifest(workspace, config, _reg)
+            finally:
+                _reg.close()
         log.info(
             "实例 %s 别名片段已按新端口 %d 重写并 reload（IMP-021）",
             instance_id,

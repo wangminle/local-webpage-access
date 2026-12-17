@@ -49,6 +49,16 @@ def setup_cmd(
         "--no-install-docker",
         help="default 档：跳过 Docker 安装询问",
     ),
+    install_caddy: bool = typer.Option(
+        False,
+        "--install-caddy",
+        help="default 档：强制安装/升级 Caddy",
+    ),
+    no_install_caddy: bool = typer.Option(
+        False,
+        "--no-install-caddy",
+        help="default 档：跳过 Caddy 安装询问",
+    ),
     autostart: bool = typer.Option(
         False,
         "--autostart",
@@ -73,6 +83,7 @@ def setup_cmd(
 
     from local_webpage_access.host_bootstrap import (
         format_script_catalog,
+        maybe_offer_caddy_install,
         maybe_offer_docker_install,
         resolve_profile,
         run_full_bootstrap,
@@ -92,6 +103,13 @@ def setup_cmd(
     if install_docker and no_install_docker:
         typer.secho(
             "--install-docker 与 --no-install-docker 互斥",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    if install_caddy and no_install_caddy:
+        typer.secho(
+            "--install-caddy 与 --no-install-caddy 互斥",
             fg=typer.colors.RED,
             err=True,
         )
@@ -189,8 +207,27 @@ def setup_cmd(
     if not json_output:
         typer.echo(format_setup_report(report))
 
+    caddy_offer = None
     docker_offer = None
     if profile == "default":
+        if static_gateway != "builtin":
+            caddy_flag: bool | None
+            if install_caddy:
+                caddy_flag = True
+            elif no_install_caddy:
+                caddy_flag = False
+            elif json_output:
+                caddy_flag = False
+            else:
+                caddy_flag = None
+            caddy_offer = maybe_offer_caddy_install(install_caddy=caddy_flag)
+            for msg in caddy_offer.messages:
+                (typer.echo(msg, err=True) if json_output else typer.echo(msg))
+            if caddy_offer.attempted and caddy_offer.recheck_ok:
+                report = run_setup(static_gateway=static_gateway)
+                if not json_output:
+                    typer.echo("── 安装后复检 ──")
+                    typer.echo(format_setup_report(report))
         flag: bool | None
         if install_docker:
             flag = True
@@ -202,6 +239,9 @@ def setup_cmd(
         if not json_output:
             for msg in docker_offer.messages:
                 typer.echo(msg)
+        else:
+            for msg in docker_offer.messages:
+                typer.echo(msg, err=True)
         # BUG-197：安装成功后复检，用新报告决定退出码
         if docker_offer.attempted and docker_offer.script_ok:
             report = run_setup(static_gateway=static_gateway)
@@ -221,6 +261,17 @@ def setup_cmd(
                 "ok": boot.ok,
                 "messages": boot.messages,
             }
+        if caddy_offer is not None:
+            payload["caddy_offer"] = {
+                "status": caddy_offer.status,
+                "attempted": caddy_offer.attempted,
+                "script_ok": caddy_offer.script_ok,
+                "recheck_ok": caddy_offer.recheck_ok,
+                "version": caddy_offer.version,
+                "binary": caddy_offer.binary,
+                "restricted": caddy_offer.restricted,
+                "messages": caddy_offer.messages,
+            }
         if docker_offer is not None:
             payload["docker_offer"] = {
                 "attempted": docker_offer.attempted,
@@ -231,6 +282,11 @@ def setup_cmd(
         typer.echo(json_mod.dumps(payload, ensure_ascii=False, indent=2))
 
     # BUG-197：安装脚本失败或复检失败 → 非零退出
+    if caddy_offer is not None and caddy_offer.attempted:
+        if caddy_offer.script_ok is False or caddy_offer.recheck_ok is False:
+            raise typer.Exit(code=1)
+    if install_caddy and caddy_offer is not None and caddy_offer.status not in ("ok", "installed"):
+        raise typer.Exit(code=1)
     if docker_offer is not None and docker_offer.attempted:
         if docker_offer.script_ok is False or docker_offer.recheck_ok is False:
             raise typer.Exit(code=1)

@@ -1,0 +1,1349 @@
+"""可见范围持久化（WBS W01.02–W01.04、W02.04）。
+
+SQLite v9 表 ``visibility_identities`` / ``visibility_grants`` /
+``visibility_operations`` / ``visibility_reservations`` 保存稳定身份、策略修订、
+授权绑定、操作阶段与资源保留。所有表均不建到 ``instances`` 的外键，删除实例后
+身份墓碑与资源保留仍可审计；主机级端口保留另写 ``~/.lwa``（测试可隔离）账本。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import sqlite3
+import uuid
+from pathlib import Path
+from typing import Any
+
+from local_webpage_access.logging import now_iso
+from local_webpage_access.visibility_policy import (
+    InstanceVisibilityPolicy,
+    VisibilityBlockedError,
+    VisibilityConflictError,
+    VisibilityPolicyError,
+    canonical_json,
+    digest_payload,
+    parse_instance_visibility,
+    validate_listen_target,
+    validate_public_mode,
+)
+
+ACTIVE_STATES = frozenset({"active"})
+TOMBSTONE_STATES = frozenset({"deleted", "retracted_pending", "migrating", "recovery_required"})
+OPERATION_STATUSES = frozenset(
+    {"pending", "running", "succeeded", "failed", "rejected", "rolled_back"}
+)
+
+
+# ---- helpers ----------------------------------------------------------------
+
+
+def source_identity_for(
+    kind: str,
+    *,
+    path: str | Path | None = None,
+    repo: str | None = None,
+    subdir: str | None = None,
+    extra: dict[str, Any] | None = None,
+) -> str:
+    """计算不可复用的源身份摘要（类型 + 规范化路径/仓库/子目录）。"""
+    payload: dict[str, Any] = {
+        "kind": str(kind or "").strip().lower(),
+        "path": str(path).replace("\\", "/") if path is not None else None,
+        "repo": str(repo).strip() if repo is not None else None,
+        "subdir": (str(subdir).strip().strip("/") or None) if subdir else None,
+        "extra": extra or {},
+    }
+    return digest_payload(payload)
+
+
+def _decode_json(value: str | None, default: Any) -> Any:
+    if not value:
+        return default
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def host_ledger_path() -> Path:
+    """主机级端口保留账本路径；测试用 ``LWA_HOST_STATE_DIR`` 隔离。"""
+    raw = os.environ.get("LWA_HOST_STATE_DIR", "").strip()
+    base = Path(raw).expanduser() if raw else Path.home() / ".lwa"
+    return base / "visibility-reservations.sqlite"
+
+
+_HOST_DDL = """
+CREATE TABLE IF NOT EXISTS host_visibility_reservations (
+  port                 INTEGER NOT NULL,
+  address_family       TEXT NOT NULL DEFAULT 'ipv4',
+  listen_host          TEXT NOT NULL DEFAULT '',
+  workspace_id         TEXT NOT NULL,
+  instance_id          TEXT NOT NULL,
+  instance_identity    TEXT,
+  alias                TEXT NOT NULL DEFAULT '',
+  purpose              TEXT NOT NULL DEFAULT 'public',
+  reason               TEXT NOT NULL,
+  state                TEXT NOT NULL DEFAULT 'reserved' CHECK (state IN ('reserved','released')),
+  reserved_at          TEXT NOT NULL,
+  released_at          TEXT,
+  release_confirmed_by TEXT,
+  release_reason       TEXT,
+  PRIMARY KEY (port, address_family, listen_host, alias)
+)
+"""
+
+
+def _host_connect() -> sqlite3.Connection:
+    path = host_ledger_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute(_HOST_DDL)
+    return conn
+
+
+def _canonical_listen_host(host: str | None) -> str:
+    raw = (host or "").strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    if not raw:
+        return ""
+    import ipaddress
+
+    try:
+        return str(ipaddress.ip_address(raw))
+    except ValueError as exc:
+        raise VisibilityPolicyError(f"监听地址非法：{host!r}") from exc
+
+
+def _workspace_id(registry: Any, workspace_id: str | None) -> str:
+    if workspace_id:
+        return str(workspace_id)
+    return str(registry.get_or_create_workspace_id())
+
+
+def _identity_row(row: Any) -> dict[str, Any]:
+    if row is None:
+        return {}
+    data = dict(row)
+    data["private_scope"] = _decode_json(data.pop("private_scope_json", None), [])
+    return data
+
+
+# ---- instance identity / policy ---------------------------------------------
+
+
+def get_instance_state(registry: Any, instance_id: str) -> dict[str, Any] | None:
+    try:
+        row = registry._fetchone(
+            "SELECT * FROM visibility_identities WHERE instance_id = ?", (instance_id,)
+        )
+    except sqlite3.OperationalError as exc:
+        # 旧工作区基础 schema（≤ v8）没有可见范围表：按旧模型无身份处理。
+        if "no such table" in str(exc).lower():
+            return None
+        raise
+    return _identity_row(row) if row else None
+
+
+def ensure_instance_identity(
+    registry: Any,
+    instance_id: str,
+    *,
+    workspace_id: str | None = None,
+    source_identity: str | None = None,
+    default_private: list[str] | None = None,
+    force_new: bool = False,
+) -> dict[str, Any]:
+    """为实例获取/创建稳定身份。
+
+    - 常规重启/更新命中 active 行，保留 identity 与授权；
+    - 删除/同 ID 重建（旧行非 active）或 ``force_new=True`` 生成新 identity，
+      旧授权与旧确认不得作用于新实例。
+    """
+    ws_id = _workspace_id(registry, workspace_id)
+    existing = get_instance_state(registry, instance_id)
+    if existing and existing.get("state") in ACTIVE_STATES and not force_new:
+        if source_identity and existing.get("source_identity") != source_identity:
+            with registry.txn() as tx:
+                tx.execute(
+                    "UPDATE visibility_identities SET source_identity = ?, updated_at = ? "
+                    "WHERE instance_id = ?",
+                    (source_identity, now_iso(), instance_id),
+                )
+        return get_instance_state(registry, instance_id) or existing
+
+    identity = uuid.uuid4().hex
+    private_scope = list(default_private or [])
+    if any(item not in {"lan", "tailscale"} for item in private_scope):
+        raise VisibilityPolicyError("默认私有范围只能包含 lan / tailscale")
+    now = now_iso()
+    with registry.txn() as tx:
+        tx.execute(
+            "INSERT OR REPLACE INTO visibility_identities("
+            "instance_id, identity, workspace_id, source_identity, private_scope_json, "
+            "public_mode, policy_revision, route_version, operation_stage, state, created_at, updated_at"
+            ") VALUES (?, ?, ?, ?, ?, NULL, 1, 0, 'stable', 'active', ?, ?)",
+            (
+                instance_id,
+                identity,
+                ws_id,
+                source_identity,
+                canonical_json(private_scope),
+                now,
+                now,
+            ),
+        )
+        tx.execute(
+            "UPDATE visibility_grants SET status = 'revoked', updated_at = ? "
+            "WHERE instance_id = ? AND status IN ('pending','active','revoking')",
+            (now, instance_id),
+        )
+        for scope in private_scope:
+            _insert_grant(
+                tx,
+                workspace_id=ws_id,
+                instance_id=instance_id,
+                identity=identity,
+                scope=scope,
+                public_mode=None,
+                protocol="http",
+                address_family=None,
+                listen_host=None,
+                listen_port=None,
+                status="active",
+                now=now,
+            )
+    result = get_instance_state(registry, instance_id)
+    assert result is not None
+    return result
+
+
+def retire_instance_identity(
+    registry: Any,
+    instance_id: str,
+    *,
+    state: str = "deleted",
+) -> dict[str, Any] | None:
+    if state not in TOMBSTONE_STATES:
+        raise VisibilityPolicyError(f"未知身份墓碑状态：{state!r}")
+    with registry.txn() as tx:
+        tx.execute(
+            "UPDATE visibility_identities SET state = ?, updated_at = ? WHERE instance_id = ?",
+            (state, now_iso(), instance_id),
+        )
+    return get_instance_state(registry, instance_id)
+
+
+def _insert_grant(
+    tx: sqlite3.Connection,
+    *,
+    workspace_id: str,
+    instance_id: str,
+    identity: str,
+    scope: str,
+    public_mode: str | None,
+    protocol: str,
+    address_family: str | None,
+    listen_host: str | None,
+    listen_port: int | None,
+    status: str,
+    now: str,
+) -> None:
+    tx.execute(
+        "INSERT INTO visibility_grants("
+        "grant_id, workspace_id, instance_id, instance_identity, scope, public_mode, "
+        "protocol, address_family, listen_host, listen_port, status, created_at, updated_at"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            uuid.uuid4().hex,
+            workspace_id,
+            instance_id,
+            identity,
+            scope,
+            public_mode,
+            protocol,
+            address_family,
+            listen_host,
+            listen_port,
+            status,
+            now,
+            now,
+        ),
+    )
+
+
+def set_instance_policy(
+    registry: Any,
+    instance_id: str,
+    policy: InstanceVisibilityPolicy | dict[str, Any] | str,
+    *,
+    expected_revision: int | None = None,
+    public_binding: dict[str, Any] | None = None,
+    route_version: int | None = None,
+    operation_stage: str = "stable",
+) -> dict[str, Any]:
+    """原子替换实例策略与授权绑定（修订号 CAS）。"""
+    parsed = parse_instance_visibility(policy)
+    binding: dict[str, Any] | None = None
+    if parsed.public is not None:
+        source = public_binding or parsed.public.binding()
+        if source:
+            mode = source.get("mode", parsed.public.mode)
+            validate_public_mode(mode)
+            family, host, port = validate_listen_target(
+                mode,
+                source.get("listenHost", source.get("listen_host", "")),
+                source.get("listenPort", source.get("listen_port", 0)),
+                source.get("addressFamily", source.get("address_family")),
+            )
+            binding = {
+                "address_family": family,
+                "listen_host": host,
+                "listen_port": port,
+            }
+    with registry.txn() as tx:
+        row = tx.execute(
+            "SELECT * FROM visibility_identities WHERE instance_id = ?", (instance_id,)
+        ).fetchone()
+        if row is None:
+            raise VisibilityBlockedError(f"实例 {instance_id} 缺少可见范围身份")
+        if row["state"] not in ACTIVE_STATES:
+            raise VisibilityBlockedError(
+                f"实例 {instance_id} 身份状态为 {row['state']}，需恢复流程"
+            )
+        if expected_revision is not None and int(row["policy_revision"]) != int(expected_revision):
+            raise VisibilityConflictError(
+                f"策略修订冲突：期望 {expected_revision}，当前 {row['policy_revision']}"
+            )
+        now = now_iso()
+        new_route_version = (
+            int(row["route_version"]) + 1 if route_version is None else int(route_version)
+        )
+        tx.execute(
+            "UPDATE visibility_identities SET private_scope_json = ?, public_mode = ?, "
+            "policy_revision = policy_revision + 1, route_version = ?, operation_stage = ?, "
+            "updated_at = ? WHERE instance_id = ?",
+            (
+                canonical_json(list(parsed.private)),
+                parsed.public.mode if parsed.public else None,
+                new_route_version,
+                operation_stage,
+                now,
+                instance_id,
+            ),
+        )
+        tx.execute(
+            "UPDATE visibility_grants SET status = 'revoked', updated_at = ? "
+            "WHERE instance_identity = ? AND status IN ('pending','active','revoking')",
+            (now, row["identity"]),
+        )
+        ws_id = row["workspace_id"]
+        for scope in parsed.private:
+            _insert_grant(
+                tx,
+                workspace_id=ws_id,
+                instance_id=instance_id,
+                identity=row["identity"],
+                scope=scope,
+                public_mode=None,
+                protocol="http",
+                address_family=None,
+                listen_host=None,
+                listen_port=None,
+                status="active",
+                now=now,
+            )
+        if parsed.public is not None:
+            _insert_grant(
+                tx,
+                workspace_id=ws_id,
+                instance_id=instance_id,
+                identity=row["identity"],
+                scope="public",
+                public_mode=parsed.public.mode,
+                protocol=parsed.public.protocol,
+                address_family=binding["address_family"] if binding else None,
+                listen_host=binding["listen_host"] if binding else None,
+                listen_port=binding["listen_port"] if binding else None,
+                status="active",
+                now=now,
+            )
+    result = get_instance_state(registry, instance_id)
+    assert result is not None
+    return result
+
+
+def update_public_binding(
+    registry: Any,
+    instance_id: str,
+    *,
+    identity: str | None = None,
+    mode: str,
+    protocol: str = "http",
+    address_family: str,
+    listen_host: str,
+    listen_port: int,
+    status: str = "active",
+) -> dict[str, Any]:
+    validate_public_mode(mode)
+    if protocol != "http":
+        raise VisibilityPolicyError("专用公网入口仅支持 http")
+    family, host, port = validate_listen_target(mode, listen_host, listen_port, address_family)
+    with registry.txn() as tx:
+        row = tx.execute(
+            "SELECT * FROM visibility_identities WHERE instance_id = ?", (instance_id,)
+        ).fetchone()
+        if row is None or row["state"] not in ACTIVE_STATES:
+            raise VisibilityBlockedError(f"实例 {instance_id} 缺少有效可见范围身份")
+        if identity is not None and row["identity"] != identity:
+            raise VisibilityConflictError("实例身份已变化，旧授权不能绑定到新实例")
+        if status not in ("pending", "active", "revoking", "revoked"):
+            raise VisibilityPolicyError(f"未知授权状态：{status!r}")
+        now = now_iso()
+        tx.execute(
+            "UPDATE visibility_identities SET public_mode = ?, updated_at = ? WHERE instance_id = ?",
+            (None if status == "revoked" else mode, now, instance_id),
+        )
+        existing = tx.execute(
+            "SELECT grant_id FROM visibility_grants WHERE instance_identity = ? AND scope = 'public' "
+            "AND status IN ('pending','active','revoking') ORDER BY created_at DESC, grant_id DESC LIMIT 1",
+            (row["identity"],),
+        ).fetchone()
+        if status == "revoked":
+            # 撤回只更新当前活动记录；绝不按 status='revoked' 反查并改写历史审计行。
+            if existing is not None:
+                tx.execute(
+                    "UPDATE visibility_grants SET status = 'revoked', updated_at = ? WHERE grant_id = ?",
+                    (now, existing["grant_id"]),
+                )
+        elif existing is not None:
+            tx.execute(
+                "UPDATE visibility_grants SET public_mode = ?, protocol = ?, address_family = ?, "
+                "listen_host = ?, listen_port = ?, status = ?, updated_at = ? WHERE grant_id = ?",
+                (mode, protocol, family, host, port, status, now, existing["grant_id"]),
+            )
+        else:
+            _insert_grant(
+                tx,
+                workspace_id=row["workspace_id"],
+                instance_id=instance_id,
+                identity=row["identity"],
+                scope="public",
+                public_mode=mode,
+                protocol=protocol,
+                address_family=family,
+                listen_host=host,
+                listen_port=port,
+                status=status,
+                now=now,
+            )
+    result = get_instance_state(registry, instance_id)
+    assert result is not None
+    return result
+
+
+def list_grants(
+    registry: Any,
+    *,
+    instance_id: str | None = None,
+    instance_identity: str | None = None,
+    include_revoked: bool = False,
+) -> list[dict[str, Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if instance_id is not None:
+        clauses.append("instance_id = ?")
+        params.append(instance_id)
+    if instance_identity is not None:
+        clauses.append("instance_identity = ?")
+        params.append(instance_identity)
+    if not include_revoked:
+        clauses.append("status IN ('pending','active','revoking')")
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    try:
+        rows = registry._fetchall(
+            f"SELECT * FROM visibility_grants{where} ORDER BY instance_id, scope, public_mode, grant_id",
+            tuple(params),
+        )
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return []
+        raise
+    return [dict(row) for row in rows]
+
+
+# ---- operations journal -----------------------------------------------------
+
+
+def _operation_row(row: Any) -> dict[str, Any]:
+    data = dict(row)
+    data["payload"] = _decode_json(data.pop("payload_json", None), {})
+    data["result"] = _decode_json(data.pop("result_json", None), None)
+    data["error"] = _decode_json(data.pop("error_json", None), None)
+    return data
+
+
+def create_operation(
+    registry: Any,
+    *,
+    operation_id: str,
+    kind: str,
+    payload: dict[str, Any],
+    request_hash: str | None = None,
+    workspace_id: str | None = None,
+    instance_id: str | None = None,
+    instance_identity: str | None = None,
+    expected_revision: int | None = None,
+    stage: str = "previewed",
+    status: str = "pending",
+) -> dict[str, Any]:
+    """幂等写入操作日志：相同 operation_id 且请求哈希相同返回原记录，否则冲突。"""
+    if status not in OPERATION_STATUSES:
+        raise VisibilityPolicyError(f"非法操作状态：{status!r}")
+    req_hash = request_hash or digest_payload(payload)
+    ws_id = _workspace_id(registry, workspace_id)
+    with registry.txn() as tx:
+        existing = tx.execute(
+            "SELECT * FROM visibility_operations WHERE operation_id = ?", (operation_id,)
+        ).fetchone()
+        if existing is not None:
+            if existing["request_hash"] != req_hash:
+                raise VisibilityConflictError(f"操作 {operation_id} 已存在但请求参数不同")
+            return _operation_row(existing)
+        now = now_iso()
+        tx.execute(
+            "INSERT INTO visibility_operations("
+            "operation_id, workspace_id, kind, instance_id, instance_identity, request_hash, "
+            "payload_json, stage, status, expected_revision, result_json, error_json, created_at, updated_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)",
+            (
+                operation_id,
+                ws_id,
+                kind,
+                instance_id,
+                instance_identity,
+                req_hash,
+                canonical_json(payload),
+                stage,
+                status,
+                expected_revision,
+                now,
+                now,
+            ),
+        )
+    result = get_operation(registry, operation_id)
+    assert result is not None
+    return result
+
+
+def update_operation(
+    registry: Any,
+    operation_id: str,
+    *,
+    stage: str | None = None,
+    status: str | None = None,
+    result: Any = None,
+    error: Any = None,
+) -> dict[str, Any]:
+    if status is not None and status not in OPERATION_STATUSES:
+        raise VisibilityPolicyError(f"非法操作状态：{status!r}")
+    sets: list[str] = ["updated_at = ?"]
+    params: list[Any] = [now_iso()]
+    if stage is not None:
+        sets.append("stage = ?")
+        params.append(stage)
+    if status is not None:
+        sets.append("status = ?")
+        params.append(status)
+    if result is not None:
+        sets.append("result_json = ?")
+        params.append(canonical_json(result))
+    if error is not None:
+        sets.append("error_json = ?")
+        params.append(canonical_json(error))
+    params.append(operation_id)
+    with registry.txn() as tx:
+        cur = tx.execute(
+            f"UPDATE visibility_operations SET {', '.join(sets)} WHERE operation_id = ?",
+            tuple(params),
+        )
+        if cur.rowcount == 0:
+            raise VisibilityBlockedError(f"操作不存在：{operation_id}")
+    updated = get_operation(registry, operation_id)
+    assert updated is not None
+    return updated
+
+
+def get_operation(registry: Any, operation_id: str) -> dict[str, Any] | None:
+    try:
+        row = registry._fetchone(
+            "SELECT * FROM visibility_operations WHERE operation_id = ?", (operation_id,)
+        )
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return None
+        raise
+    return _operation_row(row) if row else None
+
+
+def list_operations(
+    registry: Any, *, instance_id: str | None = None, limit: int = 200
+) -> list[dict[str, Any]]:
+    try:
+        if instance_id is None:
+            rows = registry._fetchall(
+                "SELECT * FROM visibility_operations ORDER BY created_at DESC LIMIT ?", (limit,)
+            )
+        else:
+            rows = registry._fetchall(
+                "SELECT * FROM visibility_operations WHERE instance_id = ? "
+                "ORDER BY created_at DESC LIMIT ?",
+                (instance_id, limit),
+            )
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return []
+        raise
+    return [_operation_row(row) for row in rows]
+
+
+def has_unfinished_operations(registry: Any, *, instance_id: str | None = None) -> bool:
+    try:
+        if instance_id is None:
+            row = registry._fetchone(
+                "SELECT operation_id FROM visibility_operations WHERE status IN ('pending','running') LIMIT 1"
+            )
+        else:
+            # 同名重建后的新实例身份不应被旧实例遗留的 pending/running 操作永久阻挡。
+            row = registry._fetchone(
+                "SELECT operation_id FROM visibility_operations WHERE status IN ('pending','running') "
+                "AND instance_id = ? AND (instance_identity IS NULL OR instance_identity = "
+                "COALESCE((SELECT identity FROM visibility_identities WHERE instance_id = ?), '')) LIMIT 1",
+                (instance_id, instance_id),
+            )
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return False
+        raise
+    return row is not None
+
+
+# ---- resource reservations (retraction-first) -------------------------------
+
+
+def _normalize_reservation_target(
+    *, port: int, address_family: str, listen_host: str, alias: str | None
+) -> tuple[int, str, str]:
+    family = address_family if address_family in {"ipv4", "ipv6"} else ""
+    if not family:
+        raise VisibilityPolicyError(f"未知地址族：{address_family!r}")
+    host = _canonical_listen_host(listen_host)
+    if isinstance(port, bool) or not isinstance(port, int):
+        raise VisibilityPolicyError("保留端口必须是整数")
+    if port == 0:
+        if not alias:
+            raise VisibilityPolicyError("端口保留必须为 1–65535；别名保留可使用 port=0 + alias")
+    elif not 1 <= port <= 65535:
+        raise VisibilityPolicyError(f"保留端口越界：{port!r}")
+    return port, family, host
+
+
+def reserve_resource(
+    registry: Any,
+    *,
+    port: int,
+    address_family: str = "ipv4",
+    listen_host: str = "",
+    instance_id: str,
+    instance_identity: str | None = None,
+    alias: str | None = None,
+    purpose: str = "public",
+    reason: str,
+    workspace_id: str | None = None,
+) -> dict[str, Any]:
+    """持久化撤回后资源保留；不随实例删除，跨工作区主机账本同步登记。"""
+    port_value, family, host = _normalize_reservation_target(
+        port=port, address_family=address_family, listen_host=listen_host, alias=alias
+    )
+    alias_key = (alias or "").strip()
+    if port_value == 0 and not alias_key:
+        raise VisibilityPolicyError("别名保留必须提供别名")
+    if not reason:
+        raise VisibilityPolicyError("资源保留必须记录原因")
+    ws_id = _workspace_id(registry, workspace_id)
+    now = now_iso()
+    with registry.txn() as tx:
+        existing = tx.execute(
+            "SELECT * FROM visibility_reservations WHERE port = ? AND address_family = ? "
+            "AND listen_host = ? AND alias = ?",
+            (port_value, family, host, alias_key),
+        ).fetchone()
+        if existing is not None and existing["state"] == "reserved":
+            same_owner = (
+                existing["instance_id"] == instance_id
+                and (
+                    instance_identity is None or existing["instance_identity"] == instance_identity
+                )
+                and (existing["alias"] or "") == alias_key
+            )
+            if not same_owner:
+                raise VisibilityConflictError(
+                    f"资源 {port_value}/{family}/{host}/{alias_key} 仍在保留记录中，不能复用"
+                )
+            return dict(existing)
+        tx.execute(
+            "INSERT OR REPLACE INTO visibility_reservations("
+            "port, address_family, listen_host, instance_id, instance_identity, alias, purpose, "
+            "reason, state, reserved_at, released_at, release_confirmed_by, release_reason"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, NULL, NULL, NULL)",
+            (
+                port_value,
+                family,
+                host,
+                instance_id,
+                instance_identity,
+                alias_key,
+                purpose,
+                reason,
+                now,
+            ),
+        )
+    # 主机级账本：任何工作区不得复用仍保留（或去向不明）的旧目标
+    previous_local = dict(existing) if existing is not None else None
+
+    def _restore_local_reservation() -> None:
+        with registry.txn() as tx:
+            if previous_local is None:
+                tx.execute(
+                    "DELETE FROM visibility_reservations WHERE port = ? AND address_family = ? "
+                    "AND listen_host = ? AND alias = ?",
+                    (port_value, family, host, alias_key),
+                )
+            else:
+                tx.execute(
+                    "INSERT OR REPLACE INTO visibility_reservations("
+                    "port, address_family, listen_host, instance_id, instance_identity, alias, "
+                    "purpose, reason, state, reserved_at, released_at, release_confirmed_by, "
+                    "release_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        previous_local["port"],
+                        previous_local["address_family"],
+                        previous_local["listen_host"],
+                        previous_local["instance_id"],
+                        previous_local.get("instance_identity"),
+                        previous_local["alias"],
+                        previous_local["purpose"],
+                        previous_local["reason"],
+                        previous_local["state"],
+                        previous_local["reserved_at"],
+                        previous_local.get("released_at"),
+                        previous_local.get("release_confirmed_by"),
+                        previous_local.get("release_reason"),
+                    ),
+                )
+
+    hconn: sqlite3.Connection | None = None
+    conflict = False
+    try:
+        hconn = _host_connect()
+        hconn.execute("BEGIN IMMEDIATE")
+        if port_value > 0:
+            rows = hconn.execute(
+                "SELECT * FROM host_visibility_reservations WHERE state = 'reserved' AND port = ?",
+                (port_value,),
+            ).fetchall()
+            for row in rows:
+                same = (
+                    row["workspace_id"] == ws_id
+                    and row["instance_id"] == instance_id
+                    and (instance_identity is None or row["instance_identity"] == instance_identity)
+                )
+                if not same:
+                    conflict = True
+                    break
+        elif alias_key:
+            rows = hconn.execute(
+                "SELECT * FROM host_visibility_reservations WHERE state = 'reserved' "
+                "AND port = 0 AND alias = ?",
+                (alias_key,),
+            ).fetchall()
+            for row in rows:
+                same = (
+                    row["workspace_id"] == ws_id
+                    and row["instance_id"] == instance_id
+                    and (instance_identity is None or row["instance_identity"] == instance_identity)
+                )
+                if not same:
+                    conflict = True
+                    break
+        if conflict:
+            hconn.execute("ROLLBACK")
+            _restore_local_reservation()
+            if port_value > 0:
+                raise VisibilityConflictError(f"端口 {port_value} 已由另一工作区/实例保留，不能复用")
+            raise VisibilityConflictError(f"别名 {alias_key} 已由另一工作区保留，不能复用")
+        hconn.execute(
+            "INSERT OR REPLACE INTO host_visibility_reservations("
+            "port, address_family, listen_host, workspace_id, instance_id, instance_identity, "
+            "alias, purpose, reason, state, reserved_at, released_at, release_confirmed_by, release_reason"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, NULL, NULL, NULL)",
+            (
+                port_value,
+                family,
+                host,
+                ws_id,
+                instance_id,
+                instance_identity,
+                alias_key,
+                purpose,
+                reason,
+                now,
+            ),
+        )
+        hconn.execute("COMMIT")
+    except Exception:
+        if hconn is not None:
+            with contextlib.suppress(sqlite3.Error):
+                hconn.execute("ROLLBACK")
+        if not conflict:
+            _restore_local_reservation()
+        raise
+    finally:
+        if hconn is not None:
+            hconn.close()
+    return _get_reservation(registry, port_value, family, host, alias_key)
+
+
+def _get_reservation(
+    registry: Any, port: int, family: str, host: str, alias: str = ""
+) -> dict[str, Any]:
+    row = registry._fetchone(
+        "SELECT * FROM visibility_reservations WHERE port = ? AND address_family = ? "
+        "AND listen_host = ? AND alias = ?",
+        (port, family, host, (alias or "").strip()),
+    )
+    if row is None:
+        raise VisibilityBlockedError("保留记录写入后未找到")
+    return dict(row)
+
+
+def release_reservation(
+    registry: Any,
+    *,
+    port: int,
+    address_family: str = "ipv4",
+    listen_host: str = "",
+    alias: str | None = None,
+    verified_clear: bool,
+    confirmed_by: str | None,
+    release_reason: str,
+) -> dict[str, Any]:
+    """释放保留记录：必须核实旧监听/路由清除且有维护者明确确认。"""
+    if not verified_clear:
+        raise VisibilityBlockedError("旧监听/路由尚未核实清除，不能释放保留资源")
+    if not confirmed_by or not str(confirmed_by).strip():
+        raise VisibilityPolicyError("释放保留资源必须记录确认人")
+    if not release_reason or not str(release_reason).strip():
+        raise VisibilityPolicyError("释放保留资源必须记录原因")
+    alias_key = (alias or "").strip()
+    port_value, family, host = _normalize_reservation_target(
+        port=port, address_family=address_family, listen_host=listen_host, alias=alias_key
+    )
+    if port_value == 0 and not alias_key:
+        raise VisibilityPolicyError("释放别名保留必须指定 alias")
+    now = now_iso()
+    with registry.txn() as tx:
+        row = tx.execute(
+            "SELECT * FROM visibility_reservations WHERE port = ? AND address_family = ? "
+            "AND listen_host = ? AND alias = ?",
+            (port_value, family, host, alias_key),
+        ).fetchone()
+        if row is None:
+            raise VisibilityBlockedError("保留记录不存在")
+        if row["state"] == "released":
+            return dict(row)
+        tx.execute(
+            "UPDATE visibility_reservations SET state = 'released', released_at = ?, "
+            "release_confirmed_by = ?, release_reason = ? "
+            "WHERE port = ? AND address_family = ? AND listen_host = ? AND alias = ?",
+            (now, confirmed_by, release_reason, port_value, family, host, alias_key),
+        )
+    hconn = _host_connect()
+    try:
+        hconn.execute(
+            "UPDATE host_visibility_reservations SET state = 'released', released_at = ?, "
+            "release_confirmed_by = ?, release_reason = ? "
+            "WHERE port = ? AND address_family = ? AND listen_host = ? AND alias = ? "
+            "AND state = 'reserved'",
+            (now, confirmed_by, release_reason, port_value, family, host, alias_key),
+        )
+        hconn.commit()
+    finally:
+        hconn.close()
+    return _get_reservation(registry, port_value, family, host, alias_key)
+
+
+def active_reservations(registry: Any) -> list[dict[str, Any]]:
+    try:
+        rows = registry._fetchall(
+            "SELECT * FROM visibility_reservations WHERE state = 'reserved' ORDER BY port, address_family, listen_host"
+        )
+    except sqlite3.OperationalError as exc:
+        # 旧工作区基础 schema（≤ v8）没有可见范围保留表：视为无活动保留。
+        if "no such table" in str(exc).lower():
+            return []
+        raise
+    return [dict(row) for row in rows]
+
+
+def reserved_ports(registry: Any, *, include_host_ledger: bool = True) -> set[int]:
+    ports = {int(row["port"]) for row in active_reservations(registry) if int(row["port"]) > 0}
+    if include_host_ledger and host_ledger_path().is_file():
+        try:
+            hconn = _host_connect()
+        except (OSError, sqlite3.Error):
+            return ports
+        try:
+            rows = hconn.execute(
+                "SELECT port FROM host_visibility_reservations WHERE state = 'reserved' AND port > 0"
+            ).fetchall()
+            ports.update(int(row["port"]) for row in rows)
+        finally:
+            hconn.close()
+    return ports
+
+
+def reserved_aliases(registry: Any) -> dict[str, str]:
+    try:
+        rows = registry._fetchall(
+            "SELECT alias, instance_id FROM visibility_reservations "
+            "WHERE state = 'reserved' AND alias IS NOT NULL AND alias != ''"
+        )
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            rows = []
+        else:
+            raise
+    aliases = {str(row["alias"]): str(row["instance_id"]) for row in rows}
+    # 跨工作区主机账本中的活动别名同样不可复用（含 owner 相同的未核实保留）。
+    if host_ledger_path().is_file():
+        try:
+            hconn = _host_connect()
+        except (OSError, sqlite3.Error):
+            return aliases
+        try:
+            for row in hconn.execute(
+                "SELECT alias, instance_id FROM host_visibility_reservations "
+                "WHERE state = 'reserved' AND alias IS NOT NULL AND alias != ''"
+            ):
+                aliases.setdefault(str(row["alias"]), str(row["instance_id"]))
+        finally:
+            hconn.close()
+    return aliases
+
+
+def is_port_reserved(registry: Any, port: int) -> bool:
+    return port in reserved_ports(registry)
+
+
+__all__ = [
+    "WORKSPACE_HOST_KEY",
+    "bind_workspace_host",
+    "current_host_identity",
+    "get_workspace_host_identity",
+    "record_instance_delete_retraction",
+    "reserve_alias_retraction",
+    "reserve_public_retraction",
+    "ACTIVE_STATES",
+    "TOMBSTONE_STATES",
+    "active_reservations",
+    "create_operation",
+    "ensure_instance_identity",
+    "get_instance_state",
+    "get_operation",
+    "has_unfinished_operations",
+    "host_ledger_path",
+    "is_port_reserved",
+    "list_grants",
+    "list_operations",
+    "release_reservation",
+    "reserve_resource",
+    "reserved_aliases",
+    "reserved_ports",
+    "retire_instance_identity",
+    "set_instance_policy",
+    "source_identity_for",
+    "update_operation",
+    "update_public_binding",
+]
+
+# ---- W01.04 workspace classification -----------------------------------------
+
+WORKSPACE_MODEL_VERSION_KEY = "visibility_model_version"
+MIGRATION_STATE_KEY = "visibility_migration_state"
+MIGRATION_UNRESOLVED_STATES = frozenset(
+    {"in_progress", "failed", "recovery_required", "rolled_back_pending"}
+)
+
+
+def mark_workspace_model_ready(registry: Any, *, version: int = 1) -> None:
+    """新模型工作区写版本标记（workspace_meta），不改变实例授权。"""
+    with registry.txn() as tx:
+        tx.execute(
+            "INSERT OR REPLACE INTO workspace_meta(key, value) VALUES (?, ?)",
+            (WORKSPACE_MODEL_VERSION_KEY, str(version)),
+        )
+
+
+def get_workspace_model_marker(registry: Any) -> int | None:
+    row = registry._fetchone(
+        "SELECT value FROM workspace_meta WHERE key = ?", (WORKSPACE_MODEL_VERSION_KEY,)
+    )
+    if row is None:
+        return None
+    try:
+        return int(row["value"])
+    except (TypeError, ValueError):
+        return None
+
+
+def classify_workspace(root: Path) -> str:
+    """只读识别工作区：``new`` / ``legacy`` / ``current`` / ``migrated`` / ``recovery_required``。
+
+    不创建配置、不打开/迁移数据库、不写任何文件；冲突或中断切换必须进入恢复流程。
+    """
+    import sqlite3
+
+    from local_webpage_access.paths import Workspace
+    from local_webpage_access.visibility_policy import parse_workspace_visibility
+
+    ws = Workspace(root)
+    has_config = ws.config_path.is_file()
+    has_visibility = False
+    if has_config:
+        try:
+            import yaml
+
+            raw = yaml.safe_load(ws.config_path.read_text(encoding="utf-8")) or {}
+            if not isinstance(raw, dict):
+                return "recovery_required"
+            if "visibility" in raw and raw.get("visibility") is not None:
+                parse_workspace_visibility(raw["visibility"])
+                has_visibility = True
+        except Exception:  # noqa: BLE001 — 配置损坏/策略非法都需恢复诊断
+            return "recovery_required"
+
+    has_db = ws.db_path.is_file()
+    migration_state: str | None = None
+    marker: int | None = None
+    legacy_rows = False
+    if has_db:
+        try:
+            from urllib.parse import quote
+
+            uri = f"file:{quote(str(ws.db_path))}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                tables = {
+                    row["name"]
+                    for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+                }
+                if "workspace_meta" in tables:
+                    meta = {
+                        row["key"]: row["value"]
+                        for row in conn.execute("SELECT key, value FROM workspace_meta")
+                    }
+                    migration_state = meta.get(MIGRATION_STATE_KEY)
+                    try:
+                        marker = int(meta[WORKSPACE_MODEL_VERSION_KEY])
+                    except (KeyError, TypeError, ValueError):
+                        marker = None
+                if "instances" in tables:
+                    legacy_rows = conn.execute("SELECT COUNT(*) FROM instances").fetchone()[0] > 0
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            return "recovery_required"
+    if migration_state in MIGRATION_UNRESOLVED_STATES:
+        return "recovery_required"
+    if migration_state == "completed":
+        return "migrated" if has_visibility else "recovery_required"
+    if not has_db and not has_config:
+        return "new"
+    if has_visibility:
+        if has_db and legacy_rows and marker is None:
+            return "recovery_required"
+        return "current"
+    if has_db or has_config:
+        return "legacy"
+    return "new"
+
+
+__all__ += ["classify_workspace", "get_workspace_model_marker", "mark_workspace_model_ready"]
+
+# ---- W02.04 / W02.05 retraction, host binding -------------------------------
+
+WORKSPACE_HOST_KEY = "visibility_host_identity"
+
+
+def current_host_identity() -> str:
+    """返回本机稳定身份摘要；恢复/复制到另一主机时与记录不一致。"""
+    import platform
+
+    machine_id = ""
+    for candidate in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+        try:
+            text = Path(candidate).read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if text:
+            machine_id = text
+            break
+    # 不调用 uuid.getnode()：macOS 上会通过 subprocess 调 ifconfig/arp/netstat，
+    # 既有测试/沙箱将外部子进程视为额外 spawn，且主机身份不应依赖外部命令。
+    return digest_payload(
+        {
+            "machine_id": machine_id or None,
+            "node": platform.node(),
+            "system": platform.system(),
+            "machine": platform.machine(),
+        }
+    )
+
+
+def get_workspace_host_identity(registry: Any) -> str | None:
+    row = registry._fetchone(
+        "SELECT value FROM workspace_meta WHERE key = ?", (WORKSPACE_HOST_KEY,)
+    )
+    return str(row["value"]) if row and row["value"] else None
+
+
+def bind_workspace_host(registry: Any, host_identity: str | None = None) -> tuple[str, bool]:
+    """记录工作区绑定的主机身份；返回 ``(host_identity, changed)``。"""
+    value = host_identity or current_host_identity()
+    existing = get_workspace_host_identity(registry)
+    if existing is None:
+        with registry.txn() as tx:
+            tx.execute(
+                "INSERT OR REPLACE INTO workspace_meta(key, value) VALUES (?, ?)",
+                (WORKSPACE_HOST_KEY, value),
+            )
+        return value, False
+    return existing, existing != value
+
+
+def _route_alias_for_delete(registry: Any, instance_id: str) -> str | None:
+    for table in ("static_sites", "containers"):
+        with contextlib.suppress(sqlite3.Error):
+            row = registry._fetchone(
+                f"SELECT route_host FROM {table} WHERE instance_id = ? AND route_mode = 'name'",
+                (instance_id,),
+            )
+            if row and row["route_host"]:
+                return str(row["route_host"])
+    return None
+
+
+def record_instance_delete_retraction(registry: Any, instance_id: str) -> dict[str, Any] | None:
+    """实例删除前持久化撤回意图与受影响资源（不随实例子表删除）。
+
+    仅对新模型中有 active 身份与公开授权/别名的实例生效；旧工作区保持原行为。
+    """
+    state = get_instance_state(registry, instance_id)
+    if not state or state.get("state") not in ACTIVE_STATES:
+        return None
+    ws_id = state["workspace_id"]
+    identity = state["identity"]
+    grants = [
+        g
+        for g in list_grants(registry, instance_id=instance_id)
+        if g["instance_identity"] == identity and g["scope"] == "public"
+    ]
+    alias = _route_alias_for_delete(registry, instance_id)
+    if not grants and not alias:
+        with registry.txn() as tx:
+            tx.execute(
+                "UPDATE visibility_grants SET status = 'revoked', updated_at = ? "
+                "WHERE instance_identity = ? AND status IN ('pending','active','revoking')",
+                (now_iso(), identity),
+            )
+            tx.execute(
+                "UPDATE visibility_identities SET state = 'deleted', public_mode = NULL, "
+                "operation_stage = 'stable', updated_at = ? WHERE instance_id = ?",
+                (now_iso(), instance_id),
+            )
+        return {"identity": identity, "operation_id": None, "alias": None, "reservations": []}
+    op_id = f"delete-{instance_id}-{identity[:8]}-{uuid.uuid4().hex[:6]}"
+    reservations: list[dict[str, Any]] = []
+    for grant in grants:
+        port = grant.get("listen_port")
+        if isinstance(port, int) and port > 0:
+            reservations.append(
+                reserve_resource(
+                    registry,
+                    port=port,
+                    address_family=grant.get("address_family") or "ipv4",
+                    listen_host=grant.get("listen_host") or "",
+                    instance_id=instance_id,
+                    instance_identity=identity,
+                    purpose="public",
+                    reason=f"instance deleted; route/listener cleanup unverified ({op_id})",
+                    workspace_id=ws_id,
+                )
+            )
+    if alias:
+        reservations.append(
+            reserve_resource(
+                registry,
+                port=0,
+                instance_id=instance_id,
+                instance_identity=identity,
+                alias=alias,
+                purpose="alias",
+                reason=f"instance deleted; alias cleanup unverified ({op_id})",
+                workspace_id=ws_id,
+            )
+        )
+    op = create_operation(
+        registry,
+        operation_id=op_id,
+        kind="visibility.retract_on_delete",
+        payload={
+            "event": "delete",
+            "instance_id": instance_id,
+            "instance_identity": identity,
+            "alias": alias,
+            "public_bindings": [
+                {
+                    "mode": g.get("public_mode"),
+                    "address_family": g.get("address_family"),
+                    "listen_host": g.get("listen_host"),
+                    "listen_port": g.get("listen_port"),
+                }
+                for g in grants
+            ],
+        },
+        workspace_id=ws_id,
+        instance_id=instance_id,
+        instance_identity=identity,
+        stage="retracted_unverified",
+        status="pending",
+    )
+    now = now_iso()
+    with registry.txn() as tx:
+        tx.execute(
+            "UPDATE visibility_grants SET status = 'revoked', updated_at = ? "
+            "WHERE instance_identity = ? AND status IN ('pending','active','revoking')",
+            (now, identity),
+        )
+        tx.execute(
+            "UPDATE visibility_identities SET state = 'deleted', public_mode = NULL, "
+            "operation_stage = 'retracted_unverified', updated_at = ? WHERE instance_id = ?",
+            (now, instance_id),
+        )
+    return {
+        "identity": identity,
+        "operation_id": op["operation_id"],
+        "alias": alias,
+        "reservations": reservations,
+    }
+
+
+def reserve_alias_retraction(
+    registry: Any, instance_id: str, alias: str | None, *, reason: str = "alias changed"
+) -> dict[str, Any] | None:
+    """改别名/清除别名前保留旧别名（仅新模型 active 身份）。"""
+    if not alias:
+        return None
+    state = get_instance_state(registry, instance_id)
+    if not state or state.get("state") not in ACTIVE_STATES:
+        return None
+    return reserve_resource(
+        registry,
+        port=0,
+        instance_id=instance_id,
+        instance_identity=state["identity"],
+        alias=alias,
+        purpose="alias",
+        reason=reason,
+        workspace_id=state["workspace_id"],
+    )
+
+
+def reserve_public_retraction(
+    registry: Any,
+    instance_id: str,
+    *,
+    mode: str | None = None,
+    address_family: str = "ipv4",
+    listen_host: str = "",
+    listen_port: int = 0,
+    reason: str,
+) -> dict[str, Any] | None:
+    """撤回公开入口前保留其专用监听端口（仅新模型 active 身份）。"""
+    if not isinstance(listen_port, int) or listen_port <= 0:
+        return None
+    state = get_instance_state(registry, instance_id)
+    if not state or state.get("state") not in ACTIVE_STATES:
+        return None
+    return reserve_resource(
+        registry,
+        port=listen_port,
+        address_family=address_family or "ipv4",
+        listen_host=listen_host or "",
+        instance_id=instance_id,
+        instance_identity=state["identity"],
+        purpose="public",
+        reason=reason,
+        workspace_id=state["workspace_id"],
+    )
+
+def begin_public_retraction(
+    registry: Any, instance_id: str, *, operation_stage: str = "retracting"
+) -> dict[str, Any]:
+    """撤旧持久化：先把实例公网授权标记为已撤回，再允许网关撤旧。
+
+    不递增 policy_revision（最终提交仍按预览修订 CAS），但确保任何按库重编译
+    都不会在切换失败/重启后复活旧公网入口。
+    """
+    with registry.txn() as tx:
+        row = tx.execute(
+            "SELECT * FROM visibility_identities WHERE instance_id = ?", (instance_id,)
+        ).fetchone()
+        if row is None:
+            raise VisibilityBlockedError(f"实例 {instance_id} 缺少可见范围身份")
+        if row["state"] not in ACTIVE_STATES:
+            raise VisibilityBlockedError(
+                f"实例 {instance_id} 身份状态为 {row['state']}，需恢复流程"
+            )
+        now = now_iso()
+        tx.execute(
+            "UPDATE visibility_grants SET status = 'revoked', updated_at = ? "
+            "WHERE instance_identity = ? AND scope = 'public' "
+            "AND status IN ('pending','active','revoking')",
+            (now, row["identity"]),
+        )
+        tx.execute(
+            "UPDATE visibility_identities SET public_mode = NULL, operation_stage = ?, "
+            "updated_at = ? WHERE instance_id = ?",
+            (operation_stage, now, instance_id),
+        )
+    result = get_instance_state(registry, instance_id)
+    assert result is not None
+    return result
+
+
+def mark_public_retracted(registry: Any, instance_id: str) -> None:
+    """撤旧网关应用并核实关闭后记录持久化阶段。"""
+    with registry.txn() as tx:
+        tx.execute(
+            "UPDATE visibility_identities SET operation_stage = 'retracted', updated_at = ? "
+            "WHERE instance_id = ?",
+            (now_iso(), instance_id),
+        )
+

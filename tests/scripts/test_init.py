@@ -112,12 +112,14 @@ def test_init_preserves_config_by_default(tmp_path: Path) -> None:
 
 def test_init_force_overwrites_config(tmp_path: Path) -> None:
     root = tmp_path / "ws"
-    root.mkdir(parents=True)
+    init_workspace(root, start_manager=False)
     ws = Workspace(root)
-    ws.ensure_workspace_dirs()
-    ws.config_path.write_text("managerPort: 17801\n", encoding="utf-8")
+    cfg = load_config(ws)
+    cfg.managerPort = 17801
+    cfg.save(ws.config_path)
+    assert load_config(ws).managerPort == 17801
 
-    init_workspace(root, force=True)
+    init_workspace(root, force=True, start_manager=False)
     cfg = load_config(ws)
     assert cfg.managerPort == 17800  # 被默认覆盖
 

@@ -87,6 +87,27 @@ already_good() {
 
 # detect 后置的发行版家族（ubuntu|debian|fedora），供 main 分支选择安装路径
 DISTRO_FAMILY="unknown"
+# 默认推荐流程（保留模式）在安装开始前记录系统 caddy.service 是否本来就存在。
+# 安装前已 active/enabled 的服务绝不接管；仅本次安装新启用的服务可在安装后停用，
+# 避免出现“刚被 apt/dnf 启用 → 检测到 enabled → die 退出留下冲突服务”。
+PRESERVE_SERVICE_PREEXISTING="0"
+
+preserve_preexisting_service_state() {
+  if [[ "${LWA_CADDY_PRESERVE_SYSTEM_SERVICE:-0}" != "1" ]]; then
+    return 0
+  fi
+  if ! command -v systemctl >/dev/null 2>&1; then
+    return 0
+  fi
+  local active="" enabled=""
+  active="$(systemctl is-active caddy.service 2>/dev/null || true)"
+  enabled="$(systemctl is-enabled caddy.service 2>/dev/null || true)"
+  if [[ "$active" == "active" || "${enabled}" == "enabled" || "${enabled}" == "enabled-runtime" ]]; then
+    PRESERVE_SERVICE_PREEXISTING="1"
+    # 已有服务必须在任何安装动作之前拒绝，避免先升级软件包再失败留下冲突。
+    die "检测到已有系统 caddy.service（active=$active enabled=${enabled}）；默认推荐流程不接管/停止已有服务，请交由运维处理"
+  fi
+}
 
 detect_distro_family() {
   [[ -f /etc/os-release ]] || die "仅支持 Ubuntu 22.04 LTS+ / Debian 12+ Stable / Fedora 43+（含 WSL）"
@@ -213,6 +234,32 @@ refresh_apt_with_retry() {
 disable_system_caddy_service() {
   # apt 包会启用 caddy.service，与 lwa gateway on 争用 :2019；由 LWA 托管时必须停掉。
   # IMP-033 / BUG-231：fail-closed——disable 失败不得假装成功。
+  if [[ "${LWA_CADDY_PRESERVE_SYSTEM_SERVICE:-0}" == "1" ]]; then
+    # W03.06：默认推荐 Caddy 流程不得接管安装前已存在的系统服务；若本次包安装
+    # 刚刚启用了 caddy.service，则只停用本次新产生的单元并核实其已禁用。
+    if command -v systemctl >/dev/null 2>&1; then
+      local preserve_active="" preserve_enabled=""
+      preserve_active="$(systemctl is-active caddy.service 2>/dev/null || true)"
+      preserve_enabled="$(systemctl is-enabled caddy.service 2>/dev/null || true)"
+      if [[ "$PRESERVE_SERVICE_PREEXISTING" == "1" ]]; then
+        if [[ "$preserve_active" == "active" || "$preserve_enabled" == "enabled" || "$preserve_enabled" == "enabled-runtime" ]]; then
+          die "检测到已有系统 caddy.service（active=$preserve_active enabled=$preserve_enabled）；默认推荐流程不接管/停止已有服务，请交由运维处理"
+        fi
+      elif [[ "$preserve_active" == "active" || "$preserve_enabled" == "enabled" || "$preserve_enabled" == "enabled-runtime" ]]; then
+        log "停用本次安装新启用的系统 caddy.service（避免与 lwa gateway 争用 :2019）…"
+        if ! run_sudo systemctl disable --now caddy.service; then
+          die "无法停用本次安装启用的 caddy.service（active=$preserve_active enabled=$preserve_enabled）；请手动处理后重跑"
+        fi
+        preserve_active="$(systemctl is-active caddy.service 2>/dev/null || true)"
+        preserve_enabled="$(systemctl is-enabled caddy.service 2>/dev/null || true)"
+        if [[ "$preserve_active" == "active" || "$preserve_enabled" == "enabled" || "$preserve_enabled" == "enabled-runtime" ]]; then
+          die "系统 caddy.service 停用后仍处于 active=$preserve_active enabled=$preserve_enabled；默认推荐流程拒绝留下冲突服务"
+        fi
+      fi
+    fi
+    log "保留模式：不修改安装前已有的系统 caddy.service"
+    return 0
+  fi
   if ! command -v systemctl >/dev/null 2>&1; then
     return 0
   fi
@@ -223,8 +270,8 @@ disable_system_caddy_service() {
   active="$(systemctl is-active caddy.service 2>/dev/null || true)"
   local enabled=""
   enabled="$(systemctl is-enabled caddy.service 2>/dev/null || true)"
-  if [[ "$active" != "active" && "$enabled" != "enabled" && "$enabled" != "enabled-runtime" ]]; then
-    log "系统 caddy.service 未启用（active=$active enabled=$enabled），跳过停用"
+  if [[ "$active" != "active" && "${enabled}" != "enabled" && "${enabled}" != "enabled-runtime" ]]; then
+    log "系统 caddy.service 未启用（active=$active enabled=${enabled}），跳过停用"
     return 0
   fi
   log "禁用系统 caddy.service（避免与 lwa gateway 争用 :2019）…"
@@ -331,6 +378,27 @@ install_via_dnf() {
   return 0
 }
 
+precheck_existing_caddy_binary() {
+  # 覆盖旧二进制前先核对现有版本/所属位置；保留模式下拒绝直接覆盖系统包管理的旧文件。
+  local existing_path old_ver
+  existing_path="$(command -v caddy 2>/dev/null || true)"
+  [[ -n "$existing_path" ]] || return 0
+  old_ver="$(extract_semver "$("$existing_path" version 2>/dev/null | head -n1 || true)")"
+  if [[ -n "$old_ver" ]] && version_ge "$old_ver" "$MIN_CADDY_VERSION"; then
+    return 0
+  fi
+  if [[ "${LWA_CADDY_PRESERVE_SYSTEM_SERVICE:-0}" == "1" && "$existing_path" == "/usr/bin/caddy" ]]; then
+    if command -v dpkg >/dev/null 2>&1 && dpkg -S /usr/bin/caddy >/dev/null 2>&1; then
+      die "检测到系统包管理的旧版 Caddy ${old_ver:-unknown}（/usr/bin/caddy）；默认推荐流程不直接覆盖系统包文件，请使用发行版包升级或交由运维处理"
+    fi
+    if command -v rpm >/dev/null 2>&1 && rpm -qf /usr/bin/caddy >/dev/null 2>&1; then
+      die "检测到系统包管理的旧版 Caddy ${old_ver:-unknown}（/usr/bin/caddy）；默认推荐流程不直接覆盖系统包文件，请使用发行版包升级或交由运维处理"
+    fi
+  fi
+  warn "将覆盖旧版 Caddy ${old_ver:-unknown}：$existing_path（新版本 $CADDY_RELEASE_VERSION）"
+  return 0
+}
+
 install_via_github_release() {
   local arch ver url tmpdir tarball
   arch="$(detect_arch)"
@@ -352,6 +420,7 @@ install_via_github_release() {
   fi
 
   tar -xzf "$tarball" -C "$tmpdir" caddy
+  precheck_existing_caddy_binary
   run_sudo install -m 0755 "$tmpdir/caddy" /usr/local/bin/caddy
 
   # 若 PATH 上仍优先命中 /usr/bin/caddy（旧 apt 包），升级或替换
@@ -391,6 +460,8 @@ main() {
   need_cmd tar
   ensure_sudo
   detect_distro_family
+  preserve_preexisting_service_state
+  precheck_existing_caddy_binary
   if [[ "$DISTRO_FAMILY" == "fedora" ]]; then
     need_cmd dnf
   else

@@ -314,3 +314,138 @@ def _print_result(result) -> None:
         typer.secho(
             "  完成。建议：cd NEW && lwa workspace relocate --verify", fg=typer.colors.GREEN
         )
+
+
+# ---- W09 / W10.02：旧工作区可见范围迁移预览、整体切换与整套恢复 ----------
+
+
+def _migration_emit(payload: dict, *, json_output: bool, text: str) -> None:
+    if json_output:
+        typer.echo(json.dumps(payload, ensure_ascii=False))
+    else:
+        typer.echo(text)
+
+
+def _migration_error(exc: Exception, *, json_output: bool) -> None:
+    code = getattr(exc, "code", None) or "migration_error"
+    if json_output:
+        typer.echo(
+            json.dumps(
+                {"ok": False, "error": {"code": str(code), "message": str(exc)}},
+                ensure_ascii=False,
+            )
+        )
+    else:
+        typer.secho(f"错误[{code}]：{exc}", fg=typer.colors.RED, err=True)
+
+
+@app.command("visibility-migrate-preview")
+def workspace_visibility_migrate_preview(
+    json_output: bool = typer.Option(False, "--json", help="输出 JSON"),
+) -> None:
+    """只读预览旧工作区可见范围迁移清单、阻断项与替代入口（不写库/不重载）。"""
+    from local_webpage_access.paths import require_workspace
+    from local_webpage_access.visibility_migration import preview_migration
+
+    try:
+        ws = require_workspace()
+        result = preview_migration(ws)
+        payload = {"ok": not bool(result.get("blockingReasons")), **result}
+        lines = [
+            f"分类：{result.get('classification')}",
+            f"确认摘要：{result.get('confirmationDigest')}",
+            f"项目数：{len(result.get('projects') or [])}",
+        ]
+        for reason in result.get("blockingReasons") or []:
+            lines.append(f"阻断：{reason}")
+        for warn in result.get("warnings") or []:
+            lines.append(f"提示：{warn}")
+        if result.get("newApplicationDefault") is not None:
+            default_value = result["newApplicationDefault"]
+            if isinstance(default_value, dict):
+                default_text = ", ".join(default_value.get("private") or []) or "local"
+            else:
+                default_text = str(default_value)
+            lines.append(f"新应用默认私有范围：{default_text}")
+        lines.append("noAutoPublic：是（公网须迁移后逐实例显式申请）")
+        _migration_emit(payload, json_output=json_output, text="\n".join(lines))
+        if result.get("blockingReasons") and not json_output:
+            raise typer.Exit(code=1)
+    except Exception as exc:  # noqa: BLE001
+        _migration_error(exc, json_output=json_output)
+        raise typer.Exit(code=1) from exc
+
+
+@app.command("visibility-migrate-apply")
+def workspace_visibility_migrate_apply(
+    preview_digest: str = typer.Option(
+        ..., "--preview-digest", help="visibility-migrate-preview 返回的 confirmationDigest"
+    ),
+    backup_confirmed: bool = typer.Option(
+        False, "--backup-confirmed", help="确认已完成数据备份"
+    ),
+    confirm_recovery: bool = typer.Option(
+        False, "--confirm-recovery", help="确认处理恢复/重入状态（如存在）"
+    ),
+    json_output: bool = typer.Option(False, "--json", help="输出 JSON"),
+) -> None:
+    """确认并执行旧工作区到可见范围新模型的整体切换。"""
+    from local_webpage_access.paths import require_workspace
+    from local_webpage_access.visibility_migration import execute_migration
+
+    try:
+        if not backup_confirmed:
+            exc = RuntimeError("整体切换前必须显式 --backup-confirmed 确认已备份")
+            exc.code = "backup_not_confirmed"  # type: ignore[attr-defined]
+            raise exc
+        ws = require_workspace()
+        result = execute_migration(
+            ws,
+            preview_digest=preview_digest,
+            backup_confirmed=True,
+            confirm_recovery=confirm_recovery,
+        )
+        payload = {"ok": True, **result}
+        _migration_emit(
+            payload,
+            json_output=json_output,
+            text=(
+                f"迁移完成：{result.get('classification') or result.get('status')}；"
+                f"项目 {len(result.get('projects') or [])} 个；公网授权未自动创建"
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001
+        _migration_error(exc, json_output=json_output)
+        raise typer.Exit(code=1) from exc
+
+
+@app.command("visibility-migrate-restore")
+def workspace_visibility_migrate_restore(
+    confirm_old_ports_reopen: bool = typer.Option(
+        False,
+        "--confirm-old-ports-reopen",
+        help="明确确认整套恢复会重新开放旧端口",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="输出 JSON"),
+) -> None:
+    """按一致快照整套恢复旧工作区；不自动启动旧服务。"""
+    from local_webpage_access.paths import require_workspace
+    from local_webpage_access.visibility_migration import restore_migration
+
+    try:
+        ws = require_workspace()
+        result = restore_migration(
+            ws, confirm_old_ports_reopen=confirm_old_ports_reopen
+        )
+        payload = {"ok": True, **result}
+        _migration_emit(
+            payload,
+            json_output=json_output,
+            text=(
+                "已按快照恢复旧工作区配置/数据/静态网关清单；旧服务未自动启动。\n"
+                "确认旧部署无新版混跑后，再按原方式启动旧版本并核对端口。"
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001
+        _migration_error(exc, json_output=json_output)
+        raise typer.Exit(code=1) from exc

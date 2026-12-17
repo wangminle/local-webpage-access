@@ -19,7 +19,7 @@ from local_webpage_access.logging import get_logger
 
 log = get_logger("registry")
 
-CURRENT_SCHEMA_VERSION = 8
+CURRENT_SCHEMA_VERSION = 9
 
 # ---- DDL --------------------------------------------------------------------
 
@@ -232,14 +232,111 @@ _SCHEMAS: dict[int, list[str]] = {
     8: [
         "ALTER TABLE events ADD COLUMN source TEXT",
     ],
+    # W01（可见范围首版）：稳定实例身份、私网/公网授权绑定、操作阶段与撤回资源保留。
+    # 这些表不对 instances 建外键：实例删除后墓碑与保留记录仍保留供审计/防复用。
+    9: [
+        """
+        CREATE TABLE IF NOT EXISTS visibility_identities (
+            instance_id         TEXT PRIMARY KEY,
+            identity            TEXT NOT NULL UNIQUE,
+            workspace_id        TEXT NOT NULL,
+            source_identity     TEXT,
+            private_scope_json  TEXT NOT NULL DEFAULT '[]',
+            public_mode         TEXT CHECK (public_mode IS NULL OR public_mode IN ('direct','loopback')),
+            policy_revision     INTEGER NOT NULL DEFAULT 1,
+            route_version       INTEGER NOT NULL DEFAULT 0,
+            operation_stage     TEXT NOT NULL DEFAULT 'stable',
+            state               TEXT NOT NULL DEFAULT 'active'
+                                CHECK (state IN ('active','deleted','retracted_pending','migrating','recovery_required')),
+            created_at          TEXT NOT NULL,
+            updated_at          TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS visibility_grants (
+            grant_id          TEXT PRIMARY KEY,
+            workspace_id      TEXT NOT NULL,
+            instance_id       TEXT NOT NULL,
+            instance_identity TEXT NOT NULL,
+            scope             TEXT NOT NULL CHECK (scope IN ('lan','tailscale','public')),
+            public_mode       TEXT CHECK (public_mode IS NULL OR public_mode IN ('direct','loopback')),
+            protocol          TEXT NOT NULL DEFAULT 'http',
+            address_family    TEXT CHECK (address_family IS NULL OR address_family IN ('ipv4','ipv6')),
+            listen_host       TEXT,
+            listen_port       INTEGER,
+            status            TEXT NOT NULL DEFAULT 'active'
+                              CHECK (status IN ('pending','active','revoking','revoked')),
+            created_at        TEXT NOT NULL,
+            updated_at        TEXT NOT NULL,
+            CHECK (
+                (scope = 'public' AND public_mode IS NOT NULL)
+                OR (scope <> 'public' AND public_mode IS NULL)
+            )
+        )
+        """,
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_visibility_grants_binding
+            ON visibility_grants(
+                instance_identity,
+                scope,
+                COALESCE(public_mode, ''),
+                COALESCE(listen_host, ''),
+                COALESCE(listen_port, 0)
+            ) WHERE status IN ('pending','active','revoking')
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS visibility_operations (
+            operation_id      TEXT PRIMARY KEY,
+            workspace_id      TEXT NOT NULL,
+            kind              TEXT NOT NULL,
+            instance_id       TEXT,
+            instance_identity TEXT,
+            request_hash      TEXT NOT NULL,
+            payload_json      TEXT NOT NULL,
+            stage             TEXT NOT NULL,
+            status            TEXT NOT NULL
+                              CHECK (status IN ('pending','running','succeeded','failed','rejected','rolled_back')),
+            expected_revision INTEGER,
+            result_json       TEXT,
+            error_json        TEXT,
+            created_at        TEXT NOT NULL,
+            updated_at        TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS visibility_reservations (
+            port                 INTEGER NOT NULL,
+            address_family       TEXT NOT NULL DEFAULT 'ipv4',
+            listen_host          TEXT NOT NULL DEFAULT '',
+            instance_id          TEXT NOT NULL,
+            instance_identity    TEXT,
+            alias                TEXT NOT NULL DEFAULT '',
+            purpose              TEXT NOT NULL DEFAULT 'public',
+            reason               TEXT NOT NULL,
+            state                TEXT NOT NULL DEFAULT 'reserved'
+                                 CHECK (state IN ('reserved','released')),
+            reserved_at          TEXT NOT NULL,
+            released_at          TEXT,
+            release_confirmed_by TEXT,
+            release_reason       TEXT,
+            PRIMARY KEY (port, address_family, listen_host, alias)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_visibility_reservations_instance ON visibility_reservations(instance_id)",
+        "CREATE INDEX IF NOT EXISTS idx_visibility_operations_instance ON visibility_operations(instance_id)",
+    ],
 }
 
 
 # ---- 连接 -------------------------------------------------------------------
 
 
-def connect(db_path: Path) -> sqlite3.Connection:
-    """创建并配置 SQLite 连接（WAL + 外键 + Row 工厂）。"""
+def connect(db_path: Path, *, wal: bool = True) -> sqlite3.Connection:
+    """创建并配置 SQLite 连接（WAL + 外键 + Row 工厂）。
+
+    ``wal=False`` 用于旧模型工作区：不得因打开数据库而切换日志模式或生成
+    ``-wal`` 旁路文件，避免破坏旧版只读/迁移预览契约。
+    """
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(
         str(db_path),
@@ -247,7 +344,8 @@ def connect(db_path: Path) -> sqlite3.Connection:
         isolation_level=None,  # 手动事务
     )
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    if wal:
+        conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA synchronous=NORMAL")
     # BUG-363：显式 busy_timeout，避免与 pageviews 等并发写时立即抛 database is locked。
@@ -322,11 +420,18 @@ def get_schema_version(conn: sqlite3.Connection) -> int:
     return int(row["v"])
 
 
-def migrate(conn: sqlite3.Connection) -> int:
-    """执行所有待应用的迁移，返回应用后的版本号。"""
+LEGACY_SCHEMA_VERSION = 8
+
+
+def migrate(conn: sqlite3.Connection, *, target_version: int | None = None) -> int:
+    """执行所有待应用的迁移，返回应用后的版本号。
+
+    旧模型工作区以 ``target_version=LEGACY_SCHEMA_VERSION`` 退化到可见范围 v9
+    之前的基础 schema：不自动创建新模型表，也不触发后续迁移预览阻塞。
+    """
     from local_webpage_access.logging import now_iso
 
-    target = max(_SCHEMAS)
+    target = max(_SCHEMAS) if target_version is None else min(int(target_version), max(_SCHEMAS))
     while True:
         with transaction(conn) as tx:
             # BUG-294：版本读取必须在 BEGIN IMMEDIATE 之后；否则两个进程都读到
@@ -347,12 +452,14 @@ def migrate(conn: sqlite3.Connection) -> int:
         log.info("已应用 schema 迁移到版本 %d", version)
 
 
-def init_db(db_path: Path) -> sqlite3.Connection:
-    """连接数据库并迁移到最新版本。"""
+def init_db(
+    db_path: Path, *, wal: bool = True, target_version: int | None = None
+) -> sqlite3.Connection:
+    """连接数据库并迁移到指定版本（默认最新）。"""
     conn: sqlite3.Connection | None = None
     try:
-        conn = connect(db_path)
-        migrate(conn)
+        conn = connect(db_path) if wal else connect(db_path, wal=False)
+        migrate(conn, target_version=target_version)
     except (OSError, sqlite3.Error) as exc:
         if conn is not None:
             release_connection_lock(conn)  # 评审-组7：与 Registry.close 对齐，防 _LOCKS 泄漏
@@ -368,6 +475,7 @@ def init_db(db_path: Path) -> sqlite3.Connection:
 
 __all__ = [
     "CURRENT_SCHEMA_VERSION",
+    "LEGACY_SCHEMA_VERSION",
     "connect",
     "transaction",
     "get_schema_version",

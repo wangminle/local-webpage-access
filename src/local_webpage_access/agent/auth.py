@@ -104,6 +104,38 @@ def authenticate_local_owner(request: Request, workspace: Workspace) -> Principa
             "M1 阶段 Agent 通道仅允许本机接入；远程主体将在 M2 开放",
             code="permission_denied",
         )
+    # 管理面守卫已核验的请求决定为准：经同机反代转入的远程请求即便 peer 与 Host
+    # 都是回环，也绝不能升级为本机 owner。
+    raw_state = request.scope.get("state")
+    if isinstance(raw_state, dict):
+        decision = raw_state.get("manager_decision")
+    else:
+        decision = getattr(raw_state, "manager_decision", None)
+    # Starlette 把 request.state 存为 scope["state"] 字典；中间件写 request.state 即此处。
+    if decision is not None:
+        if not bool(getattr(decision, "allowed", False)) or not bool(
+            getattr(decision, "local_agent_allowed", False)
+        ):
+            raise AgentAuthError(
+                "Agent M1 通道仅接受本机直连会话；经网关转入或远程来源不得升级为本机 owner",
+                code="permission_denied",
+            )
+    else:
+        proxy_headers = any(
+            (request.headers.get(name) or "").strip()
+            for name in (
+                "x-forwarded-for",
+                "x-forwarded-proto",
+                "x-forwarded-host",
+                "x-real-ip",
+                "forwarded",
+            )
+        )
+        if proxy_headers:
+            raise AgentAuthError(
+                "Agent M1 通道仅接受本机直连会话；携带反代头的请求不得认作本机 owner",
+                code="permission_denied",
+            )
     if not _loopback_identity_trusted(request):
         raise AgentAuthError(
             "回环连接当前无法证明本机身份（WSL NAT 回环转发不可区分或网络模式探测失败），"

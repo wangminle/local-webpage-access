@@ -66,6 +66,7 @@ from local_webpage_access.service_failures import (
     parse_last_start_error,
     record_start_failure,
 )
+from local_webpage_access.visibility_service import operation_locked
 
 log = get_logger("daemon")
 
@@ -756,6 +757,31 @@ def _move_inbox_zip(dest_dir: Path, zip_path: Path) -> Path | None:
         return None
 
 
+def _refresh_visibility_routes_after_import(
+    workspace: Workspace, config: Config, registry: Registry
+) -> None:
+    """新模型导入/自动启动后重新编译并实际应用工作区路由。"""
+    if getattr(config, "visibility", None) is None:
+        return
+    from local_webpage_access.static_gateway import StaticGateway
+
+    if StaticGateway(workspace, config).detect_backend() == "caddy":
+        from local_webpage_access.visibility_gateway_adapter import StaticVisibilityGateway
+
+        result = StaticVisibilityGateway(workspace, config).sync_workspace_routes()
+        if not result.get("ok") or result.get("status") != "verified":
+            raise LifecycleError(f"导入后的网关路由未通过核实：{result}")
+        return
+    from local_webpage_access.visibility_routes import (
+        compile_workspace_routes_from_state,
+        write_route_manifest,
+    )
+
+    plan = compile_workspace_routes_from_state(workspace, config, registry)
+    write_route_manifest(workspace, plan)
+
+
+@operation_locked
 def process_zip(
     workspace: Workspace,
     config: Config,
@@ -776,14 +802,32 @@ def process_zip(
         "note": None,
     }
     try:
-        importer = Importer(workspace, config, registry)
+        # BUG-01：daemon 常驻期间不得沿用启动时旧 config；每次导入/新建前从磁盘
+        # 重新读取最新可见范围策略。读取失败/配置非法直接拒绝本次导入（fail-closed），
+        # 绝不回退旧策略，也不影响已有实例。
+        from local_webpage_access.config import load_config
+        from local_webpage_access.errors import ConfigError
+
+        if not Path(workspace.config_path).is_file():
+            raise ConfigError(f"工作区配置文件不存在，拒绝导入：{workspace.config_path}")
+        fresh_config = load_config(workspace)
+        importer = Importer(workspace, fresh_config, registry)
         # IMP-011：daemon 用 on_conflict="error"——slug 冲突时不再 silent 建 -2/-3，
         # 而是抛 ZipImportError（携带 instance_id），由下方专属分支记事件并归档。
         result = importer.import_zip(str(zip_path), on_conflict="error")
         iid = result.instance_id
         summary["instance_id"] = iid
         # 可确定且轻量：自动启动（WBS-21.08）；与管理页文件夹导入共用 try_auto_start_after_import
-        auto = try_auto_start_after_import(workspace, config, registry, result, log_prefix="daemon")
+        auto = try_auto_start_after_import(
+            workspace, fresh_config, registry, result, log_prefix="daemon"
+        )
+        try:
+            _refresh_visibility_routes_after_import(workspace, fresh_config, registry)
+        except Exception as exc:  # noqa: BLE001 — 导入已完成，明确报告路由仍未生效
+            summary["action"] = "imported"
+            summary["note"] = f"实例已导入，但可见范围路由应用失败：{exc}"
+            log.warning("daemon 导入后应用可见范围路由失败：%s", exc)
+            return summary
         summary["action"] = auto["action"]
         summary["note"] = auto["note"]
         return summary
@@ -1844,6 +1888,18 @@ def _main() -> int:
     from local_webpage_access.config import load_config
 
     config = load_config(workspace)
+    from local_webpage_access.visibility_runtime import (
+        assert_workspace_startable,
+        uses_visibility_model,
+    )
+    from local_webpage_access.visibility_service import verify_workspace_host
+
+    if uses_visibility_model(config):
+        try:
+            assert_workspace_startable(workspace, config)
+        except Exception as exc:  # noqa: BLE001 — 恢复/冲突状态拒绝启动 daemon
+            log.error("工作区不可启动：%s", exc)
+            return 1
     # 抢占单实例锁；已有 daemon 在跑则直接退出
     try:
         with daemon_lock(workspace):
@@ -1866,6 +1922,21 @@ def _main() -> int:
             _probe_daemon_capability(workspace, config)
             reg = Registry(workspace.db_path)
             reg.open()
+            if uses_visibility_model(config):
+                try:
+                    host_check = verify_workspace_host(
+                        reg, workspace=workspace, config=config
+                    )
+                    if host_check.get("restored"):
+                        log.warning(
+                            "工作区主机身份变化：已暂停公网入口 %d 个（路由撤回=%s）",
+                            len(host_check.get("suspended") or []),
+                            host_check.get("routesWithdrawn"),
+                        )
+                except Exception as exc:  # noqa: BLE001 — 核对失败不吞掉，记录并拒绝自动恢复
+                    log.error("daemon 主机身份核对失败：%s", exc)
+                    reg.close()
+                    return 1
 
             def heartbeat() -> None:
                 touch_lock_heartbeat(workspace)

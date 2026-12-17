@@ -1,6 +1,6 @@
 # Agent 接入指南（Agent Guide）
 
-> **状态：本文描述 V0.10.5 当前实际可用的接入方式。**
+> **状态：本文描述 V0.10.6 当前实际可用的接入方式。**
 > V0.8.18 起提供 **M1 本机协作通道**：Agent 专用 HTTP API `GET/POST /api/agent/v1/*`（仅本机回环）、stdio MCP 适配器 `lwa mcp`、接入引导 `lwa agent connection-info`（见[第 9 节](#9-agent-专用通道m1-本机已落地)）。远程/LAN Agent 通道（M2）仍处规划阶段。管理页另有公开发现入口 `GET /llms.txt`、`GET /agent-info.json` 与 `GET /agent-guide`（即本指南精简版），可用来自动确认目标运行的是 LWA。
 
 **读者：** 代表用户操作 LWA 的 LLM Agent（本机或局域网），以及配置、监督这些 Agent 的人。
@@ -227,3 +227,12 @@ lwa configure <id> --build-env K=V  # 实例级构建环境变量
 - CLI 操作可在任意目录执行：`lwa --workspace <工作区根> <命令>`（或先 `lwa workspace use <工作区根>` 设默认；优先级为显式 `--workspace` > 当前目录向上发现 > `LWA_WORKSPACE` > 保存的默认值，V0.9.7）。
 - [runtime-workspace.md](runtime-workspace.md)——工作区目录与端口结构
 - README「命令参考」——CLI 全量命令
+
+## 可见范围：Agent/MCP 只读优先
+
+- 远程 Agent 不新增可见范围写入权限；Agent/MCP 获取的状态为脱敏快照（移除令牌/密钥字段、Bearer 与查询令牌、工作区绝对路径）。
+- 没有本机可信确认通道时，Agent 只能调用预览并把变更转交维护者；`remote_agent`、`import_metadata`、`legacy_client`、`automation` 或普通 Agent 主体不能替代本机维护者确认。
+- 本机可信确认至少要求：本机回环来源、受信本机会话、维护者主体、有效管理令牌；写入仍沿用预览摘要、幂等操作 ID 与前置检查。
+- 导入包内元数据不能声明或自动获得可见范围/公网授权；以 `lwa import --visibility` 或工作区应用默认值为准。
+- 预检与诊断只检查 LWA 自身配置/网关/监听，不探测上层代理，也不将本机 200 推断为公网可达。
+- `builtin` 是受限后端（仅本机回环静态预览，不提供别名/内部 HTTPS/远程与公网专用入口）；Agent 查询会如实显示受限原因，不会放宽限制。

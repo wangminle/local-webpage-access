@@ -258,7 +258,17 @@ def manager_start(
         maybe_rotate_token(ws, hours=rotate_hours)
         token = read_token(ws) or ""
         # 直接调用（非经 typer 解析）时 host/port 为 OptionInfo，按未提供处理。
-        bind_host = host if isinstance(host, str) else config.managerHost
+        from local_webpage_access.visibility_runtime import (
+            resolve_manager_bind,
+            uses_visibility_model,
+        )
+
+        host_arg = host if isinstance(host, str) else None
+        bind_host = (
+            resolve_manager_bind(config, host=host_arg, explicit_host=host_arg is not None)
+            if uses_visibility_model(config)
+            else (host_arg or config.managerHost)
+        )
         bind_port = port if isinstance(port, int) else config.managerPort
         assert_no_critical(
             validate_manager_binding(bind_host, has_token=bool(token), port=bind_port)
@@ -273,6 +283,9 @@ def manager_start(
         run_manager(ws, config, host=bind_host, port=bind_port)
     except LwaError as exc:
         log.error(str(exc), extra=exc.context)
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+    except ValueError as exc:
         typer.secho(str(exc), fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1)
 
@@ -300,3 +313,181 @@ def manager_logs(
         log.error(str(exc), extra=exc.context)
         typer.secho(str(exc), fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1)
+
+
+# ---- W10.02：管理面可见范围（local / lan / tailscale，禁止 public）---------
+
+visibility_app = typer.Typer(help="管理工作区管理面可见范围（本地/局域网/组网，禁止公网）")
+app.add_typer(visibility_app, name="visibility")
+
+
+def _visibility_emit_error(exc: Exception, *, json_output: bool) -> None:
+    import json
+
+    code = getattr(exc, "code", None) or (
+        "confirmation_required"
+        if "需要确认" in str(exc)
+        else "visibility_error"
+    )
+    if json_output:
+        typer.echo(
+            json.dumps(
+                {"ok": False, "error": {"code": str(code), "message": str(exc)}},
+                ensure_ascii=False,
+            )
+        )
+    else:
+        typer.secho(f"错误[{code}]：{exc}", fg=typer.colors.RED, err=True)
+
+
+def _visibility_emit_payload(payload: dict, *, json_output: bool, text: str) -> None:
+    import json
+
+    if json_output:
+        typer.echo(json.dumps(payload, ensure_ascii=False))
+    else:
+        typer.echo(text)
+
+
+@visibility_app.command("show")
+def manager_visibility_show(
+    json_output: bool = typer.Option(False, "--json", help="输出 JSON"),
+) -> None:
+    """只读显示当前管理面范围与本机恢复地址。"""
+    try:
+        ws, config, reg = open_workspace_registry()
+        reg.close()
+        visibility = getattr(config, "visibility", None)
+        if visibility is None:
+            raise RuntimeError("旧工作区尚未启用可见范围新模型；请先运行 lwa migrate 预览/迁移")
+        policy = visibility.management.model_dump(mode="json")
+        recovery = f"http://127.0.0.1:{config.managerPort}/"
+        payload = {
+            "ok": True,
+            "model": "visibility-v1",
+            "readOnly": True,
+            "management": policy,
+            "localRecoveryUrl": recovery,
+            "localRecoveryAvailable": True,
+            "applicationDefault": visibility.applicationDefault.model_dump(mode="json"),
+            "outlet": {"enabled": bool(visibility.outlet.enabled)},
+        }
+        _visibility_emit_payload(
+            payload,
+            json_output=json_output,
+            text=(
+                f"管理范围：{policy['scope']}"
+                + (f"（{', '.join(policy['networks'])}）" if policy.get("networks") else "")
+                + f"\n本机恢复：{recovery}\n"
+                + f"应用默认私有范围：{', '.join(payload['applicationDefault']['private']) or '无'}\n"
+                + f"公网出口：{'已激活（空出口不代表已公开）' if payload['outlet']['enabled'] else '未激活'}"
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001
+        _visibility_emit_error(exc, json_output=json_output)
+        raise typer.Exit(code=1) from exc
+
+
+def _management_gateway(ws, config):
+    from local_webpage_access.visibility_gateway_adapter import StaticVisibilityGateway
+
+    return StaticVisibilityGateway(ws, config)
+
+
+@visibility_app.command("set")
+def manager_visibility_set(
+    scope: str = typer.Argument(..., help="管理面范围：local / lan / tailscale（禁止 public）"),
+    network: list[str] = typer.Option(
+        [], "--network", "-n", help="LAN 网段（可重复指定，仅 scope=lan 可用）"
+    ),
+    preview: bool = typer.Option(False, "--preview", help="仅预览影响与确认摘要，不写入"),
+    preview_digest: str | None = typer.Option(
+        None, "--preview-digest", help="预览返回的 confirmationDigest"
+    ),
+    confirm: bool = typer.Option(False, "--confirm", help="确认可能使当前远程会话失联的变更"),
+    session_source: str = typer.Option(
+        "127.0.0.1", "--session-source", help="当前会话来源 IP（默认本机回环）"
+    ),
+    session_kind: str = typer.Option(
+        "local", "--session-kind", help="当前会话类别：local / lan / tailscale"
+    ),
+    json_output: bool = typer.Option(False, "--json", help="输出 JSON"),
+) -> None:
+    """预览并确认管理工作区管理面范围；本机回环恢复通道始终保留。"""
+    from local_webpage_access.visibility_manager import (
+        apply_management_change,
+        parse_management_policy,
+        preview_management_change,
+    )
+
+    try:
+        ws, config, reg = open_workspace_registry()
+        reg.close()
+        visibility = getattr(config, "visibility", None)
+        if visibility is None:
+            raise RuntimeError("旧工作区尚未启用可见范围新模型；拒绝修改管理范围")
+        target = parse_management_policy({"scope": scope, "networks": list(network)})
+        recovery = f"http://127.0.0.1:{config.managerPort}/"
+        result_preview = preview_management_change(
+            visibility.management,
+            target,
+            session_source=session_source,
+            session_kind=session_kind,
+            local_recovery_url=recovery,
+        )
+        if preview:
+            payload = {"ok": True, "preview": result_preview}
+            _visibility_emit_payload(
+                payload,
+                json_output=json_output,
+                text=(
+                    f"目标管理范围：{result_preview['target']['scope']}"
+                    + (
+                        f"（{', '.join(result_preview['target']['networks'])}）"
+                        if result_preview["target"].get("networks")
+                        else ""
+                    )
+                    + f"\n当前会话失联风险：{'是' if result_preview['losesSessionAccess'] else '否'}"
+                    + f"\n需要确认：{'是' if result_preview['requiresConfirmation'] else '否'}"
+                    + f"\n确认摘要：{result_preview['confirmationDigest']}"
+                    + f"\n本机恢复：{result_preview['localRecoveryUrl']}"
+                ),
+            )
+            return
+        if not preview_digest:
+            exc = RuntimeError("缺少预览确认摘要：请先运行 --preview，再携带 --preview-digest 确认")
+            exc.code = "missing_confirmation"  # type: ignore[attr-defined]
+            raise exc
+        if result_preview["requiresConfirmation"] and not confirm:
+            exc = RuntimeError("该管理范围变更需要显式确认（--confirm）")
+            exc.code = "confirmation_required"  # type: ignore[attr-defined]
+            raise exc
+        result = apply_management_change(
+            ws,
+            target,
+            preview_digest=preview_digest,
+            confirmed=confirm,
+            session_source=session_source,
+            session_kind=session_kind,
+            gateway=_management_gateway(ws, config),
+        )
+        payload = {"ok": True, **result, "preview": result_preview}
+        _visibility_emit_payload(
+            payload,
+            json_output=json_output,
+            text=(
+                f"管理范围已更新：{result['policy']['scope']}"
+                + (
+                    f"（{', '.join(result['policy']['networks'])}）"
+                    if result["policy"].get("networks")
+                    else ""
+                )
+                + f"\n本机恢复：{result['localRecoveryUrl']}"
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001
+        _visibility_emit_error(exc, json_output=json_output)
+        raise typer.Exit(code=1) from exc
+
+
+__all__ = ["app", "visibility_app"]

@@ -278,3 +278,24 @@ AI 助手可参照 Skill **`lwa-update-runtime`**（`lwa init` 后会复制到�
 - [运维手册](operations-playbook.md) — 网关选型、冗余清理、容器别名、浏览量、Caddy 排障
 - [工作区迁移](workspace-rename.md) — `lwa workspace relocate` + 人工逃生舱（DOC-081 / IMP-042）；V0.6.12 起另见运维手册 §8.1 裸 mv 防复发与 doctor `workspace_path_consistency`（V0.6.13 加固 registry SKIP / 挂载查询 fail-safe）
 - [管理页说明](manager-page.md)
+
+## 网络可见范围（visibility v1）
+
+`local-web.yml` 的 `visibility` 段定义工作区策略：
+
+```yaml
+visibility:
+  version: 1
+  management:
+    scope: local          # local | lan | tailscale；禁止 public
+    networks: []         # scope=lan 时必填 CIDR 列表
+  applicationDefault:
+    private: []          # lan / tailscale 子集；仅新实例采用，不追溯
+  outlet:
+    enabled: false       # 逻辑公网出口默认关闭；空出口不代表任何应用已公开
+```
+
+- 新工作区默认 `managerHost: 127.0.0.1`、`instanceBindHost: 127.0.0.1`，管理面仅从本机回环直连可用；本机恢复地址始终为 `http://127.0.0.1:<managerPort>/`。
+- 未包含 `visibility` 段的旧工作区继续按旧模型运行，不会被自动迁移；需要先执行只读预览 `lwa workspace visibility-migrate-preview`，再按清单备份确认切换。
+- 实例身份、私网授权、公网授权、端口保留与操作审计保存在 SQLite registry；路由清单位于 `static-gateway/visibility-routes.json`，不要手工编辑。
+- `inbox/` 投递与导入只采用显式 `--visibility` 私有参数或工作区应用默认值；包内声明的 visibility/public 元数据会被忽略并提示。

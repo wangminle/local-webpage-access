@@ -40,9 +40,7 @@ def config_save_lock(path: Path) -> Iterator[None]:
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    raise ConfigError(
-                        "另一个配置保存操作进行中，请稍后重试"
-                    ) from None
+                    raise ConfigError("另一个配置保存操作进行中，请稍后重试") from None
                 time.sleep(_SAVE_LOCK_INTERVAL_S)
         file_lock.ensure_lockable(fd)
         try:
@@ -137,7 +135,7 @@ def flow_mapping_insert_edit(
     rendered = list(entries)
     if not rendered:
         return None
-    body = text[node.start_mark.index:close]
+    body = text[node.start_mark.index : close]
     if "\n" in body:
         eol = "\r\n" if "\r\n" in body else "\n"
         indent = " " * (node.value[0][0].start_mark.column if node.value else 2)
@@ -172,3 +170,162 @@ def apply_edits(text: str, edits: Iterable[tuple[int, int, str]]) -> str:
     for start, end, replacement in sorted(edits, reverse=True):
         text = text[:start] + replacement + text[end:]
     return text
+
+
+# ---- W01.05：可见范围策略段的保格式合并写入 ----------------------------------
+
+
+def _render_visibility_block(policy_data: dict[str, Any], *, indent: int = 0) -> str:
+    dumped = yaml.safe_dump(
+        policy_data,
+        allow_unicode=True,
+        sort_keys=False,
+        default_flow_style=False,
+    ).rstrip("\n")
+    pad = " " * indent
+    return "\n".join(pad + line for line in dumped.splitlines())
+
+
+def load_visibility_config_snapshot(workspace: Any) -> tuple[Any, str | None]:
+    """从同一份磁盘文本读取配置与原始 visibility 摘要，供 CAS 写入使用。"""
+    import yaml
+
+    from local_webpage_access.config import Config, default_config
+    from local_webpage_access.errors import ConfigError
+    from local_webpage_access.visibility_policy import digest_payload
+
+    path = workspace.config_path
+    if not path.is_file():
+        return default_config(), None
+    try:
+        text = path.read_text(encoding="utf-8")
+        raw = yaml.safe_load(text) or {}
+    except OSError as exc:
+        raise ConfigError(f"配置文件读取失败：{path}", path=str(path)) from exc
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"配置文件不是合法 YAML：{exc}", path=str(path)) from exc
+    if not isinstance(raw, dict):
+        raise ConfigError("配置文件顶层须为 YAML 映射", path=str(path))
+    candidate = dict(raw)
+    if candidate.get("staticGateway") == "nginx":
+        candidate["staticGateway"] = "builtin"
+    existing = raw.get("visibility")
+    digest = None if existing is None else digest_payload(existing)
+    return Config.from_dict(candidate), digest
+
+
+def save_workspace_visibility(
+    workspace: Any,
+    policy: Any,
+    *,
+    expected_digest: str | None = None,
+):
+    """锁内合并写入 ``visibility`` 段，保留其它配置与注释，原子替换。
+
+    ``expected_digest`` 为现有策略段的确定性摘要（缺失时为 None）；并发修改若使
+    现有摘要不匹配则抛 ``VisibilityConflictError``，不覆盖其他设置。
+    """
+    from local_webpage_access.atomic_io import atomic_write_text
+    from local_webpage_access.config import Config, example_config_text
+    from local_webpage_access.visibility_policy import (
+        VisibilityConflictError,
+        digest_payload,
+        parse_workspace_visibility,
+    )
+
+    parsed = parse_workspace_visibility(policy)
+    policy_data = parsed.model_dump(mode="json")
+    path = workspace.config_path
+    with config_save_lock(path):
+        try:
+            text = path.read_text(encoding="utf-8") if path.exists() else ""
+            if not text.strip():
+                text = example_config_text()
+            data = yaml.safe_load(text) or {}
+            if not isinstance(data, dict):
+                raise ConfigError("可见范围保存失败：配置顶层须为 YAML 映射")
+            existing_raw = data.get("visibility")
+            existing_digest = None if existing_raw is None else digest_payload(existing_raw)
+            if expected_digest is not None and existing_digest != expected_digest:
+                raise VisibilityConflictError("配置策略已被其他操作修改，请重新读取后再试")
+            candidate = dict(data)
+            if candidate.get("staticGateway") == "nginx":
+                candidate["staticGateway"] = "builtin"
+            candidate["visibility"] = policy_data
+            config = Config.from_dict(candidate)
+            if config.visibility is None or config.visibility != parsed:
+                raise ConfigError("可见范围保存失败：校验后的策略与目标不一致")
+
+            root = compose_mapping(text)
+            if root is None:
+                updated = (
+                    text.rstrip("\n")
+                    + "\n"
+                    + yaml.safe_dump(
+                        {"visibility": policy_data}, allow_unicode=True, sort_keys=False
+                    )
+                )
+            else:
+                pair = mapping_pair(root, "visibility")
+                if mapping_key_count(root, "visibility") > 1:
+                    raise ConfigError("可见范围保存失败：配置中 visibility 键重复")
+                if pair is not None:
+                    key_node, value_node = pair
+                    if root.flow_style or value_node.flow_style:
+                        replacement = json.dumps(policy_data, ensure_ascii=False)
+                        start, end = value_node.start_mark.index, value_node.end_mark.index
+                        segment = text[start:end]
+                        if segment.endswith("\n"):
+                            replacement += "\n"
+                        updated = text[:start] + replacement + text[end:]
+                    else:
+                        key_style = getattr(key_node, "style", None)
+                        key_text = (
+                            json.dumps("visibility", ensure_ascii=False)
+                            if key_style == '"'
+                            else "visibility"
+                        )
+                        replacement = (
+                            key_text + ":\n" + _render_visibility_block(policy_data, indent=2)
+                        )
+                        start, end = key_node.start_mark.index, value_node.end_mark.index
+                        segment = text[start:end]
+                        if segment.endswith("\n"):
+                            replacement += "\n"
+                        elif end == len(text) and text.endswith("\n"):
+                            replacement += "\n"
+                        updated = text[:start] + replacement + text[end:]
+                else:
+                    if root.flow_style:
+                        entry_text = flow_entry(
+                            "visibility", policy_data, json_style=uses_json_keys(root)
+                        )
+                        edit = flow_mapping_insert_edit(text, root, [entry_text])
+                        if edit is None:
+                            raise ConfigError("可见范围保存失败：无法定位 flow 映射闭合括号")
+                        start, end, replacement = edit
+                        updated = text[:start] + replacement + text[end:]
+                    else:
+                        updated = (
+                            text.rstrip("\n")
+                            + "\n\n"
+                            + "visibility:\n"
+                            + _render_visibility_block(policy_data, indent=2)
+                            + "\n"
+                        )
+            reparsed = yaml.safe_load(updated) or {}
+            if not isinstance(reparsed, dict):
+                raise ConfigError("可见范围保存失败：合并后不是 YAML 映射")
+            if reparsed.get("staticGateway") == "nginx":
+                reparsed["staticGateway"] = "builtin"
+            verify = Config.from_dict(reparsed)
+            if verify.visibility is None or verify.visibility != parsed:
+                raise ConfigError("可见范围保存失败：合并后策略校验不一致")
+            if verify.model_copy(update={"visibility": None}) != config.model_copy(
+                update={"visibility": None}
+            ):
+                raise ConfigError("可见范围保存失败：合并改动了其他配置项")
+            atomic_write_text(path, updated)
+            return verify
+        except (OSError, yaml.YAMLError) as exc:
+            raise ConfigError(f"可见范围保存失败：{exc}") from exc

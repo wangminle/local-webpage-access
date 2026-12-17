@@ -20,6 +20,7 @@ from local_webpage_access.errors import RegistryError
 from local_webpage_access.registry import Registry
 from local_webpage_access.registry.connection import (
     _SCHEMAS,
+    CURRENT_SCHEMA_VERSION,
     get_schema_version,
     migrate,
 )
@@ -58,7 +59,7 @@ def _op_record(**over) -> dict:
 def test_fresh_db_at_schema_v7(workspace_root: Path) -> None:
     reg = Registry(workspace_root / "registry.db")
     reg.open()
-    assert get_schema_version(reg.conn) == 8
+    assert get_schema_version(reg.conn) == CURRENT_SCHEMA_VERSION
     tables = {
         r[0] for r in reg.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
     }
@@ -88,7 +89,7 @@ def test_v2_db_upgrades_with_data_intact(workspace_root: Path) -> None:
 
     reg = Registry(db_path)
     reg.open()
-    assert get_schema_version(reg.conn) == 8
+    assert get_schema_version(reg.conn) == CURRENT_SCHEMA_VERSION
     tables = {
         r[0] for r in reg.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
     }
@@ -103,7 +104,7 @@ def test_migrate_idempotent_at_v7(workspace_root: Path) -> None:
     reg.open()
     before = get_schema_version(reg.conn)
     migrate(reg.conn)
-    assert get_schema_version(reg.conn) == before == 8
+    assert get_schema_version(reg.conn) == before == CURRENT_SCHEMA_VERSION
     reg.close()
 
 

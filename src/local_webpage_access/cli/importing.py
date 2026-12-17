@@ -17,6 +17,36 @@ from local_webpage_access.cli._common import log, open_workspace_registry
 from local_webpage_access.errors import LwaError
 
 
+def _parse_import_visibility(raw: str) -> dict:
+    """解析导入初始私有范围；任何 public 请求在导入开始前拒绝。"""
+    from local_webpage_access.visibility_policy import (
+        VisibilityPolicyError,
+        parse_instance_visibility,
+    )
+
+    text = (raw or "").strip().lower()
+    if not text:
+        raise ValueError("--visibility 不能为空")
+    if "public" in text:
+        raise ValueError("导入时拒绝 public：公网授权必须在导入后单独预览确认发布")
+    if text in ("local", "lan", "tailscale", "lan+tailscale", "tailscale+lan"):
+        parsed = parse_instance_visibility(text)
+        return {"private": list(parsed.private)}
+    parts = [item.strip() for item in text.replace("，", ",").split(",") if item.strip()]
+    if not parts or any(item not in ("lan", "tailscale") for item in parts):
+        raise ValueError(
+            "--visibility 仅接受 local / lan / tailscale / lan+tailscale 或 lan,tailscale"
+        )
+    try:
+        parsed = parse_instance_visibility({"private": sorted(set(parts))})
+    except VisibilityPolicyError as exc:
+        raise ValueError(str(exc)) from exc
+    if parsed.public is not None:
+        raise ValueError("导入时拒绝 public：公网授权必须在导入后单独预览确认发布")
+    return {"private": list(parsed.private)}
+
+
+
 def import_cmd(
     zip_path: str = typer.Argument(
         None, help="要导入的 zip 文件路径（与 --from-dir / --from-git 互斥）"
@@ -92,6 +122,17 @@ def import_cmd(
         help="S2-05：更新前别名守卫（实例已有别名时检测新内容）失败时不拒绝、"
         "重建/重启后不跑别名活验证；均记审计事件。用于已知风险场景。",
     ),
+    confirm_continue_public: bool = typer.Option(
+        False,
+        "--confirm-continue-public",
+        help="公开实例换源后继续公开的第二次显式确认（须同时提供 --allow-source-change）",
+    ),
+    visibility: str | None = typer.Option(
+        None,
+        "--visibility",
+        help="新模型导入初始私有范围：local / lan / tailscale / lan+tailscale / 逗号列表；"
+        "拒绝 public（公网须导入后单独预览确认发布）",
+    ),
 ) -> None:
     """导入一个 zip 包、本机文件夹源或 GitHub 仓库：解压、识别、登记实例。
 
@@ -154,6 +195,20 @@ def import_cmd(
                 err=True,
             )
             raise typer.Exit(code=2)
+        explicit_visibility = None
+        if visibility is not None:
+            if update is not None:
+                typer.secho(
+                    "--visibility 仅用于新导入；更新已有实例请使用 lwa access set",
+                    fg=typer.colors.RED,
+                    err=True,
+                )
+                raise typer.Exit(code=2)
+            try:
+                explicit_visibility = _parse_import_visibility(visibility)
+            except ValueError as exc:
+                typer.secho(str(exc), fg=typer.colors.RED, err=True)
+                raise typer.Exit(code=2) from exc
         ws, config, reg = open_workspace_registry()
         try:
             importer = Importer(ws, config, reg)
@@ -178,6 +233,7 @@ def import_cmd(
                         ref=ref,
                         subdir=subdir,
                         allow_source_change=allow_source_change,
+                        confirm_continue_public=confirm_continue_public,
                     )
                 else:
                     result = importer.import_from_git(
@@ -187,6 +243,7 @@ def import_cmd(
                         name=name,
                         path_alias=path_alias,
                         on_conflict="error",
+                        visibility=explicit_visibility,
                     )
                     _print_import_result(result, config)
                     _print_git_source_note(result, importer)
@@ -206,6 +263,7 @@ def import_cmd(
                         dry_run=dry_run,
                         force_kind_change=force_kind_change,
                         allow_source_change=allow_source_change,
+                        confirm_continue_public=confirm_continue_public,
                         ignore_alias_guard=ignore_alias_guard,
                     )
                 else:
@@ -214,6 +272,7 @@ def import_cmd(
                         name=name,
                         path_alias=path_alias,
                         on_conflict="error",
+                        visibility=explicit_visibility,
                     )
                     _print_import_result(result, config)
                     _print_folder_source_note(result, importer)
@@ -231,6 +290,8 @@ def import_cmd(
                     dry_run=dry_run,
                     force_kind_change=force_kind_change,
                     ignore_alias_guard=ignore_alias_guard,
+                    allow_source_change=allow_source_change,
+                    confirm_continue_public=confirm_continue_public,
                 )
             else:
                 # IMP-009：CLI 路径下 slug 冲突不再 silent 建 -2，提示 --update
@@ -239,6 +300,7 @@ def import_cmd(
                     name=name,
                     path_alias=path_alias,
                     on_conflict="error",
+                    visibility=explicit_visibility,
                 )
                 _print_import_result(result, config)
         finally:
@@ -440,6 +502,7 @@ def _do_update_from_git(
     ref: str | None = None,
     subdir: str | None = None,
     allow_source_change: bool = False,
+    confirm_continue_public: bool = False,
 ) -> None:
     """IMP-065：``lwa import --from-git <url> --update <id>`` 的编排。
 
@@ -490,6 +553,7 @@ def _do_update_from_git(
         ref=ref,
         subdir=subdir,
         allow_source_change=allow_source_change,
+        confirm_continue_public=confirm_continue_public,
     )
 
     prev_oid = (prev_commit or "")[:12] or "∅"
@@ -619,6 +683,7 @@ def _do_update_from_dir(
     dry_run: bool,
     force_kind_change: bool,
     allow_source_change: bool = False,
+    confirm_continue_public: bool = False,
     ignore_alias_guard: bool = False,
 ) -> None:
     """IMP-047：``lwa import --from-dir --update <id>`` 的编排。
@@ -664,6 +729,7 @@ def _do_update_from_dir(
         dry_run=dry_run,
         force_kind_change=force_kind_change,
         allow_source_dir_change=allow_source_change,
+        confirm_continue_public=confirm_continue_public,
         ignore_alias_guard=ignore_alias_guard,
     )
 
@@ -753,6 +819,8 @@ def _do_update(
     dry_run: bool,
     force_kind_change: bool,
     ignore_alias_guard: bool = False,
+    allow_source_change: bool = False,
+    confirm_continue_public: bool = False,
 ) -> None:
     """IMP-009：``lwa import --update <id>`` 的编排（数据层 + 可选 restart）。"""
     result = importer.update_zip(
@@ -764,6 +832,8 @@ def _do_update(
         dry_run=dry_run,
         force_kind_change=force_kind_change,
         ignore_alias_guard=ignore_alias_guard,
+        allow_source_change=allow_source_change,
+        confirm_continue_public=confirm_continue_public,
     )
 
     prev_short = result.prev_hash[:12] if result.prev_hash else "∅"

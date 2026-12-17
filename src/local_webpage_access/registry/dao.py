@@ -18,6 +18,8 @@ from local_webpage_access.errors import RegistryError
 from local_webpage_access.logging import current_op_source, get_logger, now_iso
 from local_webpage_access.models import InstanceManifest
 from local_webpage_access.registry.connection import (
+    CURRENT_SCHEMA_VERSION,
+    LEGACY_SCHEMA_VERSION,
     init_db,
     locked_connection,
     release_connection_lock,
@@ -75,9 +77,52 @@ class Registry:
 
     # ---- 生命周期 ----------------------------------------------------------
 
-    def open(self) -> Registry:
+    @staticmethod
+    def _is_legacy_workspace_db(db_path: Path) -> bool:
+        """工作区配置文件明确为旧模型（无 visibility 段）时不得自动升级库。
+
+        ``<workspace>/registry/local-web.db`` 在配置文件缺失时同样按旧库处理，
+        即使旧目录只剩 registry/ 也不能静默升到 v9；其他路径的独立 SQLite
+        文件（独立 schema 迁移测试/工具库）保持原行为，可显式 ``migrate_schema``。
+        """
+        config_path = db_path.parent.parent / "local-web.yml"
+        if not config_path.is_file():
+            if not db_path.is_file():
+                return False
+            if db_path.name != "local-web.db" or db_path.parent.name != "registry":
+                return False
+            try:
+                conn = sqlite3.connect(
+                    f"file:{quote(str(db_path))}?mode=ro", uri=True
+                )
+                try:
+                    row = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
+                    version = int(row[0]) if row and row[0] is not None else 0
+                finally:
+                    conn.close()
+            except sqlite3.Error:
+                return True
+            return version < CURRENT_SCHEMA_VERSION
+        try:
+            import yaml
+
+            raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+        except Exception:  # noqa: BLE001
+            return True
+        return not isinstance(raw, dict) or raw.get("visibility") is None
+
+    def open(self, *, migrate_schema: bool | None = None) -> Registry:
+        """打开并升级到最新 schema；旧模型工作区默认只打开不升级也不启 WAL。"""
         if self._conn is None:
-            self._conn = init_db(self.db_path)
+            if migrate_schema is None:
+                migrate_schema = not self._is_legacy_workspace_db(self.db_path)
+            if migrate_schema:
+                self._conn = init_db(self.db_path)
+            else:
+                # 旧模型：保留基础 schema（≤ v8）且不启用 WAL；不静默升级到 v9。
+                self._conn = init_db(
+                    self.db_path, wal=False, target_version=LEGACY_SCHEMA_VERSION
+                )
         return self
 
     def open_readonly(self, *, immutable: bool = False) -> Registry:
@@ -137,8 +182,15 @@ class Registry:
     @contextmanager
     def txn(self) -> Iterator[sqlite3.Connection]:
         try:
-            with transaction(self.conn) as tx:
-                yield tx
+            conn = self.conn
+            with locked_connection(conn):
+                if conn.in_transaction:
+                    # 允许同一连接上的嵌套事务共享外层事务（如删除实例与撤回
+                    # 记录必须原子提交）；只有最外层提交/回滚。
+                    yield conn
+                else:
+                    with transaction(conn) as tx:
+                        yield tx
         except sqlite3.IntegrityError as exc:
             raise RegistryError(f"数据库完整性约束失败：{exc}") from exc
         except sqlite3.DatabaseError as exc:
@@ -278,7 +330,9 @@ class Registry:
                 "SELECT revision FROM instances WHERE id = ?", (instance_id,)
             ).fetchone()
         if existing is None:
-            raise RegistryError("实例不存在，无法更新 revision", code="not_found", instance_id=instance_id)
+            raise RegistryError(
+                "实例不存在，无法更新 revision", code="not_found", instance_id=instance_id
+            )
         raise RegistryError(
             "实例 revision 与期望不符",
             code="revision_conflict",
@@ -422,7 +476,11 @@ class Registry:
         而静默残留成孤儿（BUG-473）。此处同事务内逐表 DELETE 兜底，行为不再
         依赖 FK 开关。
         """
+        from local_webpage_access.visibility_store import record_instance_delete_retraction
+
         with self.txn() as tx:
+            # 撤回记录（保留资源/操作日志/撤销授权）与实例行删除同一事务提交。
+            record_instance_delete_retraction(self, instance_id)
             for table in _CHILD_TABLES:
                 tx.execute(f"DELETE FROM {table} WHERE instance_id = ?", (instance_id,))
             tx.execute("DELETE FROM instances WHERE id = ?", (instance_id,))
@@ -624,14 +682,12 @@ class Registry:
         清理阶段仍会为该实例记 stop / down 事件），外键约束会让写入失败——
         改为 orphan 事件（``instance_id=NULL``，与 BUG-047 的 remove 事件同形，
         BUG-1058）：实例 ID 保留在 message 里，审计记录不丢，也不再以 ERROR 堆栈刷日志。
-    """
+        """
         # S3-04：来源缺省取当前操作来源（cli/manager/daemon/agent），调用方无需逐处传参
         event_source = source or current_op_source()
         try:
             with self.txn() as tx:
-                return self._insert_event(
-                    tx, instance_id, event_type, message, event_source
-                )
+                return self._insert_event(tx, instance_id, event_type, message, event_source)
         except RegistryError as exc:
             if instance_id is None or "FOREIGN KEY" not in str(exc.message).upper():
                 raise
@@ -952,16 +1008,20 @@ class Registry:
         )
         return self._agent_op_row_to_dict(row) if row else None
 
-    def update_agent_operation(
-        self, operation_id: str, *, updated_at: str, **fields: Any
-    ) -> bool:
+    def update_agent_operation(self, operation_id: str, *, updated_at: str, **fields: Any) -> bool:
         """更新操作的可变列；``updated_at`` 必传以维持 §6.3 的更新时间语义。
 
         返回是否命中（operation 不存在返回 False）。
         """
         allowed = {
-            "status", "phase", "worker_identity", "lease_until",
-            "build_token", "result", "error", "target_instance_id",
+            "status",
+            "phase",
+            "worker_identity",
+            "lease_until",
+            "build_token",
+            "result",
+            "error",
+            "target_instance_id",
         }
         illegal = set(fields) - allowed
         if illegal:
@@ -996,9 +1056,7 @@ class Registry:
         row = self._fetchone("SELECT * FROM agent_plans WHERE plan_id = ?", (plan_id,))
         return dict(row) if row else None
 
-    def get_latest_agent_operation_for_instance(
-        self, instance_id: str
-    ) -> dict[str, Any] | None:
+    def get_latest_agent_operation_for_instance(self, instance_id: str) -> dict[str, Any] | None:
         row = self._fetchone(
             f"SELECT {self._AGENT_OP_COLS} FROM agent_operations"
             " WHERE target_instance_id = ? ORDER BY updated_at DESC, operation_id DESC LIMIT 1",
