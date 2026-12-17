@@ -269,8 +269,11 @@
     function renderDetailHtml(data, addressMode, tailscaleIp) {
       var inst = data.instance || {};
       var manifest = data.manifest || {};
+      var privateScopes = Array.isArray(inst.visibilityPrivateScopes)
+        ? inst.visibilityPrivateScopes : null;
+      var allowTailscale = !privateScopes || privateScopes.indexOf("tailscale") >= 0;
       var routeUrl = addressMode === "tailscale"
-        ? LWA.tailscaleUrl(inst.routeUrl, tailscaleIp)
+        ? (allowTailscale ? LWA.tailscaleUrl(inst.routeUrl, tailscaleIp) : "")
         : inst.routeUrl;
       var html = "";
       if (data.devServerWarning) {
@@ -2434,7 +2437,9 @@
     '        <ul v-if="visibility.instancePreview[inst.instanceId].security_checks"><li v-for="chk in visibility.instancePreview[inst.instanceId].security_checks" :key="chk.name">{{ chk.name }}：{{ chk.status }} — {{ chk.message }}</li></ul>',
     '      </div>',
     '      <p class="path-alias-error" v-if="visibility.instanceError[inst.instanceId]">{{ visibility.instanceError[inst.instanceId] }}</p>',
-    '      <p class="visibility-public-risk" v-if="inst.possiblyPublic" role="alert">可能仍公开：{{ inst.reason }}</p>',
+    '      <p class="visibility-public-risk" v-if="inst.possiblyPublic && inst.status !== \'effective\'" role="alert">可能仍公开：{{ inst.reason }}</p>',
+    '      <ul class="visibility-recommended" v-if="(inst.recommendedUrls || []).length" aria-label="可用访问地址"><li v-for="u in inst.recommendedUrls" :key="u.kind + u.url">{{ u.kind }}：{{ u.url }}<span v-if="u.note">（{{ u.note }}）</span></li></ul>',
+    '      <p class="detail-hint" v-for="w in (inst.addressWarnings || [])" :key="w">地址提示：{{ w }}</p>',
     '    </div>',
     '  </fieldset>',
     '</section>',

@@ -655,6 +655,24 @@ def list_operations(
     return [_operation_row(row) for row in rows]
 
 
+def list_unfinished_operations(
+    registry: Any, *, instance_id: str | None = None
+) -> list[dict[str, Any]]:
+    """按工作区或实例返回全部 pending/running 操作，不受最近列表条数限制。"""
+    sql = "SELECT * FROM visibility_operations WHERE status IN ('pending','running')"
+    params = ()
+    if instance_id is not None:
+        sql += " AND instance_id = ?"
+        params = (instance_id,)
+    try:
+        rows = registry._fetchall(sql + " ORDER BY created_at DESC, rowid DESC", params)
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return []
+        raise
+    return [_operation_row(row) for row in rows]
+
+
 def has_unfinished_operations(registry: Any, *, instance_id: str | None = None) -> bool:
     try:
         if instance_id is None:
@@ -1086,6 +1104,7 @@ __all__ = [
     "is_port_reserved",
     "list_grants",
     "list_operations",
+    "list_unfinished_operations",
     "release_reservation",
     "restore_private_grants",
     "begin_private_retraction",
@@ -1161,9 +1180,7 @@ def classify_workspace(root: Path) -> str:
     legacy_rows = False
     if has_db:
         try:
-            from urllib.parse import quote
-
-            uri = f"file:{quote(str(ws.db_path))}?mode=ro"
+            uri = f"{ws.db_path.resolve().as_uri()}?mode=ro"
             conn = sqlite3.connect(uri, uri=True, timeout=2.0)
             conn.row_factory = sqlite3.Row
             try:

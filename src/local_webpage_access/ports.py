@@ -468,23 +468,37 @@ def build_network_entry(
     if lan_ip is None:
         lan_ip = resolve_lan_ip(config)
     entry_port = lan_entry_port(config)
-    lan_url = build_lan_url(lan_ip, host_port)
+    bind_host = str(getattr(config, "instanceBindHost", "0.0.0.0") or "0.0.0.0")
+    visibility = getattr(config, "visibility", None)
+    loopback_only = visibility is not None and bind_host.strip("[]").lower() in {
+        "127.0.0.1",
+        "::1",
+        "localhost",
+    }
     route_url = (
         build_route_url(lan_ip, entry_port, path_alias, config=config)
-        if path_alias is not None
+        if path_alias is not None and lan_ip is not None
         else None
     )
-    if lan_ip is None and previous is not None:
-        lan_url = _keep_lan_url(previous.lanUrl, scheme="http", port=host_port, path="/")
-        if path_alias is not None:
-            route_url = _keep_lan_url(
-                previous.routeUrl,
-                scheme=entry_scheme(config),
-                port=entry_port,
-                path=f"/{path_alias}/",
+    if loopback_only:
+        # W08-B05：回环后端不得生成 LAN/Tailscale（或任何非回环地址）直连后端端口；
+        # 别名入口经网关转发，仍只使用当前网关协议/端口与当前 LAN IP。
+        lan_url = None
+    else:
+        lan_url = build_lan_url(lan_ip, host_port)
+        if lan_ip is None and previous is not None:
+            lan_url = _keep_lan_url(
+                previous.lanUrl, scheme="http", port=host_port, path="/"
             )
+            if path_alias is not None:
+                route_url = _keep_lan_url(
+                    previous.routeUrl,
+                    scheme=entry_scheme(config),
+                    port=entry_port,
+                    path=f"/{path_alias}/",
+                )
     return {
-        "host": getattr(config, "instanceBindHost", "0.0.0.0") or "0.0.0.0",
+        "host": bind_host,
         "internalPort": internal_port,
         "hostPort": host_port,
         "routeMode": "name" if path_alias is not None else "port",

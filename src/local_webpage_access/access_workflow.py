@@ -268,6 +268,11 @@ def _persisted_lan_hosts_differ(
 ) -> bool:
     """地址异常或当前可生成的入口缺失时，需要刷新。"""
     from local_webpage_access.models import InstanceManifest
+    from local_webpage_access.visibility_runtime import uses_visibility_model
+
+    if config is not None and uses_visibility_model(config):
+        # 新模型不再以 manifest 旧明文 URL 判断漂移，改由可见范围路由同步。
+        return False
 
     for row in registry.list_instances():
         path = workspace.app_manifest_path(row["id"])

@@ -19,16 +19,25 @@ from local_webpage_access.models import (
 )
 from local_webpage_access.paths import Workspace
 from local_webpage_access.registry import Registry
+from local_webpage_access.visibility_agent import redacted_visibility_snapshot
 from local_webpage_access.visibility_apply import _write_state
 from local_webpage_access.visibility_policy import InstanceVisibilityPolicy, PublicGrant
-from local_webpage_access.visibility_routes import compile_route_plan, write_route_manifest
+from local_webpage_access.visibility_routes import (
+    compile_route_plan,
+    compile_workspace_plan,
+    write_route_manifest,
+)
 from local_webpage_access.visibility_status import (
     collect_visibility_snapshot,
     format_visibility_snapshot_text,
+    instance_visibility_snapshot,
     visibility_doctor_checks,
 )
 from local_webpage_access.visibility_store import (
+    create_operation,
     ensure_instance_identity,
+    get_instance_state,
+    release_reservation,
     reserve_resource,
     set_instance_policy,
 )
@@ -39,7 +48,7 @@ def host_ledger(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LWA_HOST_STATE_DIR", str(tmp_path / "host"))
 
 
-def _seed(reg: Registry, iid: str = "demo") -> None:
+def _seed(reg: Registry, iid: str = "demo", port: int = 21001) -> None:
     manifest = InstanceManifest(
         id=iid,
         name="Demo",
@@ -48,7 +57,7 @@ def _seed(reg: Registry, iid: str = "demo") -> None:
         runtime=Runtime.SHARED_STATIC,
         servingMode=ServingMode.SHARED_STATIC,
         resourceProfile=ResourceProfile.TINY,
-        static=StaticConfig(hostPort=21001),
+        static=StaticConfig(hostPort=port),
         desiredState=DesiredState.STOPPED,
         status=Status.STOPPED,
     )
@@ -277,3 +286,163 @@ def test_doctor_reports_unknown_without_tooling_and_never_modifies_network(env) 
     assert by2["docker_publish"]["status"] == "unknown"
     assert by2["external_reachability"]["status"] == "unknown"
     assert report2["overall"] == "fail"
+
+
+@pytest.fixture()
+def withdrawn_demo(env):
+    ws, reg, config = env
+    identity = get_instance_state(reg, "demo")["identity"]
+    _publish_saved(reg, identity)
+    set_instance_policy(reg, "demo", InstanceVisibilityPolicy(private=["lan"]))
+    release_reservation(
+        reg,
+        port=42000,
+        listen_host="127.0.0.1",
+        verified_clear=True,
+        confirmed_by="test",
+        release_reason="withdrawn",
+        release_evidence={
+            "active_connections": 0,
+            "backend_clear": True,
+            "external_mapping": "removed",
+        },
+    )
+    return ws, reg, config, identity
+
+
+def _two_app_plan(ws, reg, *, shared=False):
+    _seed(reg, "other", 21002)
+    plan = compile_workspace_plan(
+        "ws",
+        apps=[
+            {
+                "instance_id": iid,
+                "instance_identity": get_instance_state(reg, iid)["identity"],
+                "host_port": 21001 + i,
+                "local_static": {"root": str(ws.app_public(iid))},
+                "alias": iid,
+                "private_routes": [
+                    {
+                        "scope": "lan",
+                        "listenHost": "192.168.5.11",
+                        "listenPort": 18443 if shared else 18443 + i,
+                        "allowed_sources": ["192.168.5.0/24"],
+                    }
+                ],
+            }
+            for i, iid in enumerate(("demo", "other"))
+        ],
+    )
+    write_route_manifest(ws, plan)
+    return plan
+
+
+@pytest.mark.parametrize("failed", ["192.168.5.11:18443", "127.0.0.1:21001"])
+@pytest.mark.parametrize("failure", ["missing", "unknown", "foreign"])
+def test_unrelated_listener_failure_stays_out_of_other_instance(
+    withdrawn_demo, monkeypatch, failed, failure
+):
+    ws, reg, cfg, _ = withdrawn_demo
+    plan = _two_app_plan(ws, reg)
+
+    def check(verification):
+        endpoints = {f"{r.listen_host}:{r.listen_port}": "ok" for r in verification.routes}
+        endpoints[failed] = failure
+        endpoints["127.0.0.1:42000"] = "missing"
+        return {"results": endpoints}
+
+    probes = {
+        "runtime_loader": lambda: {"digest": plan.digest()},
+        "listener_checker": check,
+        "gateway_running": True,
+        "host_ports": {"demo": 21001, "other": 21002},
+    }
+    monkeypatch.setattr(
+        "local_webpage_access.visibility_status.build_visibility_probes",
+        lambda *_a, **_kw: probes,
+    )
+    snap = redacted_visibility_snapshot(ws, cfg, reg)
+    report = visibility_doctor_checks(ws, cfg, reg)
+    checks = {c["name"]: c["status"] for c in report["checks"]}
+    assert checks["listeners"] == ("unknown" if failure == "unknown" else "fail")
+    assert checks["instance:other"] == "ok"
+    direct = instance_visibility_snapshot(
+        reg,
+        "other",
+        manifest_plan=plan,
+        runtime_loader=probes["runtime_loader"],
+        listener_checker=check,
+        gateway_running=True,
+    )
+    for entry in (snap["instances"]["other"], direct):
+        assert entry["status"] == "not_published"
+        assert entry["possiblyPublic"] is False
+        assert entry["runtimeConfig"]["status"] == "matched"
+
+
+def test_shared_listener_failure_is_visible_to_both_owners(env):
+    ws, reg, cfg = env
+    plan = _two_app_plan(ws, reg, shared=True)
+    snap = collect_visibility_snapshot(
+        ws,
+        cfg,
+        reg,
+        runtime_loader=lambda: {"digest": plan.digest()},
+        listener_checker=lambda _: ["192.168.5.11:18443"],
+        gateway_running=True,
+    )
+    for iid in ("demo", "other"):
+        assert snap["instances"][iid]["status"] == "unknown"
+        assert snap["instances"][iid]["possiblyPublic"] is True
+
+
+@pytest.mark.parametrize("incomplete", ["pending", "running"])
+def test_unfinished_history_beyond_500_preserved_in_both_snapshots(withdrawn_demo, incomplete):
+    ws, reg, cfg, identity = withdrawn_demo
+    plan = compile_route_plan("ws", [])
+    write_route_manifest(ws, plan)
+    with reg.txn():
+        for index in range(502):
+            create_operation(
+                reg,
+                operation_id=f"op-{index}",
+                kind="visibility.set",
+                payload={},
+                instance_id="demo",
+                instance_identity=identity,
+                status="succeeded" if index else incomplete,
+            )
+    probes = {
+        "runtime_loader": lambda: {"digest": plan.digest()},
+        "listener_checker": lambda _: ["127.0.0.1:42000"],
+        "gateway_running": True,
+    }
+    snapshot = collect_visibility_snapshot(ws, cfg, reg, instance_id="demo", **probes)
+    direct = instance_visibility_snapshot(reg, "demo", manifest_plan=plan, **probes)
+    for entry in (snapshot["instances"]["demo"], direct):
+        assert entry["unfinishedOperations"] == ["op-0"]
+        assert entry["status"] == "retracted_pending"
+        assert entry["possiblyPublic"] is True
+
+
+def test_unavailable_unfinished_history_does_not_confirm_cleanup(withdrawn_demo, monkeypatch):
+    ws, reg, cfg, _ = withdrawn_demo
+    plan = compile_route_plan("ws", [])
+    write_route_manifest(ws, plan)
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("无法核实未完成操作")
+
+    monkeypatch.setattr(
+        "local_webpage_access.visibility_status.list_unfinished_operations", unavailable
+    )
+    probes = {
+        "runtime_loader": lambda: {"digest": plan.digest()},
+        "listener_checker": lambda _: ["127.0.0.1:42000"],
+        "gateway_running": True,
+    }
+    snapshot = collect_visibility_snapshot(ws, cfg, reg, **probes)
+    direct = instance_visibility_snapshot(reg, "demo", manifest_plan=plan, **probes)
+    for entry in (snapshot["instances"]["demo"], direct):
+        assert entry["status"] == "retracted_pending"
+        assert entry["possiblyPublic"] is True

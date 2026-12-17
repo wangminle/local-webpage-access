@@ -1339,6 +1339,8 @@ def test_run_doctor_json_fields_current_lan_and_drifted(env, monkeypatch) -> Non
     from local_webpage_access.doctor import run_doctor
 
     ws, config, reg = env
+    # 本用例验证旧模型 IMP-040 漂移诊断；新可见范围模型不读取 manifest 旧 URL。
+    config.visibility = None
     _seed_static_for_doctor(ws, reg, "demo", host_port=18000, lan_url="http://10.0.0.99:18000")
     monkeypatch.setattr("local_webpage_access.ports.resolve_lan_ip", lambda cfg: "192.168.1.50")
     report = run_doctor(ws, config)

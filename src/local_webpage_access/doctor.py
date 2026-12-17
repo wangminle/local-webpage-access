@@ -65,7 +65,8 @@ _ALIAS_CHECK_TIME_BUDGET = 10.0
 # BUG-783：探测改经 admin_port.read_admin_port() 取本工作区分配端口，本常量仅作未分配时的回退。
 LEGACY_ADMIN_DOCTOR_PORT = 2019
 
-_ORDER = {STATUS_OK: 0, STATUS_SKIP: 1, STATUS_WARN: 2, STATUS_FAIL: 3}
+# W08：未知（unknown）必须按不通过/需关注处理，不能落到默认 0 被当成 ok。
+_ORDER = {STATUS_OK: 0, STATUS_SKIP: 1, "unknown": 2, STATUS_WARN: 2, STATUS_FAIL: 3}
 
 
 @dataclass
@@ -781,6 +782,22 @@ def check_port_pool(
     )
 
 
+def _open_registry_readonly(db_path):
+    """只读打开 registry：无待合并 WAL 时用 immutable 避免产生旁路文件。
+
+    存在非空 ``-wal`` 时不能用 ``immutable=1``，否则会忽略已提交但未 checkpoint 的数据。
+    """
+    reg = Registry(db_path)
+    wal = db_path.with_name(db_path.name + "-wal")
+    try:
+        pending_wal = wal.is_file() and wal.stat().st_size > 0
+    except OSError:
+        # 无法确认 WAL 状态时保守关闭 immutable，避免忽略已提交数据。
+        pending_wal = True
+    reg.open_readonly(immutable=not pending_wal)
+    return reg
+
+
 def check_registry(ws: Workspace) -> CheckResult:
     """WBS-26.06：SQLite registry 可读写，schema 版本正确。"""
     if not ws.db_path.is_file():
@@ -796,8 +813,7 @@ def check_registry(ws: Workspace) -> CheckResult:
             get_schema_version,
         )
 
-        reg = Registry(ws.db_path)
-        reg.open_readonly()
+        reg = _open_registry_readonly(ws.db_path)
         try:
             version = get_schema_version(reg.conn)
             count = reg.total_count()
@@ -3161,8 +3177,7 @@ def run_doctor(
     # 打开失败不阻断整体诊断（check_caddy_health 内部对 None registry 安全降级）。
     caddy_probe_registry: Registry | None = None
     try:
-        caddy_probe_registry = Registry(ws.db_path)
-        caddy_probe_registry.open_readonly()
+        caddy_probe_registry = _open_registry_readonly(ws.db_path)
     except Exception:  # noqa: BLE001
         caddy_probe_registry = None
     try:
@@ -3175,7 +3190,10 @@ def run_doctor(
             report.wsl_network = snap.to_dict() if snap is not None else None
         except Exception:  # noqa: BLE001
             report.wsl_network = None
-        if caddy_probe_registry is not None:
+        from local_webpage_access.visibility_runtime import uses_visibility_model
+
+        visibility_model_active = uses_visibility_model(config)
+        if caddy_probe_registry is not None and not visibility_model_active:
             drifted_pairs, _skipped = _collect_lan_drifted_ids(
                 ws, caddy_probe_registry, report.current_lan_ip
             )
@@ -3205,13 +3223,31 @@ def run_doctor(
             check_caddy_health(ws, config, runner=runner, registry=caddy_probe_registry),
             # HTTPS 首版交付（W10）：TLS 状态/根证书/明文收敛检查
             check_gateway_tls(ws, config),
-            check_lan_url_stale(ws, config, caddy_probe_registry)
-            if caddy_probe_registry is not None
-            else CheckResult("lan_url_stale", STATUS_SKIP, "registry 不可用，跳过 lanUrl 漂移检测"),
-            check_wsl_lan_exposure(ws, config, caddy_probe_registry)
-            if caddy_probe_registry is not None
-            else CheckResult(
-                "wsl_lan_exposure", STATUS_SKIP, "registry 不可用，跳过 WSL 入口发现"
+            CheckResult(
+                "lan_url_stale",
+                STATUS_SKIP,
+                "可见范围模型不再使用旧 manifest lanUrl/routeUrl 漂移口径，改由 visibility 检查核验",
+            )
+            if visibility_model_active
+            else (
+                check_lan_url_stale(ws, config, caddy_probe_registry)
+                if caddy_probe_registry is not None
+                else CheckResult(
+                    "lan_url_stale", STATUS_SKIP, "registry 不可用，跳过 lanUrl 漂移检测"
+                )
+            ),
+            CheckResult(
+                "wsl_lan_exposure",
+                STATUS_SKIP,
+                "可见范围模型由 visibility WSL 转发检查核验",
+            )
+            if visibility_model_active
+            else (
+                check_wsl_lan_exposure(ws, config, caddy_probe_registry)
+                if caddy_probe_registry is not None
+                else CheckResult(
+                    "wsl_lan_exposure", STATUS_SKIP, "registry 不可用，跳过 WSL 入口发现"
+                )
             ),
             check_workspace_path_consistency(ws, config, registry=caddy_probe_registry),
             # S3-02 / DEV-158：副本一致性巡检（WARN 级，只读）
@@ -3239,6 +3275,40 @@ def run_doctor(
             # IMP-062：版本滞后提示（复用 update --check + 24h 缓存；网络失败 SKIP）
             check_version_freshness(ws),
         ]
+        # W08-B03：新模型工作区使用与 CLI/管理页/Agent 完全一致的状态核验结论。
+        if visibility_model_active:
+            from local_webpage_access.visibility_status import visibility_doctor_checks
+
+            try:
+                visibility = visibility_doctor_checks(
+                    ws, config=config, registry=caddy_probe_registry
+                )
+            except Exception as exc:  # noqa: BLE001
+                report.checks.append(
+                    CheckResult(
+                        "visibility",
+                        STATUS_FAIL,
+                        f"可见范围诊断失败：{exc}",
+                    )
+                )
+            else:
+                status_map = {
+                    "ok": STATUS_OK,
+                    "info": STATUS_OK,
+                    "warn": STATUS_WARN,
+                    "fail": STATUS_FAIL,
+                    "unknown": "unknown",
+                }
+                for item in visibility.get("checks") or []:
+                    mapped = status_map.get(str(item.get("status")), "unknown")
+                    report.checks.append(
+                        CheckResult(
+                            str(item.get("name") or "visibility"),
+                            mapped,
+                            str(item.get("detail") or ""),
+                            suggestion=item.get("hint"),
+                        )
+                    )
         if access_review and caddy_probe_registry is not None:
             from local_webpage_access.access_workflow import review_access
 
@@ -3270,8 +3340,7 @@ def run_doctor(
             ]
             return report
         try:
-            reg = Registry(ws.db_path)
-            reg.open_readonly()
+            reg = _open_registry_readonly(ws.db_path)
             try:
                 report.instance_checks = diagnose_instance(ws, reg, instance_id)
             finally:
@@ -3354,19 +3423,51 @@ def check_gateway_tls(ws: Workspace, config: Config) -> CheckResult:
     else:
         notes.append(f"根证书就绪，SHA-256 指纹 {fingerprint[:23]}…（lwa ca export 导出）")
 
-    from local_webpage_access.gateway_service import verify_tls_entries
+    from local_webpage_access.gateway_service import verify_tls_entries_report
 
     # 小参数限流：doctor 交互场景不做 5×5s 长重试（启动路径才用全量默认）
-    tls_error = verify_tls_entries(
+    tls_report = verify_tls_entries_report(
         ws, config, attempts=2, timeout=2.0, retry_delay=0.5
     )
-    if tls_error is not None:
-        notes.append(tls_error)
+    local_mgmt = tls_report.get("localManagement") or {}
+    local_mgmt_errors = [str(item) for item in (local_mgmt.get("errors") or [])]
+    if local_mgmt.get("status") == "ok" and not local_mgmt_errors:
+        notes.append("本地管理后端健康（独立于网关 TLS 门禁）")
+    elif local_mgmt_errors:
+        for error in local_mgmt_errors:
+            note = f"本地管理后端独立检查失败：{error}"
+            if note not in notes:
+                notes.append(note)
         worst = _worse(worst, STATUS_FAIL)
-    else:
+    if tls_report.get("legacy"):
         notes.append(
             f"https 入口验证通过（别名 :{config.gatewayTlsPort}，管理面 :{config.managerTlsPort}）"
         )
+    else:
+        for category, label in (
+            ("management", "管理面 HTTPS 入口"),
+            ("application", "应用 HTTPS 入口"),
+        ):
+            section = tls_report.get(category) or {}
+            section_status = section.get("status")
+            if section_status == "ok":
+                urls = ", ".join(
+                    str(item.get("url"))
+                    for item in section.get("targets") or []
+                    if item.get("url")
+                )
+                notes.append(f"{label}验证通过（{urls}）")
+            elif section_status == "skipped":
+                detail = str(section.get("detail") or "").strip()
+                notes.append(f"{label}检查跳过：{detail or '未生成对应 HTTPS 入口'}")
+            else:
+                for error in section.get("errors") or []:
+                    if category == "management" and str(error) in local_mgmt_errors:
+                        continue
+                    note = str(error)
+                    if note not in notes:
+                        notes.append(note)
+                worst = _worse(worst, STATUS_FAIL)
 
     if config.gatewayPlainPort is None:
         notes.append("明文入口已关闭（gatewayPlainPort 未设置）")
@@ -3634,8 +3735,7 @@ def _allocated_ports_for_workspace(ws: Workspace) -> set[int]:
     if not ws.db_path.is_file():
         return set()
     try:
-        reg = Registry(ws.db_path)
-        reg.open()
+        reg = _open_registry_readonly(ws.db_path)
         try:
             return set(reg.allocated_ports())
         finally:
@@ -3666,7 +3766,8 @@ def format_report(report: DoctorReport) -> str:
     lines.append("")
     n_fail = len([c for c in report.checks + report.instance_checks if c.status == STATUS_FAIL])
     n_warn = len([c for c in report.checks + report.instance_checks if c.status == STATUS_WARN])
-    summary = f"总体：{report.overall.upper()}（{n_fail} 失败，{n_warn} 警告）"
+    n_unknown = len([c for c in report.checks + report.instance_checks if c.status == "unknown"])
+    summary = f"总体：{report.overall.upper()}（{n_fail} 失败，{n_warn} 警告，{n_unknown} 未知）"
     lines.append(summary)
     return "\n".join(lines)
 

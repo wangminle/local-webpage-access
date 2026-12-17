@@ -70,6 +70,8 @@ class InstanceStatus:
     database: str | None = None
     host_port: int | None = None
     internal_port: int | None = None
+    # W08-B05.2：新模型后端主机端口核验状态；明确 missing 时不输出可点击本机链接。
+    backend_port_status: str | None = None
     lan_url: str | None = None
     # IMP-006：路径别名（routeMode=name 时从 manifest.network 读取）
     route_host: str | None = None
@@ -175,9 +177,13 @@ class InstanceStatus:
             "internalPort": self.internal_port,
             "portMappingLabel": self.port_mapping_label,
             "lanUrl": self.lan_url,
-            # 建议项 D（gateway-switch-access-review）：始终可用的本机回环链接，
-            # 作 LAN URL 漂移失效时的兜底（DHCP 换网后管理页旧 lanUrl 打不开）。
-            "localhostUrl": (f"http://127.0.0.1:{self.host_port}/" if self.host_port else None),
+            # 建议项 D（gateway-switch-access-review）：本机回环链接作兜底；
+            # W08-B05.2：明确核实后端端口未监听时隐藏失效链接（保留 hostPort 展示）。
+            "localhostUrl": (
+                f"http://127.0.0.1:{self.host_port}/"
+                if self.host_port and self.backend_port_status != "missing"
+                else None
+            ),
             "routeHost": self.route_host,
             "routeUrl": self.route_url,
             # IMP-040：当前应打开的地址相关元数据（向后兼容可选字段）
@@ -261,6 +267,9 @@ def instance_status(
     config: Config,
     registry: Registry,
     instance_id: str,
+    *,
+    _visibility_entry: dict[str, Any] | None = None,
+    _visibility_loaded: bool = False,
 ) -> InstanceStatus:
     """构造单实例状态快照（WBS-18.04）。"""
     row = registry.get_instance(instance_id)
@@ -270,7 +279,15 @@ def instance_status(
         raise LifecycleError(f"实例 {instance_id} 不存在", instance_id=instance_id)
 
     host_port, internal_port = _resolve_ports(workspace, registry, instance_id, row["runtime"])
-    net = _resolve_network_urls(workspace, config, instance_id, host_port)
+    net = _resolve_network_urls(
+        workspace,
+        config,
+        instance_id,
+        host_port,
+        registry=registry,
+        visibility_entry=_visibility_entry,
+        visibility_loaded=_visibility_loaded,
+    )
     resources = registry.get_resources(instance_id) or {}
 
     # IMP-047：从 manifest 读取来源类型与关联路径
@@ -351,6 +368,7 @@ def instance_status(
         database=row.get("database_type"),
         host_port=host_port,
         internal_port=internal_port,
+        backend_port_status=net.get("backend_port_status"),
         lan_url=net["lan_url"],
         route_host=net["route_host"],
         route_url=net["route_url"],
@@ -401,7 +419,14 @@ def instance_status(
         manifest_error=manifest_error,
         last_operation=_parse_last_operation(row.get("last_operation_json")),
         revision=_as_int(row.get("revision")) or 1,
-        extra={"reconcileCircuit": circuit_note} if circuit_note else {},
+        extra={
+            **({"reconcileCircuit": circuit_note} if circuit_note else {}),
+            **(
+                {"visibilityPrivateScopes": net.get("visibility_private_scopes")}
+                if net.get("visibility_private_scopes") is not None
+                else {}
+            ),
+        },
     )
 
 
@@ -418,16 +443,48 @@ def _manifest_error_summary(instance_id: str, exc: Exception) -> str:
     return summary
 
 
-def all_statuses(workspace: Workspace, config: Config, registry: Registry) -> list[InstanceStatus]:
-    """全部实例状态快照（按创建时间排序）。"""
+def all_statuses(
+    workspace: Workspace,
+    config: Config,
+    registry: Registry,
+    *,
+    refresh_names: bool = True,
+) -> list[InstanceStatus]:
+    """全部实例状态快照（按创建时间排序）。
+
+    ``refresh_names=False`` 用于只读命令/诊断：不写回 manifest 显示名（W08-6）。
+    """
     from local_webpage_access.importer import refresh_display_name_from_homepage
 
+    visibility_entries: dict[str, Any] | None = None
+    try:
+        from local_webpage_access.visibility_runtime import uses_visibility_model
+
+        if uses_visibility_model(config):
+            visibility_entries = _load_visibility_snapshot_entries(
+                workspace, config, registry
+            )
+    except Exception:  # noqa: BLE001
+        visibility_entries = None
     statuses: list[InstanceStatus] = []
     for row in registry.list_instances():
         # 自动美化名 → 主页 <title> 一次性回填（用户自定义名不改）
-        with contextlib.suppress(Exception):
-            refresh_display_name_from_homepage(workspace, registry, row["id"])
-        statuses.append(instance_status(workspace, config, registry, row["id"]))
+        if refresh_names:
+            with contextlib.suppress(Exception):
+                refresh_display_name_from_homepage(workspace, registry, row["id"])
+        if visibility_entries is not None:
+            statuses.append(
+                instance_status(
+                    workspace,
+                    config,
+                    registry,
+                    row["id"],
+                    _visibility_entry=visibility_entries.get(row["id"]),
+                    _visibility_loaded=True,
+                )
+            )
+        else:
+            statuses.append(instance_status(workspace, config, registry, row["id"]))
     return statuses
 
 
@@ -754,11 +811,137 @@ def _wsl_access_overlay(
     }
 
 
+def _load_visibility_snapshot_entries(
+    workspace: Workspace, config: Config, registry: Registry
+) -> dict[str, Any] | None:
+    try:
+        from local_webpage_access.visibility_status import (
+            build_visibility_probes,
+            collect_visibility_snapshot,
+        )
+
+        probes = build_visibility_probes(
+            workspace, config, registry, include_platform=False
+        )
+        snapshot = collect_visibility_snapshot(
+            workspace,
+            config=config,
+            registry=registry,
+            runtime_loader=probes.get("runtime_loader"),
+            listener_checker=probes.get("listener_checker"),
+            host_ports=probes.get("host_ports"),
+            host_port_checker=probes.get("host_port_checker"),
+            gateway_running=probes.get("gateway_running"),
+            auto_detect_gateway=False,
+        )
+        return dict(snapshot.get("instances") or {})
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _resolve_visibility_network_urls(
+    workspace: Workspace,
+    config: Config,
+    instance_id: str,
+    host_port: int | None,
+    empty: dict[str, Any],
+    *,
+    registry: Registry | None = None,
+    visibility_entry: dict[str, Any] | None = None,
+    visibility_loaded: bool = False,
+) -> dict[str, Any]:
+    """W08-B05.1：只展示共享可见范围快照核实后的推荐私网地址。
+
+    网关未运行、运行配置/监听未核实、后端未监听或地址失效时 lan_url/route_url
+    保持为空；同时支持仅 Tailscale 且无别名的私网入口作为 route_url 兜底。
+    """
+    from local_webpage_access.ports import resolve_lan_ip
+
+    result = dict(empty)
+    result["current_lan_ip"] = resolve_lan_ip(config)
+    if registry is None:
+        return result
+    entry = visibility_entry
+    if entry is None and not visibility_loaded:
+        entries = _load_visibility_snapshot_entries(workspace, config, registry)
+        if entries is None:
+            return result
+        entry = entries.get(instance_id)
+    if not isinstance(entry, dict):
+        return result
+    host_port_info = entry.get("hostPort")
+    if isinstance(host_port_info, dict):
+        port_status = str(host_port_info.get("status") or "").strip()
+        if port_status:
+            result["backend_port_status"] = port_status
+    recommended = [
+        item
+        for item in (entry.get("recommendedUrls") or [])
+        if isinstance(item, dict) and item.get("url")
+    ]
+    private_urls = [
+        item
+        for item in recommended
+        if str(item.get("kind") or "").startswith("private-")
+    ]
+    if not private_urls:
+        return result
+    lan_candidates = [
+        str(item["url"])
+        for item in private_urls
+        if item.get("kind") == "private-lan"
+    ]
+    tailscale_candidates = [
+        str(item["url"])
+        for item in private_urls
+        if item.get("kind") == "private-tailscale"
+    ]
+    lan_url = lan_candidates[0] if lan_candidates else None
+    alias_urls = []
+    for item in private_urls:
+        url = str(item["url"])
+        path = url.split("://", 1)[-1]
+        slash = path.find("/")
+        path_part = path[slash:] if slash >= 0 else "/"
+        if path_part and path_part != "/":
+            alias_urls.append(url)
+    if alias_urls:
+        route_url = alias_urls[0]
+    elif tailscale_candidates:
+        route_url = tailscale_candidates[0]
+    else:
+        route_url = None
+    route_host = None
+    if route_url:
+        path = route_url.split("://", 1)[-1]
+        slash = path.find("/")
+        path_part = path[slash:] if slash >= 0 else ""
+        first = path_part.strip("/").split("/", 1)[0] if path_part else ""
+        if first:
+            route_host = first
+    result["lan_url"] = lan_url
+    result["route_url"] = route_url
+    result["route_host"] = route_host
+    authorized = entry.get("authorized") or {}
+    if isinstance(authorized, dict):
+        result["visibility_private_scopes"] = list(authorized.get("private") or [])
+    else:
+        result["visibility_private_scopes"] = []
+    if lan_url or route_url:
+        result["lan_url_source"] = "visibility-route"
+        result["lan_address_stale"] = False
+    _ = host_port
+    return result
+
 def _resolve_network_urls(
     workspace: Workspace,
     config: Config,
     instance_id: str,
     host_port: int | None,
+    *,
+    registry: Registry | None = None,
+    visibility_entry: dict[str, Any] | None = None,
+    visibility_loaded: bool = False,
 ) -> dict[str, Any]:
     """IMP-040 方案 A：读时用当前 ``resolve_lan_ip`` 合成 lanUrl/routeUrl。
 
@@ -791,6 +974,19 @@ def _resolve_network_urls(
         "lan_observation_stale": False,
         "windows_listening": None,
     }
+    from local_webpage_access.visibility_runtime import uses_visibility_model
+
+    if uses_visibility_model(config):
+        return _resolve_visibility_network_urls(
+            workspace,
+            config,
+            instance_id,
+            host_port,
+            empty,
+            registry=registry,
+            visibility_entry=visibility_entry,
+            visibility_loaded=visibility_loaded,
+        )
 
     manifest_path = workspace.app_manifest_path(instance_id)
     persisted_lan_url: str | None = None

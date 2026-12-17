@@ -161,9 +161,25 @@ def redacted_visibility_snapshot(
     registry: Any,
 ) -> dict[str, Any]:
     """Agent/MCP 只读脱敏状态：不读取密钥，不泄露工作区绝对路径。"""
-    from local_webpage_access.visibility_status import collect_visibility_snapshot
+    from local_webpage_access.visibility_status import (
+        build_visibility_probes,
+        collect_visibility_snapshot,
+    )
 
-    snapshot = collect_visibility_snapshot(workspace, config, registry)
+    probes = build_visibility_probes(workspace, config, registry, include_platform=True)
+    snapshot = collect_visibility_snapshot(
+        workspace,
+        config,
+        registry,
+        runtime_loader=probes.get("runtime_loader"),
+        listener_checker=probes.get("listener_checker"),
+        host_ports=probes.get("host_ports"),
+        host_port_checker=probes.get("host_port_checker"),
+        gateway_running=probes.get("gateway_running"),
+        docker_checker=probes.get("docker_checker"),
+        wsl_checker=probes.get("wsl_checker"),
+        auto_detect_gateway=False,
+    )
     root = str(getattr(workspace, "root", "") or "")
     redacted = redact_visibility_payload(snapshot, workspace_root=root or None)
     redacted["ok"] = True

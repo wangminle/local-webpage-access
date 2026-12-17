@@ -11,7 +11,12 @@ import contextlib
 
 import typer
 
-from local_webpage_access.cli._common import fmt_bytes, log, open_workspace_registry
+from local_webpage_access.cli._common import (
+    fmt_bytes,
+    log,
+    open_workspace_registry,
+    open_workspace_registry_readonly,
+)
 from local_webpage_access.errors import LwaError
 
 
@@ -132,13 +137,26 @@ def status(
     instance_id: str = typer.Argument(None, help="实例 ID（省略则显示全部）"),
 ) -> None:
     """查看实例状态（省略 ID 时显示所有实例）。"""
-    from local_webpage_access.status import all_statuses, instance_status, sync_status
+    from local_webpage_access.status import all_statuses, instance_status
 
     try:
-        ws, config, reg = open_workspace_registry()
+        from local_webpage_access.config import load_config
+        from local_webpage_access.paths import require_workspace
+        from local_webpage_access.visibility_runtime import uses_visibility_model
+
+        new_model = uses_visibility_model(load_config(require_workspace()))
+        if new_model:
+            # W08-6：新模型 status 是只读查询，不得写库或写 manifest。
+            ws, config, reg = open_workspace_registry_readonly()
+        else:
+            ws, config, reg = open_workspace_registry()
         retained_usage: tuple[int, int] | None = None
         try:
-            sync_status(ws, config, reg, instance_id)
+            if not new_model:
+                # 旧模型保留 BUG-026 兼容：显示前 observe/sync 回写。
+                from local_webpage_access.status import sync_status
+
+                sync_status(ws, config, reg, instance_id)
             if instance_id:
                 statuses = [instance_status(ws, config, reg, instance_id)]
                 # S3-01：单实例视图顺带显示保留版本镜像占用（无留档行时不显示）
@@ -151,7 +169,7 @@ def status(
                         if count:
                             retained_usage = (count, usage)
             else:
-                statuses = all_statuses(ws, config, reg)
+                statuses = all_statuses(ws, config, reg, refresh_names=not new_model)
         finally:
             reg.close()
 
@@ -299,9 +317,17 @@ def list_cmd() -> None:
     from local_webpage_access.status import all_statuses
 
     try:
-        ws, config, reg = open_workspace_registry()
+        from local_webpage_access.config import load_config
+        from local_webpage_access.paths import require_workspace
+        from local_webpage_access.visibility_runtime import uses_visibility_model
+
+        new_model = uses_visibility_model(load_config(require_workspace()))
+        if new_model:
+            ws, config, reg = open_workspace_registry_readonly()
+        else:
+            ws, config, reg = open_workspace_registry()
         try:
-            statuses = all_statuses(ws, config, reg)
+            statuses = all_statuses(ws, config, reg, refresh_names=not new_model)
         finally:
             reg.close()
         if not statuses:

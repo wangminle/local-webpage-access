@@ -12,7 +12,6 @@ from collections.abc import Collection
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
-from urllib.parse import quote
 
 from local_webpage_access.errors import RegistryError
 from local_webpage_access.logging import current_op_source, get_logger, now_iso
@@ -93,7 +92,7 @@ class Registry:
                 return False
             try:
                 conn = sqlite3.connect(
-                    f"file:{quote(str(db_path))}?mode=ro", uri=True
+                    f"{db_path.resolve().as_uri()}?mode=ro", uri=True
                 )
                 try:
                     row = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
@@ -137,7 +136,7 @@ class Registry:
             q = "mode=ro"
             if immutable:
                 q += "&immutable=1"
-            uri = f"file:{quote(str(self.db_path))}?{q}"
+            uri = f"{self.db_path.resolve().as_uri()}?{q}"
             try:
                 conn = sqlite3.connect(
                     uri,

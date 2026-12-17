@@ -1552,7 +1552,22 @@ def _register_routes(app: FastAPI) -> None:
         _require_instance(ctx, instance_id)
         sync_status(ctx.workspace, ctx.config, ctx.registry, instance_id)
         snap = instance_status(ctx.workspace, ctx.config, ctx.registry, instance_id)
+        snap_data = snap.to_dict()
         manifest = _load_manifest_dict(ctx.workspace, instance_id)
+        if manifest and not manifest.get("_error"):
+            from local_webpage_access.visibility_runtime import uses_visibility_model
+
+            if uses_visibility_model(ctx.config):
+                # 新模型详情页不得把 manifest.network 里陈旧/未授权 URL 回传给前端。
+                manifest = dict(manifest)
+                network = manifest.get("network")
+                if isinstance(network, dict):
+                    sanitized = dict(network)
+                    sanitized["lanUrl"] = snap_data.get("lanUrl")
+                    sanitized["routeUrl"] = snap_data.get("routeUrl")
+                    if "routeHost" in sanitized:
+                        sanitized["routeHost"] = snap_data.get("routeHost")
+                    manifest["network"] = sanitized
         builds = ctx.registry.list_builds(instance_id, limit=20)
         events = ctx.registry.list_events(instance_id, limit=30)
         resources = ctx.registry.get_resources(instance_id)
@@ -1564,7 +1579,7 @@ def _register_routes(app: FastAPI) -> None:
             if isinstance(entry, dict):
                 dev_server_warning = dev_server_fallback_warning(entry.get("start"))
         return {
-            "instance": snap.to_dict(),
+            "instance": snap_data,
             "manifest": manifest,
             "devServerWarning": dev_server_warning,
             "builds": [_camelize_keys(row) for row in builds],

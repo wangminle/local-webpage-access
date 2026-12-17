@@ -1759,8 +1759,8 @@ def _iter_ps_json(stdout: str):
 def _extract_ports(data: dict) -> list[str]:
     """从 ps JSON 提取端口映射列表。"""
     pubs = data.get("Publishers")
+    out: list[str] = []
     if isinstance(pubs, list):
-        out = []
         for p in pubs:
             if not isinstance(p, dict):
                 continue
@@ -1771,8 +1771,9 @@ def _extract_ports(data: dict) -> list[str]:
                 out.append(str(url))
             elif pub and tgt:
                 out.append(f"{pub}->{tgt}")
+    if out:
         return out
-    # 旧格式：Ports 字段为字符串
+    # 旧格式：Ports 字段为字符串；Publishers 为空时不能遮蔽该字段。
     ports = data.get("Ports")
     if isinstance(ports, str) and ports:
         return [ports]

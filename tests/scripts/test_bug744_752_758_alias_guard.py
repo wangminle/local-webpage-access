@@ -542,7 +542,7 @@ def test_status_exposes_alias_guard_fields(workspace, registry, config, monkeypa
     manifest.save(workspace.app_manifest_path(iid))
     monkeypatch.setattr(
         "local_webpage_access.status._resolve_network_urls",
-        lambda *a: dict(
+        lambda *a, **k: dict(
             lan_url=None,
             route_host=iid,
             route_url=None,

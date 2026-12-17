@@ -182,10 +182,18 @@ def _dependency_from_binding(
     return data
 
 
-def _outlet_dependency_list(registry: Any) -> list[dict[str, Any]]:
-    """收集所有可能仍公开的依赖（含残留投票/身份/保留/清单/未完成操作）。"""
+def _outlet_dependency_list(
+    registry: Any, *, preloaded: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
+    """收集所有可能仍公开的依赖（含残留投票/身份/保留/清单/未完成操作）。
+
+    ``preloaded`` 可传入状态快照已一次读取的授权/操作/保留/清单/应用状态，
+    避免状态查询按实例重复访问数据库与运行配置文件（W08-B07）。
+    """
     from local_webpage_access.visibility_apply import read_apply_state
     from local_webpage_access.visibility_store import active_reservations, list_operations
+
+    pre = preloaded or {}
 
     dependencies: list[dict[str, Any]] = []
     seen: set[tuple[Any, ...]] = set()
@@ -204,7 +212,16 @@ def _outlet_dependency_list(registry: Any) -> list[dict[str, Any]]:
         dependencies.append(dep)
 
     # 1) pending/active/revoking 公网授权。
-    for grant in sorted(_active_public_grants(registry), key=lambda g: g["instance_id"]):
+    if "grants" in pre and pre.get("grants") is not None:
+        public_grants = [
+            grant
+            for grant in pre.get("grants") or []
+            if grant.get("scope") == "public"
+            and grant.get("status") in ("pending", "active", "revoking")
+        ]
+    else:
+        public_grants = _active_public_grants(registry)
+    for grant in sorted(public_grants, key=lambda g: g["instance_id"]):
         add(
             _dependency_from_binding(
                 grant["instance_id"],
@@ -218,26 +235,40 @@ def _outlet_dependency_list(registry: Any) -> list[dict[str, Any]]:
         )
 
     identities: dict[str, dict[str, Any]] = {}
-    try:
-        rows = registry._fetchall(
-            "SELECT * FROM visibility_identities WHERE state = 'active'"
-        )
-        for row in rows:
-            identities[str(row["instance_id"])] = dict(row)
-    except Exception:  # noqa: BLE001 — 旧库/无表按无身份处理
-        identities = {}
+    if "identities" in pre and pre.get("identities") is not None:
+        identities = dict(pre.get("identities") or {})
+    else:
+        try:
+            rows = registry._fetchall(
+                "SELECT * FROM visibility_identities WHERE state = 'active'"
+            )
+            for row in rows:
+                identities[str(row["instance_id"])] = dict(row)
+        except Exception:  # noqa: BLE001 — 旧库/无表按无身份处理
+            identities = {}
+
+    preloaded_grants = pre.get("grants") if pre.get("grants") is not None else None
 
     def grant_for(identity: str, instance_id: str) -> dict[str, Any] | None:
-        grants = [
-            g
-            for g in list_grants(
-                registry,
-                instance_id=instance_id,
-                instance_identity=identity,
-                include_revoked=True,
-            )
-            if g.get("scope") == "public"
-        ]
+        if preloaded_grants is not None:
+            grants = [
+                g
+                for g in preloaded_grants
+                if g.get("instance_id") == instance_id
+                and g.get("instance_identity") == identity
+                and g.get("scope") == "public"
+            ]
+        else:
+            grants = [
+                g
+                for g in list_grants(
+                    registry,
+                    instance_id=instance_id,
+                    instance_identity=identity,
+                    include_revoked=True,
+                )
+                if g.get("scope") == "public"
+            ]
         if not grants:
             return None
         return grants[-1]
@@ -266,8 +297,17 @@ def _outlet_dependency_list(registry: Any) -> list[dict[str, Any]]:
     # 3) 未完成/未知操作状态相关的公网端口保留。
     unfinished: dict[str, dict[str, Any]] = {}
     latest_set_succeeded = False
-    try:
-        operations = list_operations(registry, limit=500)
+    if "operations" in pre and pre.get("operations") is not None:
+        operations = list(pre.get("operations") or [])
+        operations_available = not bool(pre.get("operationsUnavailable"))
+    else:
+        try:
+            operations = list_operations(registry, limit=500)
+            operations_available = True
+        except Exception:  # noqa: BLE001
+            operations = []
+            operations_available = False
+    if operations_available:
         for op in operations:
             if op.get("status") in ("pending", "running"):
                 iid = str(op.get("instance_id") or "")
@@ -279,11 +319,13 @@ def _outlet_dependency_list(registry: Any) -> list[dict[str, Any]]:
         latest_set_succeeded = bool(
             set_ops and set_ops[0].get("status") == "succeeded"
         )
-    except Exception:  # noqa: BLE001
-        unfinished = {}
-    workspace = _outlet_workspace(registry)
+    workspace = pre.get("workspace")
+    if "workspace" not in pre:
+        workspace = _outlet_workspace(registry)
     apply_state: dict[str, Any] = {}
-    if workspace is not None:
+    if "applyState" in pre:
+        apply_state = dict(pre.get("applyState") or {})
+    elif workspace is not None:
         with __import__("contextlib").suppress(Exception):
             apply_state = read_apply_state(workspace) or {}
     state_uncertain = bool(
@@ -295,7 +337,11 @@ def _outlet_dependency_list(registry: Any) -> list[dict[str, Any]]:
             in {"withdraw_failed", "rollback_failed", "withdraw_retry"}
         )
     )
-    for reservation in active_reservations(registry):
+    if "reservations" in pre and pre.get("reservations") is not None:
+        reservations = list(pre.get("reservations") or [])
+    else:
+        reservations = active_reservations(registry)
+    for reservation in reservations:
         if str(reservation.get("purpose") or "") != "public":
             continue
         iid = str(reservation.get("instance_id") or "")
@@ -325,31 +371,35 @@ def _outlet_dependency_list(registry: Any) -> list[dict[str, Any]]:
         )
 
     # 4) 路由清单中残留的公网路由（即使库内授权已清空，也须经网关清理核实）。
-    if workspace is not None:
-        try:
-            from local_webpage_access.visibility_routes import load_route_manifest
+    if "manifest" in pre:
+        manifest = pre.get("manifest")
+    else:
+        manifest = None
+        if workspace is not None:
+            try:
+                from local_webpage_access.visibility_routes import load_route_manifest
 
-            manifest = load_route_manifest(workspace)
-        except Exception:  # noqa: BLE001
-            manifest = None
-        if manifest is not None:
-            for route in manifest.routes:
-                if route.scope != "public" or not route.instance_id:
-                    continue
-                iid = str(route.instance_id)
-                add(
-                    _dependency_from_binding(
-                        iid,
-                        instance_identity=route.instance_identity,
-                        mode=route.access_mode,
-                        protocol=route.protocol,
-                        address_family=route.address_family,
-                        listen_host=route.listen_host,
-                        listen_port=route.listen_port,
-                        residual=True,
-                        reason="route_manifest_public",
-                    )
+                manifest = load_route_manifest(workspace)
+            except Exception:  # noqa: BLE001
+                manifest = None
+    if manifest is not None:
+        for route in manifest.routes:
+            if route.scope != "public" or not route.instance_id:
+                continue
+            iid = str(route.instance_id)
+            add(
+                _dependency_from_binding(
+                    iid,
+                    instance_identity=route.instance_identity,
+                    mode=route.access_mode,
+                    protocol=route.protocol,
+                    address_family=route.address_family,
+                    listen_host=route.listen_host,
+                    listen_port=route.listen_port,
+                    residual=True,
+                    reason="route_manifest_public",
                 )
+            )
 
     # 5) 未完成操作中已申请公网绑定的实例。
     for iid, op in sorted(unfinished.items()):
@@ -384,15 +434,85 @@ def _outlet_dependency_list(registry: Any) -> list[dict[str, Any]]:
     return dependencies
 
 
-def outlet_status(registry: Any, config: Any) -> dict[str, Any]:
+def _outlet_endpoint_key(host: Any, port: Any) -> str:
+    raw = str(host or "").strip().strip("[]").lower()
+    if "%" in raw:
+        raw = raw.split("%", 1)[0]
+    try:
+        import ipaddress
+
+        raw = str(ipaddress.ip_address(raw))
+    except ValueError:
+        pass
+    try:
+        port_int = int(port or 0)
+    except (TypeError, ValueError):
+        port_int = 0
+    return f"[{raw}]:{port_int}" if ":" in raw else f"{raw}:{port_int}"
+
+
+def outlet_status(
+    registry: Any,
+    config: Any,
+    *,
+    verification: dict[str, Any] | None = None,
+    dependencies: list[dict[str, Any]] | None = None,
+    preloaded: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """公网出口状态。
+
+    ``publicListening`` 只能来自实际监听核实证据；缺少核实器、监听检查异常或
+    网关进程未运行时保持 False 并给出 ``publicListeningStatus``，绝不按“已启用且有
+    依赖”推断为正在公开监听（W08-B01）。
+    """
     visibility = _load_visibility(config)
-    dependencies = _outlet_dependency_list(registry)
+    deps = (
+        dependencies
+        if dependencies is not None
+        else _outlet_dependency_list(registry, preloaded=preloaded)
+    )
+    enabled = bool(visibility.outlet.enabled)
+    public_listening = False
+    listening_status = "not_enabled" if not enabled else ("empty" if not deps else "unknown")
+    if enabled and deps and isinstance(verification, dict):
+        gateway_running = verification.get("gateway_running")
+        listener = verification.get("listener")
+        if gateway_running is False:
+            listening_status = "not_running"
+        elif not isinstance(listener, dict) or not listener.get("available"):
+            listening_status = "unknown"
+        else:
+            endpoints = listener.get("endpoints") or {}
+            confirmed = 0
+            missing = 0
+            unknown = 0
+            for dep in deps:
+                host = dep.get("listen_host")
+                port = dep.get("listen_port")
+                if not host or not port:
+                    unknown += 1
+                    continue
+                state = endpoints.get(_outlet_endpoint_key(host, port))
+                if state == "ok":
+                    confirmed += 1
+                elif state == "missing":
+                    missing += 1
+                else:
+                    unknown += 1
+            if confirmed:
+                public_listening = True
+                listening_status = "listening"
+            elif missing and not unknown:
+                listening_status = "not_listening"
+            else:
+                listening_status = "unknown"
     return {
-        "enabled": bool(visibility.outlet.enabled),
-        "dependencies": dependencies,
-        "empty": len(dependencies) == 0,
+        "enabled": enabled,
+        "dependencies": deps,
+        "empty": len(deps) == 0,
         "capability": outlet_capability(config),
-        "publicListening": bool(visibility.outlet.enabled and dependencies),
+        "publicListening": public_listening,
+        "publicListeningStatus": listening_status,
     }
 
 

@@ -76,10 +76,8 @@ def _db_schema_version(db_path: Path) -> int | None:
     if not db_path.is_file():
         return None
     try:
-        from urllib.parse import quote
-
         conn = sqlite3.connect(
-            f"file:{quote(str(db_path))}?mode=ro", uri=True, timeout=2.0
+            f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0
         )
         try:
             row = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
@@ -146,7 +144,7 @@ def _old_instances(workspace: Any) -> list[dict[str, Any]]:
     if not db.is_file():
         return []
     try:
-        conn = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=2.0)
+        conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
         conn.row_factory = sqlite3.Row
         try:
             tables = {

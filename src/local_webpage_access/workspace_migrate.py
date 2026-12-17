@@ -508,7 +508,7 @@ def capture_snapshot(
 
 def _backup_sqlite_file(src: Path, dest: Path) -> None:
     """用 SQLite Online Backup API 拷贝，避免 WAL 热拷贝撕裂/丢提交（BUG-392）。"""
-    src_conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
+    src_conn = sqlite3.connect(f"{Path(src).resolve().as_uri()}?mode=ro", uri=True)
     try:
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest_conn = sqlite3.connect(str(dest))

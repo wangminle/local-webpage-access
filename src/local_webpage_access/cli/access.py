@@ -15,7 +15,11 @@ import ipaddress
 
 import typer
 
-from local_webpage_access.cli._common import log, open_workspace_registry
+from local_webpage_access.cli._common import (
+    log,
+    open_workspace_registry,
+    open_workspace_registry_readonly,
+)
 from local_webpage_access.errors import LwaError
 
 app = typer.Typer(help="访问地址刷新与可用性复核（G1/G2/G5/G6）")
@@ -193,7 +197,10 @@ def access_review(
     )
 
     try:
-        ws, config, reg = open_workspace_registry()
+        if rebuild_if_needed:
+            ws, config, reg = open_workspace_registry()
+        else:
+            ws, config, reg = open_workspace_registry_readonly()
         try:
             report = review_access(ws, config, reg)
             rebuild_report = maybe_rebuild_after_review(
@@ -284,48 +291,11 @@ def _visibility_gateway(ws, config):
     return StaticVisibilityGateway(ws, config)
 
 
-def _visibility_probes(ws, config):
-    """只读运行配置/监听核实器；未分配本工作区 admin 端口时返回 (None, None)。"""
-    from local_webpage_access.admin_port import read_admin_port
-    from local_webpage_access.static_gateway import StaticGateway
+def _visibility_probes(ws, config, registry=None):
+    """统一只读核验探针集合（与 manager API / Agent 共用，W08-B03.1）。"""
+    from local_webpage_access.visibility_status import build_visibility_probes
 
-    if read_admin_port(ws) is None:
-        return None, None
-    gateway = StaticGateway(ws, config)
-    if gateway.detect_backend() != "caddy":
-        return None, None
-    try:
-        if not gateway._admin_alive():
-            return None, None
-    except Exception:  # noqa: BLE001
-        return None, None
-    admin_base = gateway._admin_base_url()
-
-    def _loader():
-        import json as _json
-        import urllib.request as _req
-
-        with _req.urlopen(f"{admin_base}/config/", timeout=3) as response:
-            return _json.loads(response.read().decode("utf-8"))
-
-    def _listeners(plan):
-        import socket as _socket
-
-        missing = []
-        seen = set()
-        for route in plan.routes:
-            key = (route.listen_host, int(route.listen_port))
-            if key in seen:
-                continue
-            seen.add(key)
-            try:
-                with _socket.create_connection((route.listen_host, int(route.listen_port)), timeout=0.4):
-                    pass
-            except OSError:
-                missing.append(f"{route.listen_host}:{route.listen_port}")
-        return missing
-
-    return _loader, _listeners
+    return build_visibility_probes(ws, config, registry, include_platform=True)
 
 
 def _manifest_host_ports(ws, registry) -> dict[str, int]:
@@ -393,16 +363,22 @@ def access_show(
     )
 
     try:
-        ws, config, reg = open_workspace_registry()
+        ws, config, reg = open_workspace_registry_readonly()
         try:
-            loader, listener = _visibility_probes(ws, config)
+            probes = _visibility_probes(ws, config, reg)
             snapshot = collect_visibility_snapshot(
                 ws,
                 config=config,
                 registry=reg,
-                runtime_loader=loader,
-                listener_checker=listener,
-                host_ports=_manifest_host_ports(ws, reg),
+                runtime_loader=probes.get("runtime_loader"),
+                listener_checker=probes.get("listener_checker"),
+                host_ports=probes.get("host_ports") or _manifest_host_ports(ws, reg),
+                host_port_checker=probes.get("host_port_checker"),
+                gateway_running=probes.get("gateway_running"),
+                docker_checker=probes.get("docker_checker"),
+                wsl_checker=probes.get("wsl_checker"),
+                instance_id=instance_id,
+                auto_detect_gateway=False,
             )
         finally:
             reg.close()
@@ -412,12 +388,17 @@ def access_show(
         entry = (snapshot.get("instances") or {}).get(instance_id)
         if entry is None:
             _emit_cli_error(LwaError(f"实例 {instance_id} 不存在"), json_output)
-        payload = {"ok": True, **entry}
+        payload = {
+            "ok": True,
+            **entry,
+            "recentOperations": snapshot.get("recentOperations"),
+            "recentOperationsStatus": snapshot.get("recentOperationsStatus"),
+        }
         text = (
             f"实例 {instance_id}：{entry.get('statusLabel') or entry.get('status')}\n"
             f"原因：{entry.get('reason')}"
         )
-        if entry.get("possiblyPublic"):
+        if entry.get("possiblyPublic") and entry.get("status") != "effective":
             text += "\n风险：公网入口可能仍未清理，请核实运行网关配置"
         for url in entry.get("recommendedUrls") or []:
             text += f"\n可用地址（{url['kind']}）：{url['url']}"
@@ -455,16 +436,40 @@ def access_outlet(
         typer.secho("--enable 与 --disable 不能同时使用", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=2)
     try:
-        ws, config, reg = open_workspace_registry()
+        read_only = preview_only or (not enable and not disable)
+        if read_only:
+            ws, config, reg = open_workspace_registry_readonly()
+        else:
+            ws, config, reg = open_workspace_registry()
         try:
             if not enable and not disable:
-                status = outlet_status(reg, config)
+                from local_webpage_access.visibility_status import (
+                    build_visibility_probes,
+                    collect_visibility_snapshot,
+                )
+
+                probes = build_visibility_probes(
+                    ws, config, reg, include_platform=False
+                )
+                snapshot = collect_visibility_snapshot(
+                    ws,
+                    config=config,
+                    registry=reg,
+                    runtime_loader=probes.get("runtime_loader"),
+                    listener_checker=probes.get("listener_checker"),
+                    host_ports=probes.get("host_ports"),
+                    host_port_checker=probes.get("host_port_checker"),
+                    gateway_running=probes.get("gateway_running"),
+                    auto_detect_gateway=False,
+                )
+                status = snapshot.get("outlet") or outlet_status(reg, config)
                 payload = {"ok": True, **status}
                 deps = ", ".join(d["instance_id"] for d in status["dependencies"]) or "无"
                 text = (
                     f"公网出口：{'已激活' if status['enabled'] else '未激活'}\n"
                     f"依赖公开实例：{deps}\n"
-                    f"自身网关能力：{'就绪' if status['capability']['ready'] else '不可用'}"
+                    f"自身网关能力：{'就绪' if status['capability']['ready'] else '不可用'}\n"
+                    f"公网监听核实：{status.get('publicListeningStatus', 'unknown')}"
                 )
                 _print_payload(payload, json_output, text)
                 return
@@ -554,7 +559,10 @@ def access_set(
     from local_webpage_access.visibility_store import get_instance_state
 
     try:
-        ws, config, reg = open_workspace_registry()
+        if preview_only:
+            ws, config, reg = open_workspace_registry_readonly()
+        else:
+            ws, config, reg = open_workspace_registry()
         try:
             state = get_instance_state(reg, instance_id)
             if state is None or state.get("state") != "active":
@@ -700,7 +708,10 @@ def access_revoke(
     )
 
     try:
-        ws, config, reg = open_workspace_registry()
+        if preview_only:
+            ws, config, reg = open_workspace_registry_readonly()
+        else:
+            ws, config, reg = open_workspace_registry()
         try:
             gateway = _visibility_gateway(ws, config)
             if preview_only:

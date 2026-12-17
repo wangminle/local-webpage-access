@@ -180,7 +180,6 @@ def register_visibility_routes(app: Any, api: Any) -> None:
             from local_webpage_access.config import load_config
 
             config = load_config(ws)
-            app.state.config = config
         except Exception:  # noqa: BLE001 — 配置损坏时保留旧内存对象供错误路径诊断
             config = app.state.config
         registry = app.state.registry
@@ -195,10 +194,34 @@ def register_visibility_routes(app: Any, api: Any) -> None:
             raise ValueError("请求体必须是 JSON 对象")
         return data
 
+    def _verified_snapshot(
+        ws: Any, config: Any, registry: Any, *, instance_id: str | None = None
+    ) -> dict[str, Any]:
+        from local_webpage_access.visibility_status import build_visibility_probes
+
+        probes = build_visibility_probes(ws, config, registry, include_platform=True)
+        return collect_visibility_snapshot(
+            ws,
+            config,
+            registry,
+            runtime_loader=probes.get("runtime_loader"),
+            listener_checker=probes.get("listener_checker"),
+            host_ports=probes.get("host_ports"),
+            host_port_checker=probes.get("host_port_checker"),
+            gateway_running=probes.get("gateway_running"),
+            docker_checker=probes.get("docker_checker"),
+            wsl_checker=probes.get("wsl_checker"),
+            auto_detect_gateway=False,
+            instance_id=instance_id,
+        )
+
     @app.get("/api/visibility", dependencies=[api], tags=["visibility"])
-    def get_visibility_snapshot() -> dict[str, Any]:
+    def get_visibility_snapshot(instance_id: str | None = None) -> dict[str, Any]:
         ws, config, registry = _state()
-        return {"ok": True, **collect_visibility_snapshot(ws, config, registry)}
+        return {
+            "ok": True,
+            **_verified_snapshot(ws, config, registry, instance_id=instance_id),
+        }
 
     @app.get("/api/visibility/doctor", dependencies=[api], tags=["visibility"])
     def get_visibility_doctor() -> dict[str, Any]:
@@ -209,7 +232,14 @@ def register_visibility_routes(app: Any, api: Any) -> None:
     def get_visibility_outlet() -> Any:
         ws, config, registry = _state()
         try:
-            return {"ok": True, **outlet_status(registry, config)}
+            snapshot = _verified_snapshot(ws, config, registry)
+            outlet = snapshot.get("outlet") or outlet_status(registry, config)
+            return {
+                "ok": True,
+                **outlet,
+                "listeners": snapshot.get("listeners"),
+                "gateway": snapshot.get("gateway"),
+            }
         except (
             LwaError,
             VisibilityPolicyError,
@@ -223,14 +253,19 @@ def register_visibility_routes(app: Any, api: Any) -> None:
     @app.get("/api/visibility/instances/{instance_id}", dependencies=[api], tags=["visibility"])
     def get_instance_visibility(instance_id: str) -> dict[str, Any]:
         ws, config, registry = _state()
-        snapshot = collect_visibility_snapshot(ws, config, registry)
+        snapshot = _verified_snapshot(ws, config, registry, instance_id=instance_id)
         entry = (snapshot.get("instances") or {}).get(instance_id)
         if entry is None:
             raise HTTPException(
                 status_code=404,
                 detail={"error": {"code": "not_found", "message": f"实例 {instance_id} 不存在"}},
             )
-        return {"ok": True, **entry}
+        return {
+            "ok": True,
+            **entry,
+            "recentOperations": snapshot.get("recentOperations"),
+            "recentOperationsStatus": snapshot.get("recentOperationsStatus"),
+        }
 
     def _target_from_body(body: dict[str, Any]) -> InstanceVisibilityPolicy:
         if "requested" in body and body["requested"] is not None:

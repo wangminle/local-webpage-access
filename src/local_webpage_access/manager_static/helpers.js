@@ -214,9 +214,14 @@
   LWA.urlHtml = function (i, mode, tailscaleIp) {
     if (mode === "tailscale") {
       // 派生显示对象，不修改后端实例地址；此模式下隐藏本机与LAN候选。
+      // 可见范围模型只允许已授权 Tailscale 的实例改写主机名，避免把仅授权
+      // LAN 的实例错拼成 Tailscale 链接。
+      var scopes = Array.isArray(i.visibilityPrivateScopes)
+        ? i.visibilityPrivateScopes : null;
+      var allowTailscale = !scopes || scopes.indexOf("tailscale") >= 0;
       i = Object.assign({}, i, {
-        lanUrl: LWA.tailscaleUrl(i.lanUrl, tailscaleIp),
-        routeUrl: LWA.tailscaleUrl(i.routeUrl, tailscaleIp),
+        lanUrl: allowTailscale ? LWA.tailscaleUrl(i.lanUrl, tailscaleIp) : "",
+        routeUrl: allowTailscale ? LWA.tailscaleUrl(i.routeUrl, tailscaleIp) : "",
         localhostUrl: "", hostLanUrl: "", lanReachability: "tailscale"
       });
     }

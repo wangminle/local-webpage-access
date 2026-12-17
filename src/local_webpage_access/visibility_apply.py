@@ -12,8 +12,10 @@ import hashlib
 import ipaddress
 import json
 import os
+import shutil
 import socket
 import subprocess
+import sys
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable
@@ -122,6 +124,36 @@ def _authorization_key(entry: RouteEntry) -> tuple[Any, ...]:
 
 
 def _pid_cmdline(pid: int) -> str:
+    """跨平台读取进程命令行；Windows 使用 PowerShell Get-CimInstance。"""
+    try:
+        from local_webpage_access.daemon import read_pid_cmdline
+
+        value = read_pid_cmdline(int(pid))
+        if value:
+            return value
+    except Exception:  # noqa: BLE001
+        pass
+    if sys.platform == "win32":
+        from local_webpage_access.platform_detect import subprocess_hidden_kwargs
+
+        try:
+            out = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+                **subprocess_hidden_kwargs(),
+            )
+            return (out.stdout or "").strip()
+        except (OSError, subprocess.SubprocessError):
+            return ""
     cmdline = Path(f"/proc/{pid}/cmdline")
     if cmdline.is_file():
         try:
@@ -130,7 +162,7 @@ def _pid_cmdline(pid: int) -> str:
             return ""
     try:
         out = subprocess.run(
-            ["ps", "-p", str(pid), "-o", "command="],
+            ["ps", "-p", str(pid), "-ww", "-o", "command="],
             capture_output=True,
             text=True,
             timeout=5,
@@ -179,7 +211,7 @@ def assert_workspace_gateway_owned(gateway: Any) -> dict[str, Any]:
                     detail=f"pid={pid} cmdline=<empty>",
                     diagnostics={"owner": info},
                 )
-            if root not in cmdline:
+            if not _cmdline_matches_workspace(cmdline, root):
                 raise GatewayIsolationError(
                     "admin 端口响应者不是目标工作区 Caddy 进程",
                     stage="isolation",
@@ -276,7 +308,9 @@ def _runtime_listener_present(actual: Any, host: str, port: int) -> bool | None:
         if not isinstance(server, dict):
             continue
         for listen in server.get("listen") or []:
-            if _parse_listen(str(listen)) == target:
+            if _parse_listen(str(listen)) == target or _listen_matches(
+                str(listen), host, int(port)
+            ):
                 return True
     return False
 
@@ -306,17 +340,45 @@ def _flatten_text(payload: Any) -> str:
     return canonical_json(payload)
 
 
+def _canonical_host(host: str) -> str:
+    raw = str(host or "").strip().strip("[]").lower()
+    if not raw:
+        return ""
+    if raw == "*":
+        return ""
+    if "%" in raw:
+        raw = raw.split("%", 1)[0]
+    try:
+        return str(ipaddress.ip_address(raw))
+    except ValueError:
+        return raw
+
+
 def _norm_addr(host: str, port: int) -> str:
-    host = str(host).strip().strip("[]")
-    if ":" in host:
-        return f"[{host}]:{int(port)}"
-    return f"{host}:{int(port)}"
+    canonical = _canonical_host(host)
+    if ":" in canonical:
+        return f"[{canonical}]:{int(port)}"
+    return f"{canonical}:{int(port)}"
 
 
 def _parse_listen(value: str) -> str:
     raw = str(value).strip()
     if "://" in raw:
         raw = raw.split("://", 1)[1]
+    # Caddy 标准网络前缀：tcp/ tcp4/ tcp6/ udp/ udp4/ udp6/
+    if "/" in raw:
+        prefix, rest = raw.split("/", 1)
+        if prefix.strip().lower() in {
+            "tcp",
+            "tcp4",
+            "tcp6",
+            "udp",
+            "udp4",
+            "udp6",
+            "unix",
+        }:
+            raw = rest.strip()
+    raw = raw.strip()
     if raw.startswith(":"):
         return f":{raw[1:]}"
     if raw.startswith("["):
@@ -324,7 +386,10 @@ def _parse_listen(value: str) -> str:
         if end > 0:
             host = raw[1:end]
             port = raw[end + 1 :].lstrip(":")
-            return _norm_addr(host, int(port or 0))
+            try:
+                return _norm_addr(host, int(port or 0))
+            except ValueError:
+                return raw
     if ":" in raw:
         host, port = raw.rsplit(":", 1)
         try:
@@ -332,6 +397,52 @@ def _parse_listen(value: str) -> str:
         except ValueError:
             return raw
     return raw
+
+
+def _split_listen_addr(value: str) -> tuple[str, int] | None:
+    """把规范化 listen 文本拆为 (host, port)；通配 :port 返回 host 为空串。"""
+    text = _parse_listen(value)
+    if not text:
+        return None
+    if text.startswith(":") and text[1:].isdigit():
+        return "", int(text[1:])
+    if text.startswith("["):
+        end = text.find("]")
+        if end <= 0 or end + 1 >= len(text) or text[end + 1] != ":":
+            return None
+        host = _canonical_host(text[1:end])
+        port_text = text[end + 2 :]
+    else:
+        if ":" not in text:
+            return None
+        host_raw, port_text = text.rsplit(":", 1)
+        host = _canonical_host(host_raw)
+    try:
+        port = int(port_text)
+    except ValueError:
+        return None
+    if port <= 0:
+        return None
+    return host, port
+
+
+def _host_wildcard(host: str) -> bool:
+    canonical = _canonical_host(host)
+    return canonical in ("", "0.0.0.0", "::")
+
+
+def _listen_matches(actual_listen: str, host: str, port: int) -> bool:
+    parsed = _split_listen_addr(actual_listen)
+    if parsed is None:
+        return False
+    actual_host, actual_port = parsed
+    if actual_port != int(port):
+        return False
+    target_host = _canonical_host(host)
+    if _host_wildcard(actual_host) or _host_wildcard(target_host):
+        # 双栈通配 / 0.0.0.0 / :: 都覆盖同端口的具体地址监听。
+        return True
+    return actual_host == target_host
 
 
 def _walk_caddy(node: Any) -> Iterable[dict[str, Any]]:
@@ -356,35 +467,159 @@ def _route_match_paths(route: dict[str, Any]) -> set[str]:
     return paths
 
 
-def _collect_proxy_branches(routes: Any) -> list[dict[str, Any]]:
-    """按路径分支提取反向代理，保留 alias/实例身份/实际上游的对应关系。
+def _norm_range(value: Any) -> str:
+    raw = str(value)
+    try:
+        return str(ipaddress.ip_network(raw, strict=False))
+    except ValueError:
+        return raw
 
-    仅比较聚合的 dials 集合无法发现两个别名交换上游；这里沿 Caddy 路由树
-    递归携带路径条件与 vars，得到每个反向代理分支的真实映射。
+
+def _remote_ranges_from_match_item(item: dict[str, Any]) -> frozenset[str] | None:
+    """返回 match 条件项的 remote_ip 集合； None 表示该项没有任何来源限制。"""
+    remote = item.get("remote_ip")
+    if remote is None:
+        return None
+    ranges: set[str] = set()
+    if isinstance(remote, dict):
+        for rng in remote.get("ranges") or []:
+            ranges.add(_norm_range(rng))
+    elif isinstance(remote, list):
+        for rng_item in remote:
+            if isinstance(rng_item, dict):
+                for rng in rng_item.get("ranges") or []:
+                    ranges.add(_norm_range(rng))
+            else:
+                ranges.add(_norm_range(rng_item))
+    elif isinstance(remote, str):
+        ranges.add(_norm_range(remote))
+    return frozenset(ranges)
+
+
+def _match_clauses(node: dict[str, Any]) -> list[tuple[frozenset[str] | None, frozenset[str] | None]]:
+    """把 Caddy match 数组展开为 OR 子句 [(paths|None, ranges|None), ...]。
+
+    None 表示该维度不限制（paths=None 匹配所有路径；ranges=None 不限制来源）。
+    """
+    match = node.get("match")
+    if not isinstance(match, list) or not match:
+        return [(None, None)]
+    clauses: list[tuple[frozenset[str] | None, frozenset[str] | None]] = []
+    for item in match:
+        if not isinstance(item, dict):
+            clauses.append((None, None))
+            continue
+        raw_paths = [str(p) for p in (item.get("path") or [])]
+        paths = frozenset(raw_paths) if raw_paths else None
+        clauses.append((paths, _remote_ranges_from_match_item(item)))
+    return clauses or [(None, None)]
+
+
+def _combine_clauses(
+    existing: list[tuple[frozenset[str] | None, frozenset[str] | None]],
+    incoming: list[tuple[frozenset[str] | None, frozenset[str] | None]],
+) -> list[tuple[frozenset[str] | None, frozenset[str] | None]]:
+    result: list[tuple[frozenset[str] | None, frozenset[str] | None]] = []
+    for paths_a, ranges_a in existing:
+        for paths_b, ranges_b in incoming:
+            if paths_a is None:
+                paths = paths_b
+            elif paths_b is None:
+                paths = paths_a
+            else:
+                paths = frozenset(paths_a & paths_b)
+            if ranges_a is None:
+                ranges = ranges_b
+            elif ranges_b is None:
+                ranges = ranges_a
+            else:
+                ranges = frozenset(ranges_a & ranges_b)
+            result.append((paths, ranges))
+    return result or [(None, None)]
+
+
+def _clauses_payload(
+    clauses: list[tuple[frozenset[str] | None, frozenset[str] | None]],
+) -> list[dict[str, list[str] | None]]:
+    return [
+        {
+            "paths": sorted(paths) if paths is not None else None,
+            "ranges": sorted(ranges) if ranges is not None else None,
+        }
+        for paths, ranges in clauses
+    ]
+
+
+def _branch_ranges_match(
+    branch: dict[str, Any],
+    relevant_paths: set[str] | None,
+    expected_ranges: set[str],
+) -> bool:
+    clauses = branch.get("rangeClauses")
+    if not isinstance(clauses, list) or not clauses:
+        return set(branch.get("remoteRanges") or []) == expected_ranges
+    checked = False
+    for clause in clauses:
+        paths = clause.get("paths")
+        if relevant_paths and paths is not None:
+            if not (set(paths) & relevant_paths):
+                continue
+        checked = True
+        ranges = clause.get("ranges")
+        if expected_ranges:
+            if ranges is None or set(ranges) != expected_ranges:
+                return False
+        else:
+            if ranges is not None:
+                return False
+    if relevant_paths and not checked:
+        return False
+    return True
+
+
+def _collect_proxy_branches(routes: Any) -> list[dict[str, Any]]:
+    """按路径分支提取反向代理/静态处理，保留来源限制与 OR 分支条件。
+
+    Caddy 的 match 数组是 OR 语义：任何未带 remote_ip 的分支都可能绕过限制。
+    这里用 clauses 保留每个 OR 子句的路径与来源范围，避免只看聚合并集漏判。
     """
     branches: list[dict[str, Any]] = []
+    initial: list[tuple[frozenset[str] | None, frozenset[str] | None]] = [(None, None)]
 
-    def walk_routes(nodes: Any, inherited_paths: frozenset[str], inherited_vars: dict[str, str]) -> None:
+    def walk_routes(
+        nodes: Any,
+        inherited_paths: frozenset[str],
+        inherited_vars: dict[str, str],
+        inherited_clauses: list[tuple[frozenset[str] | None, frozenset[str] | None]],
+    ) -> None:
         if not isinstance(nodes, list):
             return
         for route in nodes:
             if not isinstance(route, dict):
                 continue
             paths = inherited_paths | frozenset(_route_match_paths(route))
+            clauses = _combine_clauses(inherited_clauses, _match_clauses(route))
             vars_state = dict(inherited_vars)
             handle = route.get("handle")
             if isinstance(handle, list):
-                walk_handlers(handle, paths, vars_state)
+                walk_handlers(handle, paths, vars_state, clauses)
             elif route.get("handler") == "subroute":
-                walk_routes(route.get("routes") or [], paths, vars_state)
+                walk_routes(route.get("routes") or [], paths, vars_state, clauses)
             elif route.get("handler"):
-                walk_handlers([route], paths, vars_state)
+                walk_handlers([route], paths, vars_state, clauses)
 
-    def walk_handlers(nodes: list[Any], paths: frozenset[str], inherited_vars: dict[str, str]) -> None:
+    def walk_handlers(
+        nodes: list[Any],
+        paths: frozenset[str],
+        inherited_vars: dict[str, str],
+        inherited_clauses: list[tuple[frozenset[str] | None, frozenset[str] | None]],
+    ) -> None:
         vars_state = dict(inherited_vars)
         for node in nodes:
             if not isinstance(node, dict):
                 continue
+            node_paths = paths | frozenset(_route_match_paths(node))
+            node_clauses = _combine_clauses(inherited_clauses, _match_clauses(node))
             handler = node.get("handler")
             if handler == "vars":
                 if node.get("lwa_instance_id"):
@@ -392,8 +627,11 @@ def _collect_proxy_branches(routes: Any) -> list[dict[str, Any]]:
                 if node.get("lwa_instance_identity"):
                     vars_state["instance_identity"] = str(node["lwa_instance_identity"])
                 continue
+            if isinstance(node.get("handle"), list):
+                walk_handlers(node["handle"], node_paths, vars_state, node_clauses)
+                continue
             if handler == "subroute":
-                walk_routes(node.get("routes") or [], paths, vars_state)
+                walk_routes(node.get("routes") or [], node_paths, vars_state, node_clauses)
                 continue
             if handler == "reverse_proxy":
                 dials: list[str] = []
@@ -401,16 +639,39 @@ def _collect_proxy_branches(routes: Any) -> list[dict[str, Any]]:
                     dial = str((upstream or {}).get("dial") or "")
                     if dial:
                         dials.append(dial)
+                union_ranges: set[str] = set()
+                for _p, r in node_clauses:
+                    if r is not None:
+                        union_ranges.update(r)
                 branches.append(
                     {
-                        "paths": set(paths),
+                        "kind": "proxy",
+                        "paths": set(node_paths),
                         "dials": dials,
                         "instance_id": vars_state.get("instance_id"),
                         "instance_identity": vars_state.get("instance_identity"),
+                        "remoteRanges": sorted(union_ranges),
+                        "rangeClauses": _clauses_payload(node_clauses),
+                    }
+                )
+            elif handler == "file_server":
+                union_ranges = set()
+                for _p, r in node_clauses:
+                    if r is not None:
+                        union_ranges.update(r)
+                branches.append(
+                    {
+                        "kind": "static",
+                        "paths": set(node_paths),
+                        "dials": [],
+                        "instance_id": vars_state.get("instance_id"),
+                        "instance_identity": vars_state.get("instance_identity"),
+                        "remoteRanges": sorted(union_ranges),
+                        "rangeClauses": _clauses_payload(node_clauses),
                     }
                 )
 
-    walk_routes(routes, frozenset(), {})
+    walk_routes(routes, frozenset(), {}, initial)
     return branches
 
 
@@ -445,23 +706,18 @@ def _collect_server_info(server: dict[str, Any]) -> dict[str, Any]:
                 for path in item.get("path") or []:
                     paths.add(str(path))
                 remote = item.get("remote_ip")
-                def _norm_rng(value: Any) -> str:
-                    raw = str(value)
-                    try:
-                        import ipaddress as _ip
-
-                        return str(_ip.ip_network(raw, strict=False))
-                    except ValueError:
-                        return raw
-
                 if isinstance(remote, dict):
                     for rng in remote.get("ranges") or []:
-                        remote_ranges.add(_norm_rng(rng))
+                        remote_ranges.add(_norm_range(rng))
                 elif isinstance(remote, list):
                     for rng in remote:
                         if isinstance(rng, dict):
                             for item_rng in rng.get("ranges") or []:
-                                remote_ranges.add(_norm_rng(item_rng))
+                                remote_ranges.add(_norm_range(item_rng))
+                        else:
+                            remote_ranges.add(_norm_range(rng))
+                elif isinstance(remote, str):
+                    remote_ranges.add(_norm_range(remote))
     return {
         "dials": sorted(dials),
         "fileServers": file_servers,
@@ -474,192 +730,288 @@ def _collect_server_info(server: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _structured_runtime_match(actual: dict[str, Any], plan: RoutePlan) -> tuple[bool, str]:
+def _listener_routes_mismatch(
+    server: dict[str, Any],
+    routes: list[RouteEntry],
+    listener: str,
+    all_aliases: set[str],
+) -> str | None:
+    """核对单个监听上的分支/上游/别名/来源约束；匹配返回 None。"""
+    info = _collect_server_info(server)
+    expected_dials: list[str] = []
+    expected_static = 0
+    expected_roots: list[str] = []
+    expected_aliases: set[str] = set()
+    expected_sources: set[str] = set()
+    expected_instance_ids: set[str] = set()
+    expected_instance_identities: set[str] = set()
+    self_health = routes[0].scope == "management" and routes[0].excludes_self()
+    if self_health:
+        entry = routes[0]
+        expected_match = {
+            "remote_ip": {"ranges": [entry.listen_host]},
+            "method": ["GET"],
+            "path": ["/api/health"],
+            "header": {"Authorization": ["LwaProbe *"]},
+        }
+        matches = [
+            match for node in _walk_caddy(server.get("routes", []))
+            for match in node.get("match", []) if "/api/health" in match.get("path", [])
+        ]
+        if matches != [expected_match]:
+            return f"监听 {listener} 自检来源或凭据条件不匹配"
+        expected_sources.add(str(ipaddress.ip_network(entry.listen_host)))
+        expected_dials.append(f"127.0.0.1:{entry.upstream_port}")
+    for route in routes:
+        if route.instance_id:
+            expected_instance_ids.add(str(route.instance_id))
+        if route.instance_identity:
+            expected_instance_identities.add(str(route.instance_identity))
+        if route.serve == "static":
+            expected_static += 1
+            expected_aliases.update(route.aliases)
+            if route.root:
+                expected_roots.append(str(route.root).rstrip("/"))
+        else:
+            upstream_port = route.upstream_port
+            if route.aliases:
+                for _alias in route.aliases:
+                    expected_dials.append(f"{route.upstream_host}:{upstream_port}")
+                    expected_aliases.add(_alias)
+            else:
+                expected_dials.append(f"{route.upstream_host}:{upstream_port}")
+        for source in route.allowed_sources:
+            try:
+                expected_sources.add(str(ipaddress.ip_network(source, strict=False)))
+            except ValueError:
+                expected_sources.add(str(source))
+    if sorted(expected_instance_ids) != info["instanceIds"]:
+        return (
+            f"监听 {listener} 实例 ID 身份不匹配：期望 {sorted(expected_instance_ids)}，"
+            f"实际 {info['instanceIds']}"
+        )
+    if sorted(expected_instance_identities) != info["instanceIdentities"]:
+        return (
+            f"监听 {listener} 实例身份不匹配：期望 {sorted(expected_instance_identities)}，"
+            f"实际 {info['instanceIdentities']}"
+        )
+    if sorted(expected_dials) != info["dials"]:
+        return (
+            f"监听 {listener} 反向代理上游不匹配：期望 {sorted(expected_dials)}，实际 {info['dials']}"
+        )
+    for alias in sorted(expected_aliases):
+        if f"/{alias}/*" not in info["paths"]:
+            return f"监听 {listener} 缺少别名路径 /{alias}/*"
+        if f"/{alias}" not in info["paths"]:
+            return f"监听 {listener} 缺少别名跳转路径 /{alias}"
+    expected_paths = {"/api/health"} if self_health else set()
+    for alias in expected_aliases:
+        expected_paths.add(f"/{alias}/*")
+        expected_paths.add(f"/{alias}")
+    unexpected_paths = sorted(info["paths"] - expected_paths)
+    if unexpected_paths:
+        return f"监听 {listener} 出现残留/未授权路径：{', '.join(unexpected_paths[:5])}"
+    # 防止公开入口误带私网别名路径。
+    for alias in all_aliases - expected_aliases:
+        if f"/{alias}/*" in info["paths"]:
+            return f"监听 {listener} 出现未授权别名 /{alias}/*"
+    if expected_static:
+        if info["fileServers"] < expected_static:
+            return f"监听 {listener} 缺少静态 file_server 处理"
+        for root in expected_roots:
+            if root not in info["roots"]:
+                return f"监听 {listener} 静态根目录不匹配：{root}"
+    if info["fileServers"] > expected_static:
+        return f"监听 {listener} 出现多余 file_server"
+    if expected_sources:
+        if set(expected_sources) != set(info["remoteRanges"]):
+            return (
+                f"监听 {listener} 来源限制不匹配：期望 {sorted(expected_sources)}，实际 {sorted(info['remoteRanges'])}"
+            )
+    elif info["remoteRanges"]:
+        return f"监听 {listener} 出现多余来源限制 {sorted(info['remoteRanges'])}"
+
+    # 逐分支核对 alias ↔ 实例身份 ↔ 实际上游，拒绝仅交换两个别名的上游。
+    all_branches = info.get("proxyBranches") or []
+    branches = [
+        branch for branch in all_branches if branch.get("kind", "proxy") == "proxy"
+    ]
+    static_branches = [
+        branch for branch in all_branches if branch.get("kind") == "static"
+    ]
+    for route in routes:
+        if route.serve != "static":
+            continue
+        expected_static_ranges = {
+            _norm_range(source) for source in (route.allowed_sources or ())
+        }
+        if route.aliases:
+            for alias in route.aliases:
+                relevant = {f"/{alias}/*"}
+                candidates = [
+                    branch
+                    for branch in static_branches
+                    if relevant & set(branch.get("paths") or ())
+                ]
+                if not candidates:
+                    return f"监听 {listener} 缺少静态别名分支 /{alias}/*"
+                for branch in candidates:
+                    if not _branch_ranges_match(
+                        branch, relevant, expected_static_ranges
+                    ):
+                        return (
+                            f"监听 {listener} 静态分支 /{alias}/* 来源限制不匹配："
+                            f"期望 {sorted(expected_static_ranges)}"
+                        )
+        else:
+            candidates = [
+                branch for branch in static_branches if not set(branch.get("paths") or ())
+            ]
+            if not candidates:
+                return f"监听 {listener} 缺少静态根路径分支"
+            for branch in candidates:
+                if not _branch_ranges_match(branch, None, expected_static_ranges):
+                    return (
+                        f"监听 {listener} 静态分支来源限制不匹配："
+                        f"期望 {sorted(expected_static_ranges)}"
+                    )
+    for route in routes:
+        if route.serve == "static" or route.upstream_port is None:
+            continue
+        expected_dial = f"{route.upstream_host}:{route.upstream_port}"
+        expected_iid = str(route.instance_id or "")
+        expected_identity = str(route.instance_identity or "")
+        route_aliases = list(route.aliases)
+        expected_route_ranges = {
+            _norm_range(source) for source in (route.allowed_sources or ())
+        }
+        if route_aliases:
+            for alias in route_aliases:
+                candidates = [
+                    branch
+                    for branch in branches
+                    if f"/{alias}/*" in set(branch.get("paths") or ())
+                ]
+                if len(candidates) != 1:
+                    return (
+                        f"监听 {listener} 别名 /{alias}/* 反代分支数量异常：{len(candidates)}"
+                    )
+                branch = candidates[0]
+                if branch.get("dials") != [expected_dial]:
+                    return (
+                        f"监听 {listener} 别名 /{alias}/* 上游不匹配：期望 {expected_dial}，"
+                        f"实际 {branch.get('dials')}"
+                    )
+                if expected_iid and branch.get("instance_id") != expected_iid:
+                    return (
+                        f"监听 {listener} 别名 /{alias}/* 实例 ID 不匹配：期望 {expected_iid}，"
+                        f"实际 {branch.get('instance_id')}"
+                    )
+                if expected_identity and branch.get("instance_identity") != expected_identity:
+                    return (
+                        f"监听 {listener} 别名 /{alias}/* 实例身份不匹配：期望 {expected_identity}，"
+                        f"实际 {branch.get('instance_identity')}"
+                    )
+                actual_ranges = set(branch.get("remoteRanges") or [])
+                if not _branch_ranges_match(
+                    branch, {f"/{alias}/*"}, expected_route_ranges
+                ):
+                    return (
+                        f"监听 {listener} 别名 /{alias}/* 来源限制不匹配："
+                        f"期望 {sorted(expected_route_ranges)}，实际 {sorted(actual_ranges)}"
+                    )
+        else:
+            candidates = [
+                branch
+                for branch in branches
+                if not set(branch.get("paths") or ())
+                and branch.get("dials") == [expected_dial]
+                and (not expected_iid or branch.get("instance_id") == expected_iid)
+                and (
+                    not expected_identity
+                    or branch.get("instance_identity") == expected_identity
+                )
+            ]
+            if len(candidates) != 1:
+                return (
+                    f"监听 {listener} 反代分支与实例/上游映射不匹配："
+                    f"期望 {expected_dial} / {expected_iid or '-'} / {expected_identity or '-'}"
+                )
+            actual_ranges = set(candidates[0].get("remoteRanges") or [])
+            if not _branch_ranges_match(candidates[0], None, expected_route_ranges):
+                return (
+                    f"监听 {listener} 来源限制不匹配（可能存在未限制来源的分支）："
+                    f"期望 {sorted(expected_route_ranges)}，实际 {sorted(actual_ranges)}"
+                )
+    return None
+
+
+def _structured_runtime_diagnostics(
+    actual: dict[str, Any], plan: RoutePlan
+) -> dict[str, Any]:
+    """逐监听核对结构化运行配置，返回每条监听的状态与全局差异。"""
     apps = actual.get("apps")
     if not isinstance(apps, dict):
-        return False, "运行配置缺少 apps 结构"
+        detail = "运行配置缺少 apps 结构"
+        return {
+            "matched": False,
+            "detail": detail,
+            "listeners": {},
+            "globalIssues": [detail],
+            "unattributableIssues": [detail],
+        }
     http_app = apps.get("http") or {}
     servers = http_app.get("servers") if isinstance(http_app, dict) else None
     if servers is None:
         servers = {}
     if not isinstance(servers, dict):
-        return False, "运行配置 servers 结构非法"
+        detail = "运行配置 servers 结构非法"
+        return {
+            "matched": False,
+            "detail": detail,
+            "listeners": {},
+            "globalIssues": [detail],
+            "unattributableIssues": [detail],
+        }
     actual_listeners: dict[str, dict[str, Any]] = {}
-    for name, server in servers.items():
+    for _name, server in servers.items():
         if not isinstance(server, dict):
             continue
         for listen in server.get("listen") or []:
             key = _parse_listen(str(listen))
             if key in actual_listeners:
-                return False, f"运行配置监听重复：{key}"
+                detail = f"运行配置监听重复：{key}"
+                return {
+                    "matched": False,
+                    "detail": detail,
+                    "listeners": {},
+                    "globalIssues": [detail],
+                    "unattributableIssues": [detail],
+                }
             actual_listeners[key] = server
     expected_by_listener: dict[str, list[RouteEntry]] = {}
     for route in plan.routes:
         key = _norm_addr(route.listen_host, route.listen_port)
         expected_by_listener.setdefault(key, []).append(route)
-    missing = sorted(set(expected_by_listener) - set(actual_listeners))
-    extra = sorted(set(actual_listeners) - set(expected_by_listener))
-    if missing:
-        return False, "运行配置缺少监听：" + ", ".join(missing[:5])
-    if extra:
-        return False, "运行配置存在多余监听：" + ", ".join(extra[:5])
-    all_aliases = {alias for route in plan.routes for alias in route.aliases}
+    listener_status: dict[str, dict[str, Any]] = {}
+    issues: list[str] = []
+    unattributable: list[str] = []
     for listener, routes in expected_by_listener.items():
-        info = _collect_server_info(actual_listeners[listener])
-        expected_dials: list[str] = []
-        expected_static = 0
-        expected_roots: list[str] = []
-        expected_aliases: set[str] = set()
-        expected_sources: set[str] = set()
-        expected_instance_ids: set[str] = set()
-        expected_instance_identities: set[str] = set()
-        self_health = routes[0].scope == "management" and routes[0].excludes_self()
-        if self_health:
-            entry = routes[0]
-            expected_match = {
-                "remote_ip": {"ranges": [entry.listen_host]},
-                "method": ["GET"],
-                "path": ["/api/health"],
-                "header": {"Authorization": ["LwaProbe *"]},
-            }
-            matches = [
-                match for node in _walk_caddy(actual_listeners[listener].get("routes", []))
-                for match in node.get("match", []) if "/api/health" in match.get("path", [])
-            ]
-            if matches != [expected_match]:
-                return False, f"监听 {listener} 自检来源或凭据条件不匹配"
-            expected_sources.add(str(ipaddress.ip_network(entry.listen_host)))
-            expected_dials.append(f"127.0.0.1:{entry.upstream_port}")
-        for route in routes:
-            if route.instance_id:
-                expected_instance_ids.add(str(route.instance_id))
-            if route.instance_identity:
-                expected_instance_identities.add(str(route.instance_identity))
-            if route.serve == "static":
-                expected_static += 1
-                if route.root:
-                    expected_roots.append(str(route.root).rstrip("/"))
-            else:
-                upstream_port = route.upstream_port
-                if route.aliases:
-                    for _alias in route.aliases:
-                        expected_dials.append(f"{route.upstream_host}:{upstream_port}")
-                        expected_aliases.add(_alias)
-                else:
-                    expected_dials.append(f"{route.upstream_host}:{upstream_port}")
-            for source in route.allowed_sources:
-                try:
-                    expected_sources.add(str(ipaddress.ip_network(source, strict=False)))
-                except ValueError:
-                    expected_sources.add(str(source))
-        if sorted(expected_instance_ids) != info["instanceIds"]:
-            return (
-                False,
-                f"监听 {listener} 实例 ID 身份不匹配：期望 {sorted(expected_instance_ids)}，"
-                f"实际 {info['instanceIds']}",
-            )
-        if sorted(expected_instance_identities) != info["instanceIdentities"]:
-            return (
-                False,
-                f"监听 {listener} 实例身份不匹配：期望 {sorted(expected_instance_identities)}，"
-                f"实际 {info['instanceIdentities']}",
-            )
-        if sorted(expected_dials) != info["dials"]:
-            return (
-                False,
-                f"监听 {listener} 反向代理上游不匹配：期望 {sorted(expected_dials)}，实际 {info['dials']}",
-            )
-        for alias in sorted(expected_aliases):
-            if f"/{alias}/*" not in info["paths"]:
-                return False, f"监听 {listener} 缺少别名路径 /{alias}/*"
-            if f"/{alias}" not in info["paths"]:
-                return False, f"监听 {listener} 缺少别名跳转路径 /{alias}"
-        expected_paths = {"/api/health"} if self_health else set()
-        for alias in expected_aliases:
-            expected_paths.add(f"/{alias}/*")
-            expected_paths.add(f"/{alias}")
-        unexpected_paths = sorted(info["paths"] - expected_paths)
-        if unexpected_paths:
-            return False, f"监听 {listener} 出现残留/未授权路径：{', '.join(unexpected_paths[:5])}"
-        # 防止公开入口误带私网别名路径。
-        for alias in all_aliases - expected_aliases:
-            if f"/{alias}/*" in info["paths"]:
-                return False, f"监听 {listener} 出现未授权别名 /{alias}/*"
-        if expected_static:
-            if info["fileServers"] < expected_static:
-                return False, f"监听 {listener} 缺少静态 file_server 处理"
-            for root in expected_roots:
-                if root not in info["roots"]:
-                    return False, f"监听 {listener} 静态根目录不匹配：{root}"
-        if info["fileServers"] > expected_static:
-            return False, f"监听 {listener} 出现多余 file_server"
-        if expected_sources:
-            if set(expected_sources) != set(info["remoteRanges"]):
-                return (
-                    False,
-                    f"监听 {listener} 来源限制不匹配：期望 {sorted(expected_sources)}，实际 {sorted(info['remoteRanges'])}",
-                )
-        elif info["remoteRanges"]:
-            return False, f"监听 {listener} 出现多余来源限制 {sorted(info['remoteRanges'])}"
-
-        # 逐分支核对 alias ↔ 实例身份 ↔ 实际上游，拒绝仅交换两个别名的上游。
-        branches = info.get("proxyBranches") or []
-        for route in routes:
-            if route.serve == "static" or route.upstream_port is None:
-                continue
-            expected_dial = f"{route.upstream_host}:{route.upstream_port}"
-            expected_iid = str(route.instance_id or "")
-            expected_identity = str(route.instance_identity or "")
-            route_aliases = list(route.aliases)
-            if route_aliases:
-                for alias in route_aliases:
-                    candidates = [
-                        branch
-                        for branch in branches
-                        if f"/{alias}/*" in set(branch.get("paths") or ())
-                    ]
-                    if len(candidates) != 1:
-                        return (
-                            False,
-                            f"监听 {listener} 别名 /{alias}/* 反代分支数量异常：{len(candidates)}",
-                        )
-                    branch = candidates[0]
-                    if branch.get("dials") != [expected_dial]:
-                        return (
-                            False,
-                            f"监听 {listener} 别名 /{alias}/* 上游不匹配：期望 {expected_dial}，"
-                            f"实际 {branch.get('dials')}",
-                        )
-                    if expected_iid and branch.get("instance_id") != expected_iid:
-                        return (
-                            False,
-                            f"监听 {listener} 别名 /{alias}/* 实例 ID 不匹配：期望 {expected_iid}，"
-                            f"实际 {branch.get('instance_id')}",
-                        )
-                    if expected_identity and branch.get("instance_identity") != expected_identity:
-                        return (
-                            False,
-                            f"监听 {listener} 别名 /{alias}/* 实例身份不匹配：期望 {expected_identity}，"
-                            f"实际 {branch.get('instance_identity')}",
-                        )
-            else:
-                candidates = [
-                    branch
-                    for branch in branches
-                    if not set(branch.get("paths") or ())
-                    and branch.get("dials") == [expected_dial]
-                    and (not expected_iid or branch.get("instance_id") == expected_iid)
-                    and (
-                        not expected_identity
-                        or branch.get("instance_identity") == expected_identity
-                    )
-                ]
-                if len(candidates) != 1:
-                    return (
-                        False,
-                        f"监听 {listener} 反代分支与实例/上游映射不匹配："
-                        f"期望 {expected_dial} / {expected_iid or '-'} / {expected_identity or '-'}",
-                    )
+        server = actual_listeners.get(listener)
+        if server is None:
+            detail = f"运行配置缺少监听：{listener}"
+            listener_status[listener] = {"matched": False, "detail": detail}
+            if detail not in issues:
+                issues.append(detail)
+            continue
+        detail = _listener_routes_mismatch(server, routes, listener, all_aliases={alias for route in plan.routes for alias in route.aliases})
+        listener_status[listener] = {"matched": detail is None, "detail": detail or ""}
+        if detail and detail not in issues:
+            issues.append(detail)
+    for extra in sorted(set(actual_listeners) - set(expected_by_listener)):
+        extra_detail = f"运行配置存在多余监听：{extra}"
+        issues.append(extra_detail)
+        unattributable.append(extra_detail)
     # HTTPS 内部证书策略必须覆盖所有期望主体；禁止 caddy adapt 静默丢弃前序
     # 站点 subjects 导致某些 IP 走公网 ACME。
     expected_https: set[str] = set()
@@ -690,11 +1042,107 @@ def _structured_runtime_match(actual: dict[str, Any], plan: RoutePlan) -> tuple[
                     covered.add(str(subject).strip().strip("[]").lower())
         missing_tls = sorted(expected_https - covered)
         if missing_tls:
-            return (
-                False,
-                "运行配置 TLS internal 证书策略缺少主体：" + ", ".join(missing_tls[:8]),
+            issues.append(
+                "运行配置 TLS internal 证书策略缺少主体：" + ", ".join(missing_tls[:8])
             )
-    return True, ""
+            # W08-B07.3：把缺失主体归因到受影响监听，避免该实例仍推荐 HTTPS 地址，
+            # 也避免其他健康实例继承本次 TLS 故障。
+            for subject in missing_tls:
+                affected: set[str] = set()
+                for route in plan.routes:
+                    if route.protocol != "https":
+                        continue
+                    route_subjects = {
+                        str(candidate or "").strip().strip("[]").lower()
+                        for candidate in (route.listen_host, *route.hosts, *route.tls_names)
+                        if str(candidate or "").strip()
+                    }
+                    if subject in route_subjects:
+                        affected.add(_norm_addr(route.listen_host, route.listen_port))
+                if not affected:
+                    unattributable.append(
+                        f"TLS internal 证书策略缺少未归属主体：{subject}"
+                    )
+                for listener in affected:
+                    previous = listener_status.get(listener)
+                    tls_detail = (
+                        f"监听 {listener} 的 TLS internal 证书策略缺少主体：{subject}"
+                    )
+                    if previous is None or previous.get("matched"):
+                        listener_status[listener] = {
+                            "matched": False,
+                            "detail": tls_detail,
+                        }
+                    elif tls_detail not in str(previous.get("detail") or ""):
+                        listener_status[listener] = {
+                            "matched": False,
+                            "detail": f"{previous.get('detail')}；{tls_detail}",
+                        }
+    matched = not issues
+    return {
+        "matched": matched,
+        "detail": issues[0] if issues else "",
+        "listeners": listener_status,
+        "globalIssues": issues,
+        "unattributableIssues": unattributable,
+    }
+
+
+def _structured_runtime_match(actual: dict[str, Any], plan: RoutePlan) -> tuple[bool, str]:
+    diag = _structured_runtime_diagnostics(actual, plan)
+    return bool(diag["matched"]), str(diag["detail"])
+
+
+def runtime_config_diagnostics(actual: Any, plan: RoutePlan) -> dict[str, Any]:
+    """逐监听诊断运行配置，供按实例隔离状态判断（W08-B07）。"""
+    keys = {
+        _norm_addr(route.listen_host, route.listen_port)
+        for route in plan.routes
+    }
+    if actual is None:
+        detail = "运行配置为空"
+        return {
+            "matched": False,
+            "detail": detail,
+            "listeners": {key: {"matched": False, "detail": detail} for key in keys},
+            "globalIssues": [detail],
+            "unattributableIssues": [detail],
+        }
+    if isinstance(actual, str):
+        try:
+            actual = json.loads(actual)
+        except json.JSONDecodeError:
+            ok, detail = runtime_config_matches(actual, plan)
+            return {
+                "matched": ok,
+                "detail": detail,
+                "listeners": {
+                    key: {"matched": ok, "detail": "" if ok else detail} for key in keys
+                },
+                "globalIssues": [] if ok else [detail],
+                "unattributableIssues": [] if ok else [detail],
+            }
+    if not isinstance(actual, dict):
+        detail = "运行配置结构未知"
+        return {
+            "matched": False,
+            "detail": detail,
+            "listeners": {key: {"matched": False, "detail": detail} for key in keys},
+            "globalIssues": [detail],
+            "unattributableIssues": [detail],
+        }
+    if "apps" in actual:
+        return _structured_runtime_diagnostics(actual, plan)
+    ok, detail = runtime_config_matches(actual, plan)
+    return {
+        "matched": ok,
+        "detail": detail,
+        "listeners": {
+            key: {"matched": ok, "detail": "" if ok else detail} for key in keys
+        },
+        "globalIssues": [] if ok else [detail],
+        "unattributableIssues": [] if ok else [detail],
+    }
 
 
 def runtime_config_matches(actual: Any, plan: RoutePlan) -> tuple[bool, str]:
@@ -750,25 +1198,221 @@ def runtime_config_matches(actual: Any, plan: RoutePlan) -> tuple[bool, str]:
     return False, "非 Caddy apps 结构无法证明路由清单与旧入口清理状态"
 
 
-def _check_loopback_listeners(plan: RoutePlan, timeout: float = 0.4) -> list[str]:
+def _parse_lsof_socket_address(
+    value: str, *, address_type: str = ""
+) -> tuple[str, int] | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end <= 0:
+            return None
+        host = raw[1:end]
+        port_text = raw[end + 1 :].lstrip(":")
+    else:
+        if ":" not in raw:
+            return None
+        host, port_text = raw.rsplit(":", 1)
+    host = str(host).strip().strip("[]")
+    if host == "*":
+        # W08-B07.4：lsof -Fpcn 对 IPv4/IPv6 通配监听都输出 n*:port；
+        # 必须结合 -Fpcnt 的 tIPv4/tIPv6 才能确定地址族，无法确认时保留 *。
+        kind = str(address_type or "").strip().lower()
+        if kind == "ipv4":
+            host = "0.0.0.0"
+        elif kind == "ipv6":
+            host = "::"
+        else:
+            host = "*"
+    try:
+        port = int(port_text)
+    except ValueError:
+        return None
+    return _canonical_host(host) or host, port
+
+
+def _lsof_listeners_for_port(port: int) -> list[dict[str, Any]] | None:
+    """用 lsof 列出指定端口所有 LISTEN 进程；lsof 不可用/失败返回 None（未知）。"""
+    lsof = shutil.which("lsof")
+    if not lsof:
+        return None
+    try:
+        proc = subprocess.run(
+            [lsof, "-nP", f"-iTCP:{int(port)}", "-sTCP:LISTEN", "-Fpcnt"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode not in (0, 1):
+        return None
+    entries: list[dict[str, Any]] = []
+    pid = ""
+    command = ""
+    address_type = ""
+    for line in proc.stdout.splitlines():
+        if line.startswith("p"):
+            pid = line[1:].strip()
+            command = ""
+            address_type = ""
+        elif line.startswith("c"):
+            command = line[1:].strip()
+        elif line.startswith("f"):
+            address_type = ""
+        elif line.startswith("t"):
+            address_type = line[1:].strip()
+        elif line.startswith("n"):
+            parsed = _parse_lsof_socket_address(line[1:], address_type=address_type)
+            if parsed is None:
+                continue
+            host, parsed_port = parsed
+            if parsed_port == int(port):
+                family = _address_family(host)
+                if host == "*":
+                    family = 0
+                entries.append(
+                    {
+                        "pid": pid,
+                        "command": command,
+                        "host": host,
+                        "port": parsed_port,
+                        "addressType": address_type,
+                        "family": family,
+                    }
+                )
+    return entries
+
+
+def _address_family(host: str) -> int:
+    try:
+        return ipaddress.ip_address(host).version
+    except ValueError:
+        return 0
+
+
+def gateway_listener_owned(
+    host: str,
+    port: int,
+    *,
+    workspace_root: str | None = None,
+    expected_pid: int | None = None,
+) -> bool | None:
+    """判断指定地址端口上的 LISTEN 进程是否属于目标工作区 LWA Caddy 网关。
+
+    W08-B07.4：先按目标地址/地址族/覆盖通配地址过滤 lsof 条目，并优先采用精确
+    地址匹配；其他地址监听同一端口的进程（例如 127.0.0.1 与 LAN IP）互不干扰。
+    提供 workspace_root/expected_pid 时进一步核对进程命令行，避免把其他 Caddy
+    实例误认为本工作区网关。
+    """
+    entries = _lsof_listeners_for_port(int(port))
+    if entries is None or not entries:
+        return None
+    target = _canonical_host(host)
+    if target:
+        target_family = _address_family(target)
+        exact = [
+            entry
+            for entry in entries
+            if _canonical_host(str(entry.get("host") or "")) == target
+        ]
+        if exact:
+            candidates = exact
+        else:
+            # lsof 已将已知地址族的通配监听解析为 0.0.0.0 或 ::。
+            # 单独的 * 缺少覆盖目标地址的证据，即使 PID 匹配也不能确认归属。
+            wildcard = {4: "0.0.0.0", 6: "::"}.get(target_family)
+            candidates = [
+                entry
+                for entry in entries
+                if _canonical_host(str(entry.get("host") or "")) == wildcard
+            ]
+        if not candidates:
+            return None
+    else:
+        candidates = entries
+    for entry in candidates:
+        command = str(entry.get("command") or "").strip().lower()
+        basename = os.path.basename(command)
+        if "caddy" not in basename and "caddy" not in command:
+            continue
+        pid_value: int | None = None
+        with contextlib.suppress(TypeError, ValueError):
+            pid_value = int(str(entry.get("pid") or "").strip())
+        if expected_pid is not None and pid_value == int(expected_pid):
+            return True
+        if workspace_root:
+            if pid_value is None or pid_value <= 0:
+                continue
+            cmdline = _pid_cmdline(pid_value)
+            if not cmdline or not _cmdline_matches_workspace(cmdline, str(workspace_root)):
+                continue
+        return True
+    return False
+
+
+def _cmdline_matches_workspace(cmdline: str, workspace_root: str) -> bool:
+    """比较进程命令行是否包含目标工作区路径（Windows 兼容斜杠与大小写）。"""
+    if not cmdline or not workspace_root:
+        return False
+    if workspace_root in cmdline:
+        return True
+    if sys.platform == "win32":
+        norm_root = workspace_root.replace("\\", "/").rstrip("/").casefold()
+        norm_cmd = cmdline.replace("\\", "/").casefold()
+        return bool(norm_root) and norm_root in norm_cmd
+    return False
+
+
+def _socket_connect_host(host: str) -> str:
+    """连接通配地址时改用本机回环地址，兼容 Windows（WinError 10049）。"""
+    value = _canonical_host(str(host or "").strip().strip("[]"))
+    if value == "0.0.0.0":
+        return "127.0.0.1"
+    if value == "::":
+        return "::1"
+    return value
+
+
+def _check_loopback_listeners(
+    plan: RoutePlan, timeout: float = 0.4, workspace: Any = None
+) -> list[str]:
     missing: list[str] = []
     seen: set[tuple[str, int]] = set()
+    workspace_root = str(getattr(workspace, "root", workspace) or "") or None
     for route in plan.routes:
-        key = (route.listen_host, int(route.listen_port))
-        if key in seen:
+        host = str(route.listen_host).strip("[]")
+        port = int(route.listen_port)
+        norm_key = (_canonical_host(host), port)
+        if norm_key in seen:
             continue
-        seen.add(key)
-        host = route.listen_host.strip("[]")
+        seen.add(norm_key)
+        label = _norm_addr(route.listen_host, port)
         try:
-            with socket.create_connection((host, int(route.listen_port)), timeout=timeout):
+            with socket.create_connection(
+                (_socket_connect_host(host), port), timeout=timeout
+            ):
                 pass
         except (TimeoutError, socket.timeout):
             # 超时不能视为已验证；Tailscale IPv6 路由由 apply_route_plan
             # 的隔离逻辑移除并保留其他健康入口，其余入口按核实失败回滚。
-            missing.append(f"{route.listen_host}:{route.listen_port}")
+            missing.append(label)
+            continue
         except OSError:
             # 拒绝连接同样进入隔离剪枝；不直接把整条路由视为健康。
-            missing.append(f"{route.listen_host}:{route.listen_port}")
+            missing.append(label)
+            continue
+        # TCP 建连成功且运行配置已匹配时，只有明确的第三方监听证据才判失败。
+        # lsof 缺失、权限不足或平台不支持会返回 None，不能据此阻断应用和回滚。
+        if workspace_root:
+            owned = gateway_listener_owned(
+                host, port, workspace_root=workspace_root
+            )
+        else:
+            owned = gateway_listener_owned(host, port)
+        if owned is False:
+            missing.append(label)
     return missing
 
 
@@ -927,8 +1571,9 @@ def _probes_for_plan(
 
 def listener_socket_state(host: str, port: int, timeout: float = 0.4) -> str:
     """返回本机连接探测结果：open / closed / unknown。"""
+    probe_host = _socket_connect_host(str(host).strip().strip("[]"))
     try:
-        with socket.create_connection((host, port), timeout=timeout):
+        with socket.create_connection((probe_host, int(port)), timeout=timeout):
             return "open"
     except ConnectionRefusedError:
         return "closed"
@@ -941,6 +1586,20 @@ def listener_closed(host: str, port: int, timeout: float = 0.4) -> bool:
     return listener_socket_state(host, port, timeout) == "closed"
 
 
+def _listener_entry_label(entry: dict[str, Any], port: int) -> str:
+    host = str(entry.get("host") or "")
+    display = host
+    if host in ("", "*"):
+        display = "0.0.0.0"
+    if ":" in display and not display.startswith("["):
+        display = f"[{display}]"
+    label = f"{display}:{int(port)}"
+    command = str(entry.get("command") or "").strip()
+    if "docker-proxy" in command.lower():
+        label += " (docker-proxy)"
+    return label
+
+
 def _withdrawn_listeners_still_open(
     previous_plan: RoutePlan | None,
     attempted_plan: RoutePlan,
@@ -951,11 +1610,13 @@ def _withdrawn_listeners_still_open(
 ) -> list[str]:
     """回滚后单独核实已撤回/未恢复的监听端口确实关闭。
 
-    若提供结构化运行配置，只有明确不在配置中且本机连接未显示仍在接受连接时，
-    才把 timeout/未知判为已移除；运行配置仍含旧监听时绝不判成功。
+    * 运行配置仍含旧监听时绝不判成功；
+    * 通过 lsof 检测通配地址（0.0.0.0 / ::）与 docker-proxy 等残留监听；
+    * 连接探测为 open 或有其他进程监听同端口时保留风险；
+    * 超时/不可达在无运行配置佐证时继续按仍开放处理（fail-closed）。
     """
     keep = {
-        (str(route.listen_host).strip("[]"), int(route.listen_port))
+        (_canonical_host(str(route.listen_host)), int(route.listen_port))
         for route in rollback_plan.routes
     }
     candidates: dict[tuple[str, int], None] = {}
@@ -963,18 +1624,73 @@ def _withdrawn_listeners_still_open(
         if source is None:
             continue
         for route in source.routes:
-            key = (str(route.listen_host).strip("[]"), int(route.listen_port))
-            if key not in keep:
-                candidates[key] = None
+            host = str(route.listen_host).strip("[]")
+            port = int(route.listen_port)
+            if (_canonical_host(host), port) not in keep:
+                candidates[(host, port)] = None
     still_open: list[str] = []
+    lsof_cache: dict[int, list[dict[str, Any]] | None] = {}
     for host, port in candidates:
-        if listener_closed(host, port, timeout):
-            continue
+        label = _norm_addr(host, port)
+        runtime_present: bool | None = None
         if runtime_config is not None:
-            present = _runtime_listener_present(runtime_config, host, port)
-            if present is False and listener_socket_state(host, port) != "open":
+            runtime_present = _runtime_listener_present(runtime_config, host, port)
+            if runtime_present is True:
+                still_open.append(label)
                 continue
-        still_open.append(f"{host}:{port}")
+        if port not in lsof_cache:
+            lsof_cache[port] = _lsof_listeners_for_port(port)
+        entries = lsof_cache[port]
+        if entries:
+            target_host = _canonical_host(host)
+            target_family = _address_family(target_host)
+            labels: list[str] = []
+            for entry in entries:
+                actual_host = _canonical_host(str(entry.get("host") or ""))
+                command = str(entry.get("command") or "").lower()
+                is_docker_proxy = "docker-proxy" in command
+                family_known = entry.get("family")
+                is_wildcard = actual_host in ("0.0.0.0", "::", "") or _host_wildcard(actual_host)
+                if actual_host == "" and is_wildcard:
+                    # 通配监听缺少地址族证据：无法排除它就是撤回地址，按仍需关注处理。
+                    covers_target = True
+                elif isinstance(family_known, int) and family_known == 0 and is_wildcard:
+                    covers_target = True
+                elif is_docker_proxy and actual_host == "::" and target_family == 4:
+                    # Linux/macOS 双栈 docker-proxy 绑 [::] 时常同时转发 IPv4 流量。
+                    covers_target = True
+                else:
+                    covers_target = actual_host == target_host or (
+                        is_wildcard
+                        and (
+                            target_family == 0
+                            or _address_family(actual_host) == target_family
+                        )
+                    )
+                if not covers_target:
+                    # 同端口其他地址的合法/保留监听与本候选撤回地址无关。
+                    continue
+                candidate_label = _listener_entry_label(entry, port)
+                if candidate_label not in labels:
+                    labels.append(candidate_label)
+            if labels:
+                for item in labels:
+                    if item not in still_open:
+                        still_open.append(item)
+                continue
+            # 同端口存在其他地址监听（例如保留的 127.0.0.1）但未覆盖本候选：
+            # 继续做连接探测，不能直接判为残留或直接放行。
+        socket_state = listener_socket_state(host, port, timeout)
+        if socket_state == "closed":
+            continue
+        if socket_state == "open":
+            if label not in still_open:
+                still_open.append(label)
+            continue
+        # unknown：即使运行配置不含旧监听，也无法排除不可见的 root/docker-proxy
+        # 进程，继续 fail-closed 保留风险（W08 P1）。
+        if label not in still_open:
+            still_open.append(label)
     return still_open
 
 
@@ -1255,7 +1971,7 @@ def apply_route_plan(
                     if listener_verifier is not None:
                         check = listener_verifier(plan)
                     else:
-                        check = _check_loopback_listeners(plan)
+                        check = _check_loopback_listeners(plan, workspace=ws)
                     if check is False or (isinstance(check, list) and check):
                         if _allow_tailscale_ipv6_prune:
                             pruned_targets = _tailscale_ipv6_routes_from_listener_failures(
@@ -1284,7 +2000,7 @@ def apply_route_plan(
                                     probe_runner=probe_runner,
                                     caddy_bin=caddy_bin,
                                     timeout=timeout,
-                                    _allow_tailscale_ipv6_prune=False,
+                                    _allow_tailscale_ipv6_prune=True,
                                 )
                         failure_stage = "listener"
                         failure_detail = str(check)
@@ -1339,7 +2055,7 @@ def apply_route_plan(
                                         probe_runner=probe_runner,
                                         caddy_bin=caddy_bin,
                                         timeout=timeout,
-                                        _allow_tailscale_ipv6_prune=False,
+                                        _allow_tailscale_ipv6_prune=True,
                                     )
                             failure_stage = "probe"
                             failure_detail = (
@@ -1423,7 +2139,6 @@ def apply_route_plan(
             )
 
         # ---- 失败：回滚到与当前新清单的交集（不恢复已撤回旧授权） ----
-        rollback_plan = _rollback_plan(previous_plan, plan, workspace_id)
         rollback_text = render_plan_config(
             rollback_plan,
             admin_port=int(effective_admin),
@@ -1473,7 +2188,7 @@ def apply_route_plan(
             rollback_listeners = (
                 listener_verifier(rollback_plan)
                 if listener_verifier is not None
-                else _check_loopback_listeners(rollback_plan)
+                else _check_loopback_listeners(rollback_plan, workspace=ws)
             )
             if rollback_listeners is False or (
                 isinstance(rollback_listeners, list) and rollback_listeners
@@ -1635,6 +2350,7 @@ __all__ = [
     "read_apply_state",
     "recover_blocked_plan",
     "rollback_intersection",
+    "runtime_config_diagnostics",
     "runtime_config_matches",
     "state_path",
 ]

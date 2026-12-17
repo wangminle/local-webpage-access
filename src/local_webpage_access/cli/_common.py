@@ -41,6 +41,24 @@ def open_workspace_registry():
     return ws, config, reg
 
 
+def open_workspace_registry_readonly(*, immutable: bool = True):
+    """只读打开工作区 registry（W08-6：不写库、不启 WAL、不迁移旧库）。"""
+    from local_webpage_access.config import load_config
+    from local_webpage_access.paths import require_workspace
+    from local_webpage_access.registry import Registry
+
+    ws = require_workspace()
+    config = load_config(ws)
+    reg = Registry(ws.db_path)
+    wal = ws.db_path.with_name(ws.db_path.name + "-wal")
+    try:
+        pending_wal = wal.is_file() and wal.stat().st_size > 0
+    except OSError:
+        pending_wal = True
+    reg.open_readonly(immutable=immutable and not pending_wal)
+    return ws, config, reg
+
+
 def fmt_bytes(n: int | None) -> str:
     """字节数格式化为人类可读。"""
     if n is None:

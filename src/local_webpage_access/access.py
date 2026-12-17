@@ -580,6 +580,15 @@ def refresh_network_entries(
     rows = registry.list_instances()
     if instance_ids is not None:
         rows = [row for row in rows if str(row["id"]) in instance_ids]
+    from local_webpage_access.visibility_runtime import uses_visibility_model
+
+    if uses_visibility_model(config):
+        # 新模型地址只来自核验后的路由清单，不得向旧 manifest.network 回写
+        # 明文 lanUrl/routeUrl（W08 P1 只读/旧入口污染）。
+        report.caddy_reloaded, report.caddy_reload_error = sync_visibility_model_routes(
+            workspace, config, registry
+        )
+        return report
     if lan_ip is None:
         from local_webpage_access.ports import lan_reason_text, resolve_lan_resolution
 
@@ -1666,6 +1675,7 @@ def _collect_api_paths(
     path_alias: str | None = None,
     fetch_text=None,
     entry_scheme: str = "http",
+    entry_origin: str | None = None,
     ssl_context: ssl.SSLContext | None = None,
 ) -> list[str]:
     """汇总入口 HTML 及其引用 JS bundle 中的绝对 API 路径（BUG-467）。
@@ -1703,10 +1713,19 @@ def _collect_api_paths(
             if url not in seen_urls:
                 seen_urls.add(url)
                 candidates.append(url)
-        if entry_port is not None and gateway_path:
+        entry_base = (
+            entry_origin
+            if entry_origin
+            else (
+                f"{entry_scheme}://127.0.0.1:{entry_port}"
+                if entry_port is not None
+                else None
+            )
+        )
+        if entry_base and gateway_path:
             # BUG-726：别名入口候选跟随 entry_scheme（TLS 下 https+证书验证）；
             # host_port 候选保持 http——实例直连口本就明文（BUG-713 口径）。
-            url = f"{entry_scheme}://127.0.0.1:{entry_port}{gateway_path}"
+            url = f"{entry_base}{gateway_path}"
             if url not in seen_urls:
                 seen_urls.add(url)
                 candidates.append(url)
@@ -1817,12 +1836,15 @@ def _load_openapi_methods(
     *,
     host_port: int | None = None,
     ssl_context: ssl.SSLContext | None = None,
+    entry_origin: str | None = None,
 ) -> dict[str, frozenset[str]]:
     """best-effort 拉取 OpenAPI：别名入口优先，失败再试容器直连口。"""
     entry_port = lan_entry_port(config)
     scheme = _entry_scheme_of(config)
     candidates: list[str] = []
-    if entry_port is not None:
+    if entry_origin:
+        candidates.append(f"{entry_origin}/{path_alias}/openapi.json")
+    elif entry_port is not None:
         candidates.append(f"{scheme}://127.0.0.1:{entry_port}/{path_alias}/openapi.json")
     if host_port is not None:
         candidates.append(f"http://127.0.0.1:{host_port}/openapi.json")
@@ -1845,6 +1867,7 @@ def _check_api_paths(
     host_port: int | None = None,
     ssl_context: ssl.SSLContext | None = None,
     openapi_methods: dict[str, frozenset[str]] | None = None,
+    entry_origin: str | None = None,
 ) -> None:
     """IMP-055：对照绝对 API 路径在别名入口根 vs 带前缀的可用性。
 
@@ -1869,9 +1892,11 @@ def _check_api_paths(
     * OpenAPI 只解释已探测路径的 method，不把规范里的其它 path 并入 discovered。
     """
     entry_port = lan_entry_port(config)
-    if entry_port is None:
-        return
     _entry_scheme = _entry_scheme_of(config)
+    if entry_origin is None:
+        if entry_port is None:
+            return
+        entry_origin = f"{_entry_scheme}://127.0.0.1:{entry_port}"
 
     # BUG-467：先从入口 HTML + JS bundle 汇总 API 路径；都没有才用默认兜底。
     discovered = _collect_api_paths(
@@ -1880,13 +1905,18 @@ def _check_api_paths(
         entry_port=entry_port,
         path_alias=path_alias,
         entry_scheme=_entry_scheme,
+        entry_origin=entry_origin,
         ssl_context=ssl_context,
     )
     from_default = not discovered
     api_paths = discovered if discovered else _DEFAULT_API_PATHS[:]
     if openapi_methods is None:
         openapi_methods = _load_openapi_methods(
-            config, path_alias, host_port=host_port, ssl_context=ssl_context
+            config,
+            path_alias,
+            host_port=host_port,
+            ssl_context=ssl_context,
+            entry_origin=entry_origin,
         )
 
     uncertain_paths: list[str] = []
@@ -1895,10 +1925,10 @@ def _check_api_paths(
     openapi_explained: list[tuple[str, frozenset[str]]] = []
     for api_path in api_paths[:5]:  # 最多探测 5 条（含具体端点）
         absolute = _http_get(
-            f"{_entry_scheme}://127.0.0.1:{entry_port}{api_path}", ssl_context=ssl_context
+            f"{entry_origin}{api_path}", ssl_context=ssl_context
         )
         prefixed = _http_get(
-            f"{_entry_scheme}://127.0.0.1:{entry_port}/{path_alias}{api_path}",
+            f"{entry_origin}/{path_alias}{api_path}",
             ssl_context=ssl_context,
         )
         # BUG-843：GET 的 404 不证明路由不存在（POST-only 端点同样 404）；
@@ -2086,12 +2116,151 @@ def review_access(workspace: Workspace, config: Config, registry: Registry) -> A
         backend=backend,
         static_gateway_port=config.staticGatewayPort,
     )
+    visibility_model = False
+    visibility_snapshot: dict[str, Any] | None = None
+    try:
+        from local_webpage_access.visibility_runtime import uses_visibility_model
+
+        visibility_model = uses_visibility_model(config)
+    except Exception:  # noqa: BLE001
+        visibility_model = False
+    if visibility_model:
+        try:
+            from local_webpage_access.visibility_status import (
+                build_visibility_probes,
+                collect_visibility_snapshot,
+            )
+
+            probes = build_visibility_probes(
+                workspace, config, registry, include_platform=True
+            )
+            visibility_snapshot = collect_visibility_snapshot(
+                workspace,
+                config=config,
+                registry=registry,
+                runtime_loader=probes.get("runtime_loader"),
+                listener_checker=probes.get("listener_checker"),
+                host_ports=probes.get("host_ports"),
+                host_port_checker=probes.get("host_port_checker"),
+                gateway_running=probes.get("gateway_running"),
+                docker_checker=probes.get("docker_checker"),
+                wsl_checker=probes.get("wsl_checker"),
+                auto_detect_gateway=False,
+            )
+        except Exception as exc:  # noqa: BLE001
+            visibility_snapshot = {"instances": {}, "notes": [f"可见范围状态核验失败：{exc}"]}
     rows = registry.list_instances()
+    seen_ids: set[str] = set()
     for row in rows:
+        iid = str(row.get("id") or "")
+        seen_ids.add(iid)
+        entry = None
+        if isinstance(visibility_snapshot, dict):
+            entry = (visibility_snapshot.get("instances") or {}).get(iid)
         report.instances.append(
-            _review_instance(workspace, config, registry, row, lan_ip, gateway, backend)
+            _review_instance(
+                workspace,
+                config,
+                registry,
+                row,
+                lan_ip,
+                gateway,
+                backend,
+                visibility_model=visibility_model,
+                visibility_entry=entry,
+                visibility_snapshot=visibility_snapshot,
+            )
         )
+    if visibility_model and isinstance(visibility_snapshot, dict):
+        # 墓碑/孤儿公开入口不在 list_instances 中，也必须进入访问复核。
+        for key, entry in (visibility_snapshot.get("instances") or {}).items():
+            if str(key) in seen_ids or not isinstance(entry, dict):
+                continue
+            if not (
+                entry.get("reservations")
+                or entry.get("routes")
+                or entry.get("possiblyPublic")
+                or entry.get("unfinishedOperations")
+                or entry.get("status")
+                in ("residual_public", "retract_failed", "retracted_pending", "recovery_required")
+                or str(entry.get("identityState") or "") == "recovery_required"
+            ):
+                continue
+            iid = str(entry.get("instanceId") or key)
+            rep = InstanceAccessReport(instance_id=iid, runtime=None)
+            _apply_visibility_review(
+                rep,
+                visibility_entry=entry,
+                visibility_snapshot=visibility_snapshot,
+            )
+            if rep.status != "fail":
+                rep.status = "warn" if rep.findings else "skip"
+            report.instances.append(rep)
     return report
+
+
+def _apply_visibility_review(
+    rep: InstanceAccessReport,
+    *,
+    visibility_entry: dict[str, Any] | None,
+    visibility_snapshot: dict[str, Any] | None,
+) -> None:
+    """把可见范围快照中的状态/风险归并到访问复核结果（新模型共用）。"""
+    entry = visibility_entry or {}
+    for warning in entry.get("addressWarnings") or []:
+        rep.findings.append(str(warning))
+    entry_status = str(entry.get("status") or "")
+    if entry_status in ("retracted_pending", "residual_public", "retract_failed"):
+        rep.findings.append(
+            f"可见范围状态 {entry_status}：{entry.get('reason') or ''}"
+        )
+        if entry_status in ("residual_public", "retract_failed"):
+            rep.status = "fail"
+        elif rep.status != "fail":
+            rep.status = "warn"
+    elif entry.get("possiblyPublic") and entry_status != "effective":
+        rep.findings.append(
+            f"公网入口未确认清理或未核实生效：{entry.get('reason') or entry_status or 'unknown'}"
+        )
+        if rep.status != "fail":
+            rep.status = "warn"
+    if str(entry.get("identityState") or "active") == "recovery_required":
+        rep.findings.append("实例可见范围身份处于 recovery_required 恢复态")
+        rep.status = "fail"
+    for operation_id in entry.get("unfinishedOperations") or []:
+        rep.findings.append(f"存在未完成可见范围操作：{operation_id}")
+        if rep.status != "fail":
+            rep.status = "warn"
+    authorized = entry.get("authorized") or {}
+    public_grant = (
+        authorized.get("public") if isinstance(authorized, dict) else None
+    )
+    active_public_port = (
+        public_grant.get("listenPort") if isinstance(public_grant, dict) else None
+    )
+    active_public_host = (
+        str(public_grant.get("listenHost") or "").strip("[]")
+        if isinstance(public_grant, dict)
+        else ""
+    )
+    for reservation in entry.get("reservations") or []:
+        if str(reservation.get("purpose") or "") != "public":
+            continue
+        # 当前有效公开授权的端口保留属于正常占用，不报“未释放”。
+        if (
+            active_public_port is not None
+            and str(reservation.get("port")) == str(active_public_port)
+            and str(reservation.get("listenHost") or "").strip("[]")
+            == active_public_host
+        ):
+            continue
+        rep.findings.append(
+            f"公网端口保留未释放：{reservation.get('port')}"
+        )
+        if rep.status != "fail":
+            rep.status = "warn"
+    if visibility_snapshot is None:
+        rep.findings.append("可见范围状态快照缺失，不能确认公开入口状态")
 
 
 def _review_instance(
@@ -2102,6 +2271,10 @@ def _review_instance(
     lan_ip: str | None,
     gateway,
     backend: str,
+    *,
+    visibility_model: bool = False,
+    visibility_entry: dict[str, Any] | None = None,
+    visibility_snapshot: dict[str, Any] | None = None,
 ) -> InstanceAccessReport:
     """复核单个实例。"""
     from local_webpage_access.models import InstanceManifest
@@ -2132,16 +2305,45 @@ def _review_instance(
         if hasattr(manifest.desiredState, "value")
         else manifest.desiredState
     )
-    if desired_state == "stopped":
-        rep.status = "skip"
-        rep.findings.append("实例 desiredState=stopped（已停用），跳过访问探测")
-        return rep
     host_port, path_alias, _internal = _extract_host_port_alias(manifest, for_review=True)
     rep.host_port = host_port
     rep.path_alias = path_alias
-    if manifest.network:
+    if visibility_model:
+        # W08-1：新模型不得使用 manifest 里陈旧/未授权的直连 lanUrl/routeUrl；
+        # 只采用统一状态核验服务根据当前授权与路由清单推导的地址。
+        entry = visibility_entry or {}
+        recommended = entry.get("recommendedUrls") or []
+        private_urls = [
+            u
+            for u in recommended
+            if str(u.get("kind") or "").startswith("private")
+        ]
+        rep.lan_url = next(
+            (u.get("url") for u in private_urls if u.get("kind") == "private-lan"),
+            None,
+        )
+        rep.route_url = next(
+            (
+                u.get("url")
+                for u in private_urls
+                if "仅别名路径" in str(u.get("note") or "")
+            ),
+            None,
+        )
+        _apply_visibility_review(
+            rep,
+            visibility_entry=visibility_entry,
+            visibility_snapshot=visibility_snapshot,
+        )
+    elif manifest.network:
         rep.lan_url = manifest.network.lanUrl
         rep.route_url = manifest.network.routeUrl
+    if desired_state == "stopped":
+        if rep.status in ("fail", "warn"):
+            return rep
+        rep.status = "skip"
+        rep.findings.append("实例 desiredState=stopped（已停用），跳过访问探测")
+        return rep
 
     if host_port is None:
         rep.status = "skip"
@@ -2161,7 +2363,12 @@ def _review_instance(
         return rep
 
     # 2. 两个外部 URL 的地址来源与漂移判断；本机探活不代表独立客户端可达。
+    probed_external_urls: set[str] = set()
     for label, url in (("lanUrl", rep.lan_url), ("routeUrl", rep.route_url)):
+        if url and url in probed_external_urls:
+            continue
+        if url:
+            probed_external_urls.add(url)
         host = lan_url_host(url)
         if not url:
             continue
@@ -2172,6 +2379,9 @@ def _review_instance(
                 f"{label} 指向基准测试网段，不能作为 LAN 入口。"
                 "请检查 `lwa access lan show`，选定可用地址后刷新。"
             )
+        elif visibility_model:
+            # 新模型地址来自已验证的路由清单，不按旧 manifest lan_ip 漂移口径重写。
+            continue
         elif host not in ("127.0.0.1", "::1", "localhost") and not lan_ip:
             rep.findings.append(
                 f"{label} host={host} 的当前来源无法确认；本机探活不能替代 LAN 客户端验证。"
@@ -2186,7 +2396,13 @@ def _review_instance(
             continue
         if label == "lanUrl":
             rep.lan_url_stale = True
-    if lan_url_host(rep.lan_url):
+    # 带别名的私网入口：lanUrl 与 routeUrl 是同一个 /<alias>/ 地址，只在别名入口处探一次。
+    lan_probe_shared_with_route = (
+        bool(path_alias)
+        and bool(rep.route_url)
+        and rep.lan_url == rep.route_url
+    )
+    if lan_url_host(rep.lan_url) and not lan_probe_shared_with_route:
         rep.lan_probe = _http_get(rep.lan_url, ssl_context=entry_ctx)
         if not rep.lan_probe.ok and not rep.lan_url_stale:
             rep.findings.append(
@@ -2201,11 +2417,28 @@ def _review_instance(
     entry_port = lan_entry_port(config)
     entry_scheme_now = entry_scheme(config)
     route_target = rep.route_url if lan_url_host(rep.route_url) else None
-    if not route_target and path_alias and entry_port is not None:
+    visibility_entry_origin: str | None = None
+    if visibility_model:
+        # 新模型只使用已核验地址：优先已验证路由 origin，其次 loopbackUrl origin，
+        # 不再假设固定 127.0.0.1:lan_entry_port 能命中别名入口。
+        source_url = rep.route_url or (
+            (visibility_entry or {}).get("loopbackUrl")
+        )
+        if source_url:
+            parsed = urlsplit(str(source_url))
+            if parsed.scheme and parsed.netloc:
+                visibility_entry_origin = f"{parsed.scheme}://{parsed.netloc}"
+    elif (
+        not route_target
+        and path_alias
+        and entry_port is not None
+    ):
         route_target = f"{entry_scheme_now}://127.0.0.1:{entry_port}/{path_alias}/"
     if route_target and path_alias:
         route_probe = _http_get(route_target, ssl_context=entry_ctx)
         rep.route_probe = route_probe
+        if lan_probe_shared_with_route:
+            rep.lan_probe = route_probe
         if not rep.route_url:
             # 合成探测：便于报告展示实际检查的 URL
             rep.route_url = route_target
@@ -2215,16 +2448,31 @@ def _review_instance(
                 f"routeUrl {route_target} 探活失败（{route_probe.note or '非 2xx'}）"
             )
         elif route_probe.content_length and route_probe.content_length > 0:
-            _check_subresources(rep, config, path_alias, ssl_context=entry_ctx)
+            _check_subresources(
+                rep,
+                config,
+                path_alias,
+                ssl_context=entry_ctx,
+                entry_origin=visibility_entry_origin,
+            )
             _check_port_direct_alias(rep, host_port, path_alias, route_target)
             # IMP-055：对照绝对 API 路径在别名入口根 vs 带前缀
             # 评审-组8：staticGatewayPort=None 时不再拼 :None URL（死路径）
-            entry_html = (
-                _fetch_text(
-                    f"{entry_scheme_now}://127.0.0.1:{entry_port}/{path_alias}/",
-                    ssl_context=entry_ctx,
+            if visibility_model:
+                entry_url = (
+                    f"{visibility_entry_origin}/{path_alias}/"
+                    if visibility_entry_origin
+                    else None
                 )
-                if entry_port is not None
+            else:
+                entry_url = (
+                    f"{entry_scheme_now}://127.0.0.1:{entry_port}/{path_alias}/"
+                    if entry_port is not None
+                    else None
+                )
+            entry_html = (
+                _fetch_text(entry_url, ssl_context=entry_ctx)
+                if entry_url is not None
                 else None
             )
             # IMP-070：shared-static 没有同源后端，API 对照无判定对象；
@@ -2239,6 +2487,7 @@ def _review_instance(
                     entry_html,
                     host_port=host_port,
                     ssl_context=entry_ctx,
+                    entry_origin=visibility_entry_origin,
                 )
 
     _fill_port_listener(rep, host_port)
@@ -2293,25 +2542,22 @@ def _check_subresources(
     path_alias: str,
     *,
     ssl_context: ssl.SSLContext | None = None,
+    entry_origin: str | None = None,
 ) -> None:
     """解析别名入口 HTML，对照绝对路径 vs 带前缀子资源（IMP-023 / BUG-381）。"""
     entry_port = lan_entry_port(config)
-    if entry_port is None:
-        return
-    _entry_scheme = _entry_scheme_of(config)
-    html = _fetch_text(
-        f"{_entry_scheme}://127.0.0.1:{entry_port}/{path_alias}/", ssl_context=ssl_context
-    )
+    if entry_origin is None:
+        if entry_port is None:
+            return
+        entry_origin = f"{_entry_scheme_of(config)}://127.0.0.1:{entry_port}"
+    html = _fetch_text(f"{entry_origin}/{path_alias}/", ssl_context=ssl_context)
     if not html:
         return
     resources = _extract_absolute_resources(html)
     for path in resources:
-        absolute = _http_get(
-            f"{_entry_scheme}://127.0.0.1:{entry_port}{path}", ssl_context=ssl_context
-        )
+        absolute = _http_get(f"{entry_origin}{path}", ssl_context=ssl_context)
         prefixed = _http_get(
-            f"{_entry_scheme}://127.0.0.1:{entry_port}/{path_alias}{path}",
-            ssl_context=ssl_context,
+            f"{entry_origin}/{path_alias}{path}", ssl_context=ssl_context
         )
         empty_200, mismatch = _alias_resource_mismatch(path, absolute, prefixed)
         finding = SubresourceFinding(

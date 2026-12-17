@@ -318,6 +318,346 @@ def _restore_stopped_builtin(
             log.warning("恢复 builtin 静态服务 %s 失败（忽略）：%s", iid, exc)
 
 
+def _tls_probe_name_covered(host: str, names: tuple[str, ...] | list[str]) -> bool:
+    raw_host = str(host or "").strip().strip("[]").lower()
+    if not raw_host:
+        return False
+    candidates = [str(item).strip().strip("[]").lower() for item in (names or []) if str(item).strip()]
+    if not candidates:
+        return True
+    try:
+        import ipaddress
+
+        host_ip = ipaddress.ip_address(raw_host.split("%", 1)[0])
+        for name in candidates:
+            with __import__("contextlib").suppress(ValueError):
+                if ipaddress.ip_address(name.split("%", 1)[0]) == host_ip:
+                    return True
+        return False
+    except ValueError:
+        pass
+    for name in candidates:
+        if name == raw_host:
+            return True
+        if name.startswith("*.") and raw_host.count(".") >= name.count(".") and raw_host.endswith(name[1:]):
+            return True
+    return False
+
+
+def _tls_url_host(host: str) -> str:
+    value = str(host or "").strip().strip("[]")
+    if value in ("", "0.0.0.0"):
+        return "127.0.0.1"
+    if value == "::":
+        return "[::1]"
+    return f"[{value}]" if ":" in value else value
+
+
+def verify_tls_entries_report(
+    workspace,
+    config,
+    *,
+    attempts: int = 5,
+    timeout: float = 5.0,
+    retry_delay: float = 1.0,
+    include_local_management: bool = True,
+) -> dict:
+    """W08-B06：按实际路由清单分别核实管理面/应用 HTTPS 入口。
+
+    返回 ``{"enabled", "management": {...}, "application": {...}, "errors"}``：
+    * internal TLS 先用路由清单推导真实协议/地址/端口与证书名称（tls_names）；
+    * ``management.scope=local`` 不生成远程管理路由，因此不探测固定 9443，只检查
+      本地管理后端（127.0.0.1:managerPort，HTTP）；
+    * 未生成远程 HTTPS 管理入口或应用 HTTPS 入口时对应分组为 skipped；
+    * 旧工作区（无 visibility 模型）保持原有 9443 + 别名探测语义不变。
+    """
+    from local_webpage_access.config import tls_enabled
+
+    def _empty_report() -> dict:
+        return {
+            "enabled": False,
+            "legacy": True,
+            "management": {
+                "status": "skipped",
+                "detail": "",
+                "targets": [],
+                "errors": [],
+            },
+            "application": {
+                "status": "skipped",
+                "detail": "",
+                "targets": [],
+                "errors": [],
+            },
+            "localManagement": {
+                "status": "skipped",
+                "detail": "",
+                "targets": [],
+                "errors": [],
+            },
+            "errors": [],
+        }
+
+    report = _empty_report()
+    if not tls_enabled(config):
+        report["management"]["detail"] = "gatewayTls=off"
+        report["application"]["detail"] = "gatewayTls=off"
+        return report
+    import ssl
+    import time as time_mod
+    import urllib.error
+
+    from local_webpage_access.probe import urlopen_direct
+    from local_webpage_access.static_gateway import (
+        caddy_root_cert_path,
+        make_https_ssl_context,
+    )
+    from local_webpage_access.visibility_runtime import uses_visibility_model
+
+    report["enabled"] = True
+    new_model = uses_visibility_model(config)
+    report["legacy"] = not new_model
+
+    targets: list[dict] = []
+    if not new_model:
+        targets.append(
+            {
+                "category": "management",
+                "label": f"管理面入口 https://127.0.0.1:{config.managerTlsPort}/",
+                "url": f"https://127.0.0.1:{config.managerTlsPort}/api/health",
+                "kind": "https",
+                "host": "127.0.0.1",
+            }
+        )
+        alias_confs = sorted(workspace.static_aliases.glob("*.conf"))
+        if alias_confs:
+            first_alias = alias_confs[0].stem
+            targets.append(
+                {
+                    "category": "application",
+                    "label": f"别名入口 https://127.0.0.1:{config.gatewayTlsPort}/{first_alias}/",
+                    "url": f"https://127.0.0.1:{config.gatewayTlsPort}/{first_alias}/",
+                    "kind": "https",
+                    "host": "127.0.0.1",
+                }
+            )
+    else:
+        from local_webpage_access.visibility_routes import load_route_manifest
+
+        plan = None
+        try:
+            plan = load_route_manifest(workspace)
+        except Exception:  # noqa: BLE001
+            plan = None
+        routes = list(plan.routes) if plan is not None else []
+        management_routes = [route for route in routes if route.scope == "management"]
+        # 管理面：只检查实际生成的远程 HTTPS 管理路由。
+        for route in management_routes:
+            host = str(route.listen_host or "")
+            label_base = f"管理面入口 ({route.access_mode}) {host}:{route.listen_port}"
+            if str(route.protocol).lower() != "https":
+                report["management"]["errors"].append(
+                    f"{label_base} 协议不是 HTTPS（实际 {route.protocol}）"
+                )
+                continue
+            if not host or int(route.listen_port) <= 0:
+                report["management"]["errors"].append(f"{label_base} 缺少有效地址/端口")
+                continue
+            names = tuple(route.tls_names or route.hosts or (host,))
+            if not _tls_probe_name_covered(host, names):
+                report["management"]["errors"].append(
+                    f"{label_base} 证书名称未覆盖入口地址（{', '.join(names)}）"
+                )
+                continue
+            url_host = _tls_url_host(host)
+            targets.append(
+                {
+                    "category": "management",
+                    "label": f"{label_base} {route.protocol}://{url_host}:{route.listen_port}/",
+                    "url": f"https://{url_host}:{route.listen_port}/api/health",
+                    "kind": "https",
+                    "host": host,
+                }
+            )
+        if not management_routes and report["management"]["errors"]:
+            pass
+        elif not management_routes:
+            visibility = getattr(config, "visibility", None)
+            mgmt = getattr(visibility, "management", None)
+            scope = str(getattr(mgmt, "scope", "local") or "local")
+            if scope == "local":
+                # 本地管理：不探测远程 HTTPS 管理入口，只检查本地已存在的管理后端。
+                backend_host = "127.0.0.1"
+                backend_port = int(getattr(config, "managerPort", 17800))
+                targets.append(
+                    {
+                        "category": "management",
+                        "label": f"本地管理后端 http://{backend_host}:{backend_port}/",
+                        "url": f"http://{backend_host}:{backend_port}/api/health",
+                        "kind": "http",
+                        "host": backend_host,
+                        # W08-B06.1：本地管理后端由 manager on / doctor 负责，
+                        # 不作为网关 TLS 启动门禁（避免应用 HTTPS 健康时误阻断启动）。
+                        "local_management": True,
+                    }
+                )
+                report["management"]["detail"] = (
+                    f"管理范围为本地模式，不检查远程 HTTPS 管理入口；仅检查本地管理后端 {backend_host}:{backend_port}"
+                )
+                report["localManagement"]["detail"] = (
+                    f"本地管理后端 {backend_host}:{backend_port}（独立于网关 TLS 启动门禁）"
+                )
+            else:
+                report["management"]["detail"] = (
+                    f"管理范围为 {scope}，当前路由清单未生成远程 HTTPS 管理路由，跳过管理入口检查"
+                )
+        # 应用 HTTPS 入口：从实际清单推导私有/公开/本地 HTTPS 路由。
+        for route in sorted(
+            (r for r in routes if r.scope != "management"),
+            key=lambda r: (r.scope, r.listen_host, r.listen_port, r.entry_id),
+        ):
+            if str(route.protocol).lower() != "https":
+                continue
+            host = str(route.listen_host or "")
+            if not host or int(route.listen_port) <= 0:
+                report["application"]["errors"].append(
+                    f"应用入口 {route.entry_id} 缺少有效地址/端口"
+                )
+                continue
+            names = tuple(route.tls_names or route.hosts or (host,))
+            if not _tls_probe_name_covered(host, names):
+                report["application"]["errors"].append(
+                    f"应用入口 {route.entry_id} ({host}:{route.listen_port}) "
+                    f"证书名称未覆盖入口地址（{', '.join(names)}）"
+                )
+                continue
+            url_host = _tls_url_host(host)
+            aliases = tuple(route.aliases or ())
+            if aliases:
+                path = f"/{aliases[0]}/"
+            elif route.path_prefix and str(route.path_prefix) != "/":
+                path = str(route.path_prefix)
+                if not path.startswith("/"):
+                    path = "/" + path
+                if not path.endswith("/"):
+                    path += "/"
+            else:
+                path = "/"
+            targets.append(
+                {
+                    "category": "application",
+                    "label": f"应用 HTTPS 入口 {route.entry_id} https://{url_host}:{route.listen_port}{path}",
+                    "url": f"https://{url_host}:{route.listen_port}{path}",
+                    "kind": "https",
+                    "host": host,
+                    "scope": route.scope,
+                    "instance_id": route.instance_id,
+                }
+            )
+        if not any(t.get("category") == "application" for t in targets) and not report["application"]["errors"]:
+            report["application"]["detail"] = "当前路由清单未生成应用 HTTPS 入口，跳过应用入口检查"
+
+    def _run_https(target: dict) -> str | None:
+        label = target["label"]
+        url = target["url"]
+        last_reason: object = None
+        for attempt in range(attempts):
+            context = make_https_ssl_context(workspace)
+            try:
+                with urlopen_direct(url, timeout=timeout, ssl_context=context):
+                    pass
+                return None
+            except urllib.error.HTTPError:
+                return None
+            except (urllib.error.URLError, OSError, TimeoutError) as exc:
+                reason = getattr(exc, "reason", exc)
+                if isinstance(reason, (ssl.SSLCertVerificationError, ssl.CertificateError)):
+                    if not caddy_root_cert_path(workspace).is_file():
+                        last_reason = reason
+                        if attempt < attempts - 1:
+                            time_mod.sleep(retry_delay)
+                        continue
+                    return (
+                        f"{label} 证书验证失败（{reason}）——不降级明文，"
+                        "请检查 run/caddy-data 证书状态后重试 `lwa gateway on`"
+                    )
+                last_reason = reason
+                if attempt < attempts - 1:
+                    time_mod.sleep(retry_delay)
+        return f"{label} 不可达（{last_reason}）"
+
+    def _run_http_local(target: dict) -> str | None:
+        label = target["label"]
+        url = target["url"]
+        last_reason: object = None
+        for attempt in range(attempts):
+            try:
+                with urlopen_direct(url, timeout=timeout):
+                    pass
+                return None
+            except urllib.error.HTTPError:
+                return None
+            except (urllib.error.URLError, OSError, TimeoutError) as exc:
+                last_reason = getattr(exc, "reason", exc)
+                if attempt < attempts - 1:
+                    time_mod.sleep(retry_delay)
+        return f"{label} 不可达（{last_reason}）"
+
+    for target in targets:
+        if target.get("local_management") and not include_local_management:
+            continue
+        category = target["category"]
+        if target.get("kind") == "http":
+            error = _run_http_local(target)
+        else:
+            error = _run_https(target)
+        record = {
+            "label": target["label"],
+            "url": target["url"],
+            "host": target.get("host"),
+            "ok": error is None,
+        }
+        if error:
+            record["error"] = error
+            report[category]["errors"].append(error)
+            if target.get("local_management"):
+                report["localManagement"]["errors"].append(error)
+        report[category]["targets"].append(record)
+        if target.get("local_management"):
+            report["localManagement"]["targets"].append(record)
+
+    for category in ("management", "application"):
+        section = report[category]
+        if section["errors"]:
+            section["status"] = "fail"
+        elif section["targets"]:
+            section["status"] = "ok"
+        else:
+            section["status"] = "skipped"
+    local_section = report["localManagement"]
+    if local_section["errors"]:
+        local_section["status"] = "fail"
+    elif local_section["targets"]:
+        local_section["status"] = "ok"
+    else:
+        local_section["status"] = "skipped"
+    report["errors"] = list(report["management"]["errors"]) + list(
+        report["application"]["errors"]
+    )
+    # 静态路由/证书模型错误仍属门禁；仅排除本地管理 HTTP 后端不可达。
+    local_management_errors = {
+        error
+        for target in targets
+        if target.get("local_management")
+        for error in report[target["category"]]["errors"]
+        if error.startswith(str(target.get("label") or ""))
+    }
+    report["gateErrors"] = [
+        error for error in report["errors"] if error not in local_management_errors
+    ]
+    return report
+
+
 def verify_tls_entries(
     workspace,
     config,
@@ -326,7 +666,7 @@ def verify_tls_entries(
     timeout: float = 5.0,
     retry_delay: float = 1.0,
 ) -> str | None:
-    """W04b：TLS 入口证书验证（错误证书/不可达 → 错误消息；TLS 层健康返回 None）。
+    """W04b/W08-B06：TLS 入口证书验证（错误证书/不可达 → 错误消息；TLS 层健康返回 None）。
 
     ``attempts/timeout/retry_delay`` 可调：doctor 等交互场景传小值避免长阻塞
     （启动路径默认最坏 5 次 × 5s；doctor 用 2 × 2s）。
@@ -340,64 +680,24 @@ def verify_tls_entries(
     失败（Caddy 未就绪，短暂重试）与证书校验失败（立即）才报错。
     manager 自身健康由 doctor / manager on 的 wait_for_health 负责。
 
-    BUG-716：别名入口（存在别名片段时）也纳入验证，使 doctor 文案与
-    实际探测范围一致。
+    BUG-716/W08-B06：旧工作区保持管理面 9443 + 别名入口探测；新模型按实际
+    路由清单中的管理面/应用 HTTPS 入口（协议/地址/端口/证书名称）分别核实。
     """
-    from local_webpage_access.config import tls_enabled
-
-    if not tls_enabled(config):
-        return None
-    import ssl
-    import time as time_mod
-    import urllib.error
-
-    from local_webpage_access.probe import urlopen_direct
-    from local_webpage_access.static_gateway import (
-        caddy_root_cert_path,
-        make_https_ssl_context,
+    report = verify_tls_entries_report(
+        workspace,
+        config,
+        attempts=attempts,
+        timeout=timeout,
+        retry_delay=retry_delay,
+        include_local_management=False,
     )
-
-    probes = {
-        f"管理面入口 https://127.0.0.1:{config.managerTlsPort}/":
-            f"https://127.0.0.1:{config.managerTlsPort}/api/health",
-    }
-    alias_confs = sorted(workspace.static_aliases.glob("*.conf"))
-    if alias_confs:
-        first_alias = alias_confs[0].stem
-        probes[f"别名入口 https://127.0.0.1:{config.gatewayTlsPort}/{first_alias}/"] = (
-            f"https://127.0.0.1:{config.gatewayTlsPort}/{first_alias}/"
-        )
-    for label, url in probes.items():
-        last_reason: object = None
-        for attempt in range(attempts):
-            # BUG-719（首启竞态）：internal CA 在 Caddy 加载配置时才生成——
-            # 每次尝试重建验证上下文，root.crt 落盘后的下一次尝试即可通过。
-            context = make_https_ssl_context(workspace)
-            try:
-                with urlopen_direct(url, timeout=timeout, ssl_context=context):
-                    pass  # 2xx/3xx/4xx：TLS 层已证明可用
-                break
-            except urllib.error.HTTPError:
-                break  # 任何 HTTP 响应（含 502/503 反代上游未起）= TLS 层健康
-            except (urllib.error.URLError, OSError, TimeoutError) as exc:
-                reason = getattr(exc, "reason", exc)
-                if isinstance(reason, (ssl.SSLCertVerificationError, ssl.CertificateError)):
-                    if not caddy_root_cert_path(workspace).is_file():
-                        # 根证书尚未落盘：上下文里只有系统 CA，验证必失败——
-                        # 属首启竞态而非真证书错误，按可重试处理。
-                        last_reason = reason
-                        if attempt < attempts - 1:
-                            time_mod.sleep(retry_delay)
-                        continue
-                    return (
-                        f"{label} 证书验证失败（{reason}）——不降级明文，"
-                        "请检查 run/caddy-data 证书状态后重试 `lwa gateway on`"
-                    )
-                last_reason = reason
-                if attempt < attempts - 1:
-                    time_mod.sleep(retry_delay)  # Caddy 刚拉起，监听尚在绑定
-        else:
-            return f"{label} 不可达（{last_reason}）"
+    if not report.get("enabled"):
+        return None
+    errors = report.get("gateErrors")
+    if errors is None:
+        errors = report.get("errors") or []
+    if errors:
+        return "; ".join(str(item) for item in errors)
     return None
 
 

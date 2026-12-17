@@ -9,7 +9,7 @@ from typing import Any
 
 import typer
 
-from local_webpage_access.cli._common import log, open_workspace_registry
+from local_webpage_access.cli._common import log, open_workspace_registry, open_workspace_registry_readonly
 from local_webpage_access.errors import LwaError
 
 
@@ -362,8 +362,12 @@ def doctor_cmd(
         typer.echo(json_mod.dumps(payload, ensure_ascii=False, indent=2))
 
     try:
-        ws, config, _reg = open_workspace_registry()
-        _reg.close()  # doctor 自行打开 registry
+        from local_webpage_access.config import load_config
+        from local_webpage_access.paths import require_workspace
+
+        # W08-6：doctor 为只读诊断，不打开/迁移/写 registry；run_doctor 内部只读打开。
+        ws = require_workspace()
+        config = load_config(ws)
         report = run_doctor(ws, config, instance_id=instance_id, access_review=access)
         cap_payload: dict[str, Any] | None = None
 
@@ -492,7 +496,7 @@ def capabilities_cmd(
     from local_webpage_access.capability import collect_capability_report
 
     try:
-        ws, config, reg = open_workspace_registry()
+        ws, config, reg = open_workspace_registry_readonly()
         reg.close()
         report = collect_capability_report(
             workspace_root=ws.root,

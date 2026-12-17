@@ -350,7 +350,7 @@ def test_round6_tailscale_dual_stack_probe_timeout_split_and_cert_subjects(
         monkeypatch.setattr(socket, "create_connection", lambda *a, **k: (_ for _ in ()).throw(TimeoutError()))
         assert set(apply_mod._check_loopback_listeners(plan)) == {
             "100.64.0.8:8443",
-            "fd7a:115c:a1e0::8:8443",
+            "[fd7a:115c:a1e0::8]:8443",
         }
 
         text = render_plan_config(plan, admin_port=20199, global_options=["auto_https disable_redirects", "skip_install_trust"])
@@ -1052,6 +1052,12 @@ def test_round6_review_tailscale_ipv6_self_connect_refused_prunes_only_ipv6(
         return _ReadySocket()
 
     monkeypatch.setattr(socket, "create_connection", fake_connect)
+    # W08：监听核实现要求确认归属本工作区 Caddy；本测试只验证 IPv6 自连失败
+    # 时仅裁剪 IPv6 路由，因此模拟其余地址归属本工作区网关。
+    monkeypatch.setattr(
+        "local_webpage_access.visibility_apply.gateway_listener_owned",
+        lambda *_a, **_k: True,
+    )
 
     def current_runtime() -> dict[str, str]:
         text = gw._main.read_text(encoding="utf-8")
