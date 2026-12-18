@@ -2182,7 +2182,13 @@ def review_access(workspace: Workspace, config: Config, registry: Registry) -> A
                 or entry.get("possiblyPublic")
                 or entry.get("unfinishedOperations")
                 or entry.get("status")
-                in ("residual_public", "retract_failed", "retracted_pending", "recovery_required")
+                in (
+                    "residual_public",
+                    "retract_failed",
+                    "retracted_pending",
+                    "retracted_reserved",
+                    "recovery_required",
+                )
                 or str(entry.get("identityState") or "") == "recovery_required"
             ):
                 continue
@@ -2210,7 +2216,12 @@ def _apply_visibility_review(
     for warning in entry.get("addressWarnings") or []:
         rep.findings.append(str(warning))
     entry_status = str(entry.get("status") or "")
-    if entry_status in ("retracted_pending", "residual_public", "retract_failed"):
+    if entry_status in (
+        "retracted_pending",
+        "retracted_reserved",
+        "residual_public",
+        "retract_failed",
+    ):
         rep.findings.append(
             f"可见范围状态 {entry_status}：{entry.get('reason') or ''}"
         )

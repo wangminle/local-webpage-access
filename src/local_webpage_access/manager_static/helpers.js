@@ -211,17 +211,26 @@
     } catch (_) { return ""; }
   };
 
+  // 双授权的两个入口可以使用不同的端口、路径和协议。仅旧模型允许替换主机名。
+  LWA.privateEntryUrl = function (i, mode) {
+    var scope = mode === "tailscale" ? "tailscale" : "lan";
+    var scopes = i.visibilityPrivateScopes;
+    if (!Array.isArray(scopes) || scopes.indexOf(scope) < 0) return "";
+    var value = (i.visibilityPrivateUrls || {})[scope];
+    return typeof value === "string" && /^https?:\/\//i.test(value) ? value : "";
+  };
+
   LWA.urlHtml = function (i, mode, tailscaleIp) {
-    if (mode === "tailscale") {
-      // 派生显示对象，不修改后端实例地址；此模式下隐藏本机与LAN候选。
-      // 可见范围模型只允许已授权 Tailscale 的实例改写主机名，避免把仅授权
-      // LAN 的实例错拼成 Tailscale 链接。
-      var scopes = Array.isArray(i.visibilityPrivateScopes)
-        ? i.visibilityPrivateScopes : null;
-      var allowTailscale = !scopes || scopes.indexOf("tailscale") >= 0;
+    if (Array.isArray(i.visibilityPrivateScopes)) {
+      var verified = LWA.privateEntryUrl(i, mode);
       i = Object.assign({}, i, {
-        lanUrl: allowTailscale ? LWA.tailscaleUrl(i.lanUrl, tailscaleIp) : "",
-        routeUrl: allowTailscale ? LWA.tailscaleUrl(i.routeUrl, tailscaleIp) : "",
+        lanUrl: "", hostLanUrl: "", routeUrl: verified,
+        localhostUrl: mode === "tailscale" ? "" : i.localhostUrl,
+      });
+    } else if (mode === "tailscale") {
+      i = Object.assign({}, i, {
+        lanUrl: LWA.tailscaleUrl(i.lanUrl, tailscaleIp),
+        routeUrl: LWA.tailscaleUrl(i.routeUrl, tailscaleIp),
         localhostUrl: "", hostLanUrl: "", lanReachability: "tailscale"
       });
     }
@@ -292,6 +301,7 @@
       );
     }
     var aliasHtml = "";
+    var privateEntryHtml = "";
     if (i.routeUrl) {
       // S2-05：别名守卫状态徽标（passed/failed/skipped + 原因），失败原因悬浮可见。
       var guardBadge = "";
@@ -311,17 +321,34 @@
         guardBadge = ' <em class="' + gCls + '" title="' + LWA.esc(gTitle) + '">' +
           LWA.esc(g) + "</em>";
       }
-      aliasHtml =
-        '<a href="' +
-        LWA.esc(i.routeUrl) +
-        '" target="_blank" rel="noopener" title="路径别名入口（推荐：按别名构建的应用只有此入口可用）">/' +
-        LWA.esc(i.routeHost || "") +
-        "/</a>" +
-        (hasAlias
-          ? ' <em class="alias-preferred" title="按别名构建的应用端口直达会白屏，请优先使用此入口">推荐</em>'
-          : "") +
-        guardBadge;
+      if (hasAlias) {
+        aliasHtml =
+          '<a href="' +
+          LWA.esc(i.routeUrl) +
+          '" target="_blank" rel="noopener" title="路径别名入口（推荐：按别名构建的应用只有此入口可用）">/' +
+          LWA.esc(i.routeHost) +
+          "/</a>" +
+          ' <em class="alias-preferred" title="按别名构建的应用端口直达会白屏，请优先使用此入口">推荐</em>' +
+          guardBadge;
+      } else {
+        // 无路径别名（如仅授权 Tailscale 的根路径私网入口）：不是路径别名，
+        // 不得渲染成 "//" 伪别名链接，按私网专用入口展示真实路径。
+        var entryLabel = "私网入口";
+        try {
+          var entryUrl = new URL(i.routeUrl);
+          var entryPath = entryUrl.pathname || "/";
+          if (entryPath && entryPath !== "/") entryLabel = entryPath;
+        } catch (_) { /* 非法 URL 时沿用通用标签 */ }
+        privateEntryHtml =
+          '<a href="' +
+          LWA.esc(i.routeUrl) +
+          '" target="_blank" rel="noopener" title="私网专用入口（独立网关端口，非路径别名）">' +
+          LWA.esc(entryLabel) +
+          "</a>" +
+          guardBadge;
+      }
     }
+    if (privateEntryHtml) primary.push(privateEntryHtml);
     if (!primary.length && !aliasHtml) return '<span class="cell-muted">—</span>';
     var html = "";
     if (primary.length) {

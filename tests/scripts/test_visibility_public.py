@@ -1850,14 +1850,17 @@ def test_w07_5_api_malformed_body_nested_public_private_string_and_partial(
             assert failed_body["possiblyPublic"] is True
             assert "demo" in failed_body["failed"]
 
-            # GET /outlet 在旧工作区缺 visibility 模型时必须返回 4xx 而不是 500。
+            # GET /outlet 在旧工作区缺 visibility 模型时保持只读 200 安全空出口，
+            # 与 GET /api/visibility 的 legacy 快照一致；写/预览仍返回 old_workspace。
             old_text = ws.config_path.read_text(encoding="utf-8")
             if "\nvisibility:" in old_text:
                 old_text = old_text.split("\nvisibility:", 1)[0] + "\n"
             ws.config_path.write_text(old_text, encoding="utf-8")
             res = client.get("/api/visibility/outlet")
-            assert res.status_code in (400, 409), res.text
-            assert res.json()["ok"] is False
+            assert res.status_code == 200, res.text
+            legacy_outlet = res.json()
+            assert legacy_outlet["model"] == "legacy" and legacy_outlet["legacy"] is True
+            assert legacy_outlet["enabled"] is False and legacy_outlet["dependencies"] == []
     finally:
         reg.close()
 
@@ -2849,3 +2852,556 @@ def test_manual_lan_refresh_calls_visibility_sync_once(
         assert calls == ["caddy"]
     finally:
         reg.close()
+
+
+# ---- W11 补充回归：出口依赖去重、纯私网空操作、私网来源元数据 ----
+
+
+def test_w11_outlet_disable_dedupes_instance_with_retained_port_reservation(env) -> None:
+    ws, reg, gateway = env
+    config = load_config(ws)
+    on = preview_outlet_change(ws, reg, True, config=config, gateway=gateway)
+    apply_outlet_change(
+        ws, reg, True, preview_digest=on["confirmationDigest"], config=config, gateway=gateway
+    )
+    config = load_config(ws)
+    # 发布 -> 单独撤回（旧端口保留）-> 换端口再发布：同一实例存在生效入口与保留记录。
+    p1 = preview_publish(
+        ws, reg, "blog", mode="loopback", listen_host="127.0.0.1", listen_port=41444,
+        config=config, gateway=gateway,
+    )
+    apply_publish(
+        ws, reg, "blog", mode="loopback", listen_host="127.0.0.1", listen_port=41444,
+        preview_digest=p1["confirmation_digest"], confirmed=True, config=config, gateway=gateway,
+    )
+    revoke_preview = preview_revoke_public(reg, "blog", config=config, gateway=gateway)
+    revoke_public_instance(
+        reg, "blog", preview_digest=revoke_preview["confirmation_digest"], confirmed=True,
+        gateway=gateway, config=config,
+    )
+    p2 = preview_publish(
+        ws, reg, "blog", mode="loopback", listen_host="127.0.0.1", listen_port=41447,
+        config=config, gateway=gateway,
+    )
+    apply_publish(
+        ws, reg, "blog", mode="loopback", listen_host="127.0.0.1", listen_port=41447,
+        preview_digest=p2["confirmation_digest"], confirmed=True, config=config, gateway=gateway,
+    )
+    off = preview_outlet_change(ws, reg, False, config=config, gateway=gateway)
+    deps = [d for d in off["dependencies"] if d.get("instance_id") == "blog"]
+    assert len(deps) >= 2
+    assert any(d.get("residual") for d in deps)
+    assert off["dependencyInstanceCount"] == 1
+    result = apply_outlet_change(
+        ws, reg, False, preview_digest=off["confirmationDigest"], confirmed=True,
+        config=load_config(ws), gateway=gateway, operation_id="op-w11-outlet-dedupe",
+    )
+    assert result["possiblyPublic"] is False, result
+    assert result["failed"] == {}
+    assert result["revoked"] == ["blog"]
+    assert get_instance_state(reg, "blog")["public_mode"] is None
+
+
+def test_w11_private_noop_apply_returns_changed_false_without_revision_or_gateway(env) -> None:
+    from local_webpage_access.visibility_service import apply_policy_change
+
+    ws, reg, gateway = env
+    config = load_config(ws)
+    before = get_instance_state(reg, "blog")
+    assert before is not None
+    target = InstanceVisibilityPolicy(private=list(before["private_scope"]))
+    preview = preview_instance_policy(reg, "blog", target, config=config, gateway=gateway)
+    assert preview["changed"] is False
+    assert preview["added"] == [] and preview["removed"] == []
+    applied_before = len(gateway.applied)
+    result = apply_policy_change(
+        reg, "blog", target, gateway=gateway,
+        preview_digest=preview["confirmation_digest"], confirmed=True, config=config,
+    )
+    assert result["changed"] is False
+    assert result["policy_revision"] == before["policy_revision"]
+    assert result["route_version"] == before["route_version"]
+    assert len(gateway.applied) == applied_before
+    after = get_instance_state(reg, "blog")
+    assert after["policy_revision"] == before["policy_revision"]
+    assert after["route_version"] == before["route_version"]
+
+
+def test_w11_private_scope_source_tracks_default_import_manual(env) -> None:
+    from local_webpage_access.visibility_status import collect_visibility_snapshot
+    from local_webpage_access.visibility_store import set_instance_policy
+
+    ws, reg, _gateway = env
+    config = load_config(ws)
+    default_state = get_instance_state(reg, "demo")
+    assert default_state["private_scope_source"] == "default"
+    set_instance_policy(
+        reg, "demo", InstanceVisibilityPolicy(private=["lan", "tailscale"], public=None)
+    )
+    manual_state = get_instance_state(reg, "demo")
+    assert manual_state["private_scope_source"] == "manual"
+    ensure_instance_identity(
+        reg, "imported", default_private=["tailscale"], private_source="import"
+    )
+    imported_state = get_instance_state(reg, "imported")
+    assert imported_state["private_scope_source"] == "import"
+    snap = collect_visibility_snapshot(
+        ws, config=config, registry=reg, runtime_loader=lambda: {"digest": "none"},
+        listener_checker=lambda _p: [], gateway_running=True,
+    )
+    demo_entry = snap["instances"]["demo"]
+    assert demo_entry["writable"] is True
+    assert demo_entry["privateScopeSource"] == "manual"
+    assert demo_entry["privateScopeSourceLabel"] == "手动配置"
+    imported_entry = snap["instances"]["imported"]
+    assert imported_entry["privateScopeSource"] == "import"
+    assert imported_entry["privateScopeSourceLabel"] == "导入参数"
+
+
+def test_w11_private_only_change_does_not_claim_public_history(env) -> None:
+    from local_webpage_access.visibility_service import apply_policy_change
+    from local_webpage_access.visibility_status import collect_visibility_snapshot
+
+    ws, reg, gateway = env
+    config = load_config(ws)
+    target = InstanceVisibilityPolicy(private=["lan", "tailscale"], public=None)
+    preview = preview_instance_policy(reg, "demo", target, config=config, gateway=gateway)
+    assert preview["changed"] is True
+    assert all(item.get("kind") != "public" for item in preview["added"] + preview["removed"])
+    applied = apply_policy_change(
+        reg, "demo", target, gateway=gateway,
+        preview_digest=preview["confirmation_digest"], confirmed=True, config=config,
+    )
+    assert applied["changed"] is True
+    snap = collect_visibility_snapshot(
+        ws, config=load_config(ws), registry=reg, runtime_loader=lambda: {"digest": "none"},
+        listener_checker=lambda _p: [], gateway_running=True,
+    )
+    entry = snap["instances"]["demo"]
+    assert entry["status"] == "not_published"
+    assert entry["possiblyPublic"] is False
+    assert "公网" not in entry["reason"] or "未授权公网入口" in entry["reason"]
+
+
+def test_w11_review_p1_noop_operation_id_and_mismatch_reapply(env) -> None:
+    from local_webpage_access.visibility_policy import VisibilityConflictError
+    from local_webpage_access.visibility_service import apply_policy_change
+    from local_webpage_access.visibility_store import get_operation
+
+    ws, reg, gateway = env
+    config = load_config(ws)
+    before = get_instance_state(reg, "blog")
+    assert before is not None
+    target = InstanceVisibilityPolicy(private=list(before["private_scope"]))
+    preview = preview_instance_policy(reg, "blog", target, config=config, gateway=gateway)
+    assert preview["changed"] is False
+    applied_before = len(gateway.applied)
+    result = apply_policy_change(
+        reg, "blog", target, gateway=gateway,
+        preview_digest=preview["confirmation_digest"], confirmed=True,
+        config=config, operation_id="op-noop-review",
+    )
+    assert result["changed"] is False
+    assert result["operation_id"] == "op-noop-review"
+    assert result["verified"] is False and result["gateway"] is None
+    assert len(gateway.applied) == applied_before
+    op = get_operation(reg, "op-noop-review")
+    assert op is not None and op["status"] == "succeeded" and op["stage"] == "no_change"
+    assert op["result"] and op["result"].get("changed") is False
+    replay = apply_policy_change(
+        reg, "blog", target, gateway=gateway,
+        preview_digest=preview["confirmation_digest"], confirmed=True,
+        config=config, operation_id="op-noop-review",
+    )
+    assert replay["idempotent"] is True and replay["changed"] is False
+    # 同一 operationId 换参数（不同目标/摘要）必须冲突，不能重放旧空操作。
+    other_target = InstanceVisibilityPolicy(private=["lan"])
+    other_preview = preview_instance_policy(
+        reg, "blog", other_target, config=config, gateway=gateway
+    )
+    with pytest.raises(VisibilityConflictError):
+        apply_policy_change(
+            reg, "blog", other_target, gateway=gateway,
+            preview_digest=other_preview["confirmation_digest"], confirmed=True,
+            config=config, operation_id="op-noop-review",
+        )
+    # 已保存策略与运行态失配（最近应用失败）时不得短路为无变化，必须允许重新应用修复。
+    state_file = ws.root / "run" / "visibility-gateway-state.json"
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_text(
+        json.dumps({"status": "failed", "stage": "apply_failed", "error": "boom"}),
+        encoding="utf-8",
+    )
+    mismatch_preview = preview_instance_policy(
+        reg, "blog", target, config=config, gateway=gateway
+    )
+    assert mismatch_preview["changed"] is True
+    assert mismatch_preview["effectiveMismatch"] is True
+    assert mismatch_preview["effectiveMismatchReasons"]
+    repaired = apply_policy_change(
+        reg, "blog", target, gateway=gateway,
+        preview_digest=mismatch_preview["confirmation_digest"], confirmed=True,
+        config=config, operation_id="op-reapply-review",
+    )
+    assert repaired["changed"] is True
+    assert len(gateway.applied) == applied_before + 1
+
+
+def test_w11_review_p1_null_public_clears_binding(env) -> None:
+    from local_webpage_access.manager_visibility_routes import _parse_instance_payload
+    from local_webpage_access.visibility_store import set_instance_policy
+
+    _ws, reg, _gateway = env
+    set_instance_policy(
+        reg,
+        "demo",
+        InstanceVisibilityPolicy(private=["lan"], public={"mode": "loopback", "protocol": "http"}),
+        public_binding={
+            "mode": "loopback",
+            "protocol": "http",
+            "address_family": "ipv4",
+            "listen_host": "127.0.0.1",
+            "listen_port": 42000,
+        },
+    )
+    for body in (
+        {"requested": {"private": ["lan"], "public": None}},
+        {"private": ["lan"], "public": None},
+        {"private": ["lan"], "public": False},
+    ):
+        policy, binding, explicit_public, preserved = _parse_instance_payload(body, reg, "demo")
+        assert policy.public is None, body
+        assert binding is None and explicit_public is False and preserved is None
+    with pytest.raises(ValueError):
+        _parse_instance_payload(
+            {"public": False, "mode": "loopback", "listenHost": "127.0.0.1", "listenPort": 42000},
+            reg,
+            "demo",
+        )
+    with pytest.raises(ValueError):
+        _parse_instance_payload(
+            {"public": None, "mode": "loopback", "listenHost": "127.0.0.1", "listenPort": 42000},
+            reg,
+            "demo",
+        )
+
+
+def test_w11_review_p1_outlet_dependency_precedence_and_uncertain_converges(env) -> None:
+    from local_webpage_access.visibility_publish import _outlet_dependency_list
+    from local_webpage_access.visibility_routes import RouteEntry, RoutePlan
+    from local_webpage_access.visibility_store import (
+        create_operation,
+        reserve_resource,
+    )
+
+    ws, reg, gateway = env
+    manifest = RoutePlan(
+        workspace_id="ws",
+        routes=(
+            RouteEntry(
+                entry_id="public-blog-41444",
+                workspace_id="ws",
+                scope="public",
+                access_mode="direct",
+                address_family="ipv4",
+                listen_host="127.0.0.1",
+                listen_port=41444,
+                protocol="http",
+                instance_id="blog",
+                instance_identity="id-blog",
+            ),
+        ),
+    )
+    deps = _outlet_dependency_list(
+        reg,
+        preloaded={
+            "grants": [],
+            "identities": {},
+            "operations": [{"kind": "visibility.set", "status": "failed"}],
+            "applyState": {"status": "unknown"},
+            "reservations": [
+                {
+                    "purpose": "public",
+                    "instance_id": "blog",
+                    "instance_identity": "id-blog",
+                    "port": 41444,
+                    "address_family": "ipv4",
+                    "listen_host": "127.0.0.1",
+                    "state": "reserved",
+                }
+            ],
+            "manifest": manifest,
+            "workspace": None,
+        },
+    )
+    same_endpoint = [
+        dep for dep in deps
+        if dep.get("instance_id") == "blog"
+        and dep.get("listen_port") == 41444
+        and dep.get("listen_host") == "127.0.0.1"
+    ]
+    assert len(same_endpoint) == 1
+    assert same_endpoint[0].get("reason") == "route_manifest_public"
+
+    # state_uncertain 下仅剩端口保留记录时，停用出口必须收敛，不能 409 死循环。
+    reserve_resource(
+        reg,
+        port=41445,
+        address_family="ipv4",
+        listen_host="127.0.0.1",
+        instance_id="ghost",
+        instance_identity="id-ghost",
+        purpose="public",
+        reason="old failed apply reservation",
+    )
+    create_operation(
+        reg,
+        operation_id="op-failed-set-review",
+        kind="visibility.set",
+        payload={"legacy": True},
+        status="failed",
+        stage="apply_failed",
+    )
+    state_file = ws.root / "run" / "visibility-gateway-state.json"
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_text(
+        json.dumps({"status": "unknown", "stage": "withdraw_failed"}),
+        encoding="utf-8",
+    )
+    cfg = load_config(ws)
+    off = preview_outlet_change(ws, reg, False, config=cfg, gateway=gateway)
+    assert any(
+        dep.get("instance_id") == "ghost"
+        and dep.get("reason") == "public_port_reservation"
+        for dep in off["dependencies"]
+    )
+    result = apply_outlet_change(
+        ws,
+        reg,
+        False,
+        preview_digest=off["confirmationDigest"],
+        confirmed=True,
+        config=load_config(ws),
+        gateway=gateway,
+        operation_id="op-outlet-reservation-converge",
+    )
+    assert result["failed"] == {}
+    assert result["possiblyPublic"] is False
+    assert result["revoked"] == []
+
+
+def test_w11_review_p2_revoke_noop_operation_and_workspace_hashes(env) -> None:
+    from local_webpage_access.visibility_manager import (
+        apply_application_default_change,
+        preview_application_default_change,
+    )
+    from local_webpage_access.visibility_policy import (
+        VisibilityConflictError,
+        workspace_visibility_revision,
+    )
+    from local_webpage_access.visibility_publish import preview_revoke_public
+    from local_webpage_access.visibility_store import get_operation, set_instance_policy
+
+    ws, reg, gateway = env
+    config = load_config(ws)
+    preview = preview_revoke_public(reg, "demo", config=config, gateway=gateway)
+    result = revoke_public_instance(
+        reg,
+        "demo",
+        preview_digest=preview["confirmation_digest"],
+        confirmed=True,
+        gateway=gateway,
+        config=config,
+        operation_id="op-revoke-noop-review",
+    )
+    assert result["changed"] is False
+    assert result["operation_id"] == "op-revoke-noop-review"
+    assert result["verified"] is False
+    op = get_operation(reg, "op-revoke-noop-review")
+    assert op is not None and op["status"] == "succeeded"
+    replay = revoke_public_instance(
+        reg,
+        "demo",
+        preview_digest=preview["confirmation_digest"],
+        confirmed=True,
+        gateway=gateway,
+        config=config,
+        operation_id="op-revoke-noop-review",
+    )
+    assert replay["idempotent"] is True and replay["changed"] is False
+    # 同一 operation_id 改参重放必须报冲突。
+    with pytest.raises(VisibilityConflictError):
+        revoke_public_instance(
+            reg,
+            "demo",
+            preview_digest=preview["confirmation_digest"],
+            confirmed=True,
+            gateway=gateway,
+            config=config,
+            operation_id="op-revoke-noop-review",
+            expected_revision=99,
+        )
+
+    # 无公网授权但路由清单残留公网路由时，revoke_public_instance 不得短路，必须进入网关清理。
+    from local_webpage_access.visibility_routes import (
+        RouteEntry,
+        RoutePlan,
+        write_route_manifest,
+    )
+    from local_webpage_access.visibility_service import preview_instance_policy
+
+    demo_state = get_instance_state(reg, "demo")
+    assert demo_state is not None
+    write_route_manifest(
+        ws,
+        RoutePlan(
+            workspace_id=demo_state["workspace_id"],
+            routes=(
+                RouteEntry(
+                    entry_id="pub-stale-demo",
+                    workspace_id=demo_state["workspace_id"],
+                    scope="public",
+                    access_mode="direct",
+                    protocol="http",
+                    address_family="ipv4",
+                    listen_host="203.0.113.10",
+                    listen_port=41234,
+                    upstream_port=18001,
+                    instance_id="demo",
+                    instance_identity=demo_state["identity"],
+                ),
+            ),
+        ),
+    )
+    stale_preview = preview_revoke_public(reg, "demo", config=config, gateway=gateway)
+    assert stale_preview["changed"] is True
+    before_calls = len(gateway.applied)
+    cleanup = revoke_public_instance(
+        reg,
+        "demo",
+        preview_digest=stale_preview["confirmation_digest"],
+        confirmed=True,
+        gateway=gateway,
+        config=config,
+    )
+    assert cleanup["changed"] is True
+    assert len(gateway.applied) > before_calls
+
+    # 私网双范围（lan + tailscale）单边缺失路由时，preview 必须识别为失配（changed=True）。
+    set_instance_policy(
+        reg,
+        "demo",
+        {"private": ["lan", "tailscale"], "public": None},
+        private_source="default",
+    )
+    # 仅改回相同 lanNetworks 不得覆写 private_scope_source；真实变更才标 manual。
+    set_instance_policy(
+        reg,
+        "demo",
+        {"private": ["lan", "tailscale"], "public": None, "lanNetworks": ["192.168.1.0/24"]},
+        private_source="default",
+    )
+    assert get_instance_state(reg, "demo")["private_scope_source"] == "default"
+    set_instance_policy(
+        reg,
+        "demo",
+        {"private": ["lan", "tailscale"], "public": None, "lanNetworks": ["192.168.1.0/24"]},
+    )
+    assert get_instance_state(reg, "demo")["private_scope_source"] == "default"
+    set_instance_policy(
+        reg,
+        "demo",
+        {"private": ["lan", "tailscale"], "public": None, "lanNetworks": ["10.0.0.0/24"]},
+    )
+    assert get_instance_state(reg, "demo")["private_scope_source"] == "manual"
+    demo_state2 = get_instance_state(reg, "demo")
+    assert demo_state2 is not None
+    write_route_manifest(
+        ws,
+        RoutePlan(
+            workspace_id=demo_state2["workspace_id"],
+            routes=(
+                RouteEntry(
+                    entry_id="priv-lan-only",
+                    workspace_id=demo_state2["workspace_id"],
+                    scope="private",
+                    access_mode="lan",
+                    protocol="http",
+                    address_family="ipv4",
+                    listen_host="192.168.1.2",
+                    listen_port=18080,
+                    upstream_port=18001,
+                    instance_id="demo",
+                    instance_identity=demo_state2["identity"],
+                ),
+            ),
+        ),
+    )
+    priv_pv = preview_instance_policy(
+        reg,
+        "demo",
+        {"private": ["lan", "tailscale"], "public": None, "lanNetworks": ["10.0.0.0/24"]},
+        config=config,
+        gateway=gateway,
+    )
+    assert priv_pv["changed"] is True
+    assert priv_pv["effectiveMismatch"] is True
+    assert any("tailscale" in w for w in (priv_pv.get("effectiveMismatchReasons") or []))
+
+    # 工作区写入幂等哈希必须包含 expected_revision / confirmed。
+    target_private = list(config.visibility.applicationDefault.private)
+    defaults_preview = preview_application_default_change(ws, target_private, config=config)
+    rev = workspace_visibility_revision(config)
+    first = apply_application_default_change(
+        ws,
+        target_private,
+        preview_digest=defaults_preview["confirmation_digest"],
+        config=config,
+        operation_id="op-defaults-hash-review",
+        expected_revision=rev,
+        confirmed=False,
+    )
+    assert first["operation_id"] == "op-defaults-hash-review"
+    with pytest.raises(VisibilityConflictError):
+        apply_application_default_change(
+            ws,
+            target_private,
+            preview_digest=defaults_preview["confirmation_digest"],
+            config=load_config(ws),
+            operation_id="op-defaults-hash-review",
+            expected_revision=rev + 1,
+            confirmed=False,
+        )
+    on = preview_outlet_change(ws, reg, True, config=config, gateway=gateway)
+    apply_outlet_change(
+        ws,
+        reg,
+        True,
+        preview_digest=on["confirmationDigest"],
+        confirmed=True,
+        expected_revision=rev,
+        config=config,
+        gateway=gateway,
+        operation_id="op-outlet-hash-review",
+    )
+    with pytest.raises(VisibilityConflictError):
+        apply_outlet_change(
+            ws,
+            reg,
+            True,
+            preview_digest=on["confirmationDigest"],
+            confirmed=True,
+            expected_revision=rev + 1,
+            config=load_config(ws),
+            gateway=gateway,
+            operation_id="op-outlet-hash-review",
+        )
+
+    # 仅修改 lanNetworks 也会把私网来源标记为手动配置。
+    set_instance_policy(
+        reg,
+        "demo",
+        InstanceVisibilityPolicy(private=["lan"], lanNetworks=["10.0.0.0/8"]),
+    )
+    state = get_instance_state(reg, "demo")
+    assert state is not None and state["private_scope_source"] == "manual"

@@ -575,6 +575,7 @@ def initialize_import_visibility(
         workspace_id=workspace_id,
         source_identity=source_identity,
         default_private=list(policy.private),
+        private_source="import" if explicit is not None else "default",
     )
     mark_workspace_model_ready(registry)
     with contextlib.suppress(Exception):
@@ -896,6 +897,104 @@ def _validate_alias_arg(alias: Any) -> str | None:
     return alias
 
 
+def _instance_effective_route_mismatch(
+    workspace: Any,
+    instance_id: str,
+    identity: str,
+    current_public: dict[str, Any] | None,
+    target_policy: InstanceVisibilityPolicy,
+) -> tuple[bool, list[str]]:
+    """检查已保存策略与路由清单/最近应用状态是否失配，失配时必须允许重新应用修复。"""
+    if workspace is None:
+        return False, []
+    from local_webpage_access.visibility_apply import read_apply_state
+    from local_webpage_access.visibility_routes import load_route_manifest
+
+    try:
+        manifest = load_route_manifest(workspace)
+    except Exception:  # noqa: BLE001 — 读取失败按缺失处理并在有应用记录时视为失配
+        manifest = None
+    try:
+        apply_state = read_apply_state(workspace)
+    except Exception:  # noqa: BLE001
+        apply_state = None
+    if manifest is None and not apply_state:
+        return False, []
+    reasons: list[str] = []
+    if isinstance(apply_state, dict):
+        if apply_state.get("block_reuse"):
+            reasons.append("最近应用处于 block_reuse 阻塞状态")
+        status = str(apply_state.get("status") or "").strip()
+        if status and status != "verified":
+            reasons.append(f"最近应用状态为 {status}，未核实生效")
+    if manifest is None:
+        reasons.append("路由清单缺失，需重新应用核实")
+        return True, reasons
+    public_routes = [
+        route
+        for route in manifest.routes
+        if route.scope == "public"
+        and str(route.instance_id or "") == instance_id
+        and (
+            not identity
+            or not route.instance_identity
+            or str(route.instance_identity) == identity
+        )
+    ]
+    if current_public is not None:
+        mode = str(current_public.get("mode") or "")
+        protocol = str(current_public.get("protocol") or "http")
+        host = str(current_public.get("listen_host") or "")
+        try:
+            port = int(current_public.get("listen_port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        family = str(current_public.get("address_family") or "")
+        matched = [
+            route
+            for route in public_routes
+            if route.access_mode == mode
+            and route.protocol == protocol
+            and (not host or route.listen_host == host)
+            and (not port or int(route.listen_port) == port)
+            and (not family or route.address_family == family)
+        ]
+        if len(matched) != 1:
+            reasons.append("已保存公网授权与路由清单不一致（路由缺失或失配）")
+    elif public_routes:
+        reasons.append("路由清单仍残留未授权的公网路由")
+    private_routes = [
+        route
+        for route in manifest.routes
+        if route.scope == "private"
+        and str(route.instance_id or "") == instance_id
+        and (
+            not identity
+            or not route.instance_identity
+            or str(route.instance_identity) == identity
+        )
+    ]
+    target_private = list(target_policy.private)
+    target_private_set = set(target_private)
+    manifest_private_modes = {
+        str(route.access_mode or "").strip()
+        for route in private_routes
+        if str(route.access_mode or "").strip() in {"lan", "tailscale"}
+    }
+    if target_private and not private_routes:
+        reasons.append("私网授权缺少对应路由")
+    elif target_private_set and manifest_private_modes:
+        missing_modes = sorted(target_private_set - manifest_private_modes)
+        extra_modes = sorted(manifest_private_modes - target_private_set)
+        if missing_modes:
+            reasons.append("私网授权缺少对应路由（" + ", ".join(missing_modes) + "）")
+        if extra_modes:
+            reasons.append("路由清单仍残留未授权私网路由（" + ", ".join(extra_modes) + "）")
+    if not target_private and private_routes:
+        reasons.append("路由清单仍残留私网路由")
+    return bool(reasons), reasons
+
+
 def preview_instance_policy(
     registry: Any,
     instance_id: str,
@@ -1025,6 +1124,9 @@ def preview_instance_policy(
         if new_public is not None:
             added.append({"kind": "public", **new_public})
 
+    current_declared_mode = state.get("public_mode") or None
+    target_declared_mode = new_public["mode"] if new_public is not None else None
+    stale_identity_public_mode = current_declared_mode != target_declared_mode
     if new_public is not None and public_changed and not blocked_reasons:
         assert config is not None or config is None
         reason = forbidden_port_reason(
@@ -1052,6 +1154,13 @@ def preview_instance_policy(
     )
     content_revision = _instance_revision(registry, instance_id)
     manifest_target = manifest_target_fingerprint(workspace, instance_id)
+    effective_mismatch, effective_mismatch_reasons = _instance_effective_route_mismatch(
+        workspace,
+        instance_id,
+        identity,
+        current_public,
+        policy,
+    )
     _visibility_cfg = getattr(config, "visibility", None)
     route_config = {
         "gatewayTls": getattr(config, "gatewayTls", None),
@@ -1126,6 +1235,11 @@ def preview_instance_policy(
         "public_binding": new_public,
         "added": added,
         "removed": removed,
+        "changed": bool(
+            added or removed or stale_identity_public_mode or effective_mismatch
+        ),
+        "effectiveMismatch": effective_mismatch,
+        "effectiveMismatchReasons": effective_mismatch_reasons,
         "requires_confirmation": requires_confirmation,
         "blocked": bool(blocked_reasons),
         "blocked_reasons": blocked_reasons,
@@ -1288,6 +1402,52 @@ def apply_policy_change(
             "缩减可见范围、切换或新增公网入口需要显式确认",
             code=VisibilityServiceCode.CONFIRMATION_REQUIRED,
         )
+    if fresh.get("changed") is False:
+        noop_result = {
+            "operation_id": op_id,
+            "instance_id": instance_id,
+            "instance_identity": state.get("identity"),
+            "policy_revision": int(state["policy_revision"]),
+            "route_version": int(state["route_version"]),
+            "added": [],
+            "removed": [],
+            "public_binding": fresh["public_binding"],
+            "private": list(fresh["target_policy"].get("private") or []),
+            "verified": False,
+            "gateway": None,
+            "idempotent": False,
+            "changed": False,
+            "note": "策略没有变化，未修改授权、未调用网关，也未重新核实网关生效状态",
+        }
+        if existing_op is None:
+            create_operation(
+                registry,
+                operation_id=op_id,
+                kind="visibility.set",
+                payload=payload,
+                request_hash=request_hash,
+                instance_id=instance_id,
+                instance_identity=state.get("identity"),
+                expected_revision=expected_revision,
+                stage="no_change",
+                status="succeeded",
+            )
+            update_operation(
+                registry,
+                op_id,
+                stage="no_change",
+                status="succeeded",
+                result=noop_result,
+            )
+        else:
+            update_operation(
+                registry,
+                op_id,
+                stage="no_change",
+                status="succeeded",
+                result=noop_result,
+            )
+        return noop_result
 
     if existing_op is None:
         create_operation(
@@ -1513,6 +1673,7 @@ def apply_policy_change(
                 "verified": True,
                 "gateway": {"applied": True, "pureRetraction": True},
                 "idempotent": False,
+                "changed": True,
             }
             update_operation(
                 registry,
@@ -1703,6 +1864,7 @@ def apply_policy_change(
             "verified": verified,
             "gateway": gateway_result if isinstance(gateway_result, dict) else None,
             "idempotent": False,
+            "changed": True,
         }
         try:
             update_operation(
@@ -2150,6 +2312,7 @@ def create_restored_authorization_context(
         source_identity=source_identity,
         default_private=list(default_private or []),
         force_new=True,
+        private_source="restored",
     )
     review_required = snapshot_public or host_mismatch
     op_id: str | None = None

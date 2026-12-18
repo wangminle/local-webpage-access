@@ -27,11 +27,13 @@ from local_webpage_access.visibility_policy import (
 )
 
 # ---- merged imports ----
+from contextlib import contextmanager
 import json
-import threading
 from typer.testing import CliRunner
 from local_webpage_access.cli import app
 from local_webpage_access.cli import access as access_cli
+from local_webpage_access.visibility_agent import ConfirmationContext, validate_agent_confirmation
+from tests.scripts._fixtures_visibility import FakeVisibilityGateway
 from local_webpage_access.config import new_workspace_config_text
 from local_webpage_access.models import DesiredState
 from local_webpage_access.models import InstanceManifest
@@ -637,27 +639,9 @@ def test_apply_management_change_rejects_unchecked_remote_entry(tmp_path: Path) 
 
 # ---- merged from test_visibility_cli_preview.py ----
 
-class FakeGateway:
+class FakeGateway(FakeVisibilityGateway):
     def __init__(self, *, fail: bool = False) -> None:
-        self.fail = fail
-        self.applied: list[dict] = []
-        self.verified: list[dict] = []
-        self._lock = threading.Lock()
-
-    def apply_visibility(self, plan: dict) -> dict:
-        with self._lock:
-            self.applied.append(plan)
-        if self.fail:
-            raise RuntimeError("gateway reload failed")
-        return {"applied": True, "operation_id": plan["operation_id"]}
-
-    def verify_visibility(self, plan: dict, result: dict) -> dict:
-        with self._lock:
-            self.verified.append({"plan": plan, "result": result})
-        return {"ok": True}
-
-    def rollback_visibility(self, plan: dict) -> None:
-        return None
+        super().__init__(fail=fail, record_on_fail=True, fail_message="gateway reload failed")
 
 
 @pytest.fixture()
@@ -912,31 +896,7 @@ def test_cli_query_is_readonly_and_public_outlet_command_cleanup(cli_env) -> Non
 
 # ---- merged from test_visibility_interfaces.py ----
 
-class FakeGateway__visibility_interfaces:
-    def __init__(self) -> None:
-        self.applied: list[dict] = []
-        self._lock = threading.Lock()
-
-    def apply_visibility(self, plan: dict) -> dict:
-        with self._lock:
-            self.applied.append(plan)
-        return {"applied": True, "operation_id": plan.get("operation_id")}
-
-    def verify_visibility(self, plan: dict, result: dict) -> dict:
-        return {"ok": True}
-
-    def rollback_visibility(self, plan: dict) -> None:
-        return None
-
-    def apply_management_route(self, *, target_policy=None) -> dict:
-        scope = getattr(target_policy, "scope", None) or (target_policy or {}).get("scope", "local")
-        self.applied.append({"kind": "management", "scope": scope})
-        return {
-            "applied": True,
-            "newEntryVerified": True,
-            "oldEntryCleanup": "verified_removed",
-            "planDigest": "fake",
-        }
+FakeGateway__visibility_interfaces = FakeVisibilityGateway
 
 
 def _api_state(ws: Workspace, iid: str = "demo") -> dict | None:
@@ -1222,7 +1182,7 @@ def test_outlet_and_instance_policy_public_publish_revoke_api(api_env) -> None:
         "/api/visibility/instances/demo/apply",
         json={**pub_body, "previewDigest": "stale", "confirmed": True},
     )
-    assert res.status_code in (400, 409)
+    assert res.status_code == 409, res.text
     assert _api_state(ws).get("public_mode") is None
     res = client.post(
         "/api/visibility/instances/demo/apply",
@@ -1236,7 +1196,7 @@ def test_outlet_and_instance_policy_public_publish_revoke_api(api_env) -> None:
         "/api/visibility/instances/demo/apply",
         json={**pub_body, "previewDigest": pub_digest, "confirmed": True},
     )
-    assert res.status_code in (400, 409)
+    assert res.status_code == 409, res.text
 
     # 撤回公网预览→确认；私网保留
     res = client.post("/api/visibility/instances/demo/revoke", json={"preview": True})
@@ -1296,7 +1256,8 @@ def test_concurrent_tab_stale_preview_conflict(api_env) -> None:
             "confirmed": True,
         },
     )
-    assert res.status_code in (200, 400, 409)
+    assert res.status_code == 409, res.text
+    assert res.json().get("ok") is False
     # 只要状态被改变，stale_digest 就不能再应用为旧目标之外的其它目标；
     # 明确验证过期摘要不会把策略改回 lan 以外或绕过摘要校验。
     state_before = _api_state(ws)["private_scope"]
@@ -1304,7 +1265,7 @@ def test_concurrent_tab_stale_preview_conflict(api_env) -> None:
         "/api/visibility/instances/demo/apply",
         json={"private": ["tailscale"], "previewDigest": stale_digest, "confirmed": True},
     )
-    assert res.status_code in (400, 409)
+    assert res.status_code == 409, res.text
     assert _api_state(ws)["private_scope"] == state_before
 
 
@@ -1728,40 +1689,7 @@ def test_public_args_reject_non_integer_listen_port(bad_port) -> None:
 
 # ---- merged from test_visibility_w10_fixes.py ----
 
-class FakeGateway__visibility_w10_fixes:
-    def __init__(self) -> None:
-        self.applied: list[dict] = []
-        self.verified: list[dict] = []
-        self.rolled_back: list[dict] = []
-        self.fail = False
-        self._lock = threading.Lock()
-
-    def apply_visibility(self, plan: dict) -> dict:
-        if self.fail:
-            raise RuntimeError("gateway failure injected")
-        with self._lock:
-            self.applied.append(plan)
-        return {"applied": True, "operation_id": plan.get("operation_id")}
-
-    def verify_visibility(self, plan: dict, result: dict) -> dict:
-        with self._lock:
-            self.verified.append({"plan": plan, "result": result})
-        return {"ok": True}
-
-    def rollback_visibility(self, plan: dict) -> dict:
-        with self._lock:
-            self.rolled_back.append(plan)
-        return {"ok": True, "verified": True, "rolledBack": True}
-
-    def apply_management_route(self, *, target_policy=None) -> dict:
-        scope = getattr(target_policy, "scope", None) or "local"
-        self.applied.append({"kind": "management", "scope": scope})
-        return {
-            "applied": True,
-            "newEntryVerified": True,
-            "oldEntryCleanup": "verified_removed",
-            "planDigest": "fake",
-        }
+FakeGateway__visibility_w10_fixes = FakeVisibilityGateway
 
 
 def _seed(reg: Registry, ws: Workspace, iid: str = "demo", *, private=("lan",), host_port=21001):
@@ -2324,7 +2252,7 @@ def test_bug1299_api_rejects_non_integer_port_revision_and_bad_alias(api_env__vi
         "/api/visibility/instances/demo/preview",
         json={"private": ["lan"], "expectedRevision": 99},
     )
-    assert res.status_code in (400, 409), res.text
+    assert res.status_code == 409, res.text
     assert res.json()["ok"] is False
 
 
@@ -2675,14 +2603,20 @@ def test_bug1307_error_status_maps_by_business_code_and_recover_not_500(api_env_
     stale_blocked.code = "stale_preview"
     assert visibility_error_status(missing) == visibility_error_status(missing_blocked)
     assert visibility_error_status(stale) == visibility_error_status(stale_blocked)
-    assert visibility_error_status(missing) in (400, 409)
-    assert visibility_error_status(stale) in (400, 409)
+    assert visibility_error_status(missing) == 409
+    assert visibility_error_status(stale) == 409
     assert visibility_error_code(missing_blocked) == "missing_confirmation"
 
     res = client.post("/api/visibility/recover", json={})
-    assert res.status_code in (400, 409), res.text
+    assert res.status_code == 409, res.text
     assert res.status_code != 500
     assert res.json()["error"]["code"] == "missing_confirmation"
+    res = client.post(
+        "/api/visibility/recover",
+        json={"confirmed": True, "unknownField": 1},
+    )
+    assert res.status_code == 400, res.text
+    assert res.json()["error"]["code"] == "invalid_request"
 
 
 # ---- BUG-1308：CLI 文本预览展示差异与阻断理由 --------------------------------
@@ -2873,46 +2807,7 @@ def test_bug1311_unconfirmed_cli_request_does_not_create_operation(tmp_path: Pat
 
 # ---- merged from test_visibility_w10_round2_fixes.py ----
 
-class FakeGateway__visibility_w10_round2_fixes:
-    def __init__(self) -> None:
-        self.applied: list[dict] = []
-        self.verified: list[dict] = []
-        self.rolled_back: list[dict] = []
-        self.fail = False
-        self.recover_error: Exception | None = None
-        self._lock = threading.Lock()
-
-    def apply_visibility(self, plan: dict) -> dict:
-        if self.fail:
-            raise RuntimeError("gateway failure injected")
-        with self._lock:
-            self.applied.append(plan)
-        return {"applied": True, "operation_id": plan.get("operation_id")}
-
-    def verify_visibility(self, plan: dict, result: dict) -> dict:
-        with self._lock:
-            self.verified.append({"plan": plan, "result": result})
-        return {"ok": True}
-
-    def rollback_visibility(self, plan: dict) -> dict:
-        with self._lock:
-            self.rolled_back.append(plan)
-        return {"ok": True, "verified": True, "rolledBack": True}
-
-    def apply_management_route(self, *, target_policy=None) -> dict:
-        scope = getattr(target_policy, "scope", None) or "local"
-        self.applied.append({"kind": "management", "scope": scope})
-        return {
-            "applied": True,
-            "newEntryVerified": True,
-            "oldEntryCleanup": "verified_removed",
-            "planDigest": "fake",
-        }
-
-    def recover_blocked_routes(self, **kwargs) -> dict:
-        if self.recover_error is not None:
-            raise self.recover_error
-        return {"recovered": True}
+FakeGateway__visibility_w10_round2_fixes = FakeVisibilityGateway
 
 
 def _seed__visibility_w10_round2_fixes(
@@ -3610,10 +3505,16 @@ def test_manager_visibility_routes_strict_bodies_review_preflight_and_errors(
     client, ws, _token, gateway, app = api_env__visibility_w10_round2_fixes
     reg = app.state.registry
 
-    # 应用默认值禁止 public 与 mode
+    # 应用默认值禁止 public 与 mode；未知/大小写/空白变体归类为 400 而非 403 public
     r = client.post("/api/visibility/defaults/preview", json={"public": True})
     assert r.status_code == 403, r.text
     assert r.json()["error"]["code"] == "public_forbidden"
+    r = client.post("/api/visibility/defaults/preview", json={"private": ["public"]})
+    assert r.status_code == 403, r.text
+    for bad_scope in ("LAN", " lan ", "vpn", "PUBLIC"):
+        r = client.post("/api/visibility/defaults/preview", json={"private": [bad_scope]})
+        assert r.status_code == 400, (bad_scope, r.text)
+        assert r.json()["error"]["code"] != "public_forbidden"
     r = client.post(
         "/api/visibility/defaults/preview", json={"private": ["lan"], "mode": "direct"}
     )
@@ -3873,3 +3774,496 @@ def test_manager_entry_lines_local_scope_no_fake_lan(tmp_path: Path, monkeypatch
     assert "visibility set lan" in flat
     assert "192.168." not in flat
     assert "0.0.0.0" not in flat
+
+
+# ---- merged from test_visibility_w10_isolation.py ----
+
+
+@contextmanager
+def _w10_iso_workspace(root):
+    init_workspace(root, start_manager=False)
+    ws = Workspace(root)
+    registry = Registry(ws.db_path)
+    registry.open()
+    try:
+        yield ws, registry
+    finally:
+        registry.close()
+
+
+def _w10_iso_release(ws, registry):
+    from local_webpage_access import visibility_store as _store
+
+    return _store.release_reservation(
+        registry,
+        workspace=ws,
+        port=0,
+        alias="album",
+        verified_clear=True,
+        confirmed_by="maintainer",
+        release_reason="cleanup",
+        release_evidence={
+            "active_connections": 0,
+            "backend_clear": True,
+            "external_mapping": "confirmed_removed",
+        },
+    )
+
+
+def _w10_iso_reserve(registry):
+    from local_webpage_access import visibility_store as _store
+
+    _store.reserve_resource(registry, port=0, alias="album", instance_id="demo", reason="retracted")
+
+
+def _w10_iso_host_owner():
+    from local_webpage_access import visibility_store as _store
+
+    conn = _store._host_connect()
+    try:
+        row = conn.execute(
+            "SELECT workspace_id FROM host_visibility_reservations "
+            "WHERE alias='album' AND state='reserved'"
+        ).fetchone()
+        return row[0] if row else None
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_release_never_clears_other_workspace(tmp_path, replay):
+    with _w10_iso_workspace(tmp_path / "a") as (a, ra), _w10_iso_workspace(tmp_path / "b") as (_, rb):
+        if replay:
+            _w10_iso_reserve(ra)
+            _w10_iso_release(a, ra)
+        _w10_iso_reserve(rb)
+        if replay:
+            assert _w10_iso_release(a, ra)["state"] == "released"
+        else:
+            with pytest.raises(VisibilityBlockedError):
+                _w10_iso_release(a, ra)
+        assert _w10_iso_host_owner() == rb.get_or_create_workspace_id()
+
+
+def test_release_local_failure_keeps_host_reservation(tmp_path):
+    with _w10_iso_workspace(tmp_path / "a") as (ws, reg):
+        _w10_iso_reserve(reg)
+        with reg.txn() as tx:
+            tx.execute(
+                "CREATE TEMP TRIGGER fail_release BEFORE UPDATE ON visibility_reservations "
+                "BEGIN SELECT RAISE(ABORT, 'local failure'); END"
+            )
+        from local_webpage_access.errors import RegistryError
+
+        with pytest.raises(RegistryError, match="local failure"):
+            _w10_iso_release(ws, reg)
+        assert _w10_iso_host_owner() == reg.get_or_create_workspace_id()
+        with reg.txn() as tx:
+            tx.execute("DROP TRIGGER fail_release")
+        assert _w10_iso_release(ws, reg)["state"] == "released"
+        assert _w10_iso_host_owner() is None
+
+
+def test_release_blocks_corrupt_manifest(tmp_path):
+    with _w10_iso_workspace(tmp_path / "a") as (ws, reg):
+        _w10_iso_reserve(reg)
+        manifest = ws.root / "static-gateway" / "visibility-routes.json"
+        manifest.parent.mkdir(exist_ok=True)
+        manifest.write_text("{", encoding="utf-8")
+        with pytest.raises(VisibilityBlockedError, match="清单"):
+            _w10_iso_release(ws, reg)
+        assert _w10_iso_host_owner() == reg.get_or_create_workspace_id()
+
+
+def test_management_rejects_unscoped_preview(tmp_path):
+    with _w10_iso_workspace(tmp_path / "a") as (ws, _):
+        current = load_config(ws).visibility.management
+        preview = preview_management_change(current, current)
+        with pytest.raises(VisibilityPolicyError, match="过期"):
+            apply_management_change(ws, current, preview_digest=preview["confirmationDigest"])
+
+
+@pytest.mark.parametrize("source", ["127.0.0.1%bad", "[127.0.0.1", "[[::1]]", "::1%bad"])
+def test_agent_requires_well_formed_loopback(source):
+    ctx = ConfirmationContext(
+        channel="local_trusted",
+        trusted_local=True,
+        operator_kind="maintainer",
+        token_valid=True,
+        request_source=source,
+        loopback=True,
+    )
+    assert not validate_agent_confirmation(ctx)["allowed"]
+
+
+@pytest.mark.parametrize("kind", ["management", "defaults", "outlet"])
+def test_first_workspace_operation_replays_after_id_assignment(tmp_path, kind):
+    from local_webpage_access import visibility_store as _store
+    from local_webpage_access.visibility_manager import (
+        apply_application_default_change,
+        preview_application_default_change,
+    )
+    from local_webpage_access.visibility_publish import apply_outlet_change, preview_outlet_change
+
+    with _w10_iso_workspace(tmp_path / "a") as (ws, reg):
+        if kind == "management":
+            target = load_config(ws).visibility.management
+            preview = preview_management_change(target, target, workspace=ws)
+            fn, args = apply_management_change, (ws, target)
+        elif kind == "defaults":
+            preview = preview_application_default_change(ws, ["lan"])
+            fn, args = apply_application_default_change, (ws, ["lan"])
+        else:
+            preview = preview_outlet_change(ws, reg, False)
+            fn, args = apply_outlet_change, (ws, reg, False)
+        kwargs = dict(operation_id="first", preview_digest=preview["confirmationDigest"])
+        if kind == "outlet":
+            kwargs["gateway"] = object()
+        fn(*args, **kwargs)
+        assert fn(*args, **kwargs)["idempotent"] is True
+        assert len(_store.list_operations(reg)) == 1
+
+
+# ---- W11 修复回归：公网保留 / 乐观锁 / 旧工作区只读 / API 版本 / 快照字段 ------
+
+
+def test_w11_private_update_preserves_existing_public_grant(api_env) -> None:
+    from local_webpage_access.visibility_store import list_grants
+
+    client, ws, _token, _gateway, app = api_env
+    _enable_outlet(client)
+    publish = {
+        "private": ["lan"],
+        "mode": "loopback",
+        "listenHost": "127.0.0.1",
+        "listenPort": 43110,
+    }
+    pv = client.post("/api/visibility/instances/demo/preview", json=publish)
+    assert pv.status_code == 200, pv.text
+    ap = client.post(
+        "/api/visibility/instances/demo/apply",
+        json={
+            **publish,
+            "previewDigest": pv.json()["preview"]["confirmation_digest"],
+            "confirmed": True,
+        },
+    )
+    assert ap.status_code == 200, ap.text
+    assert _api_state(ws)["public_mode"] == "loopback"
+
+    # 私网变更（缺省 public/mode）必须保留现有公网绑定，不静默撤回。
+    pv = client.post(
+        "/api/visibility/instances/demo/preview",
+        json={"private": ["lan", "tailscale"]},
+    )
+    assert pv.status_code == 200, pv.text
+    preview = pv.json()["preview"]
+    assert preview["target_policy"]["public"]["mode"] == "loopback"
+    assert preview["current_public_binding"]["mode"] == "loopback"
+    assert not any(item.get("kind") == "public" for item in preview["removed"])
+    assert any(
+        item.get("kind") == "private" and item.get("scope") == "tailscale"
+        for item in preview["added"]
+    )
+    ap = client.post(
+        "/api/visibility/instances/demo/apply",
+        json={
+            "private": ["lan", "tailscale"],
+            "previewDigest": preview["confirmation_digest"],
+            "confirmed": True,
+        },
+    )
+    assert ap.status_code == 200, ap.text
+    state = _api_state(ws)
+    assert state["private_scope"] == ["lan", "tailscale"]
+    assert state["public_mode"] == "loopback"
+    grants = [
+        g
+        for g in list_grants(app.state.registry, instance_id="demo")
+        if g.get("scope") == "public" and g.get("status") == "active"
+    ]
+    assert grants and int(grants[0]["listen_port"]) == 43110
+
+    # requested 结构的缺省 public 同样保留。
+    pv = client.post(
+        "/api/visibility/instances/demo/preview",
+        json={"requested": {"private": ["lan"]}},
+    )
+    assert pv.status_code == 200, pv.text
+    preview = pv.json()["preview"]
+    assert preview["target_policy"]["public"]["mode"] == "loopback"
+    assert not any(item.get("kind") == "public" for item in preview["removed"])
+
+
+def test_bug1347_management_preview_checks_target_tls(api_env) -> None:
+    client, ws, *_ = api_env
+    before = ws.config_path.read_bytes()
+    preview = client.post(
+        "/api/visibility/management/preview",
+        json={"target": {"scope": "lan", "networks": ["192.168.1.0/24"]}},
+    ).json()["preview"]
+    assert preview["blocked"] and preview["blockedReasons"]
+    transport = preview["managementTransport"]
+    assert transport["requiresHttps"] and not transport["ready"]
+    assert transport["port"] == load_config(ws).managerTlsPort
+    assert "rootCertPath" not in transport
+    assert ws.config_path.read_bytes() == before
+
+
+def test_w11_workspace_revision_optimistic_lock_and_api_contract(api_env) -> None:
+    client, ws, _token, _gateway, _app = api_env
+    res = client.get("/api/visibility")
+    assert res.status_code == 200, res.text
+    assert res.headers.get("X-LWA-API-Version") == "1"
+    snap = res.json()
+    rev = snap["workspaceRevision"]
+    assert isinstance(rev, int) and rev >= 1
+    assert snap["revision"] == rev and snap["visibilityRevision"] == rev
+    assert snap["localRecoveryUrl"].startswith("http://127.0.0.1:")
+    assert snap["localRecoveryAvailable"] is True and snap["localRecoveryHint"]
+    transport = snap["managementTransport"]
+    assert isinstance(transport, dict) and "requiresHttps" in transport
+    demo = snap["instances"]["demo"]
+    assert isinstance(demo["lanNetworks"], list)
+    assert isinstance(demo["availableAliases"], list)
+    assert "noRouteReason" in demo
+    assert demo["policyRevision"] >= 1
+
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    assert health.json()["apiVersion"] == "1"
+    assert health.headers.get("X-LWA-API-Version") == "1"
+
+    previews = (
+        ("/api/visibility/defaults/preview", {"private": ["lan"]}),
+        ("/api/visibility/management/preview", {"target": {"scope": "local", "networks": []}}),
+        ("/api/visibility/outlet/preview", {"enabled": True}),
+    )
+    for path, payload in previews:
+        ok = client.post(path, json={**payload, "expectedRevision": rev})
+        assert ok.status_code == 200, (path, ok.text)
+        stale = client.post(path, json={**payload, "expectedRevision": rev + 1})
+        assert stale.status_code == 409, (path, stale.text)
+        assert stale.json()["error"]["code"] == "stale_preview"
+
+    bad = client.post(
+        "/api/visibility/defaults/preview",
+        json={"private": ["lan"], "expectedRevision": True},
+    )
+    assert bad.status_code == 400
+    r = client.post(
+        "/api/visibility/outlet/preview",
+        json={"enabled": True, "expectedRevision": 0},
+    )
+    assert r.status_code == 400
+
+    pv = client.post(
+        "/api/visibility/defaults/preview",
+        json={"private": ["lan", "tailscale"], "expectedRevision": rev},
+    )
+    assert pv.status_code == 200, pv.text
+    digest = pv.json()["preview"]["confirmationDigest"]
+    body = {
+        "private": ["lan", "tailscale"],
+        "previewDigest": digest,
+        "expectedRevision": rev,
+        "operationId": "op-w11-rev",
+    }
+    first = client.post("/api/visibility/defaults/apply", json=body)
+    assert first.status_code == 200, first.text
+    rev2 = client.get("/api/visibility").json()["workspaceRevision"]
+    assert rev2 != rev
+    replay = client.post("/api/visibility/defaults/apply", json=body)
+    assert replay.status_code == 200 and replay.json().get("idempotent") is True
+
+    stale_preview = client.post(
+        "/api/visibility/defaults/preview",
+        json={"private": ["lan"], "expectedRevision": rev},
+    )
+    assert stale_preview.status_code == 409
+    fresh = client.post(
+        "/api/visibility/defaults/preview",
+        json={"private": ["lan"], "expectedRevision": rev2},
+    )
+    assert fresh.status_code == 200
+    fresh_digest = fresh.json()["preview"]["confirmationDigest"]
+    stale_apply = client.post(
+        "/api/visibility/defaults/apply",
+        json={
+            "private": ["lan"],
+            "previewDigest": fresh_digest,
+            "expectedRevision": rev,
+            "operationId": "op-w11-rev-stale",
+        },
+    )
+    assert stale_apply.status_code == 409
+    assert stale_apply.json()["error"]["code"] == "stale_preview"
+    assert ws.config_path.exists()
+
+
+def test_w11_legacy_readonly_gets_and_unified_old_workspace_errors(tmp_path: Path) -> None:
+    import sqlite3
+
+    from local_webpage_access.manager_visibility_routes import (
+        visibility_error_code,
+        visibility_error_status,
+    )
+    from local_webpage_access.visibility_policy import (
+        VisibilityBlockedError,
+        VisibilityPolicyError,
+    )
+
+    assert visibility_error_status(VisibilityPolicyError("旧工作区尚未启用可见范围新模型")) == 409
+    assert visibility_error_code(VisibilityPolicyError("旧工作区尚未启用可见范围新模型")) == "old_workspace"
+    assert visibility_error_status(VisibilityBlockedError("工作区未启用可见范围新模型")) == 409
+    assert visibility_error_code(VisibilityBlockedError("工作区未启用可见范围新模型")) == "old_workspace"
+    assert visibility_error_status(sqlite3.OperationalError("no such table: visibility_grants")) == 409
+    assert visibility_error_code(sqlite3.OperationalError("no such table: visibility_grants")) == "old_workspace"
+
+    root = tmp_path / "legacy-w11-ws"
+    ws = Workspace(root)
+    ws.ensure_workspace_dirs()
+    ws.config_path.write_text("staticGateway: builtin\nmanagerPort: 17800\n", encoding="utf-8")
+    reg = Registry(ws.db_path)
+    reg.open()
+    try:
+        reg.upsert_from_manifest(
+            InstanceManifest(
+                id="demo",
+                name="Demo",
+                version="1",
+                kind=Kind.STATIC,
+                runtime=Runtime.SHARED_STATIC,
+                servingMode=ServingMode.SHARED_STATIC,
+                resourceProfile=ResourceProfile.TINY,
+                static=StaticConfig(hostPort=21001),
+                desiredState=DesiredState.STOPPED,
+                status=Status.STOPPED,
+            )
+        )
+        config = load_config(ws)
+        token = ensure_token(ws)
+        app = create_app(ws, config, reg, token=token)
+        with TestClient(
+            app,
+            client=("127.0.0.1", 45678),
+            base_url="http://127.0.0.1:17800",
+            headers={"Origin": "http://127.0.0.1:17800"},
+        ) as client:
+            snap = client.get("/api/visibility")
+            assert snap.status_code == 200, snap.text
+            assert snap.json()["model"] == "legacy"
+            doctor = client.get("/api/visibility/doctor")
+            assert doctor.status_code == 200, doctor.text
+            outlet = client.get("/api/visibility/outlet")
+            assert outlet.status_code == 200, outlet.text
+            assert outlet.json()["legacy"] is True
+            assert outlet.json()["enabled"] is False
+            inst = client.get("/api/visibility/instances/demo")
+            assert inst.status_code == 200, inst.text
+            assert inst.json()["managed"] is False
+
+            for path, payload in (
+                ("/api/visibility/instances/demo/preview", {"private": ["lan"]}),
+                (
+                    "/api/visibility/instances/demo/apply",
+                    {"private": ["lan"], "previewDigest": "x", "confirmed": True},
+                ),
+                ("/api/visibility/defaults/preview", {"private": ["lan"]}),
+                ("/api/visibility/defaults/preview", {"private": ["lan"], "expectedRevision": 99}),
+                ("/api/visibility/defaults/apply", {"private": ["lan"], "previewDigest": "x"}),
+                ("/api/visibility/management/preview", {"target": {"scope": "local", "networks": []}}),
+                (
+                    "/api/visibility/management/apply",
+                    {"target": {"scope": "local", "networks": []}, "previewDigest": "x", "confirmed": True},
+                ),
+                ("/api/visibility/outlet/preview", {"enabled": True}),
+                ("/api/visibility/outlet/preview", {"enabled": True, "expectedRevision": 99}),
+                ("/api/visibility/outlet/apply", {"enabled": True, "previewDigest": "x"}),
+                ("/api/visibility/instances/demo/revoke", {"preview": True, "expectedRevision": 99}),
+                ("/api/visibility/instances/demo/complete-review", {"reviewedBy": "alice"}),
+                ("/api/visibility/reservations/release", {"port": 41000, "confirmed": True}),
+                ("/api/visibility/preflight", {"instanceId": "demo"}),
+            ):
+                r = client.post(path, json=payload)
+                assert r.status_code == 409, (path, r.status_code, r.text)
+                assert r.json()["error"]["code"] == "old_workspace", (path, r.text)
+            # 参数校验优先于旧工作区判断，仍返回 400。
+            bad = client.post("/api/visibility/instances/demo/preview", json={"unknownField": 1})
+            assert bad.status_code == 400
+            assert client.get("/api/health").json()["apiVersion"] == "1"
+    finally:
+        reg.close()
+
+
+def test_w11_readonly_get_catches_operational_error(api_env, monkeypatch) -> None:
+    import sqlite3
+
+    import local_webpage_access.visibility_status as status_mod
+    from local_webpage_access.manager_api import create_app
+
+    client, ws, token, _gateway, app = api_env
+    # 复用现有 workspace/registry 创建一个新 app，并让快照采集抛出缺少旧表错误。
+    monkeypatch.setattr(
+        status_mod,
+        "collect_visibility_snapshot",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            sqlite3.OperationalError("no such table: visibility_grants")
+        ),
+    )
+    broken = create_app(ws, load_config(ws), app.state.registry, token=token)
+    with TestClient(
+        broken,
+        client=("127.0.0.1", 45678),
+        base_url="http://127.0.0.1:17800",
+        headers={"Origin": "http://127.0.0.1:17800"},
+    ) as c:
+        for path in ("/api/visibility", "/api/visibility/doctor", "/api/visibility/outlet"):
+            r = c.get(path)
+            assert r.status_code == 409, (path, r.status_code, r.text)
+            assert r.json()["error"]["code"] == "old_workspace"
+
+
+def test_management_change_rollback_failure_does_not_claim_rolled_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_webpage_access import config_edit
+
+    root = tmp_path / "ws-rollback-fail"
+    init_workspace(root, start_manager=False)
+    ws = Workspace(root)
+    _enable_management_tls(ws)
+    config = load_config(ws)
+    target = ManagementPolicy(scope="lan", networks=["192.168.1.0/24"])
+    preview = preview_management_change(
+        config.visibility.management,
+        target,
+        workspace=ws,
+        session_source="127.0.0.1",
+        session_kind="local",
+    )
+    real_save = config_edit.save_workspace_visibility
+    calls = {"count": 0}
+
+    def flaky_save(workspace, policy, *, expected_digest=None):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise RuntimeError("disk full while restoring old management policy")
+        return real_save(workspace, policy, expected_digest=expected_digest)
+
+    monkeypatch.setattr(config_edit, "save_workspace_visibility", flaky_save)
+    with pytest.raises(VisibilityPolicyError) as exc_info:
+        apply_management_change(
+            ws,
+            target,
+            preview_digest=preview["confirmationDigest"],
+            confirmed=True,
+            verify_entry=lambda entry: "new entry unreachable",
+        )
+    message = str(exc_info.value)
+    assert "已回滚原管理范围" not in message
+    assert "回滚未完全确认" in message
+    assert "恢复原配置失败" in message
+    assert getattr(exc_info.value, "code", "") == "management_rollback_unconfirmed"
+    # 回滚写盘失败：配置停留在已写入的目标范围，错误文案必须如实提示。
+    assert load_config(ws).visibility.management.scope == "lan"

@@ -23,6 +23,7 @@ from local_webpage_access.visibility_policy import (
     digest_payload,
     validate_listen_target,
     validate_public_mode,
+    workspace_visibility_revision,
 )
 from local_webpage_access.visibility_runtime import caddy_available, uses_visibility_model
 from local_webpage_access.visibility_service import (
@@ -197,7 +198,7 @@ def _outlet_dependency_list(
     pre = preloaded or {}
 
     dependencies: list[dict[str, Any]] = []
-    seen: set[tuple[Any, ...]] = set()
+    by_key: dict[tuple[Any, ...], tuple[int, dict[str, Any]]] = {}
 
     def add(dep: dict[str, Any]) -> None:
         key = (
@@ -207,9 +208,22 @@ def _outlet_dependency_list(
             str(dep.get("listen_host") or ""),
             int(dep.get("listen_port") or 0),
         )
-        if key in seen:
+        is_plain_reservation = bool(
+            dep.get("residual") and dep.get("reason") == "public_port_reservation"
+        )
+        if key in by_key:
+            index, existing = by_key[key]
+            existing_is_plain_reservation = bool(
+                existing.get("residual")
+                and existing.get("reason") == "public_port_reservation"
+            )
+            # 同一端点若同时有端口保留与真实残留路由/身份/未完成操作，
+            # 以后者为准，避免真实路由被端口保留条目吞掉而跳过撤回。
+            if existing_is_plain_reservation and not is_plain_reservation:
+                dependencies[index] = dep
+                by_key[key] = (index, dep)
             return
-        seen.add(key)
+        by_key[key] = (len(dependencies), dep)
         dependencies.append(dep)
 
     # 1) pending/active/revoking 公网授权。
@@ -507,9 +521,15 @@ def outlet_status(
                 listening_status = "not_listening"
             else:
                 listening_status = "unknown"
+    active_instance_ids = {
+        str(dep.get("instance_id"))
+        for dep in deps
+        if dep.get("instance_id") and not dep.get("residual")
+    }
     return {
         "enabled": enabled,
         "dependencies": deps,
+        "dependencyInstanceCount": len(active_instance_ids),
         "empty": len(deps) == 0,
         "capability": outlet_capability(config),
         "publicListening": public_listening,
@@ -564,6 +584,13 @@ def preview_outlet_change(
         "changed": bool(current != target or needs_revocation),
         "needsRevocation": needs_revocation,
         "dependencies": dependencies,
+        "dependencyInstanceCount": len(
+            {
+                str(dep.get("instance_id"))
+                for dep in dependencies
+                if dep.get("instance_id") and not dep.get("residual")
+            }
+        ),
         "requiresConfirmation": requires_confirmation,
         "blocked": bool(blocked_reasons),
         "blockedReasons": blocked_reasons,
@@ -630,8 +657,18 @@ def _apply_outlet_change_locked(
         }
     revoked: list[str] = []
     failed: dict[str, str] = {}
+    # 同一实例可能同时存在“生效授权”与旧端口保留等残留条目：按实例去重后
+    # 只撤回一次；仅端口保留记录不触发撤回（由停用后的残留复检与网关同步处理），
+    # 其余残留（身份 public_mode/路由清单/未完成操作）仍需撤回以收敛状态。
+    revoke_targets: list[str] = []
     for dep in preview["dependencies"]:
-        iid = dep["instance_id"]
+        if dep.get("residual") and dep.get("reason") == "public_port_reservation":
+            continue
+        iid = str(dep.get("instance_id") or "")
+        if not iid or iid in revoke_targets:
+            continue
+        revoke_targets.append(iid)
+    for iid in revoke_targets:
         try:
             if gateway is None:
                 raise VisibilityBlockedError("缺少网关适配器，无法撤回专用监听")
@@ -668,6 +705,10 @@ def _apply_outlet_change_locked(
             remaining_deps = []
             failed["_residual_check"] = f"残留依赖复检失败：{exc}"
         for dep in remaining_deps:
+            # 纯端口保留不阻止出口停用收敛：保留记录由状态/支持区继续追踪释放，
+            # 若监听仍开放会由下方 verify_retracted_listener 明确拦截。
+            if dep.get("residual") and dep.get("reason") == "public_port_reservation":
+                continue
             iid = str(dep.get("instance_id") or "_residual")
             failed.setdefault(
                 iid,
@@ -732,6 +773,7 @@ def apply_outlet_change(
     config: Any = None,
     gateway: Any = None,
     operation_id: str | None = None,
+    expected_revision: int | None = None,
 ) -> dict[str, Any]:
     """启停工作区逻辑出口；停用时逐实例撤回公网授权并保留私网。"""
     import uuid
@@ -749,6 +791,8 @@ def apply_outlet_change(
         "workspace": scope,
         "enabled": bool(enabled),
         "preview_digest": preview_digest or None,
+        "confirmed": bool(confirmed),
+        "expected_revision": expected_revision,
     }
     request_hash = digest_payload(op_payload)
     op_id = operation_id or f"vis-outlet-{uuid.uuid4().hex[:12]}"
@@ -767,6 +811,11 @@ def apply_outlet_change(
             )
     cfg, raw_digest = load_visibility_config_snapshot(workspace)
     visibility = _load_visibility(cfg)
+
+    if expected_revision is not None and workspace_visibility_revision(cfg) != expected_revision:
+        raise _confirmation_error(
+            "工作区可见范围已变更，请重新预览后再确认", "stale_preview"
+        )
     preview = preview_outlet_change(workspace, registry, enabled, config=cfg, gateway=gateway)
     if not preview_digest:
         raise _confirmation_error("出口变更缺少预览确认摘要，请先执行预览", "missing_confirmation")
@@ -1375,24 +1424,56 @@ def revoke_public_instance(
         )
         if preview["confirmation_digest"] != preview_digest:
             raise _confirmation_error("撤回公开实例预览已过期，请重新预览", "stale_preview")
-        return {
-            "operation_id": operation_id or f"vis-revoke-{instance_id}-{uuid.uuid4().hex[:12]}",
-            "instance_id": instance_id,
-            "instance_identity": state["identity"],
-            "policy_revision": int(state["policy_revision"]),
-            "route_version": int(state["route_version"]),
-            "added": [],
-            "removed": [],
-            "public_binding": None,
-            "verified": True,
-            "gateway": None,
-            "idempotent": False,
-            "changed": False,
-            "public": False,
-            "private": list(target.private),
-            "oldBindingRetained": False,
-            "note": "实例当前未公开公网，无旧绑定需要保留；未修改授权",
-        }
+        if preview.get("changed") is False:
+            from local_webpage_access.visibility_store import create_operation, update_operation
+
+            noop_op_id = operation_id or f"vis-revoke-{instance_id}-{uuid.uuid4().hex[:12]}"
+            noop_payload = {
+                "instance_id": instance_id,
+                "requested": target.model_dump(mode="json"),
+                "public_binding": {},
+                "preview_digest": preview_digest,
+                "expected_revision": expected_revision,
+                "alias": None,
+            }
+            noop_result = {
+                "operation_id": noop_op_id,
+                "instance_id": instance_id,
+                "instance_identity": state["identity"],
+                "policy_revision": int(state["policy_revision"]),
+                "route_version": int(state["route_version"]),
+                "added": [],
+                "removed": [],
+                "public_binding": None,
+                "verified": False,
+                "gateway": None,
+                "idempotent": False,
+                "changed": False,
+                "public": False,
+                "private": list(target.private),
+                "oldBindingRetained": False,
+                "note": "实例当前未公开公网，无旧绑定需要保留；未修改授权",
+            }
+            create_operation(
+                registry,
+                operation_id=noop_op_id,
+                kind="visibility.set",
+                payload=noop_payload,
+                request_hash=digest_payload(noop_payload),
+                instance_id=instance_id,
+                instance_identity=state["identity"],
+                expected_revision=expected_revision,
+                stage="no_change",
+                status="succeeded",
+            )
+            update_operation(
+                registry,
+                noop_op_id,
+                stage="no_change",
+                status="succeeded",
+                result=noop_result,
+            )
+            return noop_result
     result = apply_policy_change(
         registry,
         instance_id,

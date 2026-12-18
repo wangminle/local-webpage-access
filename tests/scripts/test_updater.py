@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -1589,3 +1590,209 @@ def test_update_access_review_debounce_reports_persistent_failure(
     assert step.extra is not None
     assert step.extra.get("accessReviewAttempts") == 5
     assert step.extra.get("accessReviewPassedOnAttempt") is None
+
+
+# ---- update_continuation 内部接力入口全分支测试 ------------------------------
+
+
+def _run_continuation_with_stdin(
+    monkeypatch,
+    capsys,
+    stdin_text: str,
+    *,
+    env_flag: str | None = "1",
+) -> tuple[int, str, str]:
+    import io
+
+    from local_webpage_access import update_continuation as uc
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(stdin_text))
+    if env_flag is None:
+        monkeypatch.delenv("LWA_UPDATE_CONTINUATION", raising=False)
+    else:
+        monkeypatch.setenv("LWA_UPDATE_CONTINUATION", env_flag)
+    with pytest.raises(SystemExit) as exc_info:
+        uc.main()
+    captured = capsys.readouterr()
+    return int(exc_info.value.code), captured.out, captured.err
+
+
+def test_update_continuation_refuses_bad_json_schema_and_env(monkeypatch, capsys) -> None:
+    from local_webpage_access import update_continuation as uc
+
+    code, _, err = _run_continuation_with_stdin(monkeypatch, capsys, "{bad-json")
+    assert code == uc.EXIT_REFUSED and "JSON" in err
+
+    code, _, err = _run_continuation_with_stdin(monkeypatch, capsys, "[]")
+    assert code == uc.EXIT_REFUSED and "非对象" in err
+
+    code, _, err = _run_continuation_with_stdin(
+        monkeypatch, capsys, json.dumps({"schemaVersion": 99})
+    )
+    assert code == uc.EXIT_REFUSED and "schemaVersion" in err
+
+    code, _, err = _run_continuation_with_stdin(
+        monkeypatch, capsys, json.dumps({"schemaVersion": 1}), env_flag=None
+    )
+    assert code == uc.EXIT_REFUSED and "环境标记" in err
+
+
+def test_update_continuation_refuses_missing_fd_workspace_and_head_mismatch(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    import os
+
+    from local_webpage_access import update_continuation as uc
+    from local_webpage_access import update_source as us
+
+    # 1) 负 FD / 已关闭 FD 拒绝
+    code, _, err = _run_continuation_with_stdin(
+        monkeypatch,
+        capsys,
+        json.dumps({"schemaVersion": 1, "repoLockFd": -1, "workspaceLockFd": -1}),
+    )
+    assert code == uc.EXIT_REFUSED and "未继承更新锁 FD" in err
+
+    r_fd, w_fd = os.pipe()
+    os.close(w_fd)
+    try:
+        code, _, err = _run_continuation_with_stdin(
+            monkeypatch,
+            capsys,
+            json.dumps({"schemaVersion": 1, "repoLockFd": r_fd, "workspaceLockFd": w_fd}),
+        )
+        assert code == uc.EXIT_REFUSED and "未继承更新锁 FD" in err
+
+        # 2) 缺 workspace / newHead 拒绝
+        r2, w2 = os.pipe()
+        try:
+            code, _, err = _run_continuation_with_stdin(
+                monkeypatch,
+                capsys,
+                json.dumps({"schemaVersion": 1, "repoLockFd": r_fd, "workspaceLockFd": r2}),
+            )
+            assert code == uc.EXIT_REFUSED and "workspace/newHead" in err
+
+            # 3) repo_root 为 None 或 rev-parse 抛 SourceUpdateError 或 HEAD 不匹配
+            payload = {
+                "schemaVersion": 1,
+                "repoLockFd": r_fd,
+                "workspaceLockFd": r2,
+                "workspace": str(tmp_path / "ws"),
+                "newHead": "abcdef1234567890",
+            }
+            monkeypatch.setattr("local_webpage_access.version_info._repo_root", lambda: None)
+            code, _, err = _run_continuation_with_stdin(monkeypatch, capsys, json.dumps(payload))
+            assert code == uc.EXIT_REFUSED and "不符" in err
+
+            monkeypatch.setattr("local_webpage_access.version_info._repo_root", lambda: tmp_path)
+
+            def _raise_head(_root):
+                raise us.SourceUpdateError("git_missing", "git missing")
+
+            monkeypatch.setattr(us, "_rev_parse_head", _raise_head)
+            code, _, err = _run_continuation_with_stdin(monkeypatch, capsys, json.dumps(payload))
+            assert code == uc.EXIT_REFUSED and "不符" in err
+
+            monkeypatch.setattr(us, "_rev_parse_head", lambda _root: "1111111111111111")
+            code, _, err = _run_continuation_with_stdin(monkeypatch, capsys, json.dumps(payload))
+            assert code == uc.EXIT_REFUSED and "不符" in err
+        finally:
+            os.close(r2)
+            os.close(w2)
+    finally:
+        os.close(r_fd)
+
+
+def test_update_continuation_guard_busy_success_and_migrate_failure(
+    workspace: Workspace, config: Config, tmp_path: Path, monkeypatch, capsys
+) -> None:
+    import os
+
+    from local_webpage_access import update_source as us
+    from local_webpage_access.updater import StepResult
+
+    new_head = "deadbeef12345678"
+    old_head = "1122334455667788"
+    r1, w1 = os.pipe()
+    r2, w2 = os.pipe()
+    try:
+        monkeypatch.setattr("local_webpage_access.version_info._repo_root", lambda: tmp_path)
+        monkeypatch.setattr(us, "_rev_parse_head", lambda _root: new_head)
+        monkeypatch.setattr("local_webpage_access.version_info.resolve_version", lambda: "V0.10.10")
+        base_payload = {
+            "schemaVersion": 1,
+            "repoLockFd": r1,
+            "workspaceLockFd": r2,
+            "workspace": str(workspace.root),
+            "newHead": new_head,
+            "oldHead": old_head,
+            "options": {
+                "sync_skills": False,
+                "unknown_ignored_flag": True,
+            },
+        }
+
+        # 1) workspace_update_guard 拦截恢复态工作区
+        monkeypatch.setattr(
+            "local_webpage_access.updater.workspace_update_guard",
+            lambda _root: "工作区处于恢复待处理态",
+        )
+        code, out, _ = _run_continuation_with_stdin(monkeypatch, capsys, json.dumps(base_payload))
+        ack = json.loads(out.strip())
+        assert code == 1 and ack["ok"] is False and ack["codeHead"] == new_head
+        assert ack["report"]["steps"][0]["name"] == "workspaceState"
+
+        # 2) Registry.open() 遇锁冲突返回 registryLock 失败回执；非锁异常透传
+        monkeypatch.setattr("local_webpage_access.updater.workspace_update_guard", lambda _r: None)
+        monkeypatch.setattr(
+            "local_webpage_access.registry.Registry.open",
+            lambda self: (_ for _ in ()).throw(RuntimeError("database is locked")),
+        )
+        monkeypatch.setattr(
+            "local_webpage_access.updater.registry_busy_message",
+            lambda _root, _exc: "注册表正被占用",
+        )
+        code, out, _ = _run_continuation_with_stdin(monkeypatch, capsys, json.dumps(base_payload))
+        ack = json.loads(out.strip())
+        assert code == 1 and ack["ok"] is False
+        assert ack["report"]["steps"][0]["name"] == "registryLock"
+
+        monkeypatch.setattr(
+            "local_webpage_access.updater.registry_busy_message", lambda _root, _exc: None
+        )
+        with pytest.raises(RuntimeError, match="database is locked"):
+            _run_continuation_with_stdin(monkeypatch, capsys, json.dumps(base_payload))
+
+        # 3) 正常执行成功路径（过滤 options 未知字段并输出 ok=True 回执）
+        monkeypatch.undo()
+        monkeypatch.setattr("local_webpage_access.version_info._repo_root", lambda: tmp_path)
+        monkeypatch.setattr(us, "_rev_parse_head", lambda _root: new_head)
+        monkeypatch.setattr("local_webpage_access.version_info.resolve_version", lambda: "V0.10.10")
+        monkeypatch.setattr("local_webpage_access.updater.workspace_update_guard", lambda _r: None)
+        monkeypatch.setattr("local_webpage_access.config.load_config", lambda _ws: config)
+        captured_opts = []
+
+        def _fake_runtime(_ws, _cfg, _reg, opts, report):
+            captured_opts.append(opts)
+            report.steps.append(StepResult("migrateConfig", "ok", "已同步"))
+
+        monkeypatch.setattr("local_webpage_access.updater._run_runtime_phase", _fake_runtime)
+        code, out, _ = _run_continuation_with_stdin(monkeypatch, capsys, json.dumps(base_payload))
+        ack = json.loads(out.strip())
+        assert code == 0 and ack["ok"] is True
+        assert captured_opts and captured_opts[0].sync_skills is False
+
+        # 4) migrateConfig 失败且带 oldHead 时追加人工恢复提示并退出 1
+        def _fail_migrate(_ws, _cfg, _reg, _opts, report):
+            report.steps.append(StepResult("migrateConfig", "failed", "配置写入失败"))
+
+        monkeypatch.setattr("local_webpage_access.updater._run_runtime_phase", _fail_migrate)
+        code, out, _ = _run_continuation_with_stdin(monkeypatch, capsys, json.dumps(base_payload))
+        ack = json.loads(out.strip())
+        assert code == 1 and ack["ok"] is False
+        migrate_msg = ack["report"]["steps"][0]["message"]
+        assert "配置写入失败" in migrate_msg and old_head[:8] in migrate_msg
+    finally:
+        for fd in (r1, w1, r2, w2):
+            os.close(fd)

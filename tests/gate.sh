@@ -15,6 +15,7 @@
 # 环境变量：
 #   LWA_GATE_PYTHON   指定 Python 解释器（默认依次尝试 .venv、uv run、python3、python）
 #   LWA_TEST_CADDY    指定 caddy 可执行文件，只用于 Caddyfile 语义测试（tests/scripts/_caddy.py）
+#   LWA_GATE_REQUIRE_PLAYWRIGHT  设为 1 时要求所选 Python 可导入 playwright，否则门禁直接失败（防静默跳过真实浏览器回归）
 #   LWA_GATE_JOBS     pytest 并行 worker 数（DEV-166）：默认 5（精简 real-ports 后兼顾吞吐与资源）；1 或 0 强制串行，auto 用全部核
 #                     （调试 -s / --pdb 时用）。需要 pytest-xdist，缺失时自动退回串行。
 #                     分组策略见 tests/scripts/conftest.py 的 _REAL_PORT_FILES：占用固定测试
@@ -65,6 +66,15 @@ elif command -v caddy >/dev/null 2>&1; then
     echo "gate: caddy  = $(command -v caddy)"
 else
     echo "gate: caddy  = 未找到 —— Caddyfile 语义测试将跳过（CI 中必须可用）"
+fi
+if "${PY[@]}" -c 'import playwright.sync_api' >/dev/null 2>&1; then
+    echo "gate: playwright = 可用（将执行真实浏览器回归）"
+else
+    echo "gate: playwright = 未找到 —— 真实浏览器回归将跳过（可用 LWA_GATE_PYTHON=python3 或设 LWA_GATE_REQUIRE_PLAYWRIGHT=1 强制检查）"
+    if [[ "${LWA_GATE_REQUIRE_PLAYWRIGHT:-0}" == "1" ]]; then
+        echo "gate: LWA_GATE_REQUIRE_PLAYWRIGHT=1 且当前 Python 缺少 playwright，阻断门禁" >&2
+        exit 1
+    fi
 fi
 
 # ---- 执行各步骤 ----------------------------------------------------------------

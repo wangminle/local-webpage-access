@@ -25,6 +25,7 @@ from local_webpage_access.visibility_policy import (
     VisibilityConflictError,
     VisibilityPolicyError,
     digest_payload,
+    workspace_visibility_revision,
 )
 from local_webpage_access.visibility_service import operation_locked as _operation_locked
 
@@ -728,13 +729,60 @@ def _management_change_confirmed(
     )
 
     def _rollback(reason: str) -> None:
-        # 先恢复原配置（本机回环恢复通道始终保留），再尽力把旧路由重新应用。
-        with contextlib.suppress(Exception):
+        # 先恢复原配置（本机回环恢复通道始终保留），再重放旧路由并核实；回滚失败
+        # 必须如实写进错误文案，不能谎报“已回滚”而让磁盘停在目标范围。
+        from local_webpage_access.config import load_config
+
+        rollback_errors: list[str] = []
+        try:
             save_workspace_visibility(workspace, current)
+        except Exception as exc:  # noqa: BLE001
+            rollback_errors.append(f"恢复原配置失败：{exc}")
+        restored_visible = getattr(current, "visibility", None) or current
+        restored_management = getattr(restored_visible, "management", None)
+        if rollback_errors:
+            restored_management = None
+        else:
+            try:
+                disk_cfg = load_config(workspace)
+                disk_vis = getattr(disk_cfg, "visibility", None)
+                disk_mgmt = getattr(disk_vis, "management", None)
+                if disk_mgmt is None or parse_management_policy(
+                    disk_mgmt.model_dump(mode="json")
+                ) != parse_management_policy(
+                    current.management.model_dump(mode="json")
+                ):
+                    rollback_errors.append("恢复后的配置文件管理范围与预期不一致")
+                    restored_management = None
+                else:
+                    restored_management = disk_mgmt
+            except Exception as exc:  # noqa: BLE001
+                rollback_errors.append(f"回读恢复后的配置失败：{exc}")
+                restored_management = None
         apply_mgmt = getattr(gateway, "apply_management_route", None) if gateway is not None else None
-        if callable(apply_mgmt):
-            with contextlib.suppress(Exception):
-                apply_mgmt(target_policy=current.management)
+        if restored_management is not None and callable(apply_mgmt):
+            try:
+                rollback_result = apply_mgmt(target_policy=restored_management)
+                if isinstance(rollback_result, dict):
+                    if rollback_result.get("applied", True) is not True:
+                        rollback_errors.append("网关未应用旧管理范围")
+                    if rollback_result.get("newEntryVerified") is False:
+                        rollback_errors.append("网关未能核实旧管理入口")
+            except Exception as exc:  # noqa: BLE001
+                rollback_errors.append(f"网关重放旧管理范围失败：{exc}")
+        elif rollback_errors and callable(apply_mgmt):
+            # 配置未能确认恢复时绝不把新范围当作旧范围重放。
+            rollback_errors.append("配置未恢复，未尝试重放旧路由")
+        elif restored_management is not None and gateway is not None and apply_mgmt is None:
+            rollback_errors.append("网关缺少 apply_management_route，无法重放旧路由")
+        if rollback_errors:
+            rollback_exc = VisibilityPolicyError(
+                "新管理入口核实失败，且回滚未完全确认（可能仍停留在新管理范围）："
+                f"{reason or 'verification failed'}；回滚问题："
+                + "；".join(rollback_errors)
+            )
+            rollback_exc.code = "management_rollback_unconfirmed"  # type: ignore[attr-defined]
+            raise rollback_exc
         raise VisibilityPolicyError(
             f"新管理入口核实失败，已回滚原管理范围：{reason or 'verification failed'}"
         )
@@ -836,6 +884,7 @@ def apply_management_change(
     gateway: Any = None,
     operation_id: str | None = None,
     registry: Any = None,
+    expected_revision: int | None = None,
 ) -> dict[str, Any]:
     """确认、保存并实际应用管理范围；失败回滚配置与路由，保留本机回环恢复。"""
     import uuid
@@ -862,6 +911,7 @@ def apply_management_change(
             "target": target_policy.model_dump(mode="json"),
             "preview_digest": preview_digest or None,
             "confirmed": bool(confirmed),
+            "expected_revision": expected_revision,
             "session_source": session_source,
             "session_kind": session_kind,
             "entry_host": entry_host,
@@ -881,6 +931,10 @@ def apply_management_change(
                 exc = VisibilityBlockedError(f"操作 {op_id} 正在进行中，不能并发重试")
                 exc.code = "operation_in_progress"  # type: ignore[attr-defined]
                 raise exc
+        if expected_revision is not None and workspace_visibility_revision(config) != expected_revision:
+            exc = VisibilityConflictError("工作区可见范围已变更，请重新预览后再确认")
+            exc.code = "stale_preview"  # type: ignore[attr-defined]
+            raise exc
         preview = preview_management_change(
             current.management,
             target_policy,
@@ -1249,6 +1303,8 @@ def apply_application_default_change(
     config: Any = None,
     operation_id: str | None = None,
     registry: Any = None,
+    expected_revision: int | None = None,
+    confirmed: bool = False,
 ) -> dict[str, Any]:
     import uuid
 
@@ -1275,6 +1331,8 @@ def apply_application_default_change(
             "workspace": scope,
             "target": target.model_dump(mode="json"),
             "preview_digest": preview_digest or None,
+            "expected_revision": expected_revision,
+            "confirmed": bool(confirmed),
         }
         request_hash = digest_payload(op_payload)
         op_id = operation_id or f"vis-defaults-{uuid.uuid4().hex[:12]}"
@@ -1291,6 +1349,10 @@ def apply_application_default_change(
                 exc = VisibilityBlockedError(f"操作 {op_id} 正在进行中，不能并发重试")
                 exc.code = "operation_in_progress"  # type: ignore[attr-defined]
                 raise exc
+        if expected_revision is not None and workspace_visibility_revision(cfg) != expected_revision:
+            exc = VisibilityConflictError("工作区可见范围已变更，请重新预览后再确认")
+            exc.code = "stale_preview"  # type: ignore[attr-defined]
+            raise exc
         preview = preview_application_default_change(workspace, target_private, config=cfg)
         if not preview_digest:
             exc = VisibilityPolicyError("应用默认值缺少预览确认摘要，请先执行预览")

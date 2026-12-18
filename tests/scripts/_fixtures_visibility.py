@@ -11,9 +11,18 @@ from local_webpage_access.paths import Workspace
 class FakeVisibilityGateway:
     """可配置的可见范围网关替身，统一记录 apply/verify/rollback/管理路由调用。"""
 
-    def __init__(self, *, fail: bool = False, verify_ok: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        fail: bool = False,
+        verify_ok: bool = True,
+        record_on_fail: bool = False,
+        fail_message: str = "gateway failure injected",
+    ) -> None:
         self.fail = fail
         self.verify_ok = verify_ok
+        self.record_on_fail = record_on_fail
+        self.fail_message = fail_message
         self.applied: list[dict] = []
         self.verified: list[dict] = []
         self.rolled_back: list[dict] = []
@@ -22,7 +31,10 @@ class FakeVisibilityGateway:
 
     def apply_visibility(self, plan: dict) -> dict:
         if self.fail:
-            raise RuntimeError("gateway failure injected")
+            if self.record_on_fail:
+                with self._lock:
+                    self.applied.append(plan)
+            raise RuntimeError(self.fail_message)
         with self._lock:
             self.applied.append(plan)
         return {"applied": True, "operation_id": plan.get("operation_id")}
@@ -38,7 +50,11 @@ class FakeVisibilityGateway:
         return {"ok": True, "verified": True, "rolledBack": True}
 
     def apply_management_route(self, *, target_policy=None) -> dict:
-        scope = getattr(target_policy, "scope", None) or "local"
+        scope = (
+            getattr(target_policy, "scope", None)
+            or (target_policy.get("scope") if isinstance(target_policy, dict) else None)
+            or "local"
+        )
         self.applied.append({"kind": "management", "scope": scope})
         return {
             "applied": True,

@@ -16,6 +16,7 @@ from local_webpage_access.visibility_policy import (
     VisibilityConflictError,
     VisibilityPolicyError,
     parse_instance_visibility,
+    workspace_visibility_revision,
 )
 
 
@@ -43,9 +44,33 @@ _CONFLICT_ERROR_CODES = frozenset(
         "reservation_in_use",
         "review_required",
         "outlet_partial_failure",
+        "management_rollback_unconfirmed",
         "CONFIG_ERROR",
     }
 )
+
+
+def _is_old_workspace_exception(exc: Exception) -> bool:
+    """旧工作区未启用可见范围新模型/缺少表时统一映射为 old_workspace。"""
+    code = str(getattr(exc, "code", "") or "")
+    if code == "old_workspace":
+        return True
+    message = str(exc)
+    if any(
+        marker in message
+        for marker in (
+            "旧工作区",
+            "未启用可见范围新模型",
+            "visibility-migrate-preview",
+            "visibility-migrate-apply",
+        )
+    ):
+        return True
+    if isinstance(exc, sqlite3.OperationalError):
+        low = message.lower()
+        if "no such table" in low or "no such column" in low:
+            return True
+    return False
 
 
 def visibility_error_status(exc: Exception) -> int:
@@ -58,6 +83,8 @@ def visibility_error_status(exc: Exception) -> int:
         return status.HTTP_409_CONFLICT
     if isinstance(exc, GatewayApplyError):
         return status.HTTP_500_INTERNAL_SERVER_ERROR
+    if _is_old_workspace_exception(exc):
+        return status.HTTP_409_CONFLICT
     if isinstance(exc, sqlite3.OperationalError) and "no such table" in str(exc).lower():
         return status.HTTP_409_CONFLICT
     code = str(getattr(exc, "code", "") or "")
@@ -82,11 +109,11 @@ def visibility_error_code(exc: Exception) -> str:
         return str(getattr(exc, "code", None) or "gateway_isolation_error")
     if isinstance(exc, GatewayApplyError):
         return str(getattr(exc, "code", None) or "gateway_apply_error")
+    if _is_old_workspace_exception(exc):
+        return "old_workspace"
     code = getattr(exc, "code", None)
     if code:
         return str(code)
-    if isinstance(exc, sqlite3.OperationalError) and "no such table" in str(exc).lower():
-        return "old_workspace"
     if isinstance(exc, VisibilityConflictError):
         return "visibility_conflict"
     if isinstance(exc, VisibilityBlockedError):
@@ -294,6 +321,8 @@ _DEFAULTS_ALLOWED_FIELDS = frozenset(
         "confirmed",
         "operationId",
         "operation_id",
+        "expectedRevision",
+        "expected_revision",
         *_DIGEST_KEYS,
     }
 )
@@ -306,6 +335,8 @@ _OUTLET_ALLOWED_FIELDS = frozenset(
         "confirmed",
         "operationId",
         "operation_id",
+        "expectedRevision",
+        "expected_revision",
         *_DIGEST_KEYS,
     }
 )
@@ -320,6 +351,8 @@ _MANAGEMENT_BODY_FIELDS = frozenset(
         "confirmed",
         "operationId",
         "operation_id",
+        "expectedRevision",
+        "expected_revision",
         *_DIGEST_KEYS,
         # 兼容旧客户端发送但必须被服务端忽略的会话字段（绝不信任请求体）
         "sessionSource",
@@ -348,8 +381,17 @@ def _parse_defaults_body(body: dict[str, Any]) -> list[str]:
     if unknown:
         raise ValueError("未知应用默认值字段：" + ", ".join(unknown))
     private = _private_value(body)
-    if any(str(item) not in ("lan", "tailscale") for item in private):
+    if any(str(item) == "public" for item in private):
         raise _PublicForbidden("应用默认值仅允许 lan / tailscale，禁止 public")
+    unknown_scopes = [
+        item for item in private if str(item) not in ("lan", "tailscale")
+    ]
+    if unknown_scopes:
+        raise ValueError(
+            "未知私网范围："
+            + ", ".join(repr(str(item)) for item in unknown_scopes)
+            + "；仅允许 lan / tailscale（不接受大小写或空白变体）"
+        )
     return private
 
 
@@ -474,10 +516,43 @@ def _merge_public_group(groups: list[tuple[str, dict[str, Any]]]) -> dict[str, A
     return merged
 
 
+def _current_instance_public_binding(registry: Any, instance_id: str) -> dict[str, Any] | None:
+    """读取实例当前活动（或撤回中）公网绑定；用于缺省 public 时保留既有授权。"""
+    from local_webpage_access.visibility_service import _current_public_binding
+    from local_webpage_access.visibility_store import get_instance_state
+
+    try:
+        state = get_instance_state(registry, instance_id)
+    except Exception:  # noqa: BLE001
+        return None
+    if not state:
+        return None
+    identity = state.get("identity") or state.get("instance_identity")
+    if not identity:
+        return None
+    try:
+        binding = _current_public_binding(registry, instance_id, str(identity))
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(binding, dict) or not binding.get("mode"):
+        return None
+    return dict(binding)
+
+
 def _parse_instance_payload(
     body: dict[str, Any], registry: Any, instance_id: str
-) -> tuple[InstanceVisibilityPolicy, tuple[str, str, int, str | None] | None]:
-    """统一解析实例可见范围请求：单一结构、拒绝冲突/未知/不完整公网配置。"""
+) -> tuple[
+    InstanceVisibilityPolicy,
+    tuple[str, str, int, str | None] | None,
+    bool,
+    dict[str, Any] | None,
+]:
+    """统一解析实例可见范围请求：单一结构、拒绝冲突/未知/不完整公网配置。
+
+    返回 ``(policy, binding_tuple, explicit_public, preserved_binding)``。
+    未显式提供 public/公网字段时保留实例既有公网授权（不静默撤回）；
+    显式 ``public=false`` 或 ``requested.public=null`` 才清空。
+    """
     unknown = sorted(set(body) - _INSTANCE_ALLOWED_FIELDS)
     if unknown:
         raise ValueError("未知可见范围字段：" + ", ".join(unknown))
@@ -486,6 +561,9 @@ def _parse_instance_payload(
     _optional_operation_id(body)
     _optional_alias(body)
     _digest_from_body(body)
+
+    current_binding = _current_instance_public_binding(registry, instance_id)
+    preserved_binding: dict[str, Any] | None = None
 
     requested_present = "requested" in body and body.get("requested") is not None
     if requested_present:
@@ -505,8 +583,13 @@ def _parse_instance_payload(
         binding: tuple[str, str, int, str | None] | None = None
         if "private" not in requested or requested.get("private") is None:
             requested["private"] = _current_private_scopes(registry, instance_id)
-        if "public" in requested and requested.get("public") is not None:
-            pub_raw = requested["public"]
+        explicit_public = False
+        raw_public = requested.get("public", _MISSING)
+        if raw_public is False or raw_public is None:
+            requested.pop("public", None)
+            explicit_public = False
+        elif raw_public is not _MISSING:
+            pub_raw = raw_public
             if not isinstance(pub_raw, dict):
                 raise ValueError("requested.public 必须是对象")
             merged = _merge_public_group([("requested.public", pub_raw)])
@@ -518,12 +601,20 @@ def _parse_instance_payload(
             if "listen_host" in merged or "listen_port" in merged or "address_family" in merged:
                 binding = _finalize_public_binding(merged, source="requested.public")
             requested["public"] = cleaned
+            explicit_public = True
+        elif current_binding is not None:
+            # 缺省 public：保留现有公网方式与绑定，绝不随私网变更静默撤回。
+            requested["public"] = {
+                "mode": current_binding["mode"],
+                "protocol": current_binding.get("protocol") or "http",
+            }
+            preserved_binding = dict(current_binding)
         policy = parse_instance_visibility(requested)
-        if policy.public is not None and binding is None:
+        if policy.public is not None and binding is None and preserved_binding is None:
             raise ValueError(
                 "requested.public 公网配置不完整：必须同时提供 listenHost 与 listenPort"
             )
-        return policy, binding
+        return policy, binding, bool(explicit_public and policy.public is not None), preserved_binding
 
     private_arg = _private_value(body, missing_default=None)
     if private_arg is None:
@@ -564,11 +655,14 @@ def _parse_instance_payload(
         )
         if key in body and body.get(key) is not None
     }
-    if public_value is False:
-        conflict_keys = sorted(provided_public_keys | ({"public"} if isinstance(public_value, dict) else set()))
+    explicit_clear_public = public_value is False or (
+        "public" in body and public_value is None
+    )
+    if explicit_clear_public:
+        conflict_keys = sorted(provided_public_keys)
         if conflict_keys:
             raise ValueError(
-                "public=false 与公网配置字段不能同时使用：" + ", ".join(conflict_keys)
+                "public=false/null 与公网配置字段不能同时使用：" + ", ".join(conflict_keys)
             )
     else:
         groups: list[tuple[str, dict[str, Any]]] = []
@@ -605,6 +699,12 @@ def _parse_instance_payload(
                 "mode": binding[0],
                 "protocol": "http",
             }
+        elif current_binding is not None:
+            public_policy = {
+                "mode": current_binding["mode"],
+                "protocol": current_binding.get("protocol") or "http",
+            }
+            preserved_binding = dict(current_binding)
 
     policy_data: dict[str, Any] = {
         "private": target_private,
@@ -612,7 +712,7 @@ def _parse_instance_payload(
         **lan_override,
     }
     policy = parse_instance_visibility(policy_data)
-    return policy, binding
+    return policy, binding, bool(public_policy is not None and binding is not None), preserved_binding
 
 
 def _finalize_public_binding(
@@ -655,12 +755,13 @@ def register_visibility_routes(app: Any, api: Any) -> None:
     """在 SPA catch-all 前注册 /api/visibility/*；来源/令牌沿用统一管理面守卫。"""
     from local_webpage_access.visibility_manager import (
         apply_management_change,
+        management_tls_requirements,
+        parse_management_policy,
         preview_management_change,
     )
     from local_webpage_access.visibility_publish import (
         apply_outlet_change,
         apply_publish,
-        outlet_status,
         preview_outlet_change,
         preview_publish,
         preview_revoke_public,
@@ -719,6 +820,24 @@ def register_visibility_routes(app: Any, api: Any) -> None:
             raise ValueError("请求体必须是 JSON 对象")
         return data
 
+    def _require_new_workspace(config: Any) -> None:
+        if getattr(config, "visibility", None) is None:
+            exc = VisibilityBlockedError(
+                "旧工作区尚未启用可见范围新模型；请先运行 "
+                "`lwa workspace visibility-migrate-preview` 预览并执行 "
+                "`lwa workspace visibility-migrate-apply` 切换"
+            )
+            exc.code = "old_workspace"  # type: ignore[attr-defined]
+            raise exc
+
+    def _require_workspace_revision(config: Any, expected_revision: int | None) -> None:
+        if expected_revision is None:
+            return
+        if workspace_visibility_revision(config) != expected_revision:
+            exc = VisibilityConflictError("工作区可见范围已变更，请重新预览")
+            exc.code = "stale_preview"  # type: ignore[attr-defined]
+            raise exc
+
     def _verified_snapshot(
         ws: Any, config: Any, registry: Any, *, instance_id: str | None = None
     ) -> dict[str, Any]:
@@ -740,58 +859,83 @@ def register_visibility_routes(app: Any, api: Any) -> None:
             instance_id=instance_id,
         )
 
+    _read_errors = (
+        LwaError,
+        VisibilityPolicyError,
+        ValueError,
+        TypeError,
+        sqlite3.InterfaceError,
+        sqlite3.ProgrammingError,
+        sqlite3.OperationalError,
+    )
+
     @app.get("/api/visibility", dependencies=[api], tags=["visibility"])
-    def get_visibility_snapshot(instance_id: str | None = None) -> dict[str, Any]:
-        ws, config, registry = _state()
-        return {
-            "ok": True,
-            **_verified_snapshot(ws, config, registry, instance_id=instance_id),
-        }
+    def get_visibility_snapshot(instance_id: str | None = None) -> Any:
+        try:
+            ws, config, registry = _state()
+            return {
+                "ok": True,
+                **_verified_snapshot(ws, config, registry, instance_id=instance_id),
+            }
+        except _read_errors as exc:
+            return _error_response(exc)
 
     @app.get("/api/visibility/doctor", dependencies=[api], tags=["visibility"])
-    def get_visibility_doctor() -> dict[str, Any]:
-        ws, config, registry = _state()
-        return {"ok": True, **visibility_doctor_checks(ws, config=config, registry=registry)}
+    def get_visibility_doctor() -> Any:
+        try:
+            ws, config, registry = _state()
+            return {"ok": True, **visibility_doctor_checks(ws, config=config, registry=registry)}
+        except _read_errors as exc:
+            return _error_response(exc)
 
     @app.get("/api/visibility/outlet", dependencies=[api], tags=["visibility"])
     def get_visibility_outlet() -> Any:
-        ws, config, registry = _state()
         try:
+            ws, config, registry = _state()
             snapshot = _verified_snapshot(ws, config, registry)
-            outlet = snapshot.get("outlet") or outlet_status(registry, config)
+            outlet = snapshot.get("outlet")
+            if not isinstance(outlet, dict):
+                # 旧工作区未启用新模型：只读接口保持 200 的安全空出口描述，
+                # 不因旧模型而返回 409；所有写/预览端点仍统一返回 old_workspace。
+                outlet = {
+                    "enabled": False,
+                    "dependencies": [],
+                    "empty": True,
+                    "capability": None,
+                    "publicListening": False,
+                    "publicListeningStatus": "not_enabled",
+                }
             return {
                 "ok": True,
+                "model": snapshot.get("model"),
+                "legacy": snapshot.get("model") == "legacy",
                 **outlet,
                 "listeners": snapshot.get("listeners"),
                 "gateway": snapshot.get("gateway"),
             }
-        except (
-            LwaError,
-            VisibilityPolicyError,
-            ValueError,
-            TypeError,
-            sqlite3.InterfaceError,
-            sqlite3.ProgrammingError,
-            sqlite3.OperationalError,
-        ) as exc:
+        except _read_errors as exc:
             return _error_response(exc)
 
     @app.get("/api/visibility/instances/{instance_id}", dependencies=[api], tags=["visibility"])
-    def get_instance_visibility(instance_id: str) -> dict[str, Any]:
-        ws, config, registry = _state()
-        snapshot = _verified_snapshot(ws, config, registry, instance_id=instance_id)
-        entry = (snapshot.get("instances") or {}).get(instance_id)
-        if entry is None:
-            raise HTTPException(
-                status_code=404,
-                detail={"error": {"code": "not_found", "message": f"实例 {instance_id} 不存在"}},
-            )
-        return {
-            "ok": True,
-            **entry,
-            "recentOperations": snapshot.get("recentOperations"),
-            "recentOperationsStatus": snapshot.get("recentOperationsStatus"),
-        }
+    def get_instance_visibility(instance_id: str) -> Any:
+        try:
+            ws, config, registry = _state()
+            snapshot = _verified_snapshot(ws, config, registry, instance_id=instance_id)
+            entry = (snapshot.get("instances") or {}).get(instance_id)
+            if entry is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail={"error": {"code": "not_found", "message": f"实例 {instance_id} 不存在"}},
+                )
+            return {
+                "ok": True,
+                "model": snapshot.get("model"),
+                **entry,
+                "recentOperations": snapshot.get("recentOperations"),
+                "recentOperationsStatus": snapshot.get("recentOperationsStatus"),
+            }
+        except _read_errors as exc:
+            return _error_response(exc)
 
     @app.post(
         "/api/visibility/instances/{instance_id}/preview",
@@ -802,10 +946,13 @@ def register_visibility_routes(app: Any, api: Any) -> None:
         try:
             body = await _body(request)
             ws, config, registry = _state(strict=True)
-            target, binding = _parse_instance_payload(body, registry, instance_id)
+            target, binding, explicit_public, preserved_binding = _parse_instance_payload(
+                body, registry, instance_id
+            )
             expected_revision = _optional_revision(body)
             alias = _optional_alias(body)
-            if target.public is not None:
+            _require_new_workspace(config)
+            if explicit_public and target.public is not None:
                 assert binding is not None
                 mode, host, port, family = binding
                 preview = await run_in_threadpool(
@@ -831,6 +978,7 @@ def register_visibility_routes(app: Any, api: Any) -> None:
                     instance_id,
                     target,
                     config=config,
+                    public_binding=preserved_binding,
                     gateway=_api_gateway(ws, config),
                     alias=alias,
                     expected_revision=expected_revision,
@@ -857,12 +1005,15 @@ def register_visibility_routes(app: Any, api: Any) -> None:
             body = await _body(request)
             ws, config, registry = _state(strict=True)
             digest = _digest_from_body(body)
-            target, binding = _parse_instance_payload(body, registry, instance_id)
+            target, binding, explicit_public, preserved_binding = _parse_instance_payload(
+                body, registry, instance_id
+            )
             expected_revision = _optional_revision(body)
             operation_id = _optional_operation_id(body)
             alias = _optional_alias(body)
+            _require_new_workspace(config)
             gateway = _api_gateway(ws, config)
-            if target.public is not None:
+            if explicit_public and target.public is not None:
                 assert binding is not None
                 mode, host, port, family = binding
                 result = await run_in_threadpool(
@@ -896,6 +1047,7 @@ def register_visibility_routes(app: Any, api: Any) -> None:
                     preview_digest=digest,
                     expected_revision=expected_revision,
                     confirmed=body.get("confirmed") is True,
+                    public_binding=preserved_binding,
                     operation_id=operation_id,
                     config=config,
                     alias=alias,
@@ -933,6 +1085,7 @@ def register_visibility_routes(app: Any, api: Any) -> None:
             expected_revision = _optional_revision(body)
             operation_id = _optional_operation_id(body)
             digest = _digest_from_body(body)
+            _require_new_workspace(config)
             gateway = _api_gateway(ws, config)
             if body.get("preview") or body.get("previewOnly") or body.get("preview_only"):
                 preview = await run_in_threadpool(
@@ -987,7 +1140,8 @@ def register_visibility_routes(app: Any, api: Any) -> None:
             unknown = sorted(set(body) - _COMPLETE_REVIEW_ALLOWED_FIELDS)
             if unknown:
                 raise ValueError("未知复核字段：" + ", ".join(unknown))
-            ws, _config, registry = _state(strict=True)
+            ws, config, registry = _state(strict=True)
+            _require_new_workspace(config)
             reviewed_by = _alias_value(body, "reviewedBy", "reviewed_by", default=None)
             if not isinstance(reviewed_by, str) or not reviewed_by.strip():
                 raise ValueError("complete-review 必须提供 reviewedBy（复核人）")
@@ -1029,6 +1183,9 @@ def register_visibility_routes(app: Any, api: Any) -> None:
             enabled = _parse_outlet_body(body)
             _optional_operation_id(body)
             _digest_from_body(body)
+            expected_revision = _optional_revision(body)
+            _require_new_workspace(config)
+            _require_workspace_revision(config, expected_revision)
             preview = await run_in_threadpool(
                 preview_outlet_change,
                 ws,
@@ -1057,6 +1214,8 @@ def register_visibility_routes(app: Any, api: Any) -> None:
             enabled = _parse_outlet_body(body)
             operation_id = _optional_operation_id(body)
             digest = _digest_from_body(body)
+            expected_revision = _optional_revision(body)
+            _require_new_workspace(config)
             result = await run_in_threadpool(
                 apply_outlet_change,
                 ws,
@@ -1067,6 +1226,7 @@ def register_visibility_routes(app: Any, api: Any) -> None:
                 config=config,
                 gateway=_api_gateway(ws, config),
                 operation_id=operation_id,
+                expected_revision=expected_revision,
             )
             try:
                 from local_webpage_access.manager_api import refresh_visibility_runtime_state
@@ -1107,6 +1267,9 @@ def register_visibility_routes(app: Any, api: Any) -> None:
             private = _parse_defaults_body(body)
             _optional_operation_id(body)
             _digest_from_body(body)
+            expected_revision = _optional_revision(body)
+            _require_new_workspace(config)
+            _require_workspace_revision(config, expected_revision)
             preview = await run_in_threadpool(
                 preview_application_default_change, ws, private, config=config
             )
@@ -1130,10 +1293,12 @@ def register_visibility_routes(app: Any, api: Any) -> None:
 
         try:
             body = await _body(request)
-            ws, config, _ = _state(strict=True)
+            ws, config, registry = _state(strict=True)
             private = _parse_defaults_body(body)
             operation_id = _optional_operation_id(body)
             digest = _digest_from_body(body)
+            expected_revision = _optional_revision(body)
+            _require_new_workspace(config)
             result = await run_in_threadpool(
                 apply_application_default_change,
                 ws,
@@ -1141,6 +1306,9 @@ def register_visibility_routes(app: Any, api: Any) -> None:
                 preview_digest=digest or "",
                 config=config,
                 operation_id=operation_id,
+                registry=registry,
+                expected_revision=expected_revision,
+                confirmed=body.get("confirmed") is True,
             )
             try:
                 from local_webpage_access.manager_api import refresh_visibility_runtime_state
@@ -1169,12 +1337,11 @@ def register_visibility_routes(app: Any, api: Any) -> None:
             ws, config, _ = _state(strict=True)
             _optional_operation_id(body)
             _digest_from_body(body)
+            expected_revision = _optional_revision(body)
             session_source, session_kind = request_session(request)
-            if getattr(config, "visibility", None) is None:
-                exc = VisibilityBlockedError("旧工作区尚未启用可见范围新模型；请先运行 `lwa workspace visibility-migrate-preview` 预览并执行 `lwa workspace visibility-migrate-apply` 切换")
-                exc.code = "old_workspace"  # type: ignore[attr-defined]
-                raise exc
+            _require_new_workspace(config)
             target_raw = _parse_management_body(body)
+            _require_workspace_revision(config, expected_revision)
             recovery_url = f"http://127.0.0.1:{config.managerPort}/"
             preview = await run_in_threadpool(
                 preview_management_change,
@@ -1187,6 +1354,16 @@ def register_visibility_routes(app: Any, api: Any) -> None:
                 local_recovery_available=bool(getattr(config, "managerEnabled", True)),
                 workspace=ws,
             )
+            # 用目标管理范围计算传输要求，不能用当前 local 的就绪状态确认远程入口。
+            target = parse_management_policy(preview["target"])
+            policy = config.visibility.model_copy(update={"management": target})
+            requirements = await run_in_threadpool(
+                management_tls_requirements, ws, config.model_copy(update={"visibility": policy})
+            )
+            requirements.pop("rootCertPath", None)
+            preview["managementTransport"] = requirements
+            preview["blocked"] = not requirements["ready"]
+            preview["blockedReasons"] = requirements["reasons"]
             return {"ok": True, "preview": preview}
         except (
             LwaError,
@@ -1206,8 +1383,10 @@ def register_visibility_routes(app: Any, api: Any) -> None:
             ws, config, registry = _state(strict=True)
             operation_id = _optional_operation_id(body)
             digest = _digest_from_body(body)
+            expected_revision = _optional_revision(body)
             session_source, session_kind = request_session(request)
             target_raw = _parse_management_body(body)
+            _require_new_workspace(config)
             # 探测会经新入口回到当前服务，不能占住处理健康请求的事件循环。
             result = await run_in_threadpool(
                 apply_management_change,
@@ -1221,6 +1400,7 @@ def register_visibility_routes(app: Any, api: Any) -> None:
                 gateway=_api_gateway(ws, config),
                 operation_id=operation_id,
                 registry=registry,
+                expected_revision=expected_revision,
             )
             # 让当前长驻管理进程立即使用新策略（同步 visibility 与 gateway_tls）。
             try:
@@ -1251,10 +1431,11 @@ def register_visibility_routes(app: Any, api: Any) -> None:
             unknown = sorted(set(body) - allowed)
             if unknown:
                 raise ValueError("未知公开前检查字段：" + ", ".join(unknown))
-            ws, _, _ = _state(strict=True)
+            ws, config, _ = _state(strict=True)
             instance_id = str(body.get("instanceId") or body.get("instance_id") or "")
             if not instance_id:
                 raise ValueError("缺少 instanceId")
+            _require_new_workspace(config)
             protocol = body.get("protocol") or "http"
             mode = body.get("mode") or "direct"
             if not isinstance(protocol, str) or not isinstance(mode, str):
@@ -1318,6 +1499,7 @@ def register_visibility_routes(app: Any, api: Any) -> None:
             if unknown:
                 raise ValueError("未知释放参数：" + ", ".join(unknown))
             ws, config, registry = _state(strict=True)
+            _require_new_workspace(config)
             port_raw = body.get("port", 0)
             port_value = 0 if port_raw is None else _strict_int(port_raw, "port")
             if port_value != 0 and not 1 <= port_value <= 65535:
@@ -1411,14 +1593,16 @@ def register_visibility_routes(app: Any, api: Any) -> None:
         try:
             body = await _body(request)
             ws, config, _ = _state(strict=True)
-            if getattr(config, "visibility", None) is None:
-                exc = VisibilityBlockedError(
-                    "旧工作区尚未启用可见范围新模型，没有可恢复的可见范围网关；"
-                    "请先运行 `lwa workspace visibility-migrate-preview` 预览并执行 "
-                    "`lwa workspace visibility-migrate-apply` 切换"
-                )
-                exc.code = "old_workspace"  # type: ignore[attr-defined]
-                raise exc
+            _require_new_workspace(config)
+            allowed_recover = {"confirmed", "confirmedBy", "confirmed_by", "reason"}
+            unknown_recover = sorted(set(body) - allowed_recover)
+            if unknown_recover:
+                raise ValueError("未知恢复参数：" + ", ".join(unknown_recover))
+            if "reason" in body and body.get("reason") is not None and not isinstance(body.get("reason"), str):
+                raise ValueError("reason 必须是字符串")
+            granted_by = body.get("confirmedBy", body.get("confirmed_by"))
+            if granted_by is not None and not isinstance(granted_by, str):
+                raise ValueError("confirmedBy 必须是字符串")
             gateway = _api_gateway(ws, config)
             if body.get("confirmed") is not True:
                 raise LwaError(
@@ -1427,11 +1611,15 @@ def register_visibility_routes(app: Any, api: Any) -> None:
                 )
             result = await run_in_threadpool(
                 gateway.recover_blocked_routes,
-                confirmed_by=str(
-                    body.get("confirmedBy") or body.get("confirmed_by") or ""
-                ),
+                confirmed_by=str(granted_by or ""),
                 reason=str(body.get("reason") or ""),
             )
+            try:
+                from local_webpage_access.manager_api import refresh_visibility_runtime_state
+
+                refresh_visibility_runtime_state(app, ws)
+            except Exception:  # noqa: BLE001
+                pass
             return {"ok": True, **result}
         except (
             LwaError,

@@ -179,6 +179,25 @@ def _lan_networks_meta_key(identity: str) -> str:
     return f"visibility_lan_networks:{identity}"
 
 
+def _private_source_meta_key(identity: str) -> str:
+    return f"visibility_private_source:{identity}"
+
+
+PRIVATE_SCOPE_SOURCE_LABELS = {
+    "default": "应用默认值",
+    "import": "导入参数",
+    "manual": "手动配置",
+    "restored": "恢复/克隆",
+    "migration": "迁移沿用",
+    "unknown": "未知来源（旧记录）",
+}
+
+
+def _normalize_private_source(source: Any) -> str:
+    value = str(source or "").strip().lower()
+    return value or "unknown"
+
+
 def _instance_state_from_tx(tx: Any, instance_id: str) -> dict[str, Any] | None:
     """在事务连接内读取实例状态与 LAN 覆盖，避免提交后再回读导致状态分裂。"""
     row = tx.execute(
@@ -186,12 +205,24 @@ def _instance_state_from_tx(tx: Any, instance_id: str) -> dict[str, Any] | None:
     ).fetchone()
     result = _identity_row(row) if row else None
     if result is not None:
+        identity = str(result["identity"])
         override = tx.execute(
             "SELECT value FROM workspace_meta WHERE key = ?",
-            (_lan_networks_meta_key(str(result["identity"])),),
+            (_lan_networks_meta_key(identity),),
         ).fetchone()
         result["lan_networks"] = (
             _decode_json(override["value"], None) if override is not None else None
+        )
+        source_row = tx.execute(
+            "SELECT value FROM workspace_meta WHERE key = ?",
+            (_private_source_meta_key(identity),),
+        ).fetchone()
+        result["private_scope_source"] = (
+            _normalize_private_source(
+                _decode_json(source_row["value"], None) if source_row is not None else None
+            )
+            if source_row is not None
+            else "unknown"
         )
     return result
 
@@ -208,12 +239,24 @@ def get_instance_state(registry: Any, instance_id: str) -> dict[str, Any] | None
         raise
     result = _identity_row(row) if row else None
     if result is not None:
+        identity = str(result["identity"])
         override = registry._fetchone(
             "SELECT value FROM workspace_meta WHERE key = ?",
-            (_lan_networks_meta_key(str(result["identity"])),),
+            (_lan_networks_meta_key(identity),),
         )
         result["lan_networks"] = (
             _decode_json(override["value"], None) if override is not None else None
+        )
+        source_row = registry._fetchone(
+            "SELECT value FROM workspace_meta WHERE key = ?",
+            (_private_source_meta_key(identity),),
+        )
+        result["private_scope_source"] = (
+            _normalize_private_source(
+                _decode_json(source_row["value"], None) if source_row is not None else None
+            )
+            if source_row is not None
+            else "unknown"
         )
     return result
 
@@ -226,6 +269,7 @@ def ensure_instance_identity(
     source_identity: str | None = None,
     default_private: list[str] | None = None,
     force_new: bool = False,
+    private_source: str | None = None,
 ) -> dict[str, Any]:
     """为实例获取/创建稳定身份。
 
@@ -250,12 +294,21 @@ def ensure_instance_identity(
     if any(item not in {"lan", "tailscale"} for item in private_scope):
         raise VisibilityPolicyError("默认私有范围只能包含 lan / tailscale")
     now = now_iso()
+    source_label = _normalize_private_source(private_source or "default")
     with registry.txn() as tx:
         if existing:
+            old_identity = str(existing["identity"])
             tx.execute(
-                "DELETE FROM workspace_meta WHERE key = ?",
-                (_lan_networks_meta_key(str(existing["identity"])),),
+                "DELETE FROM workspace_meta WHERE key IN (?, ?)",
+                (
+                    _lan_networks_meta_key(old_identity),
+                    _private_source_meta_key(old_identity),
+                ),
             )
+        tx.execute(
+            "INSERT OR REPLACE INTO workspace_meta(key, value) VALUES (?, ?)",
+            (_private_source_meta_key(identity), canonical_json(source_label)),
+        )
         tx.execute(
             "INSERT OR REPLACE INTO visibility_identities("
             "instance_id, identity, workspace_id, source_identity, private_scope_json, "
@@ -359,6 +412,7 @@ def set_instance_policy(
     public_binding: dict[str, Any] | None = None,
     route_version: int | None = None,
     operation_stage: str = "stable",
+    private_source: str | None = None,
 ) -> dict[str, Any]:
     """原子替换实例策略与授权绑定（修订号 CAS）。"""
     parsed = parse_instance_visibility(policy)
@@ -394,6 +448,25 @@ def set_instance_policy(
                 f"策略修订冲突：期望 {expected_revision}，当前 {row['policy_revision']}"
             )
         now = now_iso()
+        previous_private = sorted(str(item) for item in _decode_json(row["private_scope_json"], []))
+        target_private = sorted(str(item) for item in parsed.private)
+        network_key = _lan_networks_meta_key(str(row["identity"]))
+        prev_net_row = tx.execute(
+            "SELECT value FROM workspace_meta WHERE key = ?",
+            (network_key,),
+        ).fetchone()
+        previous_lan_networks = (
+            _decode_json(prev_net_row["value"], None) if prev_net_row is not None else None
+        )
+        lan_networks_changed = parsed.lanNetworks is not None and (
+            previous_lan_networks != list(parsed.lanNetworks)
+        )
+        if previous_private != target_private or lan_networks_changed:
+            source_label = _normalize_private_source(private_source or "manual")
+            tx.execute(
+                "INSERT OR REPLACE INTO workspace_meta(key, value) VALUES (?, ?)",
+                (_private_source_meta_key(str(row["identity"])), canonical_json(source_label)),
+            )
         new_route_version = (
             int(row["route_version"]) + 1 if route_version is None else int(route_version)
         )
@@ -410,7 +483,6 @@ def set_instance_policy(
                 instance_id,
             ),
         )
-        network_key = _lan_networks_meta_key(str(row["identity"]))
         if parsed.lanNetworks is not None:
             tx.execute(
                 "INSERT OR REPLACE INTO workspace_meta(key, value) VALUES (?, ?)",
@@ -1310,6 +1382,7 @@ __all__ = [
     "ensure_instance_identity",
     "get_instance_state",
     "get_operation",
+    "PRIVATE_SCOPE_SOURCE_LABELS",
     "has_unfinished_operations",
     "host_ledger_path",
     "is_port_reserved",

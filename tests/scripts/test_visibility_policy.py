@@ -10,6 +10,7 @@ import pytest
 import yaml
 
 from local_webpage_access.config import Config, PortPool, load_config
+from tests.scripts._fixtures_visibility import FakeVisibilityGateway
 from local_webpage_access.config_edit import save_workspace_visibility
 from local_webpage_access.errors import ConfigError
 from local_webpage_access.lan_policy import write_lan_policy
@@ -1144,31 +1145,14 @@ def _make_zip(path: Path, files: dict[str, str]) -> Path:
     return path
 
 
-class FakeGateway:
+class FakeGateway(FakeVisibilityGateway):
     def __init__(self, *, fail: bool = False, verify_ok: bool = True) -> None:
-        self.fail = fail
-        self.verify_ok = verify_ok
-        self.applied: list[dict] = []
-        self.verified: list[dict] = []
-        self.rolled_back: list[dict] = []
-        self._lock = threading.Lock()
-
-    def apply_visibility(self, plan: dict) -> dict:
-        with self._lock:
-            self.applied.append(plan)
-        if self.fail:
-            raise RuntimeError("caddy reload failed")
-        return {"applied": True, "operation_id": plan["operation_id"]}
-
-    def verify_visibility(self, plan: dict, result: dict) -> dict:
-        with self._lock:
-            self.verified.append({"plan": plan, "result": result})
-        return {"ok": self.verify_ok}
-
-    def rollback_visibility(self, plan: dict) -> dict:
-        with self._lock:
-            self.rolled_back.append(plan)
-        return {"ok": True, "verified": True, "rolledBack": True}
+        super().__init__(
+            fail=fail,
+            verify_ok=verify_ok,
+            record_on_fail=True,
+            fail_message="caddy reload failed",
+        )
 
 
 def _enable_outlet(config: Config) -> Config:

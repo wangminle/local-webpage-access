@@ -11,6 +11,7 @@ DEV-046 把纯渲染函数抽到 ``helpers.js``（``window.LWA`` / ``__LWA_TEST_
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -1597,3 +1598,83 @@ async function run() {{
 }}
 run().catch(e=>{{console.error(e);process.exitCode=1;}});
 """)
+
+
+def test_helpers_urlhtml_gates_links_by_visibility_scopes_and_no_alias_route() -> None:
+    """W11.04/W11.13：未授权的私网类型链接不可点击；无别名私网入口不渲染 // 伪别名。"""
+    _run(
+        f"""
+const assert = require("node:assert");
+const context = {{ window: {{ __LWA_TEST_HOOKS__: {{}} }}, console: console, URL }};
+vm.runInNewContext({_load_helpers_body()}, context);
+const urlHtml = context.window.__LWA_TEST_HOOKS__.urlHtml;
+const base = {{
+  lanUrl: "http://192.168.1.10:18000/",
+  hostLanUrl: "http://192.168.1.10:18001/",
+  localhostUrl: "http://127.0.0.1:18000/",
+  routeUrl: "http://192.168.1.10:8080/books/",
+  routeHost: "books",
+  visibilityPrivateScopes: ["tailscale"],
+}};
+// LAN 模式但只授权 tailscale：LAN/宿主 LAN/路径别名链接全部隐藏，本机兜底保留
+const onlyTs = urlHtml(base, "lan");
+assert.ok(onlyTs.indexOf("192.168.1.10") === -1, onlyTs);
+assert.ok(onlyTs.indexOf("127.0.0.1:18000") !== -1, onlyTs);
+assert.ok(onlyTs.indexOf("alias-preferred") === -1, onlyTs);
+assert.ok(onlyTs.indexOf(">/books/</a>") === -1, onlyTs);
+
+// 只授权 LAN：Tailscale 模式不得把 LAN 实例伪装成 Tailscale 链接
+const onlyLan = urlHtml({{
+  lanUrl: "http://192.168.1.10:18000/", localhostUrl: "http://127.0.0.1:18000/",
+  visibilityPrivateScopes: ["lan"],
+}}, "tailscale", "100.101.102.103");
+assert.ok(onlyLan.indexOf("href=") === -1, onlyLan);
+
+// 同时授权 lan+tailscale：Tailscale 模式保留 tailscale 链接，隐藏本机/LAN
+const both = urlHtml({{
+  lanUrl: "http://192.168.1.10:18000/", localhostUrl: "http://127.0.0.1:18000/",
+  visibilityPrivateScopes: ["lan", "tailscale"],
+  visibilityPrivateUrls: {{lan: "http://192.168.1.10:18000/", tailscale: "http://100.101.102.103:39002/"}},
+}}, "tailscale", "100.101.102.103");
+assert.ok(both.includes("100.101.102.103:39002"), both);
+assert.ok(!both.includes(":18000"), both);
+const missing = urlHtml({{...base, visibilityPrivateScopes: ["lan","tailscale"]}}, "tailscale", "100.101.102.103");
+assert.ok(!missing.includes("href="), missing);
+assert.ok(both.indexOf("127.0.0.1") === -1, both);
+assert.ok(both.indexOf("192.168.1.10") === -1, both);
+
+// 无路径别名但存在独立网关端口的私网入口：不得渲染 "//" 或“路径别名入口”
+const noAliasRoute = urlHtml({{
+  visibilityPrivateUrls: {{tailscale: "http://100.101.102.103:8443/books/"}},
+  routeUrl: "http://100.101.102.103:8443/books/",
+  routeHost: "",
+  visibilityPrivateScopes: ["tailscale"],
+}}, "tailscale", "100.101.102.103");
+assert.ok(noAliasRoute.indexOf("href=") !== -1, noAliasRoute);
+assert.ok(noAliasRoute.indexOf("//</a>") === -1, noAliasRoute);
+assert.ok(noAliasRoute.indexOf(">/books/</a>") !== -1, noAliasRoute);
+assert.ok(noAliasRoute.indexOf("路径别名入口") === -1, noAliasRoute);
+assert.ok(noAliasRoute.indexOf("alias-preferred") === -1, noAliasRoute);
+assert.ok(noAliasRoute.indexOf("私网专用入口") !== -1, noAliasRoute);
+"""
+    )
+
+
+def test_w11_style_toast_kinds_dark_tokens_overflow_and_mobile() -> None:
+    """W11.16/W11.17：toast 类型、暗色变量、长摘要换行与窄屏表单不溢出。"""
+    css = STYLE_CSS.read_text(encoding="utf-8")
+    assert re.search(r"\.toast-success\s*,\s*\.toast-ok\s*\{", css)
+    assert re.search(r"\.toast-warn\s*\{", css)
+    w11 = css[css.index("/* W11：网络可见范围面板 */"):]
+    assert "background: var(--panel-2)" in w11
+    assert "color: var(--text-muted)" in w11
+    assert "border: 1px solid var(--border)" in w11
+    assert "overflow-wrap: anywhere" in w11
+    assert "word-break: break-word" in w11
+    # W11 区域不得回退到硬编码浅色背景/文字（toast 通用样式除外）
+    assert "background: #fff" not in w11
+    assert "color: #4b5563" not in w11
+    mobile = w11[w11.index("@media (max-width: 720px)"):]
+    assert "max-width: 100%" in mobile
+    assert "width: 100%" in mobile
+    assert "box-sizing: border-box" in mobile

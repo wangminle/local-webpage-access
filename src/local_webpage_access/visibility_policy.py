@@ -550,6 +550,29 @@ def assert_port_usable(
         raise VisibilityPolicyError(reason)
 
 
+
+def workspace_visibility_revision(config: Any) -> int:
+    """稳定的工作区可见范围修订号（乐观并发用；基于策略 JSON 摘要）。
+
+    旧工作区没有 ``visibility`` 段时返回 1，保证快照/前端始终有可比较的基线。
+    """
+    vis = getattr(config, "visibility", None)
+    if vis is None:
+        return 1
+    try:
+        if hasattr(vis, "model_dump"):
+            payload = vis.model_dump(mode="json")
+        elif isinstance(vis, dict):
+            payload = vis
+        else:
+            payload = str(vis)
+        raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+    except Exception:  # noqa: BLE001
+        raw = repr(vis)
+    digest = hashlib.sha256(raw.encode("utf-8")).digest()
+    return (int.from_bytes(digest[:4], "big") % 2147483646) + 1
+
+
 __all__ = [
     "ADMIN_DEFAULT_PORT",
     "ALWAYS_FORBIDDEN_PORTS",
@@ -580,4 +603,5 @@ __all__ = [
     "validate_listen_target",
     "validate_public_mode",
     "visibility_from_config_dict",
+    "workspace_visibility_revision",
 ]

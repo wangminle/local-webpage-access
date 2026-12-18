@@ -79,6 +79,8 @@ from local_webpage_access.registry import Registry
 
 log = get_logger("manager")
 
+MANAGER_API_VERSION = "1"
+
 # ---- 常量 -------------------------------------------------------------------
 
 TOKEN_FILENAME = "manager-token.json"  # 相对 run/
@@ -1226,6 +1228,14 @@ def create_app(
             and state.get("applied_digest") == plan.digest()
         )
 
+    def _with_api_version(response: Any) -> Any:
+        try:
+            response.headers["X-LWA-API-Version"] = MANAGER_API_VERSION
+            response.headers["X-API-Version"] = MANAGER_API_VERSION
+        except Exception:  # noqa: BLE001
+            pass
+        return response
+
     @app.middleware("http")
     async def _visibility_manager_scope_guard(request: Request, call_next):  # type: ignore[no-untyped-def]
         from local_webpage_access.visibility_manager import (
@@ -1239,7 +1249,7 @@ def create_app(
         _refresh_visibility_from_disk(app, workspace)
         cfg: Config = app.state.config
         if not _uses_vis(cfg):
-            return await call_next(request)
+            return _with_api_version(await call_next(request))
         client_host = request.client.host if request.client is not None else ""
         scoped_mgmt = getattr(getattr(cfg, "visibility", None), "management", None)
         allowed_hosts = (
@@ -1271,7 +1281,7 @@ def create_app(
                 )
             ):
                 request.state.management_probe = True
-                return await call_next(request)
+                return _with_api_version(await call_next(request))
             tailscale_verified: bool | None = None
             if getattr(scoped_mgmt, "scope", "local") == "tailscale":
                 # 路径证据探测可能起子进程，放线程池，避免阻塞事件循环。
@@ -1301,10 +1311,10 @@ def create_app(
                 else ("local" if decision.local_session else "lan"),
             )
         except Exception as exc:  # noqa: BLE001 — 策略异常时 fail-closed
-            return JSONResponse(
+            return _with_api_version(JSONResponse(
                 status_code=503,
                 content={"error": {"code": "visibility_scope_error", "message": str(exc)}},
-            )
+            ))
         if (
             not decision.allowed
             and decision.code == "unauthorized"
@@ -1314,14 +1324,14 @@ def create_app(
         ):
             # 来源范围已通过：管理 HTML/静态资源与健康端点浏览器无法携带令牌，
             # 与旧行为一致不要求令牌；/api/* 业务端点仍由 require_token 依赖强制。
-            return await call_next(request)
+            return _with_api_version(await call_next(request))
         if not decision.allowed:
             status = 401 if decision.code == "unauthorized" else 403
-            return JSONResponse(
+            return _with_api_version(JSONResponse(
                 status_code=status,
                 content={"error": {"code": decision.code, "message": decision.reason}},
-            )
-        return await call_next(request)
+            ))
+        return _with_api_version(await call_next(request))
 
     # W10.03：可见范围管理 API（先于 SPA catch-all 注册；沿用统一令牌/来源守卫）
     from local_webpage_access.manager_visibility_routes import register_visibility_routes
@@ -1432,6 +1442,7 @@ def _register_routes(app: FastAPI) -> None:
         body: dict[str, Any] = {
             "ok": True,
             "version": getattr(app.state, "app_version", None) or _app_version(),
+            "apiVersion": MANAGER_API_VERSION,
         }
         if getattr(request.state, "management_probe", False):
             return body

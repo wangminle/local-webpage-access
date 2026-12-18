@@ -422,7 +422,10 @@ def instance_status(
         extra={
             **({"reconcileCircuit": circuit_note} if circuit_note else {}),
             **(
-                {"visibilityPrivateScopes": net.get("visibility_private_scopes")}
+                {
+                    "visibilityPrivateScopes": net["visibility_private_scopes"],
+                    "visibilityPrivateUrls": net.get("visibility_private_urls", {}),
+                }
                 if net.get("visibility_private_scopes") is not None
                 else {}
             ),
@@ -859,6 +862,9 @@ def _resolve_visibility_network_urls(
 
     result = dict(empty)
     result["current_lan_ip"] = resolve_lan_ip(config)
+    # 即使快照不可用也标明新模型，禁止管理页回退到旧式主机名替换。
+    result["visibility_private_scopes"] = []
+    result["visibility_private_urls"] = {}
     if registry is None:
         return result
     entry = visibility_entry
@@ -896,6 +902,11 @@ def _resolve_visibility_network_urls(
         for item in private_urls
         if item.get("kind") == "private-tailscale"
     ]
+    result["visibility_private_urls"] = {
+        scope: urls[0]
+        for scope, urls in (("lan", lan_candidates), ("tailscale", tailscale_candidates))
+        if urls
+    }
     lan_url = lan_candidates[0] if lan_candidates else None
     alias_urls = []
     for item in private_urls:

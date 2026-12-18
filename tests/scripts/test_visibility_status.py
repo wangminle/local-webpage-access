@@ -2538,8 +2538,9 @@ def test_round4_b02_public_reservation_keeps_risk_until_released(env__visibility
         gateway_running=True,
     )
     entry = snap["instances"]["demo"]
-    assert entry["status"] == "retracted_pending"
-    assert entry["possiblyPublic"] is True
+    assert entry["status"] == "retracted_reserved"
+    assert entry["statusLabel"] == "已撤回，待释放保留"
+    assert entry["possiblyPublic"] is False
     assert "资源保留" in entry["reason"]
 
     _release_port(reg, 42000)
@@ -3212,6 +3213,7 @@ def test_status_resolver_exposes_visible_private_scopes(tmp_path: Path) -> None:
     )
     assert result["route_url"] == "https://100.64.0.8:8443/demo/"
     assert result["visibility_private_scopes"] == ["tailscale"]
+    assert result["visibility_private_urls"] == {"tailscale": "https://100.64.0.8:8443/demo/"}
 
 
 def test_refresh_network_entries_new_model_does_not_rewrite_manifest(
@@ -3256,7 +3258,7 @@ def test_helpers_tailscale_rewrite_checks_visibility_scope() -> None:
         / "src/local_webpage_access/manager_static/helpers.js"
     ).read_text(encoding="utf-8")
     assert "visibilityPrivateScopes" in text
-    assert "allowTailscale" in text
+    assert "visibilityPrivateUrls" in text
 
 
 # ---- merged from test_visibility_w08_round6_fixes.py ----
@@ -5014,7 +5016,7 @@ def test_template_has_five_sections_and_no_public_management_or_default_option()
         assert f'data-section="{section}"' in app_js
     # 管理面/默认值选择器无 public 选项；公网仅实例按 direct/loopback 显式二选一
     assert re.search(r'<option value="public"', app_js) is None
-    assert "管理面与应用均不提供 public 选项" in app_js
+    assert "管理面与应用默认值不提供 public 选项" in app_js
     assert "仅私有、仅新实例、不追溯" in app_js
     assert 'value="loopback"' in app_js and 'value="direct"' in app_js
     assert "请选择接入方式" in app_js
@@ -5047,6 +5049,20 @@ const calls = [];
 const responses = [];
 function nextResponse(path, opts) {{
   if (responses.length) return responses.shift();
+  if (path === "/api/visibility") {{
+    return {{ ok: true, json: () => Promise.resolve({{
+      ok: true, readOnly: true, model: "visibility-v1",
+      management: {{ scope: "lan", networks: ["192.168.1.0/24"] }},
+      applicationDefault: {{ "private": ["lan"] }},
+      outlet: {{ enabled: false }},
+      gateway: {{ restricted: true, restrictions: ["builtin 模式不支持专用公网入口"] }},
+      instances: {{
+        demo: {{ instanceId: "demo", managed: true, statusLabel: "未公开/仅本机或私网", reason: "仅本机",
+          authorized: {{ "private": ["lan"], public: null }}, possiblyPublic: false }},
+        legacy: {{ instanceId: "legacy", managed: false, statusLabel: "状态未知", reason: "旧模型", authorized: null }},
+      }},
+    }}) }};
+  }}
   return {{ ok: true, json: () => Promise.resolve({{ ok: true }}) }};
 }}
 context.window.LWA.createManagerApp(
@@ -5119,6 +5135,7 @@ async function run() {{
   assert.strictEqual(calls[1].body.previewDigest, "mgmt-digest");
   assert.strictEqual(calls[1].body.confirmed, true);
   assert.strictEqual(state.visibility.management.preview, null);
+  await tick();
 
   // 3) 应用默认值：仅私有；预览摘要应用
   calls.length = 0;
@@ -5134,6 +5151,7 @@ async function run() {{
   assert.strictEqual(calls[1].path, "/api/visibility/defaults/apply");
   assert.strictEqual(calls[1].body.previewDigest, "def-digest");
   assert.deepStrictEqual(calls[1].body["private"], ["lan", "tailscale"]);
+  await tick();
 
   // 4) 出口：预览后确认；缺预览不写
   calls.length = 0;
@@ -5151,6 +5169,7 @@ async function run() {{
   assert.strictEqual(calls[1].path, "/api/visibility/outlet/apply");
   assert.strictEqual(calls[1].body.previewDigest, "outlet-digest");
   assert.strictEqual(calls[1].body.confirmed, true);
+  await tick();
 
   // 5) 实例私网：预览→确认；独立于公网
   calls.length = 0;
@@ -5168,6 +5187,7 @@ async function run() {{
   assert.strictEqual(calls[1].body.previewDigest, "priv-digest");
   assert.deepStrictEqual(calls[1].body["private"], ["lan", "tailscale"]);
   assert.strictEqual(calls[1].body.mode, undefined);
+  await tick();
 
   // 6) 实例公网：未选方式不发起预览/写入；必须显式 loopback/direct
   calls.length = 0;
@@ -5199,12 +5219,14 @@ async function run() {{
   assert.strictEqual(calls[1].body.previewDigest, "pub-digest");
   assert.strictEqual(calls[1].body.confirmed, true);
   assert.strictEqual(calls[1].body.mode, "loopback");
+  await tick();
   // 确认后预览清空，重复提交不会再次发布
   await root.methods.visibilityApplyInstance.call(state, "demo");
   assert.strictEqual(calls.filter(c => c.path.endsWith("/apply")).length, 1);
 
-  // 7) 预检：unknown 不通过
+  // 7) 预检：必须已选接入方式；unknown 不通过
   calls.length = 0;
+  state.visibility.instanceMode = {{ demo: "loopback" }};
   responses.push({{ ok: true, json: () => Promise.resolve({{ ok: true, allPassed: false, checks: [
     {{ name: "external_reachability", status: "unknown", message: "未探测" }},
   ] }}) }});
@@ -5228,20 +5250,448 @@ run().catch(e => {{ console.error(e); process.exitCode = 1; }});
     _run_node(script)
 
 
+
+def test_w11_frontend_regression_contracts() -> None:
+    script = (
+        "const appPath = " + repr(str(APP_JS)) + ";\n"
+        + r"""
+const appBody = fs.readFileSync(appPath, "utf8");
+const copied = [];
+const toasts = [];
+const focusLog = [];
+let clearedTimers = 0;
+const fakeDoc = {
+  querySelectorAll: function () {
+    return [
+      { getAttribute: () => "instance-public:demo", focus: () => focusLog.push("public-error") },
+      { getAttribute: () => "instance-private:demo", focus: () => focusLog.push("private-error") },
+      { getAttribute: () => "management", focus: () => focusLog.push("management-error") },
+    ];
+  },
+  querySelector: function (sel) { return { focus: () => focusLog.push("fallback:" + sel) }; },
+};
+const context = {
+  window: { __LWA_TEST_HOOKS__: {}, LWA: { friendlyApiMessage: (x) => x } },
+  console,
+  navigator: { clipboard: { writeText: (t) => { copied.push(t); return Promise.resolve(); } } },
+};
+vm.runInNewContext(appBody, context);
+let root;
+const calls = [];
+let responses = [];
+let fetchImpl = function (path, opts) {
+  calls.push({ path, method: (opts && opts.method) || "GET", body: opts && opts.body ? JSON.parse(opts.body) : null });
+  if (responses.length) return Promise.resolve(responses.shift());
+  return Promise.resolve(defaultResponse(path));
+};
+function jsonResponse(data, headers) {
+  return { ok: true, status: 200, headers: { get: (k) => (headers && headers[k]) || null }, json: () => Promise.resolve(data) };
+}
+function errResponse(status, body) {
+  return { ok: false, status: status, statusText: "Error", headers: { get: () => null }, json: () => Promise.resolve(body) };
+}
+function baseSnapshot(overrides) {
+  return Object.assign({
+    ok: true, model: "visibility-v1", readOnly: true,
+    workspaceRevision: 11, revision: 11, visibilityRevision: 11,
+    managerPort: 18888,
+    localRecoveryUrl: "http://127.0.0.1:18888/",
+    localRecoveryAvailable: false,
+    localRecoveryHint: "本机回环恢复提示",
+    managementTransport: {
+      scope: "lan", requiresHttps: true, tlsMode: "internal", port: 9443, ready: true,
+      reasons: [], rootFingerprint: "AA:BB:CC", exportCommand: "lwa ca export --out ca.crt",
+    },
+    gateway: {
+      restricted: true, actualGateway: "builtin", expectedGateway: "caddy",
+      reasons: ["需要 Caddy"], restrictions: ["builtin 受限"], steps: ["安装 Caddy 后切换"],
+    },
+    management: { scope: "local", networks: [] },
+    applicationDefault: { "private": ["lan"] },
+    outlet: {
+      enabled: true,
+      dependencies: [{ instance_id: "demo", mode: "loopback", listen_host: "127.0.0.1", listen_port: 42000 }],
+      empty: false,
+      capability: { ready: false, backend: "builtin", caddyAvailable: false, reasons: ["builtin 不支持出口"], restrictions: ["受限"], steps: ["安装 Caddy"] },
+      publicListening: false, publicListeningStatus: "unknown",
+    },
+    instances: {
+      demo: {
+        instanceId: "demo", managed: true, statusLabel: "已生效", reason: "", policyRevision: 3,
+        authorized: { "private": ["lan"], public: { mode: "loopback", addressFamily: "ipv4", listenHost: "127.0.0.1", listenPort: 42000 } },
+        lanNetworks: ["192.168.1.0/24"], availableAliases: ["demo"],
+        recommendedUrls: [{ kind: "private-lan", url: "http://192.168.1.10:8080/demo/", note: "only alias" }],
+        addressWarnings: ["地址提示示例"], noRouteReason: "", possiblyPublic: false,
+        runtimeConfig: { status: "matched", detail: "ok" }, listeners: { status: "ok" },
+      },
+    },
+  }, overrides || {});
+}
+function defaultResponse(path) {
+  if (path === "/api/visibility") return jsonResponse(baseSnapshot(), { "X-LWA-API-Version": "1" });
+  if (path === "/api/instances") return jsonResponse({ ok: true, instances: [] });
+  if (path === "/api/network-context") return jsonResponse({ available: false });
+  return jsonResponse({ ok: true });
+}
+context.window.LWA.createManagerApp(
+  { createApp: component => { root = component; return {}; } },
+  {
+    fetch: (path, opts) => fetchImpl(path, opts),
+    document: fakeDoc,
+    location: { hostname: "127.0.0.1", search: "", pathname: "/" },
+    sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    history: { replaceState: () => {} },
+    setInterval: () => 0,
+    setTimeout: (fn) => { fn(); return 0; },
+    clearTimeout: () => {},
+    clearInterval: () => { clearedTimers += 1; },
+  }
+);
+const state = root.data();
+Object.assign(state, root.methods);
+state.toast = (msg, kind) => toasts.push([msg, kind]);
+const tick = () => new Promise(r => setImmediate(r));
+async function run() {
+  // ---- 加载快照：恢复字段、网关步骤、路径/接收、实例字段 ----
+  calls.length = 0;
+  responses = [jsonResponse(baseSnapshot(), { "X-LWA-API-Version": "1" })];
+  await root.methods.loadVisibility.call(state);
+  assert.strictEqual(state.visibility.managerPort, 18888);
+  assert.strictEqual(state.visibility.localRecoveryUrl, "http://127.0.0.1:18888/");
+  assert.strictEqual(state.visibility.localRecoveryAvailable, false);
+  assert.ok(root.methods.visibilityRecoveryUrl.call(state).includes("18888"));
+  assert.ok(root.methods.visibilityRecoveryHint.call(state).includes("本机回环恢复提示"));
+  assert.ok(root.methods.visibilityTransportText.call(state).includes("HTTPS"));
+  assert.ok(root.methods.visibilityTransportText.call(state).includes("AA:BB:CC"));
+  assert.ok(root.methods.visibilityGatewayText.call(state).includes("实际网关受限"));
+  assert.ok(root.methods.visibilityGatewayText.call(state).includes("builtin"));
+  assert.ok(!root.methods.visibilityGatewayText.call(state).includes("安装 Caddy 后切换"));
+  assert.strictEqual(root.methods.visibilityGatewaySteps.call(state).length, 1);
+  assert.strictEqual(state.visibility.workspaceRevision, 11);
+  assert.strictEqual(state.visibility.instanceLanNetworks.demo, "192.168.1.0/24");
+  assert.strictEqual(root.methods.visibilityInstanceMeta.call(state, state.visibility.snapshot.instances.demo), "已生效");
+  assert.ok(root.methods.visibilityPublicBindingText.call(state, state.visibility.snapshot.instances.demo).includes("loopback"));
+  assert.ok(root.methods.visibilityRuntimeStateText.call(state, state.visibility.snapshot.instances.demo).includes("运行配置"));
+  assert.strictEqual(root.methods.visibilityLoopbackOrigin.call(state, "demo"), "http://127.0.0.1:42000");
+  assert.ok(state.visibility.gateway === undefined); // 网关保留在 snapshot
+
+  // ---- 私网预览/应用：不发 public 草稿；带 expectedRevision/lanNetworks/operationId；成功后清草稿并刷新主列表 ----
+  calls.length = 0;
+  state.visibility.instancePrivate = { demo: ["lan", "tailscale"] };
+  state.visibility.instanceLanNetworks = { demo: "10.0.0.0/8" };
+  responses.push(jsonResponse({ ok: true, preview: {
+    confirmation_digest: "priv-dig", blocked: false, requires_confirmation: false,
+    target_policy: { "private": ["lan", "tailscale"], public: { mode: "loopback" } },
+    current_public_binding: { mode: "loopback", listen_host: "127.0.0.1", listen_port: 42000 },
+    added: [{ kind: "private", scope: "tailscale" }], removed: [],
+    current_lan_networks: ["192.168.1.0/24"], target_lan_networks: ["10.0.0.0/8"],
+  } }));
+  await root.methods.visibilityPreviewInstancePrivate.call(state, "demo");
+  assert.strictEqual(calls[0].path, "/api/visibility/instances/demo/preview");
+  assert.deepStrictEqual(calls[0].body["private"], ["lan", "tailscale"]);
+  assert.deepStrictEqual(calls[0].body.lanNetworks, ["10.0.0.0/8"]);
+  assert.strictEqual(calls[0].body.expectedRevision, 3);
+  assert.strictEqual(calls[0].body.public, undefined);
+  assert.strictEqual(calls[0].body.mode, undefined);
+  assert.ok(root.methods.visibilityEntryList.call(state, state.visibility.instancePrivatePreview.demo.added).includes("私网 tailscale"));
+  responses.push(jsonResponse({ ok: true }));
+  await root.methods.visibilityApplyInstancePrivate.call(state, "demo");
+  const privApply = calls.filter(c => c.path.endsWith("/apply"))[0];
+  assert.strictEqual(privApply.path, "/api/visibility/instances/demo/apply");
+  assert.strictEqual(privApply.body.previewDigest, "priv-dig");
+  assert.strictEqual(privApply.body.expectedRevision, 3);
+  assert.ok(typeof privApply.body.operationId === "string" && privApply.body.operationId.length > 0);
+  assert.strictEqual(privApply.body.public, undefined);
+  assert.strictEqual(privApply.body.mode, undefined);
+  assert.strictEqual(state.visibility.instancePrivate.demo, undefined);
+  assert.strictEqual(state.visibility.instanceLanNetworks.demo, undefined);
+  assert.ok(calls.some(c => c.path === "/api/visibility"));
+  assert.ok(calls.some(c => c.path === "/api/stats"));
+  await tick();
+
+  // ---- 公网预览/切自检/应用：不夹带私网草稿；addressFamily 与所选方式；应用后保留回环来源可复制 ----
+  calls.length = 0;
+  state.visibility.instancePrivate = { demo: ["tailscale"] };
+  state.visibility.instanceMode = { demo: "loopback" };
+  state.visibility.instanceHost = { demo: "127.0.0.1" };
+  state.visibility.instancePort = { demo: 42000 };
+  state.visibility.instanceAddressFamily = { demo: "ipv6" };
+  responses.push(jsonResponse({ ok: true, preview: {
+    confirmation_digest: "pub-dig", requires_confirmation: true, mode: "loopback",
+    protocol: "http", listen_host: "127.0.0.1", listen_port: 42000, address_family: "ipv6",
+    blocked: false, warnings: [], loopback_guide: { origin: "http://127.0.0.1:42000" }, security_checks: [],
+  } }));
+  await root.methods.visibilityPreviewInstance.call(state, "demo");
+  assert.strictEqual(calls[0].path, "/api/visibility/instances/demo/preview");
+  assert.strictEqual(calls[0].body.mode, "loopback");
+  assert.strictEqual(calls[0].body.addressFamily, "ipv6");
+  assert.strictEqual(calls[0].body.expectedRevision, 3);
+  assert.strictEqual(calls[0].body["private"], undefined);
+  responses.push(jsonResponse({ ok: true, instanceId: "demo", mode: "loopback", checks: [], allPassed: true }));
+  await root.methods.visibilityPreflight.call(state, "demo");
+  const preflightCall = calls.filter(c => c.path === "/api/visibility/preflight")[0];
+  assert.strictEqual(preflightCall.body.mode, "loopback");
+  responses.push(jsonResponse({ ok: true, mode: "loopback", loopback_guide: { origin: "http://127.0.0.1:42000" } }));
+  await root.methods.visibilityApplyInstance.call(state, "demo");
+  const pubApply = calls.filter(c => c.path.endsWith("/apply"))[0];
+  assert.strictEqual(pubApply.body.mode, "loopback");
+  assert.strictEqual(pubApply.body.expectedRevision, 3);
+  assert.ok(typeof pubApply.body.operationId === "string" && pubApply.body.operationId.length > 0);
+  assert.strictEqual(pubApply.body["private"], undefined);
+  assert.ok(!state.visibility.instancePreview.demo);
+  await tick();
+  assert.strictEqual(root.methods.visibilityLoopbackOrigin.call(state, "demo"), "http://127.0.0.1:42000");
+  root.methods.visibilityCopyLoopback.call(state, "demo");
+  await tick();
+  assert.deepStrictEqual(copied, ["http://127.0.0.1:42000"]);
+
+  // ---- 错误焦点与私网/公网错误分离 ----
+  calls.length = 0;
+  state.visibility.instanceMode.demo = "";
+  const beforeFocus = focusLog.length;
+  await root.methods.visibilityPreviewInstance.call(state, "demo");
+  assert.strictEqual(calls.length, 0);
+  assert.ok(state.visibility.instanceError.demo.includes("必须显式选择"));
+  assert.ok(!state.visibility.instancePrivateError.demo);
+  assert.ok(focusLog.length > beforeFocus);
+  state.visibility.instanceError.demo = "";
+  responses.push(errResponse(409, { ok: false, error: { code: "stale_preview", message: "预览过期" } }));
+  await root.methods.visibilityPreviewInstancePrivate.call(state, "demo");
+  assert.ok(state.visibility.instancePrivateError.demo.includes("409"));
+  assert.ok(state.visibility.instancePrivateError.demo.includes("失败"));
+  assert.ok(!state.visibility.instancePrivateError.demo.includes("加载失败"));
+  assert.strictEqual(state.visibility.instanceError.demo, "");
+  await tick();
+
+  // ---- 表单变更使旧预览失效；管理面/默认值不会把旧目标落盘 ----
+  calls.length = 0;
+  responses.push(jsonResponse({ ok: true, preview: {
+    confirmationDigest: "mgmt-digest", target: { scope: "lan", networks: ["192.168.1.0/24"] },
+    losesSessionAccess: false, requiresConfirmation: true, blocked: false,
+  } }));
+  state.visibility.management.scope = "lan";
+  state.visibility.management.networksText = "192.168.1.0/24";
+  await root.methods.visibilityPreviewManagement.call(state);
+  assert.strictEqual(calls[0].body.expectedRevision, 11);
+  state.visibility.management.scope = "tailscale";
+  calls.length = 0;
+  await root.methods.visibilityApplyManagement.call(state);
+  assert.strictEqual(calls.filter(c => c.path.endsWith("/apply")).length, 0);
+  assert.strictEqual(state.visibility.management.preview, null);
+  assert.ok(state.visibility.management.error.includes("重新预览"));
+  calls.length = 0;
+  responses.push(jsonResponse({ ok: true, preview: {
+    confirmationDigest: "def-digest", target: { "private": ["lan"] }, retroactive: false,
+  } }));
+  state.visibility.defaults["private"] = ["lan", "tailscale"];
+  await root.methods.visibilityPreviewDefaults.call(state);
+  assert.strictEqual(calls[0].body.expectedRevision, 11);
+  state.visibility.defaults["private"] = ["tailscale"];
+  calls.length = 0;
+  await root.methods.visibilityApplyDefaults.call(state);
+  assert.strictEqual(calls.filter(c => c.path.endsWith("/apply")).length, 0);
+  assert.ok(state.visibility.defaults.error.includes("重新预览"));
+
+  // ---- 幂等键、提交锁与 expectedRevision ----
+  calls.length = 0;
+  responses.push(jsonResponse({ ok: true, preview: {
+    confirmationDigest: "mgmt-lock", target: { scope: "local", networks: [] },
+    losesSessionAccess: false, requiresConfirmation: true, blocked: false,
+  } }));
+  state.visibility.management.scope = "local";
+  state.visibility.management.networksText = "";
+  await root.methods.visibilityPreviewManagement.call(state);
+  calls.length = 0;
+  let releaseApply = null;
+  fetchImpl = function (path, opts) {
+    calls.push({ path, method: (opts && opts.method) || "GET", body: opts && opts.body ? JSON.parse(opts.body) : null });
+    if (path.endsWith("/management/apply")) {
+      return new Promise(resolve => { releaseApply = () => resolve(jsonResponse({ ok: true, changed: true })); });
+    }
+    return Promise.resolve(defaultResponse(path));
+  };
+  const p1 = root.methods.visibilityApplyManagement.call(state);
+  const p2 = root.methods.visibilityApplyManagement.call(state);
+  assert.strictEqual(calls.filter(c => c.path.endsWith("/apply")).length, 1);
+  const lockBody = calls.filter(c => c.path.endsWith("/apply"))[0].body;
+  assert.strictEqual(lockBody.expectedRevision, 11);
+  assert.ok(typeof lockBody.operationId === "string" && lockBody.operationId.length > 0);
+  releaseApply();
+  await Promise.all([p1, p2]);
+  await tick();
+  fetchImpl = function (path, opts) {
+    calls.push({ path, method: (opts && opts.method) || "GET", body: opts && opts.body ? JSON.parse(opts.body) : null });
+    if (responses.length) return Promise.resolve(responses.shift());
+    return Promise.resolve(defaultResponse(path));
+  };
+
+  // ---- 管理面会话失联：不立即重载必然 403 的快照，展示本机恢复提示 ----
+  calls.length = 0;
+  responses.push(jsonResponse({ ok: true, preview: {
+    confirmationDigest: "mgmt-lost", target: { scope: "tailscale", networks: [] },
+    losesSessionAccess: true, localRecoveryUrl: "http://127.0.0.1:18888/", localRecoveryAvailable: true,
+    blocked: false, requiresConfirmation: true,
+  } }));
+  state.visibility.management.scope = "tailscale";
+  state.visibility.management.networksText = "";
+  await root.methods.visibilityPreviewManagement.call(state);
+  calls.length = 0;
+  responses.push(jsonResponse({ ok: true, sessionLost: true, localRecoveryUrl: "http://127.0.0.1:18888/", localRecoveryAvailable: true }));
+  await root.methods.visibilityApplyManagement.call(state);
+  assert.strictEqual(state.visibility.management.lost, true);
+  assert.ok(state.visibility.management.recoveryNotice.includes("18888"));
+  assert.strictEqual(calls.filter(c => c.path === "/api/visibility" && c.method === "GET").length, 0);
+  assert.ok(toasts.some(t => t[1] === "warn" && t[0].includes("18888")));
+
+  // ---- 出口停用二次确认 + 409 部分失败仍提示可能公开并刷新 ----
+  calls.length = 0;
+  responses.push(jsonResponse({ ok: true, preview: {
+    confirmationDigest: "off-digest", currentEnabled: true, targetEnabled: false,
+    needsRevocation: true, requiresConfirmation: true, blocked: false,
+    dependencies: [{ instance_id: "demo", mode: "loopback" }], reenableRule: "不恢复旧授权",
+  } }));
+  await root.methods.visibilityPreviewOutlet.call(state, false);
+  assert.strictEqual(calls[0].body.expectedRevision, 11);
+  calls.length = 0;
+  await root.methods.visibilityApplyOutlet.call(state);
+  assert.strictEqual(calls.filter(c => c.path.endsWith("/apply")).length, 0);
+  assert.ok(state.visibility.outletError.includes("二次确认"));
+  state.visibility.outletConfirmStop = true;
+  responses.push(errResponse(409, {
+    ok: false, error: { code: "outlet_partial_failure", message: "部分失败" },
+    possiblyPublic: true, failed: { demo: "仍公开" }, note: "部分实例仍公开",
+  }));
+  await root.methods.visibilityApplyOutlet.call(state);
+  assert.strictEqual(state.visibility.outletPreview, null);
+  assert.ok(state.visibility.outletError.includes("可能仍公开"));
+  assert.ok(state.visibility.outletError.includes("重试"));
+  assert.ok(calls.some(c => c.path === "/api/visibility"));
+  assert.ok(calls.some(c => c.path === "/api/stats"));
+  assert.ok(toasts.some(t => t[1] === "warn" && t[0].includes("可能仍公开")));
+  await tick();
+
+  // ---- 撤回：预览带 expectedRevision；失败清旧预览、刷新快照并提供重试入口 ----
+  calls.length = 0;
+  responses.push(jsonResponse({ ok: true, preview: {
+    confirmation_digest: "rev-dig", blocked: false,
+    removed: [{ kind: "public", mode: "loopback", listen_host: "127.0.0.1", listen_port: 42000 }],
+  } }));
+  await root.methods.visibilityPreviewRevoke.call(state, "demo");
+  assert.strictEqual(calls[0].body.preview, true);
+  assert.strictEqual(calls[0].body.expectedRevision, 3);
+  assert.strictEqual(state.visibility.revokePreview.demo.confirmation_digest, "rev-dig");
+  calls.length = 0;
+  responses.push(errResponse(409, { ok: false, error: { code: "stale_preview", message: "撤回未完成" } }));
+  await root.methods.visibilityApplyRevoke.call(state, "demo");
+  assert.ok(!state.visibility.revokePreview.demo);
+  assert.ok(state.visibility.instanceError.demo.includes("409"));
+  assert.ok(state.visibility.instanceError.demo.includes("撤回"));
+  assert.ok(calls.some(c => c.path === "/api/visibility"));
+  assert.ok(calls.some(c => c.path === "/api/stats"));
+  await tick();
+
+  // ---- 阻塞预览不能确认；取消预览恢复草稿 ----
+  calls.length = 0;
+  responses.push(jsonResponse({ ok: true, preview: {
+    confirmation_digest: "blocked-dig", mode: "loopback", listen_host: "127.0.0.1", listen_port: 42000,
+    blocked: true, blocked_reasons: ["端口被占用"], requires_confirmation: true,
+  } }));
+  state.visibility.instanceMode.demo = "loopback";
+  state.visibility.instanceHost.demo = "127.0.0.1";
+  state.visibility.instancePort.demo = 42000;
+  await root.methods.visibilityPreviewInstance.call(state, "demo");
+  calls.length = 0;
+  await root.methods.visibilityApplyInstance.call(state, "demo");
+  assert.strictEqual(calls.filter(c => c.path.endsWith("/apply")).length, 0);
+  assert.ok(state.visibility.instanceError.demo.includes("阻塞"));
+  root.methods.visibilityCancelInstancePublic.call(state, "demo");
+  assert.strictEqual(state.visibility.instancePreview.demo, null);
+  // 取消公网预览应恢复快照中当前已保存的公网绑定（而非清空表单）。
+  assert.strictEqual(state.visibility.instanceMode.demo, "loopback");
+  assert.strictEqual(state.visibility.instanceHost.demo, "127.0.0.1");
+  assert.strictEqual(state.visibility.instancePort.demo, 42000);
+  assert.strictEqual(state.visibility.instanceAddressFamily.demo, "ipv4");
+  state.visibility.management.scope = "lan";
+  root.methods.visibilityCancelManagement.call(state);
+  assert.strictEqual(state.visibility.management.scope, "local");
+  root.methods.visibilityCancelOutlet.call(state);
+  assert.strictEqual(state.visibility.outletPreview, null);
+  assert.strictEqual(state.visibility.outletConfirmStop, false);
+
+  // ---- API 版本不兼容提示与恢复；legacy 模型识别 ----
+  responses.push(jsonResponse(baseSnapshot(), { "X-LWA-API-Version": "999" }));
+  await root.methods.loadVisibility.call(state);
+  assert.ok(state.visibility.apiVersionError.includes("不兼容"));
+  assert.ok(state.visibility.apiVersionError.includes("999"));
+  await state.refresh({skipVisibility:true});
+  assert.ok(state.visibilityActionsBlocked()); // 普通状态轮询不能解除版本冲突
+  responses.push(jsonResponse(baseSnapshot(), { "X-LWA-API-Version": "1" }));
+  await root.methods.loadVisibility.call(state);
+  assert.strictEqual(state.visibility.apiVersionError, "");
+  responses.push(jsonResponse({ ok: true, model: "legacy", instances: {} }, { "X-LWA-API-Version": "1" }));
+  await root.methods.loadVisibility.call(state);
+  assert.strictEqual(root.methods.visibilityIsLegacy.call(state), true);
+
+  // ---- refresh 同步可见范围；skipVisibility 不重复拉取 ----
+  calls.length = 0;
+  responses = [jsonResponse(baseSnapshot(), { "X-LWA-API-Version": "1" })];
+  await root.methods.refresh.call(state);
+  const refreshCalls = calls.slice();
+  assert.ok(refreshCalls.some(c => c.path === "/api/visibility"));
+  calls.length = 0;
+  await root.methods.refresh.call(state, { skipVisibility: true });
+  assert.ok(!calls.some(c => c.path === "/api/visibility"));
+  await tick();
+}
+run().catch(e => { console.error(e); process.exitCode = 1; });
+
+// ---- mounted：远程无 token 不发起请求（避免 401 误报）----
+const remoteCalls = [];
+let remoteRoot = null;
+const remoteContext = {
+  window: { __LWA_TEST_HOOKS__: {}, LWA: { friendlyApiMessage: (x) => x } },
+  console,
+};
+vm.runInNewContext(appBody, remoteContext);
+remoteContext.window.LWA.createManagerApp(
+  { createApp: component => { remoteRoot = component; return {}; } },
+  {
+    fetch: (path, opts) => { remoteCalls.push(path); return Promise.resolve(jsonResponse({ ok: true })); },
+    document: { getElementById: () => ({ focus: () => {}, select: () => {}, addEventListener: () => {} }), addEventListener: () => {}, querySelector: () => null, querySelectorAll: () => [] },
+    location: { hostname: "10.0.0.5", search: "", pathname: "/" },
+    sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    history: { replaceState: () => {} },
+    setInterval: () => 0,
+    setTimeout: (fn) => { fn(); return 0; },
+    clearTimeout: () => {},
+    clearInterval: () => {},
+  }
+);
+const remoteState = remoteRoot.data();
+Object.assign(remoteState, remoteRoot.methods);
+remoteRoot.mounted.call(remoteState);
+assert.strictEqual(remoteState.needToken, true);
+assert.strictEqual(remoteCalls.length, 0, "远程未登录挂载不得触发 /api/visibility 401");
+"""
+    )
+    _run_node(script)
+
 def test_two_instance_revoke_only_one_ui_contract() -> None:
     """W11 退出条件：两个公开实例只撤回一个，另一个授权与管理面保持。"""
     source = Path(__file__).resolve().parent / "test_visibility_public.py"
     text = source.read_text(encoding="utf-8")
     assert "revoke" in text and "private" in text
-    # UI 方法按 instanceId 独立保存预览与确认，不提供批量撤回按钮
+    # UI 方法按 instanceId 独立保存预览与确认，不提供批量撤回按钮；
+    # 模板逐实例渲染撤回预览与确认按钮，另一个实例仍独立保留授权。
     app_js = APP_JS.read_text(encoding="utf-8")
     assert "visibilityApplyRevoke(inst.instanceId)" in app_js
-    assert "visibilityApplyRevoke(inst.instanceId)" in app_js
+    assert 'data-revoke-preview' in app_js
+    assert "visibility.revokePreview[inst.instanceId]" in app_js
     assert "批量撤回" not in app_js
 
 
 def test_real_browser_visibility_panel_preview_confirm_refresh(tmp_path, monkeypatch) -> None:
-    """W11.06：真实浏览器（Playwright channel=chrome）加载管理页并验证预览/确认/刷新不自动发布。"""
+    """W11.05：真实浏览器（Playwright channel=chrome）验证 builtin 受限态禁用写控件并展示补装步骤。"""
     import socket
     import threading
     import time
@@ -5266,7 +5716,7 @@ def test_real_browser_visibility_panel_preview_confirm_refresh(tmp_path, monkeyp
     )
     from local_webpage_access.paths import Workspace
     from local_webpage_access.registry import Registry
-    from local_webpage_access.visibility_store import ensure_instance_identity, get_instance_state
+    from local_webpage_access.visibility_store import ensure_instance_identity
 
     root = tmp_path / "browser-ws"
     init_workspace(root, start_manager=False, static_gateway="builtin")
@@ -5293,6 +5743,8 @@ def test_real_browser_visibility_panel_preview_confirm_refresh(tmp_path, monkeyp
     app = create_app(ws, config, reg, token=token)
 
     class _FakeGateway:
+        is_test_double = True
+
         def apply_visibility(self, plan: dict) -> dict:
             return {"applied": True, "operation_id": plan.get("operation_id")}
 
@@ -5340,7 +5792,6 @@ def test_real_browser_visibility_panel_preview_confirm_refresh(tmp_path, monkeyp
                 page.wait_for_selector('[data-visibility-panel]', timeout=15000)
                 panel = page.locator('[data-visibility-panel]')
                 assert "网络可见范围" in panel.inner_text()
-                # 五处配置入口都可见
                 for section in (
                     "management",
                     "defaults",
@@ -5349,77 +5800,271 @@ def test_real_browser_visibility_panel_preview_confirm_refresh(tmp_path, monkeyp
                     "instance-public",
                 ):
                     assert page.locator(f'[data-section="{section}"]').is_visible(), section
-                # builtin 受限模式提示可见
-                page.wait_for_function(
-                    "() => document.body.innerText.includes('实际网关受限')",
-                    timeout=10000,
-                )
-                # 管理面与默认值选择器无 public 选项
+                # builtin 受限：横幅显示实际网关与原因，补装/切换步骤仅在独立列表中展示一次
+                page.wait_for_selector('[data-gateway-banner]', timeout=10000)
+                banner = page.locator('[data-gateway-banner]').inner_text()
+                assert "实际网关受限" in banner
+                assert "builtin" in banner
+                steps = page.locator('[aria-label="网关补装或切换指引"] li').all_inner_texts()
+                assert any("Caddy" in line for line in steps)
+                assert all(line not in banner for line in steps)
+                # 管理面/默认值不提供 public 选项
                 assert page.locator('[data-section="management"] option').all_inner_texts() == [
                     "local（仅本机）",
                     "lan（指定网段）",
                     "tailscale",
                 ]
-                assert "public" not in " ".join(
-                    page.locator('[data-section="defaults"]').inner_text().lower().split()
-                ) or "拒绝 public" in page.locator('[data-section="defaults"]').inner_text()
-                # 只读加载后不产生自动写请求
+                defaults_text = page.locator('[data-section="defaults"]').inner_text().lower()
+                assert "拒绝 public" in defaults_text
+                # 受限模式禁用写操作控件（LAN/Tailscale/出口/实例私网/公网）
+                assert page.locator('[data-section="management"] select').is_disabled()
+                assert page.locator('[data-section="management"] option[value="lan"]').is_disabled()
+                assert page.locator('[data-section="management"] option[value="tailscale"]').is_disabled()
+                for box in page.locator('[data-section="defaults"] input[type="checkbox"]').all():
+                    assert box.is_disabled()
+                assert page.locator('[data-section="defaults"] button').first.is_disabled()
+                assert page.locator('[data-section="outlet"] button').first.is_disabled()
+                private = page.locator('[data-section="instance-private"] [data-instance-id="demo"]')
+                for box in private.locator('input[type="checkbox"]').all():
+                    assert box.is_disabled()
+                assert private.locator('input[type="text"]').is_disabled()
+                for btn in private.locator("button").all():
+                    assert btn.is_disabled()
+                public = page.locator('[data-section="instance-public"] [data-instance-id="demo"]')
+                assert public.locator("select").first.is_disabled()
+                # 未选择接入方式时不渲染地址/端口字段（选择器本身被禁用）
+                assert public.locator('input[type="text"]').count() == 0
+                assert public.locator('input[type="number"]').count() == 0
+                for btn in public.locator("button").all():
+                    assert btn.is_disabled()
+                # 只读加载不产生自动写请求
                 assert not any(
                     method == "POST" and "/api/visibility" in url for method, url in requests
                 )
-                # 切到 LAN 预览管理范围：只发起 preview，不写配置
-                page.select_option(
-                    '[data-section="management"] select', "lan"
+                browser.close()
+        except Exception as exc:  # noqa: BLE001
+            if "Executable doesn't exist" in str(exc) or "channel" in str(exc).lower():
+                pytest.skip(f"chrome channel unavailable: {exc}")
+            raise
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
+        reg.close()
+
+
+def test_real_browser_visibility_non_restricted_preview_confirm_refresh(tmp_path, monkeypatch) -> None:
+    """W11.02/06/10：非受限网关下真实浏览器验证预览摘要、表单失效、公网字段绑定与私网确认刷新。"""
+    import json
+    import socket
+    import threading
+    import time
+
+    import pytest
+
+    sync_api = pytest.importorskip("playwright.sync_api")
+    uvicorn = pytest.importorskip("uvicorn")
+
+    import local_webpage_access.manager_visibility_routes as routes_mod
+    import local_webpage_access.visibility_publish as publish_mod
+    import local_webpage_access.visibility_runtime as runtime_mod
+    from local_webpage_access.config import load_config
+    from local_webpage_access.init_workspace import init_workspace
+    from local_webpage_access.manager_api import create_app, ensure_token
+    from local_webpage_access.models import (
+        DesiredState,
+        InstanceManifest,
+        Kind,
+        ResourceProfile,
+        Runtime,
+        ServingMode,
+        StaticConfig,
+        Status,
+    )
+    from local_webpage_access.paths import Workspace
+    from local_webpage_access.registry import Registry
+    from local_webpage_access.visibility_store import ensure_instance_identity, get_instance_state
+
+    monkeypatch.setattr(runtime_mod, "caddy_available", lambda: True)
+    monkeypatch.setattr(publish_mod, "caddy_available", lambda: True)
+
+    class _FakeGateway:
+        is_test_double = True
+
+        def apply_visibility(self, plan: dict) -> dict:
+            return {"applied": True, "operation_id": plan.get("operation_id")}
+
+        def verify_visibility(self, plan: dict, result: dict) -> dict:
+            return {"ok": True}
+
+        def rollback_visibility(self, plan: dict) -> None:
+            return None
+
+    monkeypatch.setattr(routes_mod, "_api_gateway", lambda _ws, _cfg: _FakeGateway())
+
+    root = tmp_path / "browser-ws-open"
+    init_workspace(root, start_manager=False, static_gateway="caddy")
+    ws = Workspace(root)
+    config = load_config(ws)
+    reg = Registry(ws.db_path)
+    reg.open()
+    for iid, host_port, private in (
+        ("demo", 21002, ["lan"]),
+        ("other", 21003, ["lan"]),
+    ):
+        manifest = InstanceManifest(
+            id=iid,
+            name=iid.title(),
+            version="1",
+            kind=Kind.STATIC,
+            runtime=Runtime.SHARED_STATIC,
+            servingMode=ServingMode.SHARED_STATIC,
+            resourceProfile=ResourceProfile.TINY,
+            static=StaticConfig(hostPort=host_port),
+            desiredState=DesiredState.STOPPED,
+            status=Status.STOPPED,
+        )
+        manifest.save(ws.app_manifest_path(iid))
+        reg.upsert_from_manifest(manifest)
+        ensure_instance_identity(reg, iid, default_private=private)
+
+    def _wait_public_mode(instance_id: str, expected: str | None) -> dict:
+        limit = time.time() + 10
+        current = None
+        while time.time() < limit:
+            check_reg = Registry(ws.db_path)
+            check_reg.open()
+            try:
+                current = get_instance_state(check_reg, instance_id)
+            finally:
+                check_reg.close()
+            if current and current.get("public_mode") == expected:
+                return current
+            time.sleep(0.1)
+        raise AssertionError(
+            f"{instance_id} public_mode 未变为 {expected!r}: {current!r}"
+        )
+    token = ensure_token(ws)
+    app = create_app(ws, config, reg, token=token)
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error", lifespan="on")
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                break
+        except OSError:
+            time.sleep(0.05)
+    else:
+        server.should_exit = True
+        pytest.fail("uvicorn test server did not start")
+
+    try:
+        try:
+            with sync_api.sync_playwright() as pw:
+                browser = pw.chromium.launch(channel="chrome", headless=True)
+                page = browser.new_page(viewport={"width": 1280, "height": 900})
+                requests: list[tuple[str, str, str | None]] = []
+                page.on(
+                    "request",
+                    lambda req: requests.append((req.method, req.url, req.post_data)),
                 )
-                page.fill(
-                    '[data-section="management"] input[type="text"]', "192.168.1.0/24"
-                )
+                page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                page.wait_for_selector('[data-visibility-panel]', timeout=15000)
+                page.wait_for_selector('[data-gateway-status]', timeout=10000)
+                assert page.locator('[data-gateway-banner]').count() == 0
+                assert "实际网关" in page.locator('[data-gateway-status]').inner_text()
+
+                # 管理面：预览展示摘要，不写配置；改表单使旧预览失效
+                page.select_option('[data-section="management"] select', "lan")
+                page.fill('[data-section="management"] input[type="text"]', "192.168.1.0/24")
                 page.get_by_role("button", name="预览影响").click()
                 page.wait_for_function(
-                    "() => document.body.innerText.includes('确认摘要：')",
+                    "() => document.querySelector('[data-section=\"management\"]').innerText.includes('确认摘要：')",
                     timeout=10000,
                 )
                 assert any(
                     method == "POST" and url.endswith("/api/visibility/management/preview")
-                    for method, url in requests
+                    for method, url, _ in requests
                 )
-                assert not any(
-                    url.endswith("/api/visibility/management/apply")
-                    for _method, url in requests
-                )
-                cfg_after_preview = ws.config_path.read_text(encoding="utf-8")
-                assert "scope: local" in cfg_after_preview
+                assert not any(url.endswith("/api/visibility/management/apply") for _m, url, _ in requests)
+                assert "scope: local" in ws.config_path.read_text(encoding="utf-8")
+                page.select_option('[data-section="management"] select', "tailscale")
+                assert page.locator('[data-section="management"] .visibility-preview').count() == 0
 
-                # 取消/刷新不改现状，页面重开仍为 local
+                # 默认值：预览展示，取消恢复
+                defaults = page.locator('[data-section="defaults"]')
+                defaults.locator('input[type="checkbox"]').nth(1).check()
+                defaults.get_by_role("button", name="预览默认值").click()
+                defaults.locator(".visibility-preview").wait_for(timeout=10000)
+                defaults.get_by_role("button", name="取消预览").click()
+                assert defaults.locator(".visibility-preview").count() == 0
+
+                # 出口：激活预览可用且不自动应用
+                outlet = page.locator('[data-section="outlet"]')
+                outlet.get_by_role("button", name="预览激活出口").click()
+                outlet.locator(".visibility-preview").wait_for(timeout=10000)
+                assert not any(url.endswith("/api/visibility/outlet/apply") for _m, url, _ in requests)
+                outlet.get_by_role("button", name="取消预览").click()
+
+                # 公网：未选方式时预览被本地校验拦截，错误 alert 获得焦点且 aria-invalid
+                public = page.locator(
+                    '[data-section="instance-public"] [data-instance-id="demo"]'
+                )
+                public.get_by_role("button", name="预览公网发布/切换").click()
+                page.wait_for_selector(
+                    '[data-vis-error="instance-public:demo"]', timeout=10000
+                )
+                err = page.locator('[data-vis-error="instance-public:demo"]')
+                assert err.get_attribute("role") == "alert"
+                assert "必须显式选择" in err.inner_text()
+                assert page.evaluate(
+                    '() => document.activeElement && document.activeElement.getAttribute("data-vis-error")'
+                ) == "instance-public:demo"
+                assert public.locator("select").first.get_attribute("aria-invalid") == "true"
+                # 选择 loopback + 地址族，预览请求只携带公网字段，不夹带私网草稿
+                public.locator("select").first.select_option("loopback")
+                public.locator('input[type="text"]').fill("127.0.0.1")
+                public.locator('input[type="number"]').fill("42001")
+                public.locator("select").nth(1).select_option("ipv4")
                 requests.clear()
-                page.reload(wait_until="domcontentloaded")
-                page.wait_for_selector('[data-visibility-panel]', timeout=15000)
-                page.wait_for_function(
-                    "() => document.body.innerText.includes('实际网关受限')",
-                    timeout=10000,
-                )
-                assert page.locator('[data-section="management"] select').input_value() == "local"
-                assert not any(
-                    method == "POST" and "/api/visibility" in url for method, url in requests
-                )
+                public.get_by_role("button", name="预览公网发布/切换").click()
+                public.locator(".visibility-preview").wait_for(timeout=10000)
+                preview_posts = [
+                    json.loads(data)
+                    for method, url, data in requests
+                    if method == "POST"
+                    and url.endswith("/api/visibility/instances/demo/preview")
+                    and data
+                ]
+                assert preview_posts, requests
+                body = preview_posts[-1]
+                assert body["mode"] == "loopback"
+                assert body["addressFamily"] == "ipv4"
+                assert "private" not in body
+                assert "private" not in body.get("requested", {})
+                public.get_by_role("button", name="取消预览").click()
 
-                # 实例私网：勾选 Tailscale→预览→确认；确认前不写库
-                row = page.locator(
+                # 实例私网：预览→确认应用；公网授权保持为空；刷新后不再 POST
+                private = page.locator(
                     '[data-section="instance-private"] [data-instance-id="demo"]'
                 )
-                row.locator('input[type="checkbox"]').nth(1).check()
-                requests.clear()
-                row.get_by_role("button", name="预览私网变更").click()
-                page.wait_for_function(
-                    "() => document.body.innerText.includes('确认摘要：')",
-                    timeout=10000,
-                )
+                private.locator('input[type="checkbox"]').nth(1).check()
+                private.get_by_role("button", name="预览私网变更").click()
+                private.locator(".visibility-preview").wait_for(timeout=10000)
                 assert not any(
-                    url.endswith("/api/visibility/instances/demo/apply")
-                    for _method, url in requests
+                    url.endswith("/api/visibility/instances/demo/apply") for _m, url, _ in requests
                 )
-                row.get_by_role("button", name="确认应用私网变更").click()
+                private.get_by_role("button", name="确认应用私网变更").click()
                 deadline = time.time() + 10
+                state = None
                 while time.time() < deadline:
                     reg2 = Registry(ws.db_path)
                     reg2.open()
@@ -5430,9 +6075,9 @@ def test_real_browser_visibility_panel_preview_confirm_refresh(tmp_path, monkeyp
                     if state and state.get("private_scope") == ["lan", "tailscale"]:
                         break
                     time.sleep(0.1)
+                assert state is not None
                 assert state["private_scope"] == ["lan", "tailscale"]
                 assert state.get("public_mode") is None
-                # 确认后刷新不再次提交发布，且状态保留
                 requests.clear()
                 page.reload(wait_until="domcontentloaded")
                 page.wait_for_selector('[data-visibility-panel]', timeout=15000)
@@ -5441,11 +6086,202 @@ def test_real_browser_visibility_panel_preview_confirm_refresh(tmp_path, monkeyp
                     timeout=10000,
                 )
                 assert not any(
-                    method == "POST" and "/api/visibility" in url for method, url in requests
+                    method == "POST" and "/api/visibility" in url
+                    for method, url, _ in requests
                 )
+
+                # 公网发布/切换：激活出口 → 发布 demo loopback → 切换 direct → 发布 other
+                outlet = page.locator('[data-section="outlet"]')
+                outlet.get_by_role("button", name="预览激活出口").click()
+                outlet.locator(".visibility-preview").wait_for(timeout=10000)
+                outlet.get_by_role("button", name="确认激活出口").click()
+                deadline = time.time() + 10
+                while time.time() < deadline:
+                    if load_config(ws).visibility.outlet.enabled:
+                        break
+                    time.sleep(0.1)
+                else:
+                    pytest.fail("出口未激活")
+                page.wait_for_function(
+                    "() => document.querySelector('[data-section=\"outlet\"]').innerText.includes('已激活')",
+                    timeout=10000,
+                )
+
+                public = page.locator(
+                    '[data-section="instance-public"] [data-instance-id="demo"]'
+                )
+                public.locator("select").first.select_option("loopback")
+                public.locator('input[type="text"]').fill("127.0.0.1")
+                public.locator('input[type="number"]').fill("42010")
+                public.locator("select").nth(1).select_option("ipv4")
+                public.get_by_role("button", name="预览公网发布/切换").click()
+                public.locator(".visibility-preview").wait_for(timeout=10000)
+                public.get_by_role("button", name="确认应用公网发布").click()
+                _wait_public_mode("demo", "loopback")
+                page.wait_for_function(
+                    "() => document.querySelector('[data-section=\"instance-public\"] [data-instance-id=\"demo\"] [data-public-authorized]').innerText.includes('loopback')",
+                    timeout=10000,
+                )
+
+                # 切换 loopback -> direct：预览确认后公网绑定更新
+                public.locator("select").first.select_option("direct")
+                public.locator('input[type="text"]').fill("203.0.113.10")
+                public.locator('input[type="number"]').fill("42011")
+                public.get_by_role("button", name="预览公网发布/切换").click()
+                public.locator(".visibility-preview").wait_for(timeout=10000)
+                public.get_by_role("button", name="确认应用公网发布").click()
+                _wait_public_mode("demo", "direct")
+                page.wait_for_function(
+                    "() => document.querySelector('[data-section=\"instance-public\"] [data-instance-id=\"demo\"] [data-public-authorized]').innerText.includes('direct')",
+                    timeout=10000,
+                )
+
+                other_public = page.locator(
+                    '[data-section="instance-public"] [data-instance-id="other"]'
+                )
+                other_public.locator("select").first.select_option("loopback")
+                other_public.locator('input[type="text"]').fill("127.0.0.1")
+                other_public.locator('input[type="number"]').fill("42012")
+                other_public.locator("select").nth(1).select_option("ipv4")
+                other_public.get_by_role("button", name="预览公网发布/切换").click()
+                other_public.locator(".visibility-preview").wait_for(timeout=10000)
+                other_public.get_by_role("button", name="确认应用公网发布").click()
+                _wait_public_mode("other", "loopback")
+                page.wait_for_function(
+                    "() => document.querySelector('[data-section=\"instance-public\"] [data-instance-id=\"other\"] [data-public-authorized]').innerText.includes('loopback')",
+                    timeout=10000,
+                )
+
+                # 两个公开实例只撤回 demo 一个，other 公网授权保持
+                public.get_by_role("button", name="重试/重新预览撤回公网").click()
+                public.locator('[data-revoke-preview]').wait_for(timeout=10000)
+                assert other_public.locator('[data-revoke-preview]').count() == 0
+                public.get_by_role("button", name="确认只撤回公网").click()
+                _wait_public_mode("demo", None)
+                _wait_public_mode("other", "loopback")
+                page.wait_for_function(
+                    "() => document.querySelector('[data-section=\"instance-public\"] [data-instance-id=\"other\"]').innerText.includes('loopback')",
+                    timeout=10000,
+                )
+                page.wait_for_function(
+                    "() => document.querySelector('[data-section=\"instance-public\"] [data-instance-id=\"demo\"] [data-public-authorized]').innerText.includes('无')",
+                    timeout=10000,
+                )
+
+                # W11.06 双标签并发冲突：两标签基于同一修订预览 other 私网，标签 1 提交后标签 2 报 409 并刷新
+                page2 = browser.new_page(viewport={"width": 1280, "height": 900})
+                page2.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                page2.wait_for_selector('[data-visibility-panel]', timeout=15000)
+                priv_other_1 = page.locator(
+                    '[data-section="instance-private"] [data-instance-id="other"]'
+                )
+                priv_other_2 = page2.locator(
+                    '[data-section="instance-private"] [data-instance-id="other"]'
+                )
+                priv_other_1.locator('input[type="checkbox"]').nth(1).check()
+                priv_other_1.get_by_role("button", name="预览私网变更").click()
+                priv_other_1.locator(".visibility-preview").wait_for(timeout=10000)
+                priv_other_2.locator('input[type="checkbox"]').nth(1).check()
+                priv_other_2.get_by_role("button", name="预览私网变更").click()
+                priv_other_2.locator(".visibility-preview").wait_for(timeout=10000)
+                priv_other_1.get_by_role("button", name="确认应用私网变更").click()
+                page.wait_for_function(
+                    "() => document.querySelector('[data-section=\"instance-private\"] [data-instance-id=\"other\"]').innerText.includes('tailscale')",
+                    timeout=10000,
+                )
+                priv_other_2.get_by_role("button", name="确认应用私网变更").click()
+                priv_other_2.locator(".path-alias-error").wait_for(timeout=10000)
+                assert priv_other_2.locator(".visibility-preview").count() == 0
+                page2.wait_for_function(
+                    "() => document.querySelector('[data-section=\"instance-private\"] [data-instance-id=\"other\"]').innerText.includes('tailscale')",
+                    timeout=10000,
+                )
+                page2.close()
+
+                # W11.06 撤回失败重试：注入 500 失败展示服务端真实报错并清旧预览，随后重新预览确认成功
+                injected_500 = {"done": False}
+
+                def _fail_revoke_once(route) -> None:
+                    raw = route.request.post_data or ""
+                    if (not injected_500["done"]) and '"confirmed":true' in raw.replace(" ", ""):
+                        injected_500["done"] = True
+                        route.fulfill(
+                            status=500,
+                            content_type="application/json",
+                            body=json.dumps(
+                                {
+                                    "ok": False,
+                                    "error": {
+                                        "code": "gateway_apply_error",
+                                        "message": "注入网关重载失败",
+                                    },
+                                }
+                            ),
+                        )
+                        return
+                    route.continue_()
+
+                page.route("**/api/visibility/instances/other/revoke", _fail_revoke_once)
+                other_public.get_by_role("button", name="重试/重新预览撤回公网").click()
+                other_public.locator("[data-revoke-preview]").wait_for(timeout=10000)
+                other_public.get_by_role("button", name="确认只撤回公网").click()
+                other_public.locator(".path-alias-error").wait_for(timeout=10000)
+                assert "注入网关重载失败" in other_public.locator(".path-alias-error").inner_text()
+                assert other_public.locator("[data-revoke-preview]").count() == 0
+                _wait_public_mode("other", "loopback")
+                page.unroute("**/api/visibility/instances/other/revoke", _fail_revoke_once)
+                other_public.get_by_role("button", name="重试/重新预览撤回公网").click()
+                other_public.locator("[data-revoke-preview]").wait_for(timeout=10000)
+                other_public.get_by_role("button", name="确认只撤回公网").click()
+                _wait_public_mode("other", None)
+
+                # W11.06 网络中断与恢复：中断 /api/visibility 阻断写操作，恢复后重新加载恢复可用
+                def _abort_visibility(route) -> None:
+                    route.abort("failed")
+
+                page.route("**/api/visibility", _abort_visibility)
+                page.locator('[data-visibility-panel]').get_by_role("button", name="刷新状态").click()
+                page.locator('[data-visibility-panel] .remove-dialog-error').wait_for(timeout=10000)
+                assert page.locator('[data-section="outlet"] button').first.is_disabled()
+                page.unroute("**/api/visibility", _abort_visibility)
+                page.locator('[data-visibility-panel]').get_by_role("button", name="刷新状态").click()
+                page.wait_for_function(
+                    "() => !document.querySelector('[data-section=\"outlet\"] button').disabled",
+                    timeout=10000,
+                )
+
+                # W11.06 API 版本不兼容阻断与恢复
+                def _bad_api_version(route) -> None:
+                    resp = route.fetch()
+                    headers = dict(resp.headers)
+                    headers["x-lwa-api-version"] = "999"
+                    route.fulfill(response=resp, headers=headers)
+
+                page.route("**/api/visibility", _bad_api_version)
+                page.locator('[data-visibility-panel]').get_by_role("button", name="刷新状态").click()
+                page.wait_for_function(
+                    "() => document.querySelector('[data-visibility-panel]').innerText.includes('999') && document.querySelector('[data-section=\"outlet\"] button').disabled",
+                    timeout=10000,
+                )
+                page.unroute("**/api/visibility", _bad_api_version)
+                page.locator('[data-visibility-panel]').get_by_role("button", name="刷新状态").click()
+                page.wait_for_function(
+                    "() => !document.querySelector('[data-section=\"outlet\"] button').disabled",
+                    timeout=10000,
+                )
+
+                # 窄屏：可见范围输入不超出面板
+                page.set_viewport_size({"width": 390, "height": 844})
+                overflow = page.evaluate(
+                    """() => {
+                      const panel = document.querySelector('[data-visibility-panel]');
+                      const inputs = Array.from(panel.querySelectorAll('input, select'));
+                      return inputs.some(el => el.getBoundingClientRect().right > window.innerWidth + 1);
+                    }"""
+                )
+                assert overflow is False
                 browser.close()
         except Exception as exc:  # noqa: BLE001
-            # 未安装 Chrome/Playwright 浏览器时跳过，不伪称真实浏览器通过
             if "Executable doesn't exist" in str(exc) or "channel" in str(exc).lower():
                 pytest.skip(f"chrome channel unavailable: {exc}")
             raise
@@ -5453,3 +6289,808 @@ def test_real_browser_visibility_panel_preview_confirm_refresh(tmp_path, monkeyp
         server.should_exit = True
         thread.join(timeout=5)
         reg.close()
+
+
+def test_w11_frontend_remaining_defects_contracts() -> None:
+    script = (
+        "const appPath = " + repr(str(APP_JS)) + ";\n"
+        + r"""
+const appBody = fs.readFileSync(appPath, "utf8");
+const copied = [];
+const toasts = [];
+const focusLog = [];
+let clearedTimers = 0;
+const fakeDoc = {
+  querySelectorAll: function () {
+    return [
+      { getAttribute: () => "support", focus: () => focusLog.push("support-error") },
+      { getAttribute: () => "instance-public:demo", focus: () => focusLog.push("public-error") },
+      { getAttribute: () => "instance-private:demo", focus: () => focusLog.push("private-error") },
+      { getAttribute: () => "management", focus: () => focusLog.push("management-error") },
+    ];
+  },
+  querySelector: function (sel) { return { focus: () => focusLog.push("fallback:" + sel) }; },
+};
+const context = {
+  window: { __LWA_TEST_HOOKS__: {}, LWA: { friendlyApiMessage: (x) => x } },
+  console,
+  navigator: { clipboard: { writeText: (t) => { copied.push(t); return Promise.resolve(); } } },
+};
+vm.runInNewContext(appBody, context);
+let root;
+const calls = [];
+let responses = [];
+let currentSnapshot = null;
+let customFetch = null;
+function defaultResponse(path) {
+  if (path === "/api/visibility") return jsonResponse(currentSnapshot || baseSnapshot(), { "X-LWA-API-Version": "1" });
+  if (path === "/api/instances") return jsonResponse({ ok: true, instances: [] });
+  if (path === "/api/network-context") return jsonResponse({ available: false });
+  return jsonResponse({ ok: true });
+}
+let fetchImpl = function (path, opts) {
+  calls.push({ path, method: (opts && opts.method) || "GET", body: opts && opts.body ? JSON.parse(opts.body) : null });
+  if (customFetch) return customFetch(path, opts);
+  if (responses.length) return Promise.resolve(responses.shift());
+  return Promise.resolve(defaultResponse(path));
+};
+function jsonResponse(data, headers) {
+  return { ok: true, status: 200, headers: { get: (k) => (headers && headers[k]) || null }, json: () => Promise.resolve(data) };
+}
+function errResponse(status, body) {
+  return { ok: false, status: status, statusText: "Error", headers: { get: () => null }, json: () => Promise.resolve(body) };
+}
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+function baseSnapshot(overrides) {
+  return Object.assign({
+    ok: true, model: "visibility-v1", readOnly: true,
+    workspaceRevision: 11, revision: 11, visibilityRevision: 11,
+    managerPort: 18888,
+    localRecoveryUrl: "http://127.0.0.1:18888/",
+    localRecoveryAvailable: false,
+    localRecoveryHint: "本机回环恢复提示",
+    managementTransport: { scope: "lan", requiresHttps: true, tlsMode: "internal", port: 9443, ready: true, reasons: [] },
+    gateway: { restricted: false, actualGateway: "caddy", expectedGateway: "caddy", reasons: [], restrictions: [], steps: [] },
+    management: { scope: "local", networks: [] },
+    applicationDefault: { "private": ["lan"] },
+    outlet: {
+      enabled: false, dependencies: [], empty: true,
+      capability: { ready: true, backend: "caddy", caddyAvailable: true, reasons: [], restrictions: [], steps: [] },
+      publicListening: false, publicListeningStatus: "not_enabled",
+    },
+    applyState: { status: "ok", stage: "applied", blockReuse: false },
+    reservations: [],
+    instances: {
+      demo: {
+        instanceId: "demo", managed: true, orphan: false, writable: true, identityState: "active",
+        statusLabel: "已生效", reason: "", policyRevision: 3,
+        privateScopeSource: "default", privateScopeSourceLabel: "应用默认值",
+        authorized: { "private": ["lan"], public: { mode: "loopback", addressFamily: "ipv4", listenHost: "127.0.0.1", listenPort: 42000 } },
+        lanNetworks: ["192.168.1.0/24"], availableAliases: ["demo"],
+        recommendedUrls: [], addressWarnings: [], noRouteReason: "", possiblyPublic: false,
+        runtimeConfig: { status: "matched", detail: "ok" }, listeners: { status: "ok" },
+      },
+      blog: {
+        instanceId: "blog", managed: true, orphan: false, writable: true, identityState: "active",
+        statusLabel: "未公开/仅本机或私网", reason: "", policyRevision: 1,
+        privateScopeSource: "import", privateScopeSourceLabel: "导入参数",
+        authorized: { "private": ["lan", "tailscale"], public: null },
+        lanNetworks: [], availableAliases: [], recommendedUrls: [], addressWarnings: [],
+        noRouteReason: "", possiblyPublic: false,
+        runtimeConfig: { status: "matched", detail: "" }, listeners: { status: "ok" },
+      },
+    },
+  }, overrides || {});
+}
+context.window.LWA.createManagerApp(
+  { createApp: component => { root = component; return {}; } },
+  {
+    fetch: (path, opts) => fetchImpl(path, opts),
+    document: fakeDoc,
+    location: { hostname: "127.0.0.1", search: "", pathname: "/" },
+    sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    history: { replaceState: () => {} },
+    setInterval: () => 0,
+    setTimeout: (fn) => { fn(); return 0; },
+    clearTimeout: () => {},
+    clearInterval: () => { clearedTimers += 1; },
+  }
+);
+const state = root.data();
+Object.assign(state, root.methods);
+state.toast = (msg, kind) => toasts.push([msg, kind]);
+const tick = () => new Promise(r => setImmediate(r));
+const callsTo = (frag) => calls.filter(c => c.path.includes(frag));
+const applyCalls = () => calls.filter(c => c.method === "POST" && c.path.endsWith("/apply"));
+async function run() {
+  // ---- 加载快照：预填公网绑定、取消恢复、私网来源文本 ----
+  currentSnapshot = baseSnapshot();
+  calls.length = 0;
+  responses = [jsonResponse(currentSnapshot, { "X-LWA-API-Version": "1" })];
+  await root.methods.loadVisibility.call(state);
+  assert.strictEqual(state.visibility.instanceMode.demo, "loopback");
+  assert.strictEqual(state.visibility.instanceHost.demo, "127.0.0.1");
+  assert.strictEqual(state.visibility.instancePort.demo, 42000);
+  assert.strictEqual(state.visibility.instanceAddressFamily.demo, "ipv4");
+  assert.strictEqual(state.visibility.instanceMode.blog, "");
+  assert.ok(root.methods.visibilityInstanceSourceText.call(state, state.visibility.snapshot.instances.demo).includes("应用默认值"));
+  assert.ok(root.methods.visibilityInstanceSourceText.call(state, state.visibility.snapshot.instances.blog).includes("导入参数"));
+  state.visibility.instanceMode.demo = "direct";
+  state.visibility.instanceHost.demo = "203.0.113.9";
+  state.visibility.instancePort.demo = 45555;
+  root.methods.visibilityCancelInstancePublic.call(state, "demo");
+  assert.strictEqual(state.visibility.instanceMode.demo, "loopback");
+  assert.strictEqual(state.visibility.instanceHost.demo, "127.0.0.1");
+  assert.strictEqual(state.visibility.instancePort.demo, 42000);
+  assert.strictEqual(state.visibility.instanceAddressFamily.demo, "ipv4");
+
+  // BUG-1356/57/58/61：轮询应保留未过期的编辑，且晚到的结果不能恢复旧预览。
+  state.visibility.instanceHost.demo = "127.0.0.2";
+  await state.refresh({poll: true});
+  assert.strictEqual(state.visibility.instanceHost.demo, "127.0.0.2");
+  for (const key of ["management", "applicationDefault", "gateway", "outlet", "ok"]) {
+    const incomplete = baseSnapshot();
+    delete incomplete[key];
+    responses.push(jsonResponse(incomplete));
+    await state.loadVisibility();
+    assert.ok(state.visibilityActionsBlocked(), key);
+    await state.loadVisibility();
+  }
+  const late = deferred();
+  customFetch = () => late.promise;
+  const waitCheck = state.visibilityPreflight("demo");
+  state.visibility.instanceMode.demo = "direct";
+  state.visibilityInvalidateInstancePublic("demo");
+  late.resolve(jsonResponse({ok:true,checks:[]}));
+  await waitCheck;
+  assert.ok(!state.visibility.preflight.demo);
+  const latePreview = deferred();
+  customFetch = () => latePreview.promise;
+  const waitPreview = state.visibilityPreviewDefaults();
+  state.visibilityDefaultsChanged();
+  latePreview.resolve(jsonResponse({ok:true,preview:{confirmationDigest:"stale", target:{private:["lan"]}}}));
+  await waitPreview;
+  assert.ok(!state.visibility.defaults.preview);
+  customFetch = null;
+  await state.loadVisibility();
+
+  // ---- 预览结构/ok=false/缺摘要校验并禁用确认；合法响应恢复 ----
+  for (const bad of [
+    {},
+    { ok: false, preview: { confirmationDigest: "d", target: { scope: "local", networks: [] } } },
+    { ok: true, preview: { target: { scope: "local", networks: [] } } },
+  ]) {
+    calls.length = 0;
+    state.visibility.management.scope = "local";
+    state.visibility.management.networksText = "";
+    responses.push(jsonResponse(bad, { "X-LWA-API-Version": "1" }));
+    await root.methods.visibilityPreviewManagement.call(state);
+    assert.strictEqual(state.visibility.management.preview, null);
+    assert.ok(state.visibility.management.error.includes("不兼容"), state.visibility.management.error);
+    assert.ok(state.visibility.apiContractError);
+    assert.strictEqual(root.methods.visibilityActionsBlocked.call(state), true);
+    calls.length = 0;
+    await root.methods.visibilityApplyManagement.call(state);
+    assert.strictEqual(applyCalls().length, 0);
+    state.visibility.apiContractError = "";
+  }
+  // 各分区结构校验：默认值缺 target / 出口缺 targetEnabled / 私网缺增删表 / 公网缺 mode / 撤回缺摘要
+  state.visibility.defaults["private"] = ["lan"];
+  responses.push(jsonResponse({ ok: true, preview: { confirmationDigest: "d" } }, { "X-LWA-API-Version": "1" }));
+  await root.methods.visibilityPreviewDefaults.call(state);
+  assert.strictEqual(state.visibility.defaults.preview, null);
+  assert.ok(state.visibility.defaults.error.includes("不兼容"));
+  state.visibility.apiContractError = "";
+  responses.push(jsonResponse({ ok: true, preview: { confirmationDigest: "o", targetEnabled: true } }, { "X-LWA-API-Version": "1" }));
+  await root.methods.visibilityPreviewOutlet.call(state, true);
+  assert.strictEqual(state.visibility.outletPreview, null);
+  assert.ok(state.visibility.outletError.includes("不兼容"));
+  state.visibility.apiContractError = "";
+  responses.push(jsonResponse({ ok: true, preview: { confirmation_digest: "p" } }, { "X-LWA-API-Version": "1" }));
+  await root.methods.visibilityPreviewInstancePrivate.call(state, "demo");
+  assert.ok(!state.visibility.instancePrivatePreview.demo);
+  assert.ok(state.visibility.instancePrivateError.demo.includes("不兼容"));
+  state.visibility.apiContractError = "";
+  state.visibility.instanceMode.demo = "loopback";
+  state.visibility.instanceHost.demo = "127.0.0.1";
+  state.visibility.instancePort.demo = 42000;
+  responses.push(jsonResponse({ ok: true, preview: { confirmation_digest: "pub" } }, { "X-LWA-API-Version": "1" }));
+  await root.methods.visibilityPreviewInstance.call(state, "demo");
+  assert.ok(!state.visibility.instancePreview.demo);
+  assert.ok(state.visibility.instanceError.demo.includes("不兼容"));
+  state.visibility.apiContractError = "";
+  responses.push(jsonResponse({ ok: true, preview: {} }, { "X-LWA-API-Version": "1" }));
+  await root.methods.visibilityPreviewRevoke.call(state, "demo");
+  assert.ok(!state.visibility.revokePreview.demo);
+  assert.ok(state.visibility.instanceError.demo.includes("不兼容"));
+  state.visibility.apiContractError = "";
+  // 合法预览清除接口错误并恢复确认能力
+  responses.push(jsonResponse({ ok: true, preview: {
+    confirmationDigest: "mgmt-ok", target: { scope: "local", networks: [] },
+    losesSessionAccess: false, requiresConfirmation: true, blocked: false, changed: true,
+  } }, { "X-LWA-API-Version": "1" }));
+  await root.methods.visibilityPreviewManagement.call(state);
+  assert.strictEqual(state.visibility.management.preview.confirmationDigest, "mgmt-ok");
+  assert.strictEqual(state.visibility.apiContractError, "");
+
+  // ---- 应用响应 ok=false 不得提示成功并标记接口错误 ----
+  calls.length = 0;
+  responses.push(jsonResponse({ ok: false, error: { message: "backend failed" } }, { "X-LWA-API-Version": "1" }));
+  const toastBefore = toasts.length;
+  await root.methods.visibilityApplyManagement.call(state);
+  assert.strictEqual(applyCalls().length, 1);
+  assert.ok(state.visibility.management.error.includes("不兼容"));
+  assert.ok(state.visibility.apiContractError);
+  assert.strictEqual(toasts.slice(toastBefore).some(t => t[1] === "success"), false);
+
+  // ---- 加载乱序保护与失败 stale 标记 ----
+  currentSnapshot = baseSnapshot();
+  responses.push(jsonResponse(currentSnapshot, { "X-LWA-API-Version": "1" }));
+  await root.methods.loadVisibility.call(state);
+  assert.strictEqual(state.visibility.apiContractError, "");
+  assert.strictEqual(state.visibility.stale, false);
+  const d1 = deferred();
+  const d2 = deferred();
+  const pendingVis = [d1, d2];
+  customFetch = function (path) {
+    if (path === "/api/visibility") return pendingVis.shift().promise;
+    return Promise.resolve(defaultResponse(path));
+  };
+  const p1 = root.methods.loadVisibility.call(state);
+  const p2 = root.methods.loadVisibility.call(state);
+  d2.resolve(jsonResponse(baseSnapshot({
+    managerPort: 22222, localRecoveryUrl: "http://127.0.0.1:22222/",
+    management: { scope: "tailscale", networks: [] },
+  }), { "X-LWA-API-Version": "1" }));
+  await tick();
+  assert.strictEqual(state.visibility.managerPort, 22222);
+  assert.strictEqual(state.visibility.management.scope, "tailscale");
+  d1.resolve(jsonResponse(baseSnapshot({
+    managerPort: 11111, localRecoveryUrl: "http://127.0.0.1:11111/",
+    management: { scope: "local", networks: [] },
+  }), { "X-LWA-API-Version": "1" }));
+  await Promise.all([p1, p2]);
+  assert.strictEqual(state.visibility.managerPort, 22222);
+  assert.strictEqual(state.visibility.management.scope, "tailscale");
+  assert.strictEqual(state.visibility.loading, false);
+  // 加载失败：保留旧快照但标记 stale，禁用写操作；刷新成功后恢复
+  const oldSnapshot = state.visibility.snapshot;
+  customFetch = function (path) {
+    if (path === "/api/visibility") return Promise.reject(new Error("network down"));
+    return Promise.resolve(defaultResponse(path));
+  };
+  await root.methods.loadVisibility.call(state);
+  assert.strictEqual(state.visibility.stale, true);
+  assert.ok(state.visibility.error.includes("加载失败"));
+  assert.strictEqual(state.visibility.snapshot, oldSnapshot);
+  assert.strictEqual(root.methods.visibilityActionsBlocked.call(state), true);
+  calls.length = 0;
+  customFetch = null;
+  await root.methods.visibilityPreviewOutlet.call(state, true);
+  assert.ok(state.visibility.outletError.includes("过期") || state.visibility.outletError.includes("刷新"));
+  assert.strictEqual(calls.length, 0);
+  // 未知 model 响应拒绝
+  responses.push(jsonResponse({ ok: true, model: "visibility-v999", instances: {} }, { "X-LWA-API-Version": "1" }));
+  await root.methods.loadVisibility.call(state);
+  assert.strictEqual(state.visibility.stale, true);
+  assert.ok(state.visibility.apiContractError.includes("model"));
+  assert.strictEqual(state.visibility.snapshot, oldSnapshot);
+  // 正常刷新恢复 stale / 接口错误
+  responses.push(jsonResponse(baseSnapshot(), { "X-LWA-API-Version": "1" }));
+  await root.methods.loadVisibility.call(state);
+  assert.strictEqual(state.visibility.stale, false);
+  assert.strictEqual(state.visibility.apiContractError, "");
+  assert.strictEqual(root.methods.visibilityActionsBlocked.call(state), false);
+
+  // ---- 孤儿/删除只读不入目标；constructor 实例不白屏 ----
+  currentSnapshot = baseSnapshot({
+    instances: {
+      "constructor": {
+        instanceId: "constructor", managed: true, orphan: false, writable: true,
+        identityState: "active", statusLabel: "已生效", reason: "", policyRevision: 2,
+        authorized: { "private": ["lan"], public: { mode: "loopback", addressFamily: "ipv4", listenHost: "127.0.0.1", listenPort: 42111 } },
+        lanNetworks: [], availableAliases: [], recommendedUrls: [], addressWarnings: [],
+        runtimeConfig: { status: "matched", detail: "" }, listeners: { status: "ok" },
+      },
+      "orphan:demo:old": {
+        instanceId: "demo", managed: true, orphan: true, writable: false,
+        identityState: "deleted", statusLabel: "撤回未完成", reason: "孤儿旧身份",
+        authorized: { "private": [], public: null }, recommendedUrls: [], addressWarnings: [],
+        possiblyPublic: true,
+      },
+      "deleted": {
+        instanceId: "deleted", managed: true, orphan: false, writable: false,
+        identityState: "deleted", statusLabel: "撤回未完成", reason: "已删除身份",
+        authorized: { "private": [], public: null }, recommendedUrls: [], addressWarnings: [],
+      },
+      "demo": {
+        instanceId: "demo", managed: true, orphan: false, writable: true, identityState: "active",
+        statusLabel: "已生效", reason: "", policyRevision: 3,
+        authorized: { "private": ["lan"], public: { mode: "loopback", addressFamily: "ipv4", listenHost: "127.0.0.1", listenPort: 42000 } },
+        lanNetworks: [], availableAliases: [], recommendedUrls: [], addressWarnings: [],
+        runtimeConfig: { status: "matched", detail: "" }, listeners: { status: "ok" },
+      },
+    },
+  });
+  responses.push(jsonResponse(currentSnapshot, { "X-LWA-API-Version": "1" }));
+  await root.methods.loadVisibility.call(state);
+  assert.strictEqual(state.visibility.instanceMode["constructor"], "loopback");
+  assert.ok(Array.isArray(root.methods.visibilityPrivateList.call(state, "constructor")));
+  root.methods.visibilityToggleInstancePrivate.call(state, "constructor", "tailscale", true);
+  assert.deepStrictEqual(Array.from(state.visibility.instancePrivate["constructor"]), ["lan", "tailscale"]);
+  const targets = Array.from(root.methods.visibilityTargetInstances.call(state)).map(i => i.instanceId).sort();
+  assert.strictEqual(JSON.stringify(targets), JSON.stringify(["constructor", "demo"]));
+  const supportKeys = Array.from(root.methods.visibilitySupportEntries.call(state)).map(e => e.key).sort();
+  assert.ok(supportKeys.includes("orphan:demo:old"));
+  assert.ok(supportKeys.includes("deleted"));
+  assert.strictEqual(root.methods.visibilityInstanceById.call(state, "toString"), null);
+  assert.strictEqual(root.methods.visibilityInstanceById.call(state, "missing"), null);
+
+  // ---- 出口依赖按实例聚合：保留记录不重复计数 ----
+  currentSnapshot = baseSnapshot({
+    outlet: {
+      enabled: false,
+      dependencies: [
+        { instance_id: "blog", mode: "loopback", listen_host: "127.0.0.1", listen_port: 41447 },
+        { instance_id: "blog", mode: "loopback", listen_host: "127.0.0.1", listen_port: 41444, residual: true, reason: "public_port_reservation" },
+        { instance_id: "demo", mode: "direct", listen_host: "203.0.113.10", listen_port: 41000 },
+      ],
+      empty: false,
+      capability: { ready: true, backend: "caddy", caddyAvailable: true, reasons: [], restrictions: [], steps: [] },
+      publicListening: false, publicListeningStatus: "unknown",
+    },
+  });
+  responses.push(jsonResponse(currentSnapshot, { "X-LWA-API-Version": "1" }));
+  await root.methods.loadVisibility.call(state);
+  assert.strictEqual(root.methods.visibilityOutletDependencyCount.call(state), 2);
+  assert.strictEqual(root.methods.visibilityOutletResidualCount.call(state), 1);
+  const groups = root.methods.visibilityOutletDependencyGroups.call(state);
+  const blogGroup = groups.find(g => g.instanceId === "blog");
+  assert.strictEqual(blogGroup.entries.length, 2);
+  const outletSummary = root.methods.visibilityDependencySummary.call(state, currentSnapshot.outlet.dependencies);
+  assert.ok(outletSummary.includes("待核实保留"));
+  assert.ok(outletSummary.includes("生效入口"));
+  // 出口已停用但有残留依赖时仍可预览停用以清理
+  calls.length = 0;
+  responses.push(jsonResponse({ ok: true, preview: {
+    confirmationDigest: "retry-stop", targetEnabled: false, changed: true,
+    dependencies: currentSnapshot.outlet.dependencies, blocked: false,
+    requiresConfirmation: true, needsRevocation: true,
+  } }, { "X-LWA-API-Version": "1" }));
+  await root.methods.visibilityPreviewOutlet.call(state, false);
+  assert.strictEqual(calls[0].body.enabled, false);
+  assert.strictEqual(state.visibility.outletPreview.targetEnabled, false);
+
+  // ---- 无变化预览不可确认 ----
+  async function assertNoChangeBlocked(preview, invoke, msgPart) {
+    calls.length = 0;
+    preview.changed = false;
+    await invoke();
+    assert.strictEqual(applyCalls().length, 0);
+  }
+  state.visibility.management.preview = { confirmationDigest: "x", target: { scope: "local", networks: [] }, changed: false };
+  state.visibility.management.scope = "local";
+  state.visibility.management.networksText = "";
+  await assertNoChangeBlocked(state.visibility.management.preview, () => root.methods.visibilityApplyManagement.call(state));
+  assert.ok(state.visibility.management.error.includes("没有变化"));
+  state.visibility.defaults.preview = { confirmationDigest: "x", target: { "private": ["lan"] }, changed: false };
+  await assertNoChangeBlocked(state.visibility.defaults.preview, () => root.methods.visibilityApplyDefaults.call(state));
+  assert.ok(state.visibility.defaults.error.includes("没有变化"));
+  state.visibility.outletPreview = { enabled: false, targetEnabled: false, preview: { confirmationDigest: "x", targetEnabled: false, dependencies: [], changed: false } };
+  state.visibility.outletConfirmStop = true;
+  await assertNoChangeBlocked(state.visibility.outletPreview.preview, () => root.methods.visibilityApplyOutlet.call(state));
+  assert.ok(state.visibility.outletError.includes("没有变化"));
+  state.visibility.instancePrivatePreview.demo = { confirmation_digest: "x", added: [], removed: [], changed: false };
+  await assertNoChangeBlocked(state.visibility.instancePrivatePreview.demo, () => root.methods.visibilityApplyInstancePrivate.call(state, "demo"));
+  assert.ok(state.visibility.instancePrivateError.demo.includes("没有变化"));
+  state.visibility.instancePreview.demo = { confirmation_digest: "x", mode: "loopback", listen_host: "127.0.0.1", listen_port: 42000, changed: false };
+  await assertNoChangeBlocked(state.visibility.instancePreview.demo, () => root.methods.visibilityApplyInstance.call(state, "demo"));
+  assert.ok(state.visibility.instanceError.demo.includes("没有变化"));
+  state.visibility.revokePreview.demo = { confirmation_digest: "x", changed: false };
+  await assertNoChangeBlocked(state.visibility.revokePreview.demo, () => root.methods.visibilityApplyRevoke.call(state, "demo"));
+  assert.ok(state.visibility.instanceError.demo.includes("没有可撤回"));
+
+  // ---- 预检未选方式不发送请求，切换方式清除旧结果 ----
+  currentSnapshot = baseSnapshot();
+  responses.push(jsonResponse(currentSnapshot, { "X-LWA-API-Version": "1" }));
+  await root.methods.loadVisibility.call(state);
+  calls.length = 0;
+  state.visibility.instanceMode.demo = "";
+  await root.methods.visibilityPreflight.call(state, "demo");
+  assert.strictEqual(calls.length, 0);
+  assert.ok(state.visibility.instanceError.demo.includes("必须先选择"));
+  state.visibility.instanceMode.demo = "loopback";
+  state.visibility.preflight.demo = { ok: true, allPassed: true, checks: [] };
+  root.methods.visibilityInvalidateInstancePublic.call(state, "demo");
+  assert.ok(!state.visibility.preflight.demo);
+
+  // ---- 写成功失效相关预览；撤回提示区分 changed / note；撤回响应丢失保留预览与 operationId 重放 ----
+  state.visibility.instancePreview = { demo: { confirmation_digest: "a", mode: "loopback" }, blog: { confirmation_digest: "b", mode: "loopback" } };
+  state.visibility.preflight = { demo: { checks: [] } };
+  state.visibility.revokePreview = { demo: { confirmation_digest: "r" }, blog: { confirmation_digest: "rb" } };
+  state.visibility.instancePrivatePreview.demo = { confirmation_digest: "p", added: [{ kind: "private", scope: "tailscale" }], removed: [], target_policy: { "private": ["lan", "tailscale"] } };
+  state.visibility.instancePrivate = { demo: ["lan", "tailscale"] };
+  calls.length = 0;
+  responses.push(jsonResponse({ ok: true, changed: true }, { "X-LWA-API-Version": "1" }));
+  await root.methods.visibilityApplyInstancePrivate.call(state, "demo");
+  assert.ok(!state.visibility.instancePreview.demo);
+  assert.ok(!state.visibility.preflight.demo);
+  assert.ok(!state.visibility.revokePreview.demo);
+  assert.ok(!state.visibility.revokePreview.blog);
+  await tick();
+  // 正常撤回带 note
+  state.visibility.revokePreview.demo = { confirmation_digest: "rev-note", removed: [{ kind: "public", mode: "loopback" }] };
+  calls.length = 0;
+  const toastStart = toasts.length;
+  responses.push(jsonResponse({ ok: true, changed: true, note: "旧对外端口已进入保留" }, { "X-LWA-API-Version": "1" }));
+  await root.methods.visibilityApplyRevoke.call(state, "demo");
+  assert.ok(toasts.slice(toastStart).some(t => t[0].includes("旧对外端口已进入保留") && t[1] === "success"));
+  // 未公开实例 changed=false 不谎报已撤回
+  state.visibility.revokePreview.demo = { confirmation_digest: "rev-noop", removed: [] };
+  calls.length = 0;
+  const toastStart2 = toasts.length;
+  responses.push(jsonResponse({ ok: true, changed: false, note: "实例当前未公开公网" }, { "X-LWA-API-Version": "1" }));
+  await root.methods.visibilityApplyRevoke.call(state, "demo");
+  assert.ok(toasts.slice(toastStart2).some(t => t[0].includes("未修改")));
+  assert.ok(!toasts.slice(toastStart2).some(t => t[0].includes("公网授权已撤回")));
+  await tick();
+  // 网络丢失：保留预览/operationId，第二次重试必须复用同一 operationId
+  state.visibility.revokePreview.demo = { confirmation_digest: "rev-retry", removed: [{ kind: "public", mode: "loopback", listen_host: "127.0.0.1", listen_port: 42000 }] };
+  let revokeAttempts = [];
+  customFetch = function (path, opts) {
+    if (path.endsWith("/revoke") && opts && opts.method === "POST") {
+      const parsed = JSON.parse(opts.body);
+      revokeAttempts.push(parsed);
+      if (revokeAttempts.length === 1) return Promise.reject(new Error("socket hang up"));
+      return Promise.resolve(jsonResponse({ ok: true, changed: true, note: "已撤回" }, { "X-LWA-API-Version": "1" }));
+    }
+    return Promise.resolve(defaultResponse(path));
+  };
+  await root.methods.visibilityApplyRevoke.call(state, "demo");
+  assert.ok(state.visibility.revokePreview.demo, "network error must keep preview for idempotent retry");
+  assert.ok(state.visibility.instanceError.demo.includes("未知"));
+  assert.ok(state.visibility.instanceError.demo.includes("重试"));
+  assert.strictEqual(revokeAttempts.length, 1);
+  const retryOp = revokeAttempts[0].operationId;
+  await root.methods.visibilityApplyRevoke.call(state, "demo");
+  assert.strictEqual(revokeAttempts.length, 2);
+  assert.strictEqual(revokeAttempts[1].operationId, retryOp);
+  assert.ok(!state.visibility.revokePreview.demo);
+  customFetch = null;
+  await tick();
+
+  // ---- 撤回并发提交锁 ----
+  state.visibility.revokePreview.demo = { confirmation_digest: "rev-lock", removed: [{ kind: "public", mode: "loopback" }] };
+  calls.length = 0;
+  const revDeferred = deferred();
+  let revokePosts = 0;
+  customFetch = function (path, opts) {
+    if (path.endsWith("/revoke") && opts && opts.method === "POST") {
+      revokePosts += 1;
+      return revDeferred.promise;
+    }
+    return Promise.resolve(defaultResponse(path));
+  };
+  const rp1 = root.methods.visibilityApplyRevoke.call(state, "demo");
+  const rp2 = root.methods.visibilityApplyRevoke.call(state, "demo");
+  assert.strictEqual(revokePosts, 1);
+  revDeferred.resolve(jsonResponse({ ok: true, changed: true }, { "X-LWA-API-Version": "1" }));
+  await Promise.all([rp1, rp2]);
+  customFetch = null;
+  await tick();
+
+  // ---- 支持区：只读风险、复核、受保护恢复、保留释放 ----
+  currentSnapshot = baseSnapshot({
+    applyState: { status: "unknown", stage: "rollback_failed", blockReuse: true },
+    reservations: [{
+      port: 41444, addressFamily: "ipv4", listenHost: "127.0.0.1", alias: null,
+      instanceId: "blog", instanceIdentity: "id-blog", purpose: "public", state: "reserved",
+    }],
+    instances: Object.assign({}, baseSnapshot().instances, {
+      reviewme: {
+        instanceId: "reviewme", managed: true, orphan: false, writable: true,
+        identityState: "active", operationStage: "review_required", reviewRequired: true,
+        statusLabel: "已保存但未生效", reason: "需要复核", policyRevision: 1,
+        authorized: { "private": ["lan"], public: null },
+        lanNetworks: [], availableAliases: [], recommendedUrls: [], addressWarnings: [],
+        runtimeConfig: { status: "matched", detail: "" }, listeners: { status: "ok" },
+      },
+      "orphan:demo:old": {
+        instanceId: "demo", managed: true, orphan: true, writable: false,
+        identityState: "deleted", statusLabel: "撤回未完成", reason: "孤儿旧身份",
+        authorized: { "private": [], public: null }, recommendedUrls: [], addressWarnings: [],
+        possiblyPublic: true,
+      },
+    }),
+  });
+  responses.push(jsonResponse(currentSnapshot, { "X-LWA-API-Version": "1" }));
+  await root.methods.loadVisibility.call(state);
+  assert.strictEqual(root.methods.visibilityReviewInstances.call(state).length, 1);
+  assert.strictEqual(root.methods.visibilityHasBlockReuse.call(state), true);
+  assert.ok(root.methods.visibilityRecoveryText.call(state).includes("受阻塞"));
+  const reservations = root.methods.visibilityReservationsList.call(state);
+  assert.strictEqual(reservations.length, 1);
+  assert.strictEqual(reservations[0].addressFamily, "ipv4");
+  assert.ok(reservations[0].key.includes("41444"));
+  // 缺操作人不得发请求
+  calls.length = 0;
+  await root.methods.visibilityCompleteReview.call(state, "reviewme");
+  assert.strictEqual(calls.length, 0);
+  assert.ok(state.visibility.support.error.includes("操作人") || state.visibility.support.error.includes("复核人"));
+  state.visibility.support.operator = "alice";
+  state.visibility.support.reason = "已人工核对";
+  responses.push(jsonResponse({ ok: true, reviewedBy: "alice" }, { "X-LWA-API-Version": "1" }));
+  calls.length = 0;
+  await root.methods.visibilityCompleteReview.call(state, "reviewme");
+  const reviewCall = calls.find(c => c.path.endsWith("/complete-review"));
+  assert.ok(reviewCall);
+  assert.strictEqual(reviewCall.body.reviewedBy, "alice");
+  assert.strictEqual(reviewCall.body.note, "已人工核对");
+  // 受保护恢复必须勾选确认并填操作人/原因
+  state.visibility.support.recoverConfirmed = false;
+  calls.length = 0;
+  await root.methods.visibilityRecoverBlocked.call(state);
+  assert.strictEqual(calls.length, 0);
+  state.visibility.support.recoverConfirmed = true;
+  responses.push(jsonResponse({ ok: true, recovered: true }, { "X-LWA-API-Version": "1" }));
+  calls.length = 0;
+  await root.methods.visibilityRecoverBlocked.call(state);
+  const recoverCall = calls.find(c => c.path === "/api/visibility/recover");
+  assert.ok(recoverCall);
+  assert.strictEqual(recoverCall.body.confirmed, true);
+  assert.strictEqual(recoverCall.body.confirmedBy, "alice");
+  assert.strictEqual(recoverCall.body.reason, "已人工核对");
+  // 保留释放：缺勾选拒绝；勾选后提交完整证据
+  const row = root.methods.visibilityReservationsList.call(state)[0];
+  calls.length = 0;
+  await root.methods.visibilityReleaseReservation.call(state, row);
+  assert.strictEqual(calls.length, 0);
+  assert.ok(state.visibility.support.error.includes("勾选"));
+  root.methods.visibilityToggleReleaseConfirmed.call(state, row.key, true);
+  responses.push(jsonResponse({ ok: true, reservation: { state: "released" } }, { "X-LWA-API-Version": "1" }));
+  calls.length = 0;
+  await root.methods.visibilityReleaseReservation.call(state, row);
+  const releaseCall = calls.find(c => c.path === "/api/visibility/reservations/release");
+  assert.ok(releaseCall);
+  assert.strictEqual(releaseCall.body.port, 41444);
+  assert.strictEqual(releaseCall.body.addressFamily, "ipv4");
+  assert.strictEqual(releaseCall.body.listenHost, "127.0.0.1");
+  assert.strictEqual(releaseCall.body.confirmed, true);
+  assert.strictEqual(releaseCall.body.confirmedBy, "alice");
+  assert.strictEqual(releaseCall.body.reason, "已人工核对");
+  assert.deepStrictEqual(releaseCall.body.evidence, {
+    activeConnections: 0, backendClear: true, externalMapping: "confirmed_removed",
+  });
+  await tick();
+
+  // ---- 验收遗留 P1-5/P2-3：原始表单快照比对，IPv6/CIDR 规范化后仍可确认 ----
+  currentSnapshot = baseSnapshot();
+  state.visibility.management.scope = "lan";
+  state.visibility.management.networksText = "[::1]";
+  responses.push(jsonResponse({ ok: true, preview: {
+    target: { scope: "lan", networks: ["::1"] }, confirmationDigest: "mgmt-norm",
+    blocked: false, changed: true, losesSessionAccess: false,
+  } }, { "X-LWA-API-Version": "1" }));
+  await root.methods.visibilityPreviewManagement.call(state);
+  calls.length = 0;
+  responses.push(jsonResponse({ ok: true, changed: true, localRecoveryAvailable: true }, { "X-LWA-API-Version": "1" }));
+  await root.methods.visibilityApplyManagement.call(state);
+  const mgmtNorm = calls.find(c => c.path.endsWith("/management/apply"));
+  assert.ok(mgmtNorm, "规范化后管理面表单未变更，应允许提交");
+  assert.deepStrictEqual(mgmtNorm.body.target.networks, ["[::1]"]);
+  await tick();
+
+  state.visibility.instanceMode.demo = "loopback";
+  state.visibility.instanceHost.demo = "[::1]";
+  state.visibility.instancePort.demo = 42011;
+  state.visibility.instanceAddressFamily.demo = "ipv6";
+  responses.push(jsonResponse({ ok: true, preview: {
+    mode: "loopback", listen_host: "::1", listen_port: 42011, address_family: "ipv6",
+    confirmation_digest: "pub-norm", blocked: false, changed: true,
+  } }, { "X-LWA-API-Version": "1" }));
+  await root.methods.visibilityPreviewInstance.call(state, "demo");
+  calls.length = 0;
+  responses.push(jsonResponse({ ok: true, changed: true }, { "X-LWA-API-Version": "1" }));
+  await root.methods.visibilityApplyInstance.call(state, "demo");
+  const pubNorm = calls.find(c => c.path.endsWith("/instances/demo/apply"));
+  assert.ok(pubNorm, "规范化后公网表单未变更，应允许提交");
+  assert.strictEqual(pubNorm.body.listenHost, "[::1]");
+  await tick();
+
+  state.visibility.instancePrivate.blog = ["lan", "tailscale"];
+  state.visibility.instanceLanNetworks.blog = "10.0.0.0/8";
+  responses.push(jsonResponse({ ok: true, preview: {
+    confirmation_digest: "priv-lan-dig", blocked: false, changed: true,
+    target_policy: { "private": ["lan", "tailscale"], public: null },
+    target_lan_networks: ["10.0.0.0/8"], added: [], removed: [],
+  } }, { "X-LWA-API-Version": "1" }));
+  await root.methods.visibilityPreviewInstancePrivate.call(state, "blog");
+  state.visibility.instanceLanNetworks.blog = "10.1.0.0/16";
+  calls.length = 0;
+  await root.methods.visibilityApplyInstancePrivate.call(state, "blog");
+  assert.strictEqual(calls.filter(c => c.path.endsWith("/apply")).length, 0);
+  assert.ok(state.visibility.instancePrivateError.blog.includes("表单已变更"));
+
+  // ---- 验收遗留 P1-4/P2-2：管理失联停轮询；回滚未确认刷新并高亮本机恢复 ----
+  currentSnapshot = baseSnapshot();
+  state.visibility.snapshot = currentSnapshot;
+  state.visibility.management.lost = true;
+  calls.length = 0;
+  await state.refresh({ poll: true });
+  assert.strictEqual(calls.length, 0, "管理失联后后台轮询必须停止");
+  state.visibility.management.lost = false;
+
+  state.visibility.management.scope = "local";
+  state.visibility.management.networksText = "";
+  state.visibility.management.preview = {
+    target: { scope: "local", networks: [] }, confirmationDigest: "mgmt-lost",
+    blocked: false, changed: true, losesSessionAccess: true,
+  };
+  state._timer = 101;
+  const clearedBefore = clearedTimers;
+  responses.push(jsonResponse({
+    ok: true, changed: true, sessionLost: true,
+    localRecoveryUrl: "http://127.0.0.1:19999/",
+  }, { "X-LWA-API-Version": "1" }));
+  await root.methods.visibilityApplyManagement.call(state);
+  assert.strictEqual(state.visibility.management.lost, true);
+  assert.strictEqual(state._timer, null);
+  assert.ok(clearedTimers > clearedBefore);
+
+  state.visibility.management.lost = false;
+  state.visibility.management.preview = {
+    target: { scope: "local", networks: [] }, confirmationDigest: "mgmt-rb",
+    blocked: false, changed: true, losesSessionAccess: false,
+  };
+  state._timer = 102;
+  calls.length = 0;
+  responses.push(errResponse(409, {
+    ok: false, error: { code: "management_rollback_unconfirmed", message: "新管理入口核实失败，且回滚未完全确认" },
+  }));
+  await root.methods.visibilityApplyManagement.call(state);
+  assert.ok(state.visibility.management.error.includes("回滚未完全确认"));
+  assert.strictEqual(state.visibility.management.lost, true);
+  assert.ok(state.visibility.management.recoveryNotice.includes("19999"));
+  assert.strictEqual(state._timer, null);
+  assert.ok(calls.some(c => c.method === "GET" && c.path === "/api/visibility"));
+  await tick();
+
+  // ---- 验收遗留 P1-1/P2-7：管理范围旧预览也需空操作保护；支持区失败刷新 ----
+  state.visibility.management.lost = false;
+  await root.methods.loadVisibility.call(state);
+  state.visibility.support.operator = "alice";
+  state.visibility.support.reason = "核对";
+  calls.length = 0;
+  responses.push(errResponse(409, { ok: false, error: { message: "复核冲突，请刷新" } }));
+  await root.methods.visibilityCompleteReview.call(state, "reviewme");
+  await tick();
+  assert.ok(calls.some(c => c.method === "GET" && c.path === "/api/visibility"), "支持区 409 失败后应刷新快照");
+  assert.ok(state.visibility.support.error.includes("复核冲突"));
+  currentSnapshot = baseSnapshot();
+  responses.push(jsonResponse(currentSnapshot, { "X-LWA-API-Version": "1" }));
+  await root.methods.loadVisibility.call(state);
+  state.visibility.support.recoverConfirmed = true;
+  state.visibility.support.operator = "alice";
+  state.visibility.support.reason = "核对";
+  calls.length = 0;
+  await root.methods.visibilityRecoverBlocked.call(state);
+  assert.strictEqual(calls.length, 0);
+  assert.ok(state.visibility.support.error.includes("没有受阻塞"));
+
+  // 别名保留不渲染 0.0.0.0:
+  assert.ok(!appBody.includes('{{ row.listenHost || "0.0.0.0" }}:{{ row.port || "" }}'));
+  assert.ok(appBody.includes("不占用监听端口"));
+
+  // ---- 验收遗留 P1-6：运维态变化使轮询重置旧预览；撤回 500 保留真实错误并清旧预览 ----
+  currentSnapshot = baseSnapshot({ applyState: { status: "ok", stage: "applied", blockReuse: false } });
+  responses.push(jsonResponse(currentSnapshot, { "X-LWA-API-Version": "1" }));
+  await root.methods.loadVisibility.call(state);
+  state.visibility.revokePreview.demo = { confirmation_digest: "rev-op", blocked: false, changed: true };
+  currentSnapshot = baseSnapshot({ applyState: { status: "unknown", stage: "verify_failed", blockReuse: true } });
+  responses.push(jsonResponse(currentSnapshot, { "X-LWA-API-Version": "1" }));
+  await state.refresh({ poll: true });
+  assert.ok(!state.visibility.revokePreview.demo, "applyState 变化必须重置旧预览");
+
+  state.visibility.revokePreview.demo = { confirmation_digest: "rev500", blocked: false, changed: true };
+  responses.push(errResponse(500, { ok: false, error: { message: "网关应用失败详情" } }));
+  await root.methods.visibilityApplyRevoke.call(state, "demo");
+  await tick();
+  assert.ok(state.visibility.instanceError.demo.includes("网关应用失败详情"));
+  assert.ok(!state.visibility.revokePreview.demo, "500 失败后旧撤回预览必须清空");
+  await root.methods.loadVisibility.call(state);
+
+  // ---- 验收遗留 P2-5：轮询不清旧错误/不清预览契约错误；verifyWrite 不覆盖手动刷新 ----
+  state.visibility.error = "上次加载错误";
+  const pendingPoll = deferred();
+  customFetch = (path) => path === "/api/visibility" ? pendingPoll.promise : Promise.resolve(defaultResponse(path));
+  const pollPromise = root.methods.loadVisibility.call(state, { poll: true });
+  await tick();
+  assert.strictEqual(state.visibility.error, "上次加载错误");
+  pendingPoll.resolve(jsonResponse(baseSnapshot(), { "X-LWA-API-Version": "1" }));
+  await pollPromise;
+  customFetch = null;
+  state.visibility.apiContractError = "预览接口不兼容";
+  state.visibility.apiContractErrorSource = "preview";
+  currentSnapshot = baseSnapshot({ workspaceRevision: 12 });
+  currentSnapshot.instances.demo.policyRevision = 9;
+  responses.push(jsonResponse(currentSnapshot, { "X-LWA-API-Version": "1" }));
+  await root.methods.loadVisibility.call(state, { poll: true });
+  assert.strictEqual(state.visibility.apiContractError, "预览接口不兼容");
+  state.visibility.apiContractError = "";
+  state.visibility.apiContractErrorSource = "";
+
+  currentSnapshot = baseSnapshot();
+  state.visibility.snapshot = currentSnapshot;
+  state.visibility.readSeq = {};
+  const manualDeferred = deferred();
+  let visibilityGets = 0;
+  customFetch = (path) => {
+    if (path === "/api/visibility") {
+      visibilityGets += 1;
+      return manualDeferred.promise;
+    }
+    return Promise.resolve(defaultResponse(path));
+  };
+  const manualPromise = root.methods.loadVisibility.call(state);
+  const seqDuring = state.visibility.loadSeq;
+  const verifyPromise = root.methods.loadVisibility.call(state, { poll: true, verifyWrite: true });
+  assert.strictEqual(state.visibility.loadSeq, seqDuring, "verifyWrite 不得递增在途手动加载序号");
+  assert.strictEqual(visibilityGets, 1);
+  manualDeferred.resolve(jsonResponse(currentSnapshot, { "X-LWA-API-Version": "1" }));
+  await Promise.all([manualPromise, verifyPromise]);
+  customFetch = null;
+
+  // ---- 验收遗留 P3-5：invalidate 同时使在途预览读取失效 ----
+  const inFlight = deferred();
+  customFetch = (path, opts) => {
+    if (path.endsWith("/instances/demo/preview")) return inFlight.promise;
+    return Promise.resolve(defaultResponse(path));
+  };
+  state.visibility.instanceMode.demo = "loopback";
+  state.visibility.instanceHost.demo = "127.0.0.1";
+  state.visibility.instancePort.demo = 42000;
+  const previewPromise = root.methods.visibilityPreviewInstance.call(state, "demo");
+  root.methods.visibilityInvalidateAllPreviews.call(state);
+  inFlight.resolve(jsonResponse({ ok: true, preview: {
+    mode: "loopback", listen_host: "127.0.0.1", listen_port: 42000,
+    confirmation_digest: "late", blocked: false, changed: true,
+  } }, { "X-LWA-API-Version": "1" }));
+  await previewPromise;
+  assert.ok(!state.visibility.instancePreview.demo, "invalidate 后迟到的预览响应必须忽略");
+  customFetch = null;
+}
+run().catch(e => { console.error(e); process.exitCode = 1; });
+"""
+    )
+    _run_node(script)
+    app_js = APP_JS.read_text(encoding="utf-8")
+    for needle in (
+        'data-section="support"',
+        "data-outlet-retry-stop",
+        "data-support-reservations",
+        "data-support-recover",
+        "data-support-review",
+        "visibilityCompleteReview",
+        "visibilityRecoverBlocked",
+        "visibilityReleaseReservation",
+        "visibilityActionsBlocked",
+        "data-vis-stale",
+        "data-vis-error=\"api-contract\"",
+    ):
+        assert needle in app_js, needle
+    assert app_js.count('@click="visibilityPreviewRevoke(inst.instanceId)"') == 1
+    assert "留空沿用工作区默认" not in app_js
+    assert "留空表示不使用 LAN 网段" in app_js
+    style_css = (
+        Path(__file__).resolve().parents[2]
+        / "src"
+        / "local_webpage_access"
+        / "manager_static"
+        / "style.css"
+    ).read_text(encoding="utf-8")
+    assert '.visibility-instance-row input:not([type="checkbox"])' in style_css
+    assert '.visibility-support-row input:not([type="checkbox"])' in style_css

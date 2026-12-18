@@ -51,11 +51,21 @@ STATUS_LABELS = {
     "saved_not_effective": "已保存但未生效",
     "unknown": "状态未知",
     "retracted_pending": "撤回未完成",
+    "retracted_reserved": "已撤回，待释放保留",
     "not_published": "未公开/仅本机或私网",
     "retracted": "已撤回",
     "residual_public": "残留公开入口",
     "retract_failed": "撤回失败",
     "gateway_not_running": "网关未运行",
+}
+
+_PRIVATE_SCOPE_SOURCE_LABELS = {
+    "default": "应用默认值",
+    "import": "导入参数",
+    "manual": "手动配置",
+    "restored": "恢复/克隆",
+    "migration": "迁移沿用",
+    "unknown": "未知来源（旧记录）",
 }
 
 def migration_journal_diagnostics(workspace: Any) -> dict[str, Any] | None:
@@ -1761,13 +1771,18 @@ def _build_instance_materials(
                 address_family=previous.get("address_family") or previous.get("addressFamily"),
             )
 
+    def _nonempty_binding(value: Any) -> bool:
+        return isinstance(value, dict) and bool(value)
+
     has_public_operation = any(
         (
             isinstance(op.get("payload"), dict)
             and (
-                isinstance((op.get("payload") or {}).get("public_binding"), dict)
-                or isinstance(((op.get("payload") or {}).get("requested") or {}).get("public"), dict)
-                or isinstance((op.get("payload") or {}).get("previous_binding"), dict)
+                _nonempty_binding((op.get("payload") or {}).get("public_binding"))
+                or _nonempty_binding(
+                    ((op.get("payload") or {}).get("requested") or {}).get("public")
+                )
+                or _nonempty_binding((op.get("payload") or {}).get("previous_binding"))
             )
         )
         for op in identity_ops
@@ -1964,6 +1979,7 @@ def _instance_snapshot_from_materials(
     workspace_root: str | None = None,
     required_listener_evidence: dict[str, Any],
     operations_unavailable: bool,
+    default_lan_networks: list[str] | None = None,
 ) -> dict[str, Any]:
     instance_id = materials["instanceId"]
     identity = materials["identity"]
@@ -2195,13 +2211,13 @@ def _instance_snapshot_from_materials(
                         and r.get("port")
                     }
                 )
-                status = "retracted_pending"
+                status = "retracted_reserved"
                 reason = (
-                    "本机监听已确认关闭，但旧公网资源保留尚未释放："
+                    "本机监听已确认关闭，旧公网资源保留尚未释放："
                     + (", ".join(reserved_ports) or "未知端口")
                     + "（需核实外部映射并完成资源释放确认）"
                 )
-                possibly_public = True
+                possibly_public = False
             else:
                 status = "retracted"
                 reason = "旧公网入口已核实清理（运行配置与监听均确认关闭）"
@@ -2366,11 +2382,43 @@ def _instance_snapshot_from_materials(
             )
 
     runtime_verified = instance_runtime_status == "matched"
+    from local_webpage_access.visibility_policy import normalize_lan_networks
+
+    raw_lan_networks = state.get("lan_networks")
+    lan_networks = normalize_lan_networks(
+        list(raw_lan_networks)
+        if raw_lan_networks is not None
+        else list(default_lan_networks or [])
+    )
+    available_aliases = sorted(
+        {
+            str(alias)
+            for route in owner_routes
+            for alias in (getattr(route, "aliases", None) or ())
+            if str(alias)
+        }
+    )
+    if not private_scopes and public_grant is None:
+        no_route_reason = "未授权任何私网或公网入口"
+    elif not recommended:
+        no_route_reason = "；".join(address_warnings) or "暂无可核实的可用访问路由"
+    else:
+        no_route_reason = ""
+    identity_state_value = str(materials.get("identityState", "active"))
+    private_source = str(state.get("private_scope_source") or "unknown")
     entry_payload = {
         "instanceId": instance_id,
         "managed": True,
+        "orphan": False,
+        "writable": identity_state_value == "active",
+        "reviewRequired": state.get("operation_stage") == "review_required",
+        "recoverRequired": identity_state_value == "recovery_required",
+        "privateScopeSource": private_source,
+        "privateScopeSourceLabel": _PRIVATE_SCOPE_SOURCE_LABELS.get(
+            private_source, private_source
+        ),
         "instanceIdentity": identity,
-        "identityState": materials.get("identityState", "active"),
+        "identityState": identity_state_value,
         "policyRevision": int(state["policy_revision"]),
         "routeVersion": int(state["route_version"]),
         "operationStage": state.get("operation_stage"),
@@ -2417,6 +2465,8 @@ def _instance_snapshot_from_materials(
             {
                 "kind": "alias" if r.get("alias") else "port",
                 "port": r.get("port"),
+                "addressFamily": r.get("address_family")
+                or ("ipv6" if ":" in str(r.get("listen_host") or "") else "ipv4"),
                 "listenHost": r.get("listen_host"),
                 "alias": r.get("alias") or None,
                 "instanceId": r.get("instance_id"),
@@ -2431,6 +2481,9 @@ def _instance_snapshot_from_materials(
         "publicListening": status == "effective",
         "recommendedUrls": recommended,
         "addressWarnings": address_warnings,
+        "lanNetworks": lan_networks,
+        "availableAliases": available_aliases,
+        "noRouteReason": no_route_reason,
     }
     return _redact_payload(entry_payload, workspace_root)
 
@@ -2440,6 +2493,13 @@ def _unmanaged_snapshot(instance_id: str, host_port: int | None) -> dict[str, An
     return {
         "instanceId": instance_id,
         "managed": False,
+        "orphan": False,
+        "writable": False,
+        "reviewRequired": False,
+        "recoverRequired": False,
+        "privateScopeSource": None,
+        "privateScopeSourceLabel": "",
+        "identityState": None,
         "status": "unknown",
         "statusLabel": STATUS_LABELS["unknown"],
         "reason": "实例没有新模型可见范围身份或已删除（旧工作区按旧模型处理）",
@@ -2447,6 +2507,9 @@ def _unmanaged_snapshot(instance_id: str, host_port: int | None) -> dict[str, An
         "routes": [],
         "recommendedUrls": _recommended_urls({"loopbackUrl": loopback_url, "routes": []}),
         "authorized": None,
+        "lanNetworks": [],
+        "availableAliases": [],
+        "noRouteReason": "实例未纳入新模型管理",
         "possiblyPublic": False,
         "publicListening": False,
     }
@@ -2503,6 +2566,11 @@ def _orphan_snapshot(
         "instanceId": group.get("instanceId"),
         "managed": True,
         "orphan": True,
+        "writable": False,
+        "reviewRequired": False,
+        "recoverRequired": False,
+        "privateScopeSource": None,
+        "privateScopeSourceLabel": "",
         "instanceIdentity": group.get("identity"),
         "identityState": "deleted",
         "policyRevision": None,
@@ -2527,6 +2595,8 @@ def _orphan_snapshot(
             {
                 "kind": "alias" if r.get("alias") else "port",
                 "port": r.get("port"),
+                "addressFamily": r.get("address_family")
+                or ("ipv6" if ":" in str(r.get("listen_host") or "") else "ipv4"),
                 "listenHost": r.get("listen_host"),
                 "alias": r.get("alias") or None,
                 "instanceId": r.get("instance_id"),
@@ -2571,6 +2641,18 @@ def _synthetic_route(
         instance_id=instance_id,
         instance_identity=instance_identity,
     )
+
+
+def _effective_default_lan_networks(config: Any) -> list[str]:
+    visibility = getattr(config, "visibility", None)
+    if visibility is None:
+        return []
+    if hasattr(visibility, "application_lan_networks"):
+        try:
+            return list(visibility.application_lan_networks())
+        except Exception:  # noqa: BLE001
+            return []
+    return list(getattr(visibility, "lanNetworks", None) or [])
 
 
 def instance_visibility_snapshot(
@@ -2666,6 +2748,7 @@ def instance_visibility_snapshot(
             else listener_evidence
         ),
         operations_unavailable=operations_error is not None,
+        default_lan_networks=_effective_default_lan_networks(config),
     )
 
 
@@ -3081,6 +3164,7 @@ def collect_visibility_snapshot(
             gateway_running=gateway_running,
             workspace_root=workspace_root,
             required_listener_evidence=required_listener_evidence,
+            default_lan_networks=_effective_default_lan_networks(cfg),
         )
     for key, group in orphan_groups.items():
         if not group["routes"] and not group["reservations"]:
@@ -3148,9 +3232,49 @@ def collect_visibility_snapshot(
     if recent_error:
         notes.append(f"最近操作记录不可用：{recent_status['error']}")
 
+    from local_webpage_access.visibility_policy import workspace_visibility_revision
+
+    try:
+        manager_port = int(getattr(cfg, "managerPort", 17800))
+    except (TypeError, ValueError):
+        manager_port = 17800
+    recovery_url = f"http://127.0.0.1:{manager_port}/"
+    recovery_available = bool(getattr(cfg, "managerEnabled", True))
+    workspace_revision = workspace_visibility_revision(cfg)
+    management_transport: dict[str, Any] | None = None
+    if new_model:
+        try:
+            tls_req = management_tls_requirements(workspace, cfg)
+            guide = ca_trust_guide(workspace)
+            management_transport = {
+                "scope": tls_req.get("scope"),
+                "requiresHttps": bool(tls_req.get("requiresHttps")),
+                "tlsMode": tls_req.get("tlsMode"),
+                "port": tls_req.get("port"),
+                "ready": bool(tls_req.get("ready")),
+                "reasons": list(tls_req.get("reasons") or []),
+                "rootCertPresent": bool(tls_req.get("rootCertPresent")),
+                "rootFingerprint": tls_req.get("rootFingerprint"),
+                "exportCommand": tls_req.get("exportCommand"),
+                "plaintextFallback": False,
+                "caPresent": bool(guide.get("present")),
+                "caFingerprint": guide.get("fingerprint"),
+            }
+        except Exception as exc:  # noqa: BLE001
+            management_transport = {
+                "error": _redact_text(str(exc), workspace_root),
+            }
     snapshot = {
         "model": model,
         "readOnly": True,
+        "workspaceRevision": workspace_revision,
+        "visibilityRevision": workspace_revision,
+        "revision": workspace_revision,
+        "managerPort": manager_port,
+        "localRecoveryUrl": recovery_url,
+        "localRecoveryAvailable": recovery_available,
+        "localRecoveryHint": "本机回环恢复通道独立于远程管理范围；远程会话失联时请在本机打开此地址",
+        "managementTransport": management_transport,
         "gateway": {
             **gateway.to_dict(),
             "running": gateway_running,
@@ -3220,6 +3344,8 @@ def collect_visibility_snapshot(
         "reservations": [
             {
                 "port": r.get("port"),
+                "addressFamily": r.get("address_family")
+                or ("ipv6" if ":" in str(r.get("listen_host") or "") else "ipv4"),
                 "listenHost": r.get("listen_host"),
                 "alias": r.get("alias") or None,
                 "instanceId": r.get("instance_id"),
@@ -3248,6 +3374,8 @@ def collect_visibility_snapshot(
         "orphanReservations": [
             {
                 "port": r.get("port"),
+                "addressFamily": r.get("address_family")
+                or ("ipv6" if ":" in str(r.get("listen_host") or "") else "ipv4"),
                 "listenHost": r.get("listen_host"),
                 "alias": r.get("alias") or None,
                 "instanceId": r.get("instance_id"),

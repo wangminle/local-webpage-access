@@ -2856,6 +2856,7 @@ def execute_migration(
                         default_private=list(config.visibility.applicationDefault.private)
                         if config.visibility is not None
                         else [],
+                        private_source="migration",
                     )
                     if not source_ident:
                         from local_webpage_access.logging import now_iso as _now

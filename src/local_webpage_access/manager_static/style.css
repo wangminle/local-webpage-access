@@ -874,7 +874,8 @@ table.instances td:first-child { padding-left: 16px; }
   max-width: calc(100vw - 32px);
 }
 .toast-error { background: oklch(0.48 0.2 28); color: #fff; }
-.toast-success { background: oklch(0.45 0.13 150); color: #fff; }
+.toast-success, .toast-ok { background: oklch(0.45 0.13 150); color: #fff; }
+.toast-warn { background: oklch(0.52 0.13 70); color: #fff; }
 .toast[hidden] { display: none; }
 
 /* ---- 小屏适配（WBS-23.14）---- */
@@ -1135,38 +1136,80 @@ table.instances td:first-child { padding-left: 16px; }
 .visibility-fieldset {
   margin: 12px 0;
   padding: 10px 12px;
-  border: 1px solid #dfe3e9;
+  border: 1px solid var(--border);
   border-radius: 8px;
+  background: var(--panel-2);
+  color: var(--text);
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
 .visibility-fieldset legend { padding: 0 6px; font-weight: 600; }
-.visibility-fieldset label { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; }
+.visibility-fieldset label { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; color: var(--text); }
 .visibility-fieldset input[type="text"],
 .visibility-fieldset input[type="number"],
 .visibility-fieldset select {
   min-height: 30px;
   padding: 3px 6px;
-  border: 1px solid #cfd6e0;
+  border: 1px solid var(--border-strong);
   border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
   font-size: 13px;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.visibility-fieldset input:disabled,
+.visibility-fieldset select:disabled,
+.visibility-fieldset button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 .visibility-instance-row {
   width: 100%;
   padding: 8px 0;
-  border-top: 1px dashed #e5e9ef;
+  border-top: 1px dashed var(--border);
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
 .visibility-instance-row:first-of-type { border-top: 0; }
-.visibility-preview { width: 100%; font-size: 12px; color: #4b5563; }
-.visibility-public-risk { width: 100%; color: #b42318; font-weight: 600; }
+.visibility-support-row {
+  width: 100%;
+  padding: 8px 0;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.visibility-support-row:first-of-type { border-top: 0; }
+.visibility-support-row > div { width: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+.visibility-preview { width: 100%; font-size: 12px; color: var(--text-muted); overflow-wrap: anywhere; }
+.visibility-preview p, .visibility-preview li { overflow-wrap: anywhere; }
+.visibility-digest, .visibility-preview code, .visibility-recommended, .visibility-recommended li {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.visibility-public-risk { width: 100%; color: var(--red); font-weight: 600; overflow-wrap: anywhere; }
 @media (max-width: 720px) {
   .visibility-fieldset { align-items: stretch; flex-direction: column; }
   .visibility-fieldset label { width: 100%; }
-  .visibility-instance-row { align-items: stretch; flex-direction: column; }
+  .visibility-fieldset input[type="text"],
+  .visibility-fieldset input[type="number"],
+  .visibility-fieldset select,
+  .visibility-instance-row input:not([type="checkbox"]):not([type="radio"]),
+  .visibility-instance-row select,
+  .visibility-support-row input:not([type="checkbox"]):not([type="radio"]),
+  .visibility-support-row select {
+    max-width: 100%;
+    width: 100%;
+    box-sizing: border-box;
+  }
+  .visibility-instance-row,
+  .visibility-support-row,
+  .visibility-support-row > div { align-items: stretch; flex-direction: column; }
 }
