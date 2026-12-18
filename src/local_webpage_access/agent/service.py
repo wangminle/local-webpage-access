@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import base64
 import json
-import re
 import shutil
 import uuid
 from collections.abc import Callable
@@ -29,6 +28,7 @@ from local_webpage_access.agent.contracts import (
     AccessUrlsResult,
     AgentErrorCode,
     ArtifactSource,
+    VisibilityPreviewInput,
     CapabilitiesResult,
     DeploySource,
     GetAccessUrlsInput,
@@ -141,13 +141,12 @@ def _decode_log_cursor(cursor: str) -> int:
     return value
 
 
-_BEARER_RE = re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
+def _redact_log_line(line: str, workspace_root: str | None = None) -> str:
+    """日志脱敏：复用共享完整脱敏器（Bearer/Basic/查询令牌/密钥/路径）。"""
+    from local_webpage_access.visibility_status import _redact_text
 
-
-def _redact_log_line(line: str) -> str:
-    """日志脱敏：Bearer 头值与 ``?token=`` 参数掩码（§6.1）。"""
-    line = _BEARER_RE.sub(r"\1***", line)
-    return re.sub(r"(?i)(token=)[^&\s]+", r"\1***", line)
+    result = _redact_text(line, workspace_root=workspace_root)
+    return result if isinstance(result, str) else str(result)
 
 
 class AgentService:
@@ -178,15 +177,132 @@ class AgentService:
                 code=AgentErrorCode.permission_denied.value,
             )
 
+    def get_visibility_snapshot(self, instance_id: str | None = None) -> dict[str, Any]:
+        """W10.04：正式 Agent 只读脱敏可见范围快照（不写入；可分享给 MCP 客户端）。"""
+        self._require("instances:read")
+        from local_webpage_access.visibility_agent import redacted_visibility_snapshot
+
+        snapshot = redacted_visibility_snapshot(
+            self.workspace, self.config, self.registry
+        )
+        if instance_id is not None:
+            instances = snapshot.get("instances")
+            if isinstance(instances, dict):
+                snapshot = {
+                    **snapshot,
+                    "instances": (
+                        {instance_id: instances[instance_id]}
+                        if instance_id in instances
+                        else {}
+                    ),
+                }
+            snapshot["instanceId"] = instance_id
+        return snapshot
+
+    def preview_visibility(
+        self,
+        request: VisibilityPreviewInput | dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """W10.04：正式只读预览入口；没有可信确认通道时只返回预览并转交维护者。"""
+        self._require("instances:read")
+        from local_webpage_access.visibility_agent import agent_visibility_preview
+
+        data: dict[str, Any] = {}
+        if isinstance(request, VisibilityPreviewInput):
+            data.update(request.model_dump(exclude_none=True))
+        elif isinstance(request, dict):
+            data.update(request)
+        elif request is not None:
+            raise AgentServiceError(
+                "可见范围预览参数无效", code=AgentErrorCode.needs_input.value
+            )
+        for camel, snake in (
+            ("instanceId", "instance_id"),
+            ("listenHost", "listen_host"),
+            ("listenPort", "listen_port"),
+            ("addressFamily", "address_family"),
+        ):
+            if snake in kwargs and kwargs[snake] is not None:
+                data[snake] = kwargs[snake]
+            if camel in kwargs and kwargs[camel] is not None:
+                data[camel] = kwargs[camel]
+        for key in (
+            "action",
+            "private",
+            "mode",
+            "enabled",
+            "lanNetworks",
+            "lan_networks",
+            "alias",
+            "expectedRevision",
+            "expected_revision",
+            "sessionSource",
+            "session_source",
+            "sessionKind",
+            "session_kind",
+            "entryHost",
+            "entry_host",
+        ):
+            if key in kwargs and kwargs[key] is not None:
+                data[key] = kwargs[key]
+        action = str(data.get("action") or "")
+        if not action:
+            raise AgentServiceError(
+                "缺少可见范围预览动作 action",
+                code=AgentErrorCode.needs_input.value,
+            )
+        try:
+            return agent_visibility_preview(
+                self.workspace,
+                self.config,
+                self.registry,
+                action=action,
+                instance_id=data.get("instanceId", data.get("instance_id")),
+                private=data.get("private"),
+                mode=data.get("mode"),
+                listen_host=data.get("listenHost", data.get("listen_host")),
+                listen_port=data.get("listenPort", data.get("listen_port")),
+                address_family=data.get("addressFamily", data.get("address_family")),
+                enabled=data.get("enabled"),
+                lan_networks=data.get("lanNetworks", data.get("lan_networks")),
+                alias=data.get("alias"),
+                expected_revision=data.get(
+                    "expectedRevision", data.get("expected_revision")
+                ),
+                session_source=data.get("sessionSource", data.get("session_source")),
+                session_kind=data.get("sessionKind", data.get("session_kind")),
+                entry_host=data.get("entryHost", data.get("entry_host")),
+                workspace_root=str(self.workspace.root),
+            )
+        except ValueError as exc:
+            raise AgentServiceError(
+                str(exc), code=AgentErrorCode.needs_input.value
+            ) from exc
+
     def get_capabilities(self) -> CapabilitiesResult:
         self._require("instances:read", "deploy:create", "deploy:update")
         runtime, observed_at = self._runtime_from_cache()
+        from local_webpage_access.visibility_agent import agent_visibility_capabilities
+
+        visibility = dict(agent_visibility_capabilities())
+        visibility["snapshotEndpoint"] = "/api/agent/v1/visibility"
+        visibility["previewEndpoint"] = "/api/agent/v1/visibility/preview"
+        visibility["previewInput"] = VisibilityPreviewInput.model_json_schema()
+        snapshot: dict[str, Any] | None = None
+        try:
+            snapshot = self.get_visibility_snapshot()
+            visibility["snapshot"] = snapshot
+        except Exception:  # noqa: BLE001 — 快照失败不得使只读能力查询降级为写操作或未授权
+            visibility["snapshot"] = None
         return CapabilitiesResult(
             workspaceId=self.registry.get_or_create_workspace_id(),
             contractVersion=AGENT_CONTRACT_VERSION,
             inputTypes=list(M1_INPUT_TYPES),
             runtime=runtime,
             observedAt=observed_at,
+            visibility=visibility,
+            visibilitySnapshot=snapshot,
         )
 
     def list_instances(self, request: ListInstancesInput) -> InstanceListResult:
@@ -215,6 +331,48 @@ class AgentService:
         recent = self._operation_view(
             self.registry.get_latest_agent_operation_for_instance(instance_id)
         )
+        visibility_info: dict[str, Any] | None = None
+        try:
+            from local_webpage_access.visibility_agent import redact_visibility_payload
+            from local_webpage_access.visibility_store import (
+                get_instance_state,
+                list_grants,
+            )
+
+            state = get_instance_state(self.registry, instance_id)
+            grants = list_grants(self.registry, instance_id=instance_id) if state else []
+            visibility_info = redact_visibility_payload(
+                {
+                    "model": "visibility-v1",
+                    "readOnly": True,
+                    "instanceId": instance_id,
+                    "identity": state.get("identity") if state else None,
+                    "state": state.get("state") if state else "unmanaged",
+                    "private": list(state.get("private_scope") or []) if state else [],
+                    "publicMode": state.get("public_mode") if state else None,
+                    "policyRevision": state.get("policy_revision") if state else None,
+                    "routeVersion": state.get("route_version") if state else None,
+                    "operationStage": state.get("operation_stage") if state else None,
+                    "grants": [
+                        {
+                            "scope": g.get("scope"),
+                            "status": g.get("status"),
+                            "mode": g.get("public_mode"),
+                            "listenHost": g.get("listen_host"),
+                            "listenPort": g.get("listen_port"),
+                        }
+                        for g in grants
+                    ],
+                },
+                workspace_root=str(self.workspace.root),
+            )
+        except Exception:  # noqa: BLE001
+            visibility_info = {
+                "model": "visibility-v1",
+                "readOnly": True,
+                "instanceId": instance_id,
+                "state": "unknown",
+            }
         return InstanceDetail(
             instanceId=summary.instanceId,
             name=summary.name,
@@ -225,6 +383,7 @@ class AgentService:
             desiredState=str(row.get("desired_state") or "stopped"),
             updatedAt=str(row.get("updated_at") or _rfc3339(self._now())),
             recentOperation=recent,
+            visibility=visibility_info,
         )
 
     def get_access_urls(self, request: GetAccessUrlsInput) -> AccessUrlsResult:
@@ -256,6 +415,55 @@ class AgentService:
         localhost = f"http://127.0.0.1:{host_port}/" if host_port else None
         lan = network.lanUrl if network is not None else None
         wanted = request.perspective
+        # W10.04：新模型下按当前私网授权与已核实路由过滤历史 manifest 地址，
+        # 并补充 tailscale / public 路由入口，避免继续推荐已撤回/未授权地址。
+        visibility_state: dict[str, Any] | None = None
+        try:
+            from local_webpage_access.visibility_store import get_instance_state
+
+            visibility_state = get_instance_state(self.registry, request.instanceId)
+        except Exception:  # noqa: BLE001 — 旧库/无可见范围表按旧模型兼容
+            visibility_state = None
+        plan = None
+        try:
+            from local_webpage_access.visibility_routes import load_route_manifest
+
+            plan = load_route_manifest(self.workspace)
+        except Exception:  # noqa: BLE001
+            plan = None
+        # 新模型即使缺少身份、路由或核实记录，也不能回退到历史实例直连地址。
+        legacy = self.config.visibility is None and visibility_state is None
+        active = visibility_state is not None and visibility_state.get("state") == "active"
+        private_scopes = list(visibility_state.get("private_scope") or []) if active else []
+        lan_authorized = legacy or "lan" in private_scopes
+        verified_routes = []
+        effective_verified = False
+        if active and plan is not None:
+            from local_webpage_access.visibility_apply import read_apply_state
+
+            try:
+                apply_state = read_apply_state(self.workspace) or {}
+                effective_verified = (
+                    plan.workspace_id == visibility_state["workspace_id"]
+                    and apply_state.get("status") == "verified"
+                    and apply_state.get("applied_digest") == plan.digest()
+                    and not apply_state.get("block_reuse")
+                )
+            except (OSError, ValueError, TypeError, KeyError):
+                effective_verified = False
+            if effective_verified:
+                verified_routes = [
+                    route for route in plan.routes
+                    if route.instance_id == request.instanceId
+                    and route.instance_identity == visibility_state["identity"]
+                    and route.workspace_id == plan.workspace_id
+                    and route.route_version == visibility_state["route_version"]
+                    and route.policy_revision == visibility_state["policy_revision"]
+                ]
+        lan_listener_verified = lan_authorized and any(
+            route.scope == "private" and route.access_mode == "lan"
+            for route in verified_routes
+        )
         if localhost and wanted in (None, "localhost"):
             urls.append(
                 AccessUrlEntry(
@@ -264,9 +472,15 @@ class AgentService:
                     serverProbe="unknown",
                     clientReachability="unknown",
                     observedAt=str(observed),
+                    routeScope="private",
+                    accessMode="local",
+                    protocol="http",
+                    listenHost="127.0.0.1",
+                    listenPort=int(host_port) if host_port else None,
+                    effective=None,
                 )
             )
-        if lan and wanted in (None, "lan"):
+        if legacy and lan and wanted in (None, "lan"):
             urls.append(
                 AccessUrlEntry(
                     url=lan,
@@ -276,7 +490,104 @@ class AgentService:
                     observedAt=str(observed),
                 )
             )
-        return AccessUrlsResult(instanceId=request.instanceId, urls=urls)
+        # 新模型路由入口（private lan/tailscale + 已授权 public）
+        route_summaries: list[dict[str, Any]] = []
+        seen_urls = {entry.url for entry in urls}
+        active_public: dict[str, Any] | None = None
+        if active and visibility_state.get("public_mode"):
+            from local_webpage_access.visibility_store import list_grants
+
+            active_public = next(
+                (grant for grant in list_grants(self.registry, instance_id=request.instanceId)
+                 if grant.get("scope") == "public"
+                 and grant.get("status") == "active"
+                 and grant.get("instance_identity") == visibility_state["identity"]
+                 and grant.get("public_mode") == visibility_state["public_mode"]),
+                None,
+            )
+        for route in verified_routes:
+            scope = str(getattr(route, "scope", "") or "")
+            mode = str(getattr(route, "access_mode", "") or "")
+            if scope == "private":
+                if mode not in set(private_scopes or []):
+                    continue
+                audience = mode if mode in ("lan", "tailscale") else None
+            elif scope == "public":
+                if active_public is None or not (self.config.visibility and self.config.visibility.outlet.enabled):
+                    continue
+                if (
+                    mode != active_public.get("public_mode")
+                    or getattr(route, "listen_host", None) != (active_public.get("listen_host") or "")
+                    or int(getattr(route, "listen_port", 0) or 0)
+                    != int(active_public.get("listen_port") or 0)
+                ):
+                    continue
+                audience = "public"
+            else:
+                continue
+            if audience is None or wanted not in (None, audience):
+                continue
+            host = str(getattr(route, "listen_host", "") or "").strip("[]")
+            port = getattr(route, "listen_port", None)
+            if not host or not port:
+                continue
+            protocol = str(getattr(route, "protocol", "http") or "http").lower()
+            scheme = "https" if protocol == "https" else "http"
+            host_text = f"[{host}]" if ":" in host else host
+            aliases = [str(a) for a in (getattr(route, "aliases", ()) or ()) if a]
+            suffix = f"/{aliases[0]}/" if aliases else "/"
+            url = f"{scheme}://{host_text}:{port}{suffix}"
+            summary = {
+                "scope": scope,
+                "accessMode": mode,
+                "protocol": protocol,
+                "addressFamily": getattr(route, "address_family", None),
+                "listenHost": host,
+                "listenPort": int(port),
+                "aliases": aliases,
+            }
+            route_summaries.append(summary)
+            if url in seen_urls:
+                continue
+            seen_urls.add(url)
+            note = ""
+            if scope == "public" and mode == "loopback":
+                note = "仅回环回源地址，供运维代理/隧道使用；不是互联网链接"
+            elif aliases:
+                note = f"仅别名路径 /{aliases[0]}/ 可用，根路径 / 返回 404"
+            urls.append(
+                AccessUrlEntry(
+                    url=url,
+                    audience=audience,  # type: ignore[arg-type]
+                    serverProbe="unknown",
+                    clientReachability="unknown",
+                    observedAt=str(observed),
+                    routeScope="public" if scope == "public" else "private",  # type: ignore[arg-type]
+                    accessMode=mode,
+                    protocol=protocol,
+                    addressFamily=getattr(route, "address_family", None),
+                    listenHost=host,
+                    listenPort=int(port),
+                    effective=effective_verified,
+                    note=note or None,
+                )
+            )
+        visibility_meta = {
+            "model": "legacy" if legacy else "visibility-v1",
+            "readOnly": True,
+            "private": private_scopes,
+            "publicAuthorized": active_public is not None,
+            "publicMode": active_public.get("public_mode") if active_public else None,
+            "lanAuthorized": lan_authorized,
+            "lanListenerVerified": lan_listener_verified,
+            "filteredHistoricalLanUrl": bool(lan and not legacy and lan not in seen_urls),
+            "routes": route_summaries,
+            "effectiveVerified": effective_verified,
+            "requestedPerspective": wanted,
+        }
+        return AccessUrlsResult(
+            instanceId=request.instanceId, urls=urls, visibility=visibility_meta
+        )
 
     def get_logs(self, request: GetLogsInput) -> LogsPage:
         """分页读取实例日志（``logs:read``；向更早方向翻页，cursor 不透明）。
@@ -335,7 +646,11 @@ class AgentService:
         lines = raw.splitlines() if raw else []
         has_more = len(lines) > skip + request.limit
         window = lines[: len(lines) - skip] if skip else lines
-        page = [_redact_log_line(line) for line in window[-request.limit :]]
+        root_text = str(self.workspace.root) if self.workspace is not None else None
+        page = [
+            _redact_log_line(line, workspace_root=root_text)
+            for line in window[-request.limit :]
+        ]
         next_cursor = _encode_log_cursor(skip + request.limit) if has_more else None
         return LogsPage(lines=page, nextCursor=next_cursor, truncated=has_more)
 

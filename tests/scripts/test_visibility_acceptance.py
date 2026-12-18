@@ -31,7 +31,7 @@ SCENARIOS: dict[str, dict] = {
         "title": "新工作区默认仅本机管理",
         "local_status": "local_pass",
         "evidence": _ev(
-            "test_visibility_binding.py",
+            "test_visibility_policy.py",
             "test_new_workspace_config_defaults_loopback_and_legacy_example_unchanged",
             "test_run_manager_foreground_loopback_without_tls_and_rejects_override",
         ) + _ev(
@@ -44,7 +44,7 @@ SCENARIOS: dict[str, dict] = {
         "title": "新模型 --host 省略/回环/非法值校验",
         "local_status": "local_pass",
         "evidence": _ev(
-            "test_visibility_binding.py",
+            "test_visibility_policy.py",
             "test_resolve_manager_bind_new_model_vs_legacy",
             "test_run_manager_foreground_loopback_without_tls_and_rejects_override",
             "test_background_manager_writes_loopback_host_before_spawn",
@@ -59,7 +59,7 @@ SCENARIOS: dict[str, dict] = {
             "test_lan_scope_checks_cidr_host_origin_and_token",
             "test_manager_api_enforces_visibility_scope_for_health_and_assets",
         ) + _ev(
-            "test_visibility_interfaces.py",
+            "test_visibility_manager.py",
             "test_agent_visibility_redacted_preview_and_trusted_confirmation_gate",
         ),
         "missing_environment": ["真实浏览器跨源/键盘操作复核"],
@@ -72,7 +72,7 @@ SCENARIOS: dict[str, dict] = {
             "test_route_conflicts_and_scope_isolation_render",
             "test_workspace_plan_compiles_private_and_public_entries",
         ) + _ev(
-            "test_visibility_proxy_isolation.py",
+            "test_visibility_private.py",
             "test_g1_real_isolated_caddy_compares_plan_runtime_and_positive_negative_access",
         ),
         "missing_environment": ["真实外部代理/公网观察点", "真实公网直连专用入口"],
@@ -93,11 +93,11 @@ SCENARIOS: dict[str, dict] = {
         "title": "工作区私有默认范围与 inbox 导入",
         "local_status": "local_pass",
         "evidence": _ev(
-            "test_visibility_changes.py",
+            "test_visibility_policy.py",
             "test_import_sources_initial_private_default_ignores_package_public_claims",
             "test_daemon_inbox_uses_workspace_default_and_conflict_cannot_override",
         ) + _ev(
-            "test_visibility_interfaces.py",
+            "test_visibility_manager.py",
             "test_defaults_api_rejects_public_and_stale_digest",
         ),
         "missing_environment": [],
@@ -106,10 +106,10 @@ SCENARIOS: dict[str, dict] = {
         "title": "出口激活时投递包声明 public 被忽略且不影响已有实例",
         "local_status": "local_pass",
         "evidence": _ev(
-            "test_visibility_changes.py",
+            "test_visibility_policy.py",
             "test_import_sources_initial_private_default_ignores_package_public_claims",
         ) + _ev(
-            "test_visibility_interfaces.py",
+            "test_visibility_manager.py",
             "test_cli_import_visibility_private_and_rejects_public",
         ),
         "missing_environment": [],
@@ -118,7 +118,7 @@ SCENARIOS: dict[str, dict] = {
         "title": "builtin/网关缺失/端口直接映射残留报告",
         "local_status": "partial",
         "evidence": _ev(
-            "test_visibility_binding.py",
+            "test_visibility_policy.py",
             "test_static_bind_and_builtin_restrictions",
             "test_builtin_start_binds_loopback_only",
             "test_compose_new_model_publish_loopback_and_reject_wildcard",
@@ -136,7 +136,7 @@ SCENARIOS: dict[str, dict] = {
             "test_port_purpose_validation_covers_reserved_roles_and_changed_ports",
             "test_listen_target_validation_for_direct_and_loopback",
         ) + _ev(
-            "test_visibility_changes.py",
+            "test_visibility_policy.py",
             "test_delete_retraction_reserves_public_port_and_alias_and_blocks_reuse",
         ),
         "missing_environment": [],
@@ -158,11 +158,11 @@ SCENARIOS: dict[str, dict] = {
             "test_visibility_manager.py",
             "test_management_change_preview_confirm_rollback_and_local_recovery",
         ) + _ev(
-            "test_visibility_interfaces.py",
+            "test_visibility_manager.py",
             "test_management_api_preview_confirm_stale_and_recovery",
             "test_cli_manager_visibility_preview_confirm_and_reject_public",
         ) + _ev(
-            "test_visibility_ui.py",
+            "test_visibility_status.py",
             "test_visibility_ui_state_machine_preview_confirm_no_implicit_write",
         ),
         "missing_environment": ["真实浏览器 + 独立 LAN 客户端操作复核"],
@@ -229,7 +229,7 @@ SCENARIOS: dict[str, dict] = {
             "test_visibility_policy.py",
             "test_listen_target_validation_for_direct_and_loopback",
         ) + _ev(
-            "test_visibility_binding.py",
+            "test_visibility_policy.py",
             "test_caddy_site_config_bind_placeholder_and_wildcard_rejection",
             "test_compose_new_model_publish_loopback_and_reject_wildcard",
         ),
@@ -248,7 +248,7 @@ SCENARIOS: dict[str, dict] = {
         "title": "相册同时开放 LAN 与 Tailscale 逐条授权撤回",
         "local_status": "local_pass",
         "evidence": _ev(
-            "test_visibility_changes.py",
+            "test_visibility_policy.py",
             "test_public_instance_source_change_requires_two_confirmations_and_update_preserves_auth",
         ) + _ev(
             "test_visibility_private.py",
@@ -275,7 +275,7 @@ SCENARIOS: dict[str, dict] = {
             "test_visibility_gateway.py",
             "test_route_conflicts_and_scope_isolation_render",
         ) + _ev(
-            "test_visibility_proxy_isolation.py",
+            "test_visibility_private.py",
             "test_g1_real_isolated_caddy_compares_plan_runtime_and_positive_negative_access",
         ) + _ev(
             "test_visibility_status.py",
@@ -287,7 +287,7 @@ SCENARIOS: dict[str, dict] = {
         "title": "撤回发布/删除实例/复用别名检查旧入口",
         "local_status": "local_pass",
         "evidence": _ev(
-            "test_visibility_changes.py",
+            "test_visibility_policy.py",
             "test_delete_retraction_reserves_public_port_and_alias_and_blocks_reuse",
             "test_alias_retraction_supports_multiple_aliases_and_change_hook",
         ),
@@ -297,7 +297,7 @@ SCENARIOS: dict[str, dict] = {
         "title": "公开实例换源/克隆/跨机恢复不自动指向新内容",
         "local_status": "local_pass",
         "evidence": _ev(
-            "test_visibility_changes.py",
+            "test_visibility_policy.py",
             "test_public_instance_source_change_requires_two_confirmations_and_update_preserves_auth",
             "test_restore_clone_and_host_change_never_revive_public_grants",
         ),
@@ -307,7 +307,7 @@ SCENARIOS: dict[str, dict] = {
         "title": "上层代理独立域名/路径映射",
         "local_status": "partial",
         "evidence": _ev(
-            "test_visibility_public_modes.py",
+            "test_visibility_public.py",
             "test_two_instances_mixed_modes_and_single_revoke_preserve_other",
         ) + _ev(
             "test_visibility_public.py",
@@ -322,7 +322,7 @@ SCENARIOS: dict[str, dict] = {
             "test_visibility_public.py",
             "test_loopback_mode_works_without_proxy_and_guide",
         ) + _ev(
-            "test_visibility_public_modes.py",
+            "test_visibility_public.py",
             "test_loopback_mode_guide_is_loopback_only_and_kept_available_without_proxy",
         ),
         "missing_environment": ["真实隧道平台与公网观察点（逐一验证后才可宣称支持）"],
@@ -335,7 +335,7 @@ SCENARIOS: dict[str, dict] = {
             "test_reload_failure_rolls_back_without_restoring_revoked_route",
             "test_rollback_failure_marks_unknown_and_blocks_reuse",
         ) + _ev(
-            "test_visibility_changes.py",
+            "test_visibility_policy.py",
             "test_gateway_failure_and_verify_failure_keep_old_policy",
         ) + _ev(
             "test_visibility_status.py",
@@ -347,7 +347,7 @@ SCENARIOS: dict[str, dict] = {
         "title": "撤回后重启/回滚/长连接与缓存",
         "local_status": "partial",
         "evidence": _ev(
-            "test_visibility_changes.py",
+            "test_visibility_policy.py",
             "test_delete_retraction_reserves_public_port_and_alias_and_blocks_reuse",
             "test_restore_clone_and_host_change_never_revive_public_grants",
         ) + _ev(
@@ -383,7 +383,7 @@ SCENARIOS: dict[str, dict] = {
         "title": "无上层代理直接对外",
         "local_status": "partial",
         "evidence": _ev(
-            "test_visibility_public_modes.py",
+            "test_visibility_public.py",
             "test_direct_mode_uses_non_loopback_protocol_http_without_proxy",
         ) + _ev(
             "test_visibility_gateway.py",
@@ -395,7 +395,7 @@ SCENARIOS: dict[str, dict] = {
         "title": "无上层代理仅回环",
         "local_status": "partial",
         "evidence": _ev(
-            "test_visibility_public_modes.py",
+            "test_visibility_public.py",
             "test_loopback_mode_guide_is_loopback_only_and_kept_available_without_proxy",
         ),
         "missing_environment": ["真实隔离 Caddy 回环监听与重启前后复核"],
@@ -404,11 +404,11 @@ SCENARIOS: dict[str, dict] = {
         "title": "同工作区混用并切换两种方式",
         "local_status": "local_pass",
         "evidence": _ev(
-            "test_visibility_public_modes.py",
+            "test_visibility_public.py",
             "test_switch_both_directions_failure_keeps_old_state_and_retry_succeeds",
             "test_two_instances_mixed_modes_and_single_revoke_preserve_other",
         ) + _ev(
-            "test_visibility_ui.py",
+            "test_visibility_status.py",
             "test_visibility_ui_state_machine_preview_confirm_no_implicit_write",
         ),
         "missing_environment": ["真实公网观察点与真实浏览器复核"],
@@ -422,7 +422,7 @@ SCENARIOS: dict[str, dict] = {
             "test_save_workspace_visibility_merges_preserving_comments_and_other_fields",
             "test_save_workspace_visibility_concurrent_with_lan_and_build_fields",
         ) + _ev(
-            "test_visibility_changes.py",
+            "test_visibility_policy.py",
             "test_concurrent_changes_one_winner_and_stale_async_callback_rejected",
         ),
         "missing_environment": [],
@@ -431,7 +431,7 @@ SCENARIOS: dict[str, dict] = {
         "title": "撤回/自愈/删除/端口分配并发与边界中断",
         "local_status": "local_pass",
         "evidence": _ev(
-            "test_visibility_changes.py",
+            "test_visibility_policy.py",
             "test_delete_retraction_reserves_public_port_and_alias_and_blocks_reuse",
             "test_two_workspaces_competing_for_same_public_port",
         ) + _ev(
@@ -466,12 +466,12 @@ SCENARIOS: dict[str, dict] = {
         "title": "CLI/管理页/API/Agent 同实例对照",
         "local_status": "partial",
         "evidence": _ev(
-            "test_visibility_interfaces.py",
+            "test_visibility_manager.py",
             "test_outlet_and_instance_policy_public_publish_revoke_api",
             "test_concurrent_tab_stale_preview_conflict",
             "test_agent_visibility_redacted_preview_and_trusted_confirmation_gate",
         ) + _ev(
-            "test_visibility_ui.py",
+            "test_visibility_status.py",
             "test_visibility_ui_state_machine_preview_confirm_no_implicit_write",
         ),
         "missing_environment": ["真实浏览器与真实 Agent/MCP 进程联调"],
@@ -480,7 +480,7 @@ SCENARIOS: dict[str, dict] = {
         "title": "冷启动/断网恢复/自动更新后管理边界与清理",
         "local_status": "partial",
         "evidence": _ev(
-            "test_visibility_binding.py",
+            "test_visibility_policy.py",
             "test_workspace_recovery_required_blocks_start",
         ) + _ev(
             "test_visibility_manager.py",
@@ -492,10 +492,10 @@ SCENARIOS: dict[str, dict] = {
         "title": "两工作区共存/Caddy admin 归属/停止边界",
         "local_status": "local_pass",
         "evidence": _ev(
-            "test_visibility_changes.py",
+            "test_visibility_policy.py",
             "test_two_workspaces_competing_for_same_public_port",
         ) + _ev(
-            "test_visibility_proxy_isolation.py",
+            "test_visibility_private.py",
             "test_foreign_or_unknown_caddy_ownership_stops_operation",
             "test_pid_cmdline_must_match_workspace_root",
             "test_workspace_paths_admin_port_and_data_dir_are_isolated",
@@ -525,7 +525,7 @@ SCENARIOS: dict[str, dict] = {
         "title": "正式 CLI 重放出口/预览/授权/查询/撤回/诊断",
         "local_status": "local_pass",
         "evidence": _ev(
-            "test_visibility_cli_preview.py",
+            "test_visibility_manager.py",
             "test_cli_show_and_outlet_flow_with_missing_confirmation",
             "test_cli_set_public_preview_confirm_reject_and_revoke",
             "test_cli_query_is_readonly_and_public_outlet_command_cleanup",
@@ -536,7 +536,7 @@ SCENARIOS: dict[str, dict] = {
         "title": "隔离安装器/Caddy 安装选择/退出码/JSON",
         "local_status": "local_pass",
         "evidence": _ev(
-            "test_visibility_gateway_install.py",
+            "test_visibility_gateway.py",
             "test_caddy_ok_skips_install_and_reports_binary",
             "test_caddy_missing_noninteractive_default_no_prompt_no_install",
             "test_caddy_missing_interactive_prompt_defaults_yes_and_rechecks",
@@ -551,7 +551,7 @@ SCENARIOS: dict[str, dict] = {
         "title": "外部 Caddy 与工作区 Caddy 隔离",
         "local_status": "partial",
         "evidence": _ev(
-            "test_visibility_proxy_isolation.py",
+            "test_visibility_private.py",
             "test_foreign_or_unknown_caddy_ownership_stops_operation",
             "test_g1_real_isolated_caddy_compares_plan_runtime_and_positive_negative_access",
         ),
@@ -561,7 +561,7 @@ SCENARIOS: dict[str, dict] = {
         "title": "旧代理映射/删除后端口与别名保留/确认释放",
         "local_status": "local_pass",
         "evidence": _ev(
-            "test_visibility_changes.py",
+            "test_visibility_policy.py",
             "test_delete_retraction_reserves_public_port_and_alias_and_blocks_reuse",
             "test_restore_clone_and_host_change_never_revive_public_grants",
         ) + _ev(
@@ -579,7 +579,7 @@ SCENARIOS: dict[str, dict] = {
             "test_outlet_default_off_requires_capability_and_activates_empty",
             "test_loopback_mode_works_without_proxy_and_guide",
         ) + _ev(
-            "test_visibility_public_modes.py",
+            "test_visibility_public.py",
             "test_direct_mode_uses_non_loopback_protocol_http_without_proxy",
         ),
         "missing_environment": ["真实无代理隔离网关运行观察"],
@@ -588,10 +588,10 @@ SCENARIOS: dict[str, dict] = {
         "title": "两种方向切换失败/重启/双栈/重放",
         "local_status": "partial",
         "evidence": _ev(
-            "test_visibility_public_modes.py",
+            "test_visibility_public.py",
             "test_switch_both_directions_failure_keeps_old_state_and_retry_succeeds",
         ) + _ev(
-            "test_visibility_changes.py",
+            "test_visibility_policy.py",
             "test_concurrent_changes_one_winner_and_stale_async_callback_rejected",
         ),
         "missing_environment": ["真实进程重启/双栈监听与失败注入观察"],
@@ -657,22 +657,13 @@ def test_user_docs_cover_delivery_surfaces_and_no_internal_plans_in_docs() -> No
 
 def test_expected_visibility_test_suites_exist() -> None:
     expected = [
-        "test_visibility_baseline.py",
         "test_visibility_policy.py",
-        "test_visibility_changes.py",
-        "test_visibility_binding.py",
-        "test_visibility_gateway_install.py",
         "test_visibility_gateway.py",
-        "test_visibility_proxy_isolation.py",
         "test_visibility_manager.py",
         "test_visibility_private.py",
         "test_visibility_public.py",
-        "test_visibility_public_modes.py",
-        "test_visibility_cli_preview.py",
         "test_visibility_status.py",
         "test_visibility_migration.py",
-        "test_visibility_interfaces.py",
-        "test_visibility_ui.py",
         "test_visibility_acceptance.py",
     ]
     missing = [name for name in expected if not (SCRIPTS / name).is_file()]

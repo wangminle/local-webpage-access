@@ -1,6 +1,6 @@
 # LWA Agent 错误处置指南
 
-> 适用版本：V0.10.9。所有错误统一为
+> 适用版本：V0.10.10。所有错误统一为
 > `{"error": {"code", "message", "detail?", "retryable", "retryAfterMs?", "nextActions?"}}`。
 > `retryable=true` 才可自动重试；重试须有界（建议按 `retryAfterMs`，无则指数退避，≤3 次）。
 
@@ -8,10 +8,11 @@
 
 | code | 含义 | 处置 |
 | --- | --- | --- |
-| `manager_unavailable` | manager 不在线或回环不可达（retryable） | 提示管理员在工作区执行 `lwa manager on`；stdio 模式要求回环可达——若 message 提到"只绑定了 LAN 地址"，说明 manager 绑了具体 LAN IP，本机适配器出于凭据安全拒绝连接，请改回回环/通配绑定 |
+| `manager_unavailable` | manager 不在线或回环不可达（retryable） | 提示管理员在工作区执行 `lwa manager on`；stdio 模式要求本机回环可达——若 message 提到"只绑定了 LAN 地址"或管理面范围收窄，请让管理员用 `lwa manager visibility show` 核对（新模型默认本机 `local`；不要建议把管理面放开到 `0.0.0.0` 或公网，MCP 只需 manager 在本机回环可达） |
 | `unauthenticated` | token 无效或缺失 | token 会周期轮换（默认 168h）；向管理员重新获取，**不要**无凭据重试 |
 | `permission_denied` | 主体无权（M1 仅本机 owner 回环） | 确认从 LWA 主机本机发起；检查 `--workspace` 是否指向正确工作区 |
-| `needs_input` | 参数不符合契约 / 需人工确认 | 读 `detail.issues` 修参数；这是输入错误，重试前必须改请求 |
+| `needs_input` | 参数不符合契约 / 需人工确认 | 读 `detail.issues` 修参数；这是输入错误，重试前必须改请求。若来自可见范围规则（`detail.handoffToMaintainer=true` 或 `visibilityCode`），把预览/阻断原因转交维护者在管理页或 CLI 预览并确认，不要自动重试或绕过 |
+| `revision_conflict` | 实例 revision 或可见范围确认摘要冲突/过期 | 重新读取状态和最新预览；可见范围预览摘要一次性且默认 10 分钟过期，不得重放旧摘要 |
 
 ## 部署闭环错误
 

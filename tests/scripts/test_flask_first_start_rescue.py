@@ -8,7 +8,7 @@ from local_webpage_access.compose import generate_compose
 from local_webpage_access.docker_runtime import ComposeResult, DockerRuntime
 from local_webpage_access.errors import DockerError, HostingError
 from local_webpage_access.hosting import _rescue_container_data_before_rebuild
-from tests.scripts.test_bug903_908 import _write_flask_instance_app
+from tests.scripts.test_dockerfile_templates import _write_flask_instance_app
 from tests.scripts.test_compose import _mk_manifest
 
 

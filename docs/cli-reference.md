@@ -168,6 +168,8 @@ lwa manager visibility set lan --network 192.168.1.0/24 --preview-digest <digest
 
 - `set` 接受 `local` / `lan` / `tailscale`（拒绝 `public`）；`--session-source` / `--session-kind` 可声明当前会话来源以评估失联风险。
 - 输出包含 `localRecoveryUrl` 与本机恢复提示；变更不会关闭回环管理。
+- 新模型 `scope=local` 时 `lwa manager on/status` 只显示本机地址与切换提示，不再伪造 LAN 入口；`builtin` 后端不能与应用远程管理范围同时启用。
+- `lwa manager visibility default [lan|tailscale|local] --preview [--json]` / `--preview-digest <digest>` 管理新应用默认私有范围（禁止 public，不追溯已有实例）。
 
 ### 实例、出口与状态
 

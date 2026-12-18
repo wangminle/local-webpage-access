@@ -3180,6 +3180,7 @@ def test_list_instances_throttles_refresh_write(manager_env: EnvBundle, monkeypa
 
     monkeypatch.setattr("local_webpage_access.ports.resolve_lan_ip", lambda cfg: "192.168.1.50")
     monkeypatch.setattr("local_webpage_access.access.resolve_lan_ip", lambda cfg: "192.168.1.50")
+    monkeypatch.setattr(aw, "resolve_lan_ip", lambda cfg: "192.168.1.50")
     aw.reset_lan_refresh_throttle_state()
     calls = {"n": 0}
     real = aw.refresh_network_entries

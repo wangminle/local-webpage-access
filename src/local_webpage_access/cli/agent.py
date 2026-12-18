@@ -5,8 +5,9 @@
 
 安全红线（设计 §7）：
 
-- **绝不输出 token**——Agent 通道回环连接同样必须携带管理 token（仅 Header
-  方式，见 agent/auth.py），token 也不应出现在 CLI 输出里（BUG-693）；
+- **绝不输出 token**——Agent 通道回环连接同样必须携带受限 Agent 凭据或管理 token
+  （仅 Header 方式，见 agent/auth.py；`lwa mcp` 自动读取 `run/agent-token.json`），
+  凭据不应出现在 CLI 输出里（BUG-693）；
 - 只读打开 registry（``open_readonly``），不隐式 init、不迁移 schema、不扫描磁盘。
 """
 
@@ -152,7 +153,11 @@ def agent_connection_info(
         "manager:         "
         + ("在线" if mgr["online"] else "离线")
         + f"（bind {mgr['bindHost']}:{mgr['port']}，"
-        + ("回环可达" if mgr["loopbackReachable"] else "回环不可达——请把 managerHost 改为 0.0.0.0 或 127.0.0.1")
+        + (
+            "回环可达"
+            if mgr["loopbackReachable"]
+            else "回环不可达——请核对管理面范围（lwa manager visibility show；新模型默认仅本机 local，不要为 MCP 把管理面放开到 LAN/公网）与 managerHost/managerPort"
+        )
         + "）"
     )
     if not mgr["loopbackIdentityTrusted"]:

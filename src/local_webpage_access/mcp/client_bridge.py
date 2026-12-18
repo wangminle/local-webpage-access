@@ -1,4 +1,4 @@
-"""AgentBridge：把 13 个 Agent 工具调用转发到本机 manager 的 ``/api/agent/v1/*``（AGC-W13）。
+"""AgentBridge：把 15 个 Agent 工具调用转发到本机 manager 的 ``/api/agent/v1/*``（AGC-W13）。
 
 安全约束（M1 本机 owner，stdio 模式）：
 
@@ -93,6 +93,8 @@ class _Route:
 
 _ROUTES: dict[str, _Route] = {
     "lwa_get_capabilities": _Route("GET", "/capabilities"),
+    "lwa_get_visibility": _Route("GET", "/visibility", query=("instanceId",)),
+    "lwa_preview_visibility": _Route("POST", "/visibility/preview", body=True),
     "lwa_list_instances": _Route("GET", "/instances", query=("cursor", "limit")),
     "lwa_get_instance": _Route("GET", "/instances/{instanceId}"),
     "lwa_get_access_urls": _Route(
@@ -146,8 +148,9 @@ class AgentBridge:
                 AgentErrorCode.manager_unavailable,
                 "manager 只绑定了 LAN 地址"
                 f"（managerHost={config.managerHost}），本机 stdio 模式需要回环可达；"
-                "出于凭据安全不会把 owner token 发往明文 LAN 地址。请把 managerHost 改回 "
-                "0.0.0.0/127.0.0.1 后 `lwa manager off && lwa manager on`",
+                "出于凭据安全不会把凭据发往明文 LAN 地址。可见范围新模型下管理面默认"
+                "仅本机，可用 `lwa manager visibility show` 查看；如需本机 MCP 访问，"
+                "请让 manager 在本机回环可达（127.0.0.1/::1），不要为 MCP 放宽管理面范围",
                 detail={"managerHost": config.managerHost},
             )
         return f"http://{format_http_host(probe_host)}:{config.managerPort}", None
@@ -219,7 +222,7 @@ class AgentBridge:
         self, name: str, arguments: dict[str, Any]
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         """执行工具调用：成功返回 ``(结果dict, None)``，失败返回 ``(None, 错误dict)``。"""
-        from local_webpage_access.manager_api import read_token
+        from local_webpage_access.manager_api import read_agent_token, read_token
         from local_webpage_access.manager_service import is_running
 
         spec = TOOL_SPECS.get(name)
@@ -253,7 +256,8 @@ class AgentBridge:
                 "manager 不在线：请在工作区执行 `lwa manager on` 启动后重试"
                 "（mcp 适配器不会隐式初始化或启动任何服务）",
             )
-        token = read_token(self.workspace)
+        # 优先使用权限受限的独立 Agent/MCP 凭据；旧工作区未颁发时兼容管理 token。
+        token = read_agent_token(self.workspace) or read_token(self.workspace)
         if not token:
             return None, _error(
                 AgentErrorCode.manager_unavailable,

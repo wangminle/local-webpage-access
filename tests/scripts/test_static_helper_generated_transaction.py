@@ -3,7 +3,7 @@
 import pytest
 
 from local_webpage_access import lifecycle, rebuild_txn, rollback, versions
-from tests.scripts.test_bug1003_zip_hostbuild_retry import _container_manifest, _seed
+from tests.scripts.test_hosting import _container_manifest, _seed
 
 
 @pytest.mark.parametrize("present", [False, True])

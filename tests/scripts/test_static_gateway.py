@@ -21,6 +21,17 @@ from local_webpage_access.errors import GatewayError
 from local_webpage_access.paths import Workspace
 from local_webpage_access.static_gateway import StaticGateway
 
+# ---- merged imports ----
+import getpass
+from local_webpage_access.admin_port import LEGACY_ADMIN_PORT
+from local_webpage_access.admin_port import _candidate_ports
+from local_webpage_access.admin_port import admin_address
+from local_webpage_access.admin_port import admin_base
+from local_webpage_access.admin_port import ensure_admin_port
+from local_webpage_access.admin_port import read_admin_port
+from local_webpage_access.config import load_config
+from local_webpage_access.updater import migrate_config_defaults
+
 # BUG-121：本模块单测会走真实 _reload_once/caddy_start（subprocess 已 mock），需放行。
 pytestmark = pytest.mark.usefixtures("_allow_caddy_admin_for_unit_tests")
 
@@ -1816,3 +1827,432 @@ def test_enable_holds_gateway_config_lock(
     gw.enable("demo", port, public, wait_health=True)
     assert depths == [1]
     assert (workspace.run / "gateway-config.lock").is_file()
+
+
+# ---- merged from test_issue43_gateway_adopt.py ----
+
+def _gateway(workspace: Workspace) -> StaticGateway:
+    return StaticGateway(workspace, Config(staticGateway="caddy"))
+
+
+def _patch_orphan(
+    monkeypatch,
+    gateway: StaticGateway,
+    *,
+    pid: int = 4242,
+    cmdline: str | None = None,
+    user: str | None = None,
+) -> None:
+    """把 gateway 打成「admin 在线 + pidfile 丢失 + holder 可见」的孤儿现场。"""
+    monkeypatch.setattr(gateway, "_admin_alive", lambda timeout=1.0: True)
+    monkeypatch.setattr(gateway, "_workspace_caddy_pid_alive", lambda: False)
+    monkeypatch.setattr(gateway, "_admin_holder_pid", lambda: pid)
+    monkeypatch.setattr(gateway, "_pid_alive", lambda p: p == pid)
+    monkeypatch.setattr(
+        gateway, "_process_user_for_pid", lambda p: user if user else getpass.getuser()
+    )
+    main_conf = str(gateway.main_config_path())
+    monkeypatch.setattr(
+        StaticGateway,
+        "_pid_cmdline",
+        staticmethod(lambda p: cmdline if cmdline is not None else f"caddy run --config {main_conf} --adapter caddyfile"),
+    )
+
+
+def test_adopt_rebuilds_pidfile_for_owned_master(workspace: Workspace, monkeypatch) -> None:
+    """认领成功：命令行含本工作区主 Caddyfile → 重建 pidfile 并返回 pid。"""
+    gateway = _gateway(workspace)
+    _patch_orphan(monkeypatch, gateway)
+
+    pidfile = gateway.caddy_pid_path()
+    assert not pidfile.is_file(), "前置：pidfile 丢失"
+
+    adopted = gateway.adopt_orphan_master()
+    assert adopted == 4242
+    assert pidfile.read_text(encoding="utf-8") == "4242\n"
+
+
+def test_adopt_accepts_bootstrap_and_pidfile_paths(workspace: Workspace, monkeypatch) -> None:
+    """引导配置路径或 pidfile 路径命中命令行同样可认领（bootstrap 启动的 master）。"""
+    gateway = _gateway(workspace)
+    _patch_orphan(
+        monkeypatch,
+        gateway,
+        cmdline=f"caddy run --config {gateway._bootstrap_config_path()} --adapter caddyfile",
+    )
+    assert gateway.adopt_orphan_master() == 4242
+
+    gateway.caddy_pid_path().unlink()
+    _patch_orphan(
+        monkeypatch,
+        gateway,
+        cmdline=f"caddy run --pidfile {gateway.caddy_pid_path()}",
+    )
+    assert gateway.adopt_orphan_master() == 4242
+
+
+def test_adopt_rejects_foreign_config(workspace: Workspace, monkeypatch) -> None:
+    """安全闸 3：命令行不含本工作区路径（真外来 Caddy）→ 拒绝且不写 pidfile。"""
+    gateway = _gateway(workspace)
+    _patch_orphan(
+        monkeypatch, gateway, cmdline="caddy run --config /etc/caddy/Caddyfile"
+    )
+    assert gateway.adopt_orphan_master() is None
+    assert not gateway.caddy_pid_path().is_file()
+
+
+def test_adopt_rejects_user_mismatch(workspace: Workspace, monkeypatch) -> None:
+    """安全闸 4：进程用户与 serviceUser 不符 → 拒绝。"""
+    gateway = _gateway(workspace)
+    _patch_orphan(monkeypatch, gateway, user="someone_else")
+    assert gateway.adopt_orphan_master() is None
+
+
+def test_adopt_rejects_when_pidfile_healthy(workspace: Workspace, monkeypatch) -> None:
+    """pidfile 健在（无需认领）→ 返回 None 且不覆写。"""
+    gateway = _gateway(workspace)
+    monkeypatch.setattr(gateway, "_admin_alive", lambda timeout=1.0: True)
+    monkeypatch.setattr(gateway, "_workspace_caddy_pid_alive", lambda: True)
+    assert gateway.adopt_orphan_master() is None
+
+
+def test_start_gateway_adopts_instead_of_rejecting(workspace: Workspace, monkeypatch) -> None:
+    """端到端：admin 在线 + 孤儿 master 场景下 `lwa gateway on` 走认领恢复。"""
+    from local_webpage_access import gateway_service as gs
+
+    gateway = _gateway(workspace)
+    _patch_orphan(monkeypatch, gateway)
+
+    rejected: list[str] = []
+    monkeypatch.setattr(
+        gs,
+        "StaticGateway",
+        lambda ws, cfg: gateway,
+    )
+    # is_gateway_running 判定：认领前 False（pidfile 缺失）→ 认领后 True
+    monkeypatch.setattr(
+        gs,
+        "is_gateway_running",
+        lambda ws, cfg: gateway.caddy_pid_path().is_file(),
+    )
+    # 已在线恢复路径的副作用打桩（reload/finalize/capability/TLS 验证）
+    monkeypatch.setattr(gateway, "write_main_config", lambda: None)
+    monkeypatch.setattr(gateway, "stop_all_builtin", lambda: [])
+    monkeypatch.setattr(gateway, "reload_all", lambda: True)
+    monkeypatch.setattr(gs, "_post_switch_finalize", lambda *a, **k: None)
+    monkeypatch.setattr(gs, "_refresh_gateway_capability", lambda *a: None)
+    monkeypatch.setattr(gs, "verify_tls_entries", lambda *a, **k: None)
+
+    pid = gs.start_gateway(workspace, Config(staticGateway="caddy"))
+    assert pid == 4242, "应认领孤儿 master 并按已在线路径返回其 pid"
+    assert not rejected
+    state = gs.read_state(workspace)
+    assert state is not None and state.pid == 4242
+    assert state.consecutive_start_failures == 0
+
+
+# ---- merged from test_bug783_admin_port.py ----
+
+# ---- 分配与登记 --------------------------------------------------------------
+
+
+def test_admin_port_assigned_deterministically_and_persisted(workspace) -> None:
+    """分配确定性（同一工作区稳定）且登记落盘，跨调用/重启不变。"""
+    first = ensure_admin_port(workspace)
+    assert first == ensure_admin_port(workspace)
+    assert read_admin_port(workspace) == first
+    assert 20201 <= first <= 20500
+    # 登记文件物化
+    assert (workspace.run / "admin-port").read_text(encoding="utf-8").strip() == str(first)
+
+
+def test_admin_port_unassigned_falls_back_to_legacy(workspace) -> None:
+    """未分配的工作区（含全部存量行为）回退 legacy :2019。"""
+    assert read_admin_port(workspace) is None
+    assert admin_base(workspace) == f"http://127.0.0.1:{LEGACY_ADMIN_PORT}"
+    assert admin_address(workspace) == f"127.0.0.1:{LEGACY_ADMIN_PORT}"
+
+
+def test_admin_port_skips_listening_candidate(workspace, monkeypatch) -> None:
+    """候选端口已被占用（其他工作区/外部进程）时顺序顺延。"""
+    first_candidate = _candidate_ports(workspace)[0]
+    monkeypatch.setattr(
+        "local_webpage_access.admin_port.is_port_listening",
+        lambda port: port == first_candidate,
+    )
+
+    assigned = ensure_admin_port(workspace)
+
+    assert assigned != first_candidate
+    assert 20201 <= assigned <= 20500
+
+
+def test_admin_port_two_workspaces_use_distinct_ports(workspace, tmp_path, monkeypatch) -> None:
+    """不同工作区绝不共用 admin 端口：先分配者监听其端口时，后分配者顺延。"""
+    from local_webpage_access.paths import Workspace
+
+    other_root = tmp_path / "ws-other"
+    other = Workspace(other_root)
+    other.ensure_workspace_dirs()
+
+    first = ensure_admin_port(workspace)
+    # 模拟先分配者的 master 已在监听其端口（运行时常态）
+    monkeypatch.setattr(
+        "local_webpage_access.admin_port.is_port_listening",
+        lambda port: port == first,
+    )
+    second = ensure_admin_port(other)
+
+    assert second != first
+
+
+# ---- 主 Caddyfile / bootstrap 渲染 admin 指令 ---------------------------------
+
+
+def test_bootstrap_config_text_renders_admin_directive() -> None:
+    """bootstrap 最小配置带 admin 指令，保证冷启动 master 绑对端口。"""
+    from local_webpage_access.static_gateway import _bootstrap_config_text
+
+    assert "admin 127.0.0.1:20333" in _bootstrap_config_text(20333)
+    # 未分配（legacy）时不引入任何 admin 指令，行为与旧版一致
+    assert "admin 127.0.0.1" not in _bootstrap_config_text(None)
+
+
+def test_admin_urls_follow_assigned_port(workspace, config) -> None:
+    """BUG-783：reload/stop/探活的 admin URL 全部指向分配端口（结构上孤儿推 :2019 够不到）。"""
+    gateway = StaticGateway(workspace, config)
+    assigned = ensure_admin_port(workspace)
+
+    assert assigned != LEGACY_ADMIN_PORT
+    assert gateway._admin_base_url() == f"http://127.0.0.1:{assigned}"
+    assert gateway._admin_config_url() == f"http://127.0.0.1:{assigned}/config/"
+    assert gateway._admin_stop_url() == f"http://127.0.0.1:{assigned}/stop"
+
+
+def test_reload_once_targets_assigned_admin_port(workspace, config, monkeypatch) -> None:
+    """``caddy reload --address`` 指向分配端口——POST /load 只可能落到本工作区 master。"""
+    import subprocess
+
+    gateway = StaticGateway(workspace, config)
+    assigned = ensure_admin_port(workspace)
+    captured: dict[str, list[str]] = {}
+
+    monkeypatch.setattr(
+        "local_webpage_access.static_gateway._refuse_caddy_admin_in_pytest",
+        lambda action: None,
+    )
+
+    def _fake_run(cmd, **kwargs):
+        captured["cmd"] = list(cmd)
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    ok, _stderr = gateway._reload_once()
+
+    assert ok is True
+    assert "--address" in captured["cmd"]
+    assert captured["cmd"][captured["cmd"].index("--address") + 1] == (
+        f"127.0.0.1:{assigned}"
+    )
+
+
+# ---- 平滑迁移：legacy :2019 旧 master 处理 -----------------------------------
+
+
+def test_migration_stops_legacy_master_when_ours(workspace, config, monkeypatch) -> None:
+    """升级后首次 start：legacy :2019 仍是本工作区旧 master → 先 POST /stop 再拉起。"""
+    gateway = StaticGateway(workspace, config)
+    ensure_admin_port(workspace)
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(gateway, "_legacy_admin_alive", lambda **_k: True)
+    monkeypatch.setattr(gateway, "_legacy_master_is_ours", lambda: True)
+    monkeypatch.setattr(
+        gateway,
+        "_post_admin_stop",
+        lambda stop_url, config_url: calls.append((stop_url, config_url)) or True,
+    )
+
+    gateway._stop_legacy_master_for_migration()
+
+    assert calls == [
+        (
+            f"http://127.0.0.1:{LEGACY_ADMIN_PORT}/stop",
+            f"http://127.0.0.1:{LEGACY_ADMIN_PORT}/config/",
+        )
+    ]
+
+
+def test_migration_never_stops_foreign_legacy_master(workspace, config, monkeypatch) -> None:
+    """legacy :2019 归其他工作区/外部 → 不停（BUG-176 语义），只告警。"""
+    gateway = StaticGateway(workspace, config)
+    ensure_admin_port(workspace)
+    calls: list[str] = []
+    monkeypatch.setattr(gateway, "_legacy_admin_alive", lambda **_k: True)
+    monkeypatch.setattr(gateway, "_legacy_master_is_ours", lambda: False)
+    monkeypatch.setattr(
+        gateway,
+        "_post_admin_stop",
+        lambda stop_url, config_url: calls.append(stop_url) or True,
+    )
+
+    gateway._stop_legacy_master_for_migration()
+
+    assert calls == []  # fail-closed：不替用户停外部 Caddy
+
+
+def test_caddy_stop_also_stops_legacy_master(workspace, config, monkeypatch) -> None:
+    """``lwa gateway off``：分配端口 + legacy 端口都尝试停（升级窗口内的旧 master 不残留）。"""
+    gateway = StaticGateway(workspace, config)
+    ensure_admin_port(workspace)
+    calls: list[str] = []
+    monkeypatch.setattr(StaticGateway, "_admin_alive", lambda self, **_k: False)
+    monkeypatch.setattr(gateway, "_legacy_admin_alive", lambda **_k: True)
+    monkeypatch.setattr(gateway, "_legacy_master_is_ours", lambda: True)
+    monkeypatch.setattr(
+        gateway,
+        "_post_admin_stop",
+        lambda stop_url, config_url: calls.append(stop_url) or True,
+    )
+
+    stopped = gateway.caddy_stop()
+
+    assert stopped is True
+    # admin（分配端口）不在线 → 无需 POST /stop；legacy 旧 master 被迁移收尾停掉
+    assert calls == [f"http://127.0.0.1:{LEGACY_ADMIN_PORT}/stop"]
+
+
+# ---- 旧代码孤儿的结构性阻断 ---------------------------------------------------
+
+
+def test_orphan_pushing_legacy_port_cannot_reach_workspace_admin(
+    workspace, config
+) -> None:
+    """升级后本工作区 admin 与 :2019 解绑：旧代码孤儿推 :2019 结构上够不到本网关。
+
+    对应事故（S1 退出验收新发现 1）：孤儿 daemon POST /load 到共享 :2019 清空真实
+    工作区配置。分配独立端口后，真实工作区的 master 不再监听 :2019。
+    """
+    gateway = StaticGateway(workspace, config)
+    ensure_admin_port(workspace)
+
+    assert str(LEGACY_ADMIN_PORT) not in gateway._admin_config_url()
+    assert gateway._admin_config_url().startswith("http://127.0.0.1:20")
+
+
+# ---- merged from test_imp067_nginx_convergence.py ----
+
+def test_new_config_model_rejects_nginx() -> None:
+    """067.a：严格模型不再接受 nginx，报错带迁移指引。"""
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="nginx 从未实现"):
+        Config(staticGateway="nginx")
+
+
+def test_cli_enum_has_no_nginx() -> None:
+    """067.a：init/setup 的网关枚举仅 caddy | builtin。"""
+    from local_webpage_access.cli import StaticGatewayChoice
+
+    assert {m.value for m in StaticGatewayChoice} == {"caddy", "builtin"}
+
+
+def test_legacy_yaml_maps_builtin_once_without_rewrite(
+    workspace, monkeypatch, caplog
+) -> None:
+    """067.b/067.d：旧 YAML 按 builtin 兼容；单进程一次警告；加载不改文件。"""
+    import logging
+
+    import local_webpage_access.config as config_mod
+
+    # 全局「单进程一次」标志会被同进程先前的用例消耗——本用例验证的是首次
+    # 警告行为，显式复位以保证与执行顺序无关。
+    monkeypatch.setattr(config_mod, "_LEGACY_GATEWAY_WARNED", False)
+    workspace.config_path.write_text(
+        "managerPort: 17800\nstaticGateway: nginx  # 历史值\n", encoding="utf-8"
+    )
+    with caplog.at_level(logging.WARNING, logger="local_webpage_access.config"):
+        cfg = load_config(workspace)
+        assert cfg.staticGateway == "builtin"
+        warnings_first = [
+            r for r in caplog.records if "nginx" in r.getMessage()
+        ]
+        assert len(warnings_first) == 1
+        load_config(workspace)  # 同进程第二次不再警告
+        assert len([r for r in caplog.records if "nginx" in r.getMessage()]) == 1
+    # 加载阶段不改写文件
+    assert "staticGateway: nginx" in workspace.config_path.read_text(encoding="utf-8")
+
+
+def test_other_invalid_gateway_still_fails_closed(workspace) -> None:
+    workspace.config_path.write_text(
+        "managerPort: 17800\nstaticGateway: traefik\n", encoding="utf-8"
+    )
+    with pytest.raises(Exception, match="staticGateway"):
+        load_config(workspace)
+
+
+def test_updater_persists_nginx_migration_with_backup(workspace) -> None:
+    """067.c：update 迁移阶段备份后原子写回 builtin；可重跑幂等。"""
+    workspace.config_path.write_text(
+        "managerPort: 17800\nportPool:\n  start: 19000\n  end: 19100\n"
+        "staticGateway: nginx  # 历史值\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(workspace)
+    missing, written = migrate_config_defaults(workspace, cfg)
+
+    assert written is True
+    assert any("nginx→builtin" in m for m in missing)
+    raw = workspace.config_path.read_text(encoding="utf-8")
+    assert "staticGateway: builtin" in raw and "nginx  # 历史值" not in raw
+    # 行内注释保留
+    assert "staticGateway: builtin  # 历史值" in raw
+    # 备份保留原文件
+    backup = workspace.config_path.with_suffix(".yml.bak")
+    assert "staticGateway: nginx" in backup.read_text(encoding="utf-8")
+
+    # 重跑幂等：无 nginx、无缺失键 → 不再写盘
+    missing2, written2 = migrate_config_defaults(workspace, load_config(workspace))
+    assert written2 is False and missing2 == []
+
+
+def test_updater_does_not_rewrite_nginx_lookalikes(workspace) -> None:
+    """``nginx-custom`` / ``nginx2`` 不是历史值，迁移不得改写。"""
+    original = (
+        "managerPort: 17800\nportPool:\n  start: 19000\n  end: 19100\n"
+        "staticGateway: nginx-custom\n"
+    )
+    workspace.config_path.write_text(original, encoding="utf-8")
+    missing, _written = migrate_config_defaults(workspace, Config())
+    raw = workspace.config_path.read_text(encoding="utf-8")
+    assert "staticGateway: nginx-custom" in raw
+    assert "builtin" not in raw.split("staticGateway:", 1)[1].splitlines()[0]
+    assert not any("nginx→builtin" in item for item in missing)
+
+    workspace.config_path.write_text(
+        "managerPort: 17800\nportPool:\n  start: 19000\n  end: 19100\n"
+        "staticGateway: nginx2\n",
+        encoding="utf-8",
+    )
+    missing2, _written2 = migrate_config_defaults(workspace, Config())
+    raw2 = workspace.config_path.read_text(encoding="utf-8")
+    assert "staticGateway: nginx2" in raw2
+    assert not any("nginx→builtin" in item for item in missing2)
+
+
+def test_updater_migration_failure_keeps_original(workspace, monkeypatch) -> None:
+    """067.c：备份失败（目录只读）→ 中止写回，原文件保持 nginx。"""
+    workspace.config_path.write_text(
+        "managerPort: 17800\nstaticGateway: nginx\n", encoding="utf-8"
+    )
+    cfg = load_config(workspace)
+    ws_root = workspace.config_path.parent
+    mode = ws_root.stat().st_mode
+    try:
+        os.chmod(ws_root, 0o500)
+        _missing, written = migrate_config_defaults(workspace, cfg)
+        assert written is False
+        assert "staticGateway: nginx" in workspace.config_path.read_text(encoding="utf-8")
+    finally:
+        os.chmod(ws_root, mode)

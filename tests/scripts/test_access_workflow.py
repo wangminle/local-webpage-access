@@ -83,6 +83,7 @@ def test_throttled_refresh_writes_once_within_window(env, monkeypatch) -> None:
     _seed(ws, reg, lan_url="http://10.0.0.99:21000")
     monkeypatch.setattr("local_webpage_access.ports.resolve_lan_ip", lambda c: "192.168.1.50")
     monkeypatch.setattr("local_webpage_access.access.resolve_lan_ip", lambda c: "192.168.1.50")
+    monkeypatch.setattr(aw, "resolve_lan_ip", lambda c: "192.168.1.50")
     aw.reset_lan_refresh_throttle_state()
 
     calls = {"n": 0}
@@ -122,6 +123,7 @@ def test_throttled_refresh_single_flight(env, monkeypatch) -> None:
     _seed(ws, reg, lan_url="http://10.0.0.99:21000")
     monkeypatch.setattr("local_webpage_access.ports.resolve_lan_ip", lambda c: "192.168.1.50")
     monkeypatch.setattr("local_webpage_access.access.resolve_lan_ip", lambda c: "192.168.1.50")
+    monkeypatch.setattr(aw, "resolve_lan_ip", lambda c: "192.168.1.50")
     aw.reset_lan_refresh_throttle_state()
 
     started = threading.Event()

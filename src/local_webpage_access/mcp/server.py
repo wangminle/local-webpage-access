@@ -1,4 +1,4 @@
-"""MCP lowlevel Server（AGC-W13）：13 个 Agent 工具 + 3 个包内指南资源。
+"""MCP lowlevel Server（AGC-W13）：15 个 Agent 工具 + 3 个包内指南资源。
 
 - 工具清单与 schema **契约共源**：一律从 :data:`agent.contracts.TOOL_SPECS` 生成
   （``input_model.model_json_schema()``），禁止手抄漂移；

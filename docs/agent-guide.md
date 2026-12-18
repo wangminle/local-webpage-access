@@ -1,6 +1,6 @@
 # Agent 接入指南（Agent Guide）
 
-> **状态：本文描述 V0.10.9 当前实际可用的接入方式。**
+> **状态：本文描述 V0.10.10 当前实际可用的接入方式。**
 > V0.8.18 起提供 **M1 本机协作通道**：Agent 专用 HTTP API `GET/POST /api/agent/v1/*`（仅本机回环）、stdio MCP 适配器 `lwa mcp`、接入引导 `lwa agent connection-info`（见[第 9 节](#9-agent-专用通道m1-本机已落地)）。远程/LAN Agent 通道（M2）仍处规划阶段。管理页另有公开发现入口 `GET /llms.txt`、`GET /agent-info.json` 与 `GET /agent-guide`（即本指南精简版），可用来自动确认目标运行的是 LWA。
 
 **读者：** 代表用户操作 LWA 的 LLM Agent（本机或局域网），以及配置、监督这些 Agent 的人。
@@ -11,7 +11,7 @@
 
 1. **LWA 会执行代码。** 导入的项目可能触发依赖安装、构建脚本与 Docker 镜像构建。静态安全审计（见 [security-boundary.md](security-boundary.md)）会拒绝显式高危配置，但**不是沙箱隔离**。只部署你或用户信任的代码。
 2. **定位是可信局域网。** LWA 面向同一所有者/可信团队的家庭或内网环境，不是面向匿名租户的公网托管平台。不要把管理入口暴露到公网。
-3. **管理 token 是完整管理权限。** 当前没有按 Agent 划分的细粒度授权：持有 token 即可读写全部实例。拿到 token 的 Agent 等同于管理员，请像对待管理员密码一样对待它。
+3. **凭据最小化。** 管理 token 等同管理员密码，绝不应交给 Agent 或写入日志/文档；本机 Agent/MCP 使用 manager 单独颁发的受限 Agent 凭据（`run/agent-token.json`，由 `lwa mcp` 桥自动读取）。Agent 凭据只能访问 `/api/agent/v1/*`（本机回环），不能调用管理 API 或 `/api/visibility/*` 写入。Agent 的可见范围能力是只读快照/预览；需要写入时转交维护者在管理页或 CLI 预览并确认。
 
 ## 2. 如何找到服务、确认连到哪个工作区
 
@@ -26,7 +26,7 @@
 
 ### 3.1 token 从哪里来
 
-token 由 LWA 工作区管理员提供，存放于服务器工作区 `run/manager-token.json`（权限 0600，仅工作区所有者可读）。管理员在服务器本机可用 `lwa manager token`（或 `--json`）查看当前 token 与轮换时间；token 会周期性自动轮换（见 §3.4）。
+管理 token 存放于服务器工作区 `run/manager-token.json`（权限 0600），管理员可用 `lwa manager token` 查看；它用于管理 API/管理页，不应提供给 Agent。Agent/MCP 专用凭据由 manager 维护在 `run/agent-token.json`（与 `run/manager-token.json` 同目录、权限 0600），由 `lwa mcp --workspace <路径>` 自动使用；直接调用 Agent HTTP API 时向管理员申请该 Agent 凭据。两者都会随 manager token 周期轮换（见 §3.4）。
 
 **作为 Agent：向用户（管理员）申请 token，不要尝试读取文件自行获取；没有 token 的回环只读探测之外的任何写操作都会被拒绝。**
 
@@ -161,7 +161,7 @@ lwa configure <id> --build-env K=V  # 实例级构建环境变量
 
 > 接入前先装 MCP extra：`pip install 'local-webpage-access[mcp]'`（这是安装步骤不是排错步骤——缺它时 `lwa mcp` 无法启动，MCP 客户端只见「服务器无响应」；stderr 里的 `lwaMcpFatal` JSON 行可 grep 定位，`lwa doctor` 的 mcp_dependency 检查也会报出）。
 
-面向**与 LWA 同机运行**的 Agent。鉴权规则：仅接受本机回环连接（127.0.0.1 / ::1，Host 头为本机名），非回环来源一律 `403 permission_denied`（远程主体属 M2）；**回环同样必须携带有效管理 token**（仅 `Authorization: Bearer` 或 `X-LWA-Token` 头，无 `?token=` 通道，缺失/无效 → `401 unauthenticated`）。token 由管理员在服务器本机用 `lwa manager token` 查看后提供给 Agent。**WSL NAT（或网络模式探测失败）下回环身份不可信，Agent 通道整体暂停（BUG-983）**：有效 token 也返回 `403 permission_denied`——M1 仅本机、没有凭 token 的远程通道；切换 WSL mirrored 网络后重启 manager 可恢复，期间请改用管理 API（携带 token）。
+面向**与 LWA 同机运行**的 Agent。鉴权规则：仅接受本机回环连接（127.0.0.1 / ::1，Host 头为本机名），非回环来源一律 `403 permission_denied`（远程主体属 M2）；**回环同样必须携带有效凭据**（优先使用受限 Agent 凭据 `run/agent-token.json`；仅 `Authorization: Bearer` 或 `X-LWA-Token` 头，无 `?token=` 通道，缺失/无效 → `401 unauthenticated`）。Agent 凭据只对本机 `/api/agent/v1/*` 有效，不能用来调用管理 API 或 `/api/visibility/*` 写接口；`lwa mcp` 自动读取该凭据，HTTP 直连时向管理员申请。**WSL NAT（或网络模式探测失败）下回环身份不可信，Agent 通道整体暂停（BUG-983）**：有效凭据也返回 `403 permission_denied`——M1 仅本机、没有凭 token 的远程通道；切换 WSL mirrored 网络后重启 manager 可恢复，期间请改用管理 API（由维护者携带管理 token 操作）。
 
 **接入步骤：**
 
@@ -175,8 +175,10 @@ lwa configure <id> --build-env K=V  # 实例级构建环境变量
 | --- | --- | --- |
 | `GET /capabilities` | `lwa_get_capabilities` | 工作区能力快照（只读缓存；无缓存时 `overall=unknown`） |
 | `GET /instances` | `lwa_list_instances` | 实例分页列表（cursor 分页） |
-| `GET /instances/{id}` | `lwa_get_instance` | 实例详情，含 `revision` 与最近 operation |
-| `GET /instances/{id}/access-urls` | `lwa_get_access_urls` | 已落盘访问地址（`clientReachability=unknown`，不发探活） |
+| `GET /instances/{id}` | `lwa_get_instance` | 实例详情，含 `revision`、最近 operation 与脱敏的 `visibility` 摘要（私网/公网授权、路由状态） |
+| `GET /instances/{id}/access-urls` | `lwa_get_access_urls` | 当前可见范围模型下的访问地址（`localhost`/`lan`/`tailscale`/`public`，`perspective` 可选过滤；含 `routeScope`/`accessMode`/`listenHost`/`listenPort`/`effective`；`clientReachability=unknown`，不发探活） |
+| `GET /visibility`（别名 `/visibility/snapshot`、`/instances/{id}/visibility`） | `lwa_get_visibility` | 可传 `instanceId` 筛选实例。脱敏只读可见范围快照（不泄漏密钥/工作区绝对路径；无写入端点） |
+| `POST /visibility/preview` | `lwa_preview_visibility` | 只读预览（`action`：`set-private`/`publish`/`switch`/`revoke`/`outlet`/`defaults`/`management`；支持 `private`/`mode`/`listenHost`/`listenPort`/`addressFamily`/`enabled`/`lanNetworks`/`alias`/`expectedRevision`）。不写入；无本机可信确认通道时只能把预览转交维护者 |
 | `GET /logs?instanceId=…&category=…` | `lwa_get_logs` | 日志分页（向更早翻页；敏感串脱敏；`category` 可选定向 build/run/gateway/import/scan，缺省读最新一个日志，V0.8.18 BUG-695） |
 | `POST /plans` | `lwa_plan_deployment` | 生成部署计划（快照源码、算 digest；不构建不导入；TTL 30 分钟） |
 | `POST /deployments` | `lwa_apply_deployment` | 应用计划 → 202 + operation（异步执行） |
@@ -192,7 +194,8 @@ lwa configure <id> --build-env K=V  # 实例级构建环境变量
 - **幂等**：所有写操作要求 `idempotencyKey`。同键同内容重试返回**同一** `operationId`；同键不同内容 → `409 idempotency_conflict`。
 - **revision 乐观锁**：update 类计划与生命周期操作带 `expectedRevision`；不符 → `409 revision_conflict`（先 `lwa_get_instance` 取最新 revision 再决定）。rebuild/部署成功 +1；start/stop/restart 与状态观测不改 revision。**同一 revision 语义也适用于管理页 API**（S2-09 / issue #57-3，V0.9.3）：`/api/instances` 快照输出 `revision`，管理页生命周期路由（start/stop/restart/rebuild/recover/confirm-fallback）接受可选 `?expectedRevision=`、更新路由（update/update-from-dir/update-from-git）接受可选 body `expectedRevision`，冲突同样返回 `409 revision_conflict`；不传保持兼容。管理页前端每次操作自动携带列表快照的 revision，遇 409 提示「实例已被其他操作更新，请刷新后重试」。
 - **异步执行**：部署与生命周期返回 202 + operation；轮询 `lwa_get_operation` 至 `succeeded`/`failed`/`needs_input` 等终态。manager 重启后未完成任务标记 `interrupted`，核对后可重新提交（同幂等键安全）。
-- **部署源限制**：`server_directory` 仅限 `agent.allowedSourceRoots` 之内；`git` 仅 HTTPS github.com；`artifact` 上传属 M2，当前一律 `source_not_allowed`。git 源**实例**（`sourceKind=git`）的 update 在计划期即被拒绝（`needs_input`，指引走 `lwa import --from-git --update` / 管理页 update-from-git）；folder/git 源部署（create 与 update）完成后源身份写回 manifest（folder 带 `sourceSyncHash`、git 带 `sourceGitUrl`/`sourceGitRef`/`sourceGitRefKind`/`sourceGitCommit`/`sourceGitSubdir` 五个字段），CLI/管理页按原源更新可对上（V0.8.18 BUG-690）。
+- **部署源限制**：`server_directory` 仅限 `agent.allowedSourceRoots` 之内；`git` 仅 HTTPS github.com；`artifact` 上传属 M2，当前一律 `source_not_allowed`。git 源**实例**（`sourceKind=git`）的 update 在计划期即被拒绝（`needs_input`，指引走 `lwa import --from-git --update` / 管理页 update-from-git）；folder/git 源部署（create 与 update）完成后源身份写回 manifest 与可见范围来源身份（folder 带 `sourceSyncHash`、git 带 `sourceGitUrl`/`sourceGitRef`/`sourceGitRefKind`/`sourceGitCommit`/`sourceGitSubdir` 五个字段），CLI/管理页按原源更新可对上（V0.8.18 BUG-690）。AgentWorker 通过临时 zip 传输快照时仍以计划中的真实源身份（folder/git）传给 importer 与可见范围守卫，不把临时 zip 路径当来源身份；成功结果 `result.visibility` 返回本次部署后的可见范围元数据/脱敏快照。
+- **可见范围变更错误**：Agent 操作中触及需要维护者确认、来源变化确认、复核或冲突的可见范围规则时，operation 会进入 `needs_input` 或 `revision_conflict` 契约错误（带 `detail.handoffToMaintainer` / `visibilityCode`），不会伪装成内部 `interrupted`；Agent 应把预览/阻断原因转交维护者。
 - **队列上限**：待执行 operation 超限 → `429 busy`（带 `retryAfterMs`，有界退避重试）。
 
 **错误表（`{"error": {code, message, detail, retryable, ...}}`）：**
@@ -230,9 +233,11 @@ lwa configure <id> --build-env K=V  # 实例级构建环境变量
 
 ## 可见范围：Agent/MCP 只读优先
 
-- 远程 Agent 不新增可见范围写入权限；Agent/MCP 获取的状态为脱敏快照（移除令牌/密钥字段、Bearer 与查询令牌、工作区绝对路径）。
-- 没有本机可信确认通道时，Agent 只能调用预览并把变更转交维护者；`remote_agent`、`import_metadata`、`legacy_client`、`automation` 或普通 Agent 主体不能替代本机维护者确认。
-- 本机可信确认至少要求：本机回环来源、受信本机会话、维护者主体、有效管理令牌；写入仍沿用预览摘要、幂等操作 ID 与前置检查。
+- 远程 Agent 不新增可见范围写入权限；Agent/MCP 获取的状态为脱敏快照（移除令牌/密钥字段、Bearer/Basic 凭据、查询令牌、URL userinfo、PEM 私钥、工作区绝对路径及其解析/符号链接变体）。
+- 没有本机可信确认通道时，Agent 只能调用预览并把变更转交维护者；`remote_agent`、`import_metadata`、`legacy_client`、`automation` 或普通 Agent 主体不能替代本机维护者确认。确认上下文必须由服务端受信会话构造，不接受调用方自报字典；伪造/缺失回环来源或非严格布尔值一律拒绝。
+- 本机可信确认至少要求：本机回环来源、受信本机会话、维护者主体、有效管理令牌；Agent 写入还需显式 `confirmed=true`，且预览摘要一次性（默认 10 分钟 TTL，成功应用后消费，不可重放）。写入仍沿用预览摘要、幂等操作 ID 与前置检查。
+- Agent 的 `set-private` 不会清空既有私网默认值、LAN 网段覆盖或既有公网绑定；未提供字段保持现状。管理面预览/确认使用服务端核验会话，不接受请求体自报 `sessionSource`/`sessionKind`。
+- 默认值/管理面/实例可见范围的写入接口严格拒绝未知字段、冲突形状、`public` 默认/管理选项与 `direct+https` 组合（预检明确 fail）。
 - 导入包内元数据不能声明或自动获得可见范围/公网授权；以 `lwa import --visibility` 或工作区应用默认值为准。
 - 预检与诊断只检查 LWA 自身配置/网关/监听，不探测上层代理，也不将本机 200 推断为公网可达。
 - `builtin` 是受限后端（仅本机回环静态预览，不提供别名/内部 HTTPS/远程与公网专用入口）；Agent 查询会如实显示受限原因，不会放宽限制。

@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 from local_webpage_access.visibility_policy import (
     ManagementPolicy,
     VisibilityBlockedError,
+    VisibilityConflictError,
     VisibilityPolicyError,
     digest_payload,
 )
@@ -585,6 +586,9 @@ def preview_management_change(
     session_kind: str = "local",
     entry_host: str | None = None,
     local_recovery_url: str = "http://127.0.0.1:17800/",
+    local_recovery_available: bool = True,
+    workspace: Any = None,
+    workspace_scope: Any = None,
 ) -> dict[str, Any]:
     """返回管理范围变更影响、当前会话是否失联、确认摘要与恢复指引。"""
     cur = current if isinstance(current, ManagementPolicy) else parse_management_policy(current)
@@ -592,6 +596,10 @@ def preview_management_change(
     tgt_data = tgt.model_dump(mode="json")
     cur_data = cur.model_dump(mode="json")
     normalized_entry_host = _normalize_entry_host(entry_host)
+    if workspace_scope is None and workspace is not None:
+        from local_webpage_access.visibility_store import workspace_identity_scope
+
+        workspace_scope = workspace_identity_scope(workspace)
 
     def _session_kept(policy: ManagementPolicy) -> bool:
         if session_kind == "local" or _is_loopback(session_source):
@@ -635,7 +643,7 @@ def preview_management_change(
             removed_entries.append(net)
         for net in sorted(set(tgt.networks) - set(cur.networks)):
             added_entries.append(net)
-    payload = {
+    payload: dict[str, Any] = {
         "current": cur_data,
         "target": tgt_data,
         "sessionSource": session_source,
@@ -643,7 +651,21 @@ def preview_management_change(
         "entryHost": normalized_entry_host,
         "losesSessionAccess": loses_access,
     }
+    if workspace_scope is not None:
+        payload["workspace"] = workspace_scope
     digest = digest_payload(payload)
+    recovery_available = bool(local_recovery_available)
+    if recovery_available:
+        recovery_hint = (
+            "变更不影响管理器回环监听；如远程会话失效，请在本机访问 "
+            f"{local_recovery_url} 或执行 `lwa manager visibility set local` 恢复。"
+        )
+    else:
+        recovery_hint = (
+            "管理服务当前已禁用（managerEnabled=false），本机恢复地址未提供服务；"
+            "请先启用管理服务后在本机访问 "
+            f"{local_recovery_url}，或执行 `lwa manager visibility set local` 恢复。"
+        )
     return {
         "current": cur_data,
         "target": tgt_data,
@@ -657,80 +679,44 @@ def preview_management_change(
         "confirmation_digest": digest,
         "previewDigest": digest,
         "localRecoveryUrl": local_recovery_url,
-        "localRecoveryAvailable": True,
-        "localRecoveryHint": (
-            "变更不影响管理器回环监听；如远程会话失效，请在本机访问 "
-            f"{local_recovery_url} 或执行 `lwa manager visibility set local` 恢复。"
-        ),
+        "localRecoveryAvailable": recovery_available,
+        "localRecoveryHint": recovery_hint,
     }
 
 
-@_operation_locked
-def apply_management_change(
-    workspace: Any,
-    target: ManagementPolicy | dict[str, Any],
-    *,
-    preview_digest: str,
-    confirmed: bool = False,
-    session_source: str = "127.0.0.1",
-    session_kind: str = "local",
-    entry_host: str | None = None,
-    verify_entry: Callable[[dict[str, Any]], Any] | None = None,
-    verify_old_entry_cleanup: Callable[[dict[str, Any]], Any] | None = None,
-    gateway: Any = None,
-) -> dict[str, Any]:
-    """确认、保存并实际应用管理范围；失败回滚配置与路由，保留本机回环恢复。"""
-    from local_webpage_access.config_edit import (
-        load_visibility_config_snapshot,
-        save_workspace_visibility,
-    )
+@contextlib.contextmanager
+def _workspace_operation_registry(workspace: Any, registry: Any = None) -> Iterator[Any]:
+    if registry is not None:
+        yield registry
+        return
+    from local_webpage_access.registry import Registry
 
-    config, raw_digest = load_visibility_config_snapshot(workspace)
-    if config.visibility is None:
-        raise VisibilityPolicyError("旧工作区尚未启用可见范围新模型，拒绝修改管理范围")
-    current = config.visibility
-    target_policy = target if isinstance(target, ManagementPolicy) else parse_management_policy(target)
-    preview = preview_management_change(
-        current.management,
-        target_policy,
-        session_source=session_source,
-        session_kind=session_kind,
-        entry_host=entry_host,
-        local_recovery_url=f"http://127.0.0.1:{config.managerPort}/",
-    )
-    if not preview_digest:
-        exc = VisibilityPolicyError("管理范围变更缺少预览确认摘要，请先执行预览")
-        exc.code = "missing_confirmation"  # type: ignore[attr-defined]
-        raise exc
-    if preview["confirmationDigest"] != preview_digest:
-        exc = VisibilityPolicyError("管理范围预览已过期，请重新预览后再确认")
-        exc.code = "stale_preview"  # type: ignore[attr-defined]
-        raise exc
-    if preview["requiresConfirmation"] and not confirmed:
-        raise VisibilityPolicyError("该管理范围变更需要确认（可能使当前远程会话失联）")
-    if not preview["changed"]:
-        return {
-            "changed": False,
-            "policy": current.management.model_dump(mode="json"),
-            "sessionLost": False,
-            "oldEntryCleanup": "not_required",
-            "newEntryVerified": False,
-            "newEntryVerification": "unchanged",
-            "localRecoveryAvailable": True,
-            "localRecoveryUrl": f"http://127.0.0.1:{config.managerPort}/",
-        }
-    if target_policy.scope in ("lan", "tailscale"):
-        target_config = config.model_copy(
-            update={
-                "visibility": current.model_copy(update={"management": target_policy})
-            }
-        )
-        requirements = management_tls_requirements(workspace, target_config)
-        if not requirements["ready"]:
-            raise VisibilityPolicyError(
-                "远程管理前置条件未满足，未写入配置："
-                + "；".join(requirements["reasons"])
-            )
+    db_path = getattr(workspace, "db_path", None)
+    if db_path is None:
+        db_path = Path(getattr(workspace, "root", workspace)) / "registry" / "local-web.db"
+    reg = Registry(Path(db_path))
+    reg.open()
+    try:
+        yield reg
+    finally:
+        reg.close()
+
+
+def _management_change_confirmed(
+    workspace: Any,
+    config: Any,
+    raw_digest: str | None,
+    current: Any,
+    target_policy: ManagementPolicy,
+    preview: dict[str, Any],
+    *,
+    recovery_url: str,
+    recovery_available: bool,
+    verify_entry: Callable[[dict[str, Any]], Any] | None,
+    verify_old_entry_cleanup: Callable[[dict[str, Any]], Any] | None,
+    gateway: Any,
+) -> dict[str, Any]:
+    from local_webpage_access.config_edit import save_workspace_visibility
 
     new_policy = current.model_copy(update={"management": target_policy})
     # raw_digest 来自加载 current 的同一份磁盘快照：期间若被并发改写则 CAS 失败。
@@ -830,9 +816,188 @@ def apply_management_change(
         "oldEntryCleanup": old_cleanup,
         "gatewayApplied": gateway is not None and verified,
         "gateway": gateway_result,
-        "localRecoveryAvailable": True,
-        "localRecoveryUrl": f"http://127.0.0.1:{config.managerPort}/",
+        "localRecoveryAvailable": recovery_available,
+        "localRecoveryUrl": recovery_url,
     }
+
+
+@_operation_locked
+def apply_management_change(
+    workspace: Any,
+    target: ManagementPolicy | dict[str, Any],
+    *,
+    preview_digest: str,
+    confirmed: bool = False,
+    session_source: str = "127.0.0.1",
+    session_kind: str = "local",
+    entry_host: str | None = None,
+    verify_entry: Callable[[dict[str, Any]], Any] | None = None,
+    verify_old_entry_cleanup: Callable[[dict[str, Any]], Any] | None = None,
+    gateway: Any = None,
+    operation_id: str | None = None,
+    registry: Any = None,
+) -> dict[str, Any]:
+    """确认、保存并实际应用管理范围；失败回滚配置与路由，保留本机回环恢复。"""
+    import uuid
+
+    from local_webpage_access.config_edit import load_visibility_config_snapshot
+    from local_webpage_access.visibility_store import (
+        create_operation,
+        get_operation,
+        update_operation,
+        workspace_identity_scope,
+    )
+
+    config, raw_digest = load_visibility_config_snapshot(workspace)
+    if config.visibility is None:
+        raise VisibilityPolicyError("旧工作区尚未启用可见范围新模型，拒绝修改管理范围")
+    current = config.visibility
+    target_policy = target if isinstance(target, ManagementPolicy) else parse_management_policy(target)
+    recovery_url = f"http://127.0.0.1:{config.managerPort}/"
+    recovery_available = bool(getattr(config, "managerEnabled", True))
+    with _workspace_operation_registry(workspace, registry) as reg:
+        scope = workspace_identity_scope(workspace, reg)
+        op_payload = {
+            "workspace": scope,
+            "target": target_policy.model_dump(mode="json"),
+            "preview_digest": preview_digest or None,
+            "confirmed": bool(confirmed),
+            "session_source": session_source,
+            "session_kind": session_kind,
+            "entry_host": entry_host,
+        }
+        request_hash = digest_payload(op_payload)
+        op_id = operation_id or f"vis-management-{uuid.uuid4().hex[:12]}"
+        existing_op = get_operation(reg, op_id) if operation_id else None
+        if existing_op is not None:
+            if existing_op["request_hash"] != request_hash:
+                raise VisibilityConflictError(f"操作 {op_id} 已存在但请求参数不同")
+            if existing_op["status"] == "succeeded":
+                result = dict(existing_op.get("result") or {})
+                result["operation_id"] = op_id
+                result["idempotent"] = True
+                return result
+            if existing_op["status"] in ("pending", "running"):
+                exc = VisibilityBlockedError(f"操作 {op_id} 正在进行中，不能并发重试")
+                exc.code = "operation_in_progress"  # type: ignore[attr-defined]
+                raise exc
+        preview = preview_management_change(
+            current.management,
+            target_policy,
+            session_source=session_source,
+            session_kind=session_kind,
+            entry_host=entry_host,
+            local_recovery_url=recovery_url,
+            local_recovery_available=recovery_available,
+            workspace=workspace,
+            workspace_scope=scope,
+        )
+        if not preview_digest:
+            exc = VisibilityPolicyError("管理范围变更缺少预览确认摘要，请先执行预览")
+            exc.code = "missing_confirmation"  # type: ignore[attr-defined]
+            raise exc
+        if preview["confirmationDigest"] != preview_digest:
+            exc = VisibilityPolicyError("管理范围预览已过期，请重新预览后再确认")
+            exc.code = "stale_preview"  # type: ignore[attr-defined]
+            raise exc
+        if preview["requiresConfirmation"] and not confirmed:
+            exc = VisibilityPolicyError("该管理范围变更需要确认（可能使当前远程会话失联）")
+            exc.code = "confirmation_required"  # type: ignore[attr-defined]
+            raise exc
+        if not preview["changed"]:
+            result = {
+                "changed": False,
+                "policy": current.management.model_dump(mode="json"),
+                "sessionLost": False,
+                "oldEntryCleanup": "not_required",
+                "newEntryVerified": False,
+                "newEntryVerification": "unchanged",
+                "localRecoveryAvailable": recovery_available,
+                "localRecoveryUrl": recovery_url,
+                "operation_id": op_id,
+                "idempotent": False,
+            }
+            if existing_op is None:
+                create_operation(
+                    reg,
+                    operation_id=op_id,
+                    kind="visibility.management",
+                    payload=op_payload,
+                    request_hash=request_hash,
+                    workspace_id=scope.get("workspace_id"),
+                    stage="no_change",
+                    status="pending",
+                )
+            update_operation(reg, op_id, stage="no_change", status="succeeded", result=result)
+            return result
+        if target_policy.scope in ("lan", "tailscale"):
+            target_config = config.model_copy(
+                update={
+                    "visibility": current.model_copy(update={"management": target_policy})
+                }
+            )
+            requirements = management_tls_requirements(workspace, target_config)
+            if not requirements["ready"]:
+                raise VisibilityPolicyError(
+                    "远程管理前置条件未满足，未写入配置："
+                    + "；".join(requirements["reasons"])
+                )
+        if existing_op is None:
+            create_operation(
+                reg,
+                operation_id=op_id,
+                kind="visibility.management",
+                payload=op_payload,
+                request_hash=request_hash,
+                workspace_id=scope.get("workspace_id"),
+                stage="previewed",
+                status="pending",
+            )
+        else:
+            update_operation(reg, op_id, stage="previewed", status="pending")
+        try:
+            result = _management_change_confirmed(
+                workspace,
+                config,
+                raw_digest,
+                current,
+                target_policy,
+                preview,
+                recovery_url=recovery_url,
+                recovery_available=recovery_available,
+                verify_entry=verify_entry,
+                verify_old_entry_cleanup=verify_old_entry_cleanup,
+                gateway=gateway,
+            )
+        except VisibilityPolicyError as exc:
+            op = get_operation(reg, op_id)
+            if op is not None and op["status"] in ("pending", "running"):
+                code = getattr(exc, "code", None) or "rejected"
+                update_operation(
+                    reg,
+                    op_id,
+                    stage="rejected",
+                    status="rejected"
+                    if isinstance(exc, (VisibilityConflictError, VisibilityBlockedError))
+                    else "failed",
+                    error={"code": code, "message": str(exc)},
+                )
+            raise
+        except Exception as exc:  # noqa: BLE001
+            op = get_operation(reg, op_id)
+            if op is not None and op["status"] in ("pending", "running"):
+                update_operation(
+                    reg,
+                    op_id,
+                    stage="failed",
+                    status="failed",
+                    error={"code": "internal_error", "message": str(exc)},
+                )
+            raise
+        result["operation_id"] = op_id
+        result["idempotent"] = False
+        update_operation(reg, op_id, stage="verified", status="succeeded", result=result)
+        return result
 
 
 # ---- 管理 HTTPS 证书与 CA 指引 ----------------------------------------------
@@ -1049,26 +1214,29 @@ def preview_application_default_change(
 ) -> dict[str, Any]:
     from local_webpage_access.config import load_config
     from local_webpage_access.visibility_policy import ApplicationDefaultPolicy
+    from local_webpage_access.visibility_store import workspace_identity_scope
 
     cfg = config or load_config(workspace)
     if getattr(cfg, "visibility", None) is None:
-        raise VisibilityBlockedError("旧工作区尚未启用可见范围新模型")
+        raise VisibilityBlockedError("旧工作区尚未启用可见范围新模型；请先运行 `lwa workspace visibility-migrate-preview` 预览并执行 `lwa workspace visibility-migrate-apply` 切换")
     target = ApplicationDefaultPolicy(private=list(target_private))
     current = cfg.visibility.applicationDefault
     payload = {
+        "workspace": workspace_identity_scope(workspace),
         "current": current.model_dump(mode="json"),
         "target": target.model_dump(mode="json"),
     }
+    digest = digest_payload(payload)
     return {
-        "current": payload["current"],
-        "target": payload["target"],
+        "current": current.model_dump(mode="json"),
+        "target": target.model_dump(mode="json"),
         "changed": current != target,
         "requiresConfirmation": False,
         "retroactive": False,
         "note": "仅影响之后新导入/新创建实例；已有实例私网/公网授权不变",
-        "confirmationDigest": digest_payload(payload),
-        "confirmation_digest": digest_payload(payload),
-        "previewDigest": digest_payload(payload),
+        "confirmationDigest": digest,
+        "confirmation_digest": digest,
+        "previewDigest": digest,
     }
 
 
@@ -1079,37 +1247,120 @@ def apply_application_default_change(
     *,
     preview_digest: str,
     config: Any = None,
+    operation_id: str | None = None,
+    registry: Any = None,
 ) -> dict[str, Any]:
+    import uuid
+
     from local_webpage_access.config_edit import (
         load_visibility_config_snapshot,
         save_workspace_visibility,
     )
     from local_webpage_access.visibility_policy import ApplicationDefaultPolicy
+    from local_webpage_access.visibility_store import (
+        create_operation,
+        get_operation,
+        update_operation,
+        workspace_identity_scope,
+    )
 
     cfg, raw_digest = load_visibility_config_snapshot(workspace)
     visibility = getattr(cfg, "visibility", None)
     if visibility is None:
-        raise VisibilityBlockedError("旧工作区尚未启用可见范围新模型")
-    preview = preview_application_default_change(workspace, target_private, config=cfg)
-    if not preview_digest:
-        exc = VisibilityPolicyError("应用默认值缺少预览确认摘要，请先执行预览")
-        exc.code = "missing_confirmation"  # type: ignore[attr-defined]
-        raise exc
-    if preview["confirmationDigest"] != preview_digest:
-        exc = VisibilityPolicyError("应用默认值预览已过期，请重新预览")
-        exc.code = "stale_preview"  # type: ignore[attr-defined]
-        raise exc
-    if not preview["changed"]:
-        return {"changed": False, "applicationDefault": preview["target"], "retroactive": False}
+        raise VisibilityBlockedError("旧工作区尚未启用可见范围新模型；请先运行 `lwa workspace visibility-migrate-preview` 预览并执行 `lwa workspace visibility-migrate-apply` 切换")
     target = ApplicationDefaultPolicy(private=list(target_private))
-    new_policy = visibility.model_copy(update={"applicationDefault": target})
-    save_workspace_visibility(workspace, new_policy, expected_digest=raw_digest)
-    return {
-        "changed": True,
-        "applicationDefault": target.model_dump(mode="json"),
-        "retroactive": False,
-        "note": "仅之后新实例采用该默认值；已有实例未改变",
-    }
+    with _workspace_operation_registry(workspace, registry) as reg:
+        scope = workspace_identity_scope(workspace, reg)
+        op_payload = {
+            "workspace": scope,
+            "target": target.model_dump(mode="json"),
+            "preview_digest": preview_digest or None,
+        }
+        request_hash = digest_payload(op_payload)
+        op_id = operation_id or f"vis-defaults-{uuid.uuid4().hex[:12]}"
+        existing_op = get_operation(reg, op_id) if operation_id else None
+        if existing_op is not None:
+            if existing_op["request_hash"] != request_hash:
+                raise VisibilityConflictError(f"操作 {op_id} 已存在但请求参数不同")
+            if existing_op["status"] == "succeeded":
+                result = dict(existing_op.get("result") or {})
+                result["operation_id"] = op_id
+                result["idempotent"] = True
+                return result
+            if existing_op["status"] in ("pending", "running"):
+                exc = VisibilityBlockedError(f"操作 {op_id} 正在进行中，不能并发重试")
+                exc.code = "operation_in_progress"  # type: ignore[attr-defined]
+                raise exc
+        preview = preview_application_default_change(workspace, target_private, config=cfg)
+        if not preview_digest:
+            exc = VisibilityPolicyError("应用默认值缺少预览确认摘要，请先执行预览")
+            exc.code = "missing_confirmation"  # type: ignore[attr-defined]
+            raise exc
+        if preview["confirmationDigest"] != preview_digest:
+            exc = VisibilityPolicyError("应用默认值预览已过期，请重新预览")
+            exc.code = "stale_preview"  # type: ignore[attr-defined]
+            raise exc
+        if existing_op is None:
+            create_operation(
+                reg,
+                operation_id=op_id,
+                kind="visibility.application_default",
+                payload=op_payload,
+                request_hash=request_hash,
+                workspace_id=scope.get("workspace_id"),
+                stage="previewed",
+                status="pending",
+            )
+        else:
+            update_operation(reg, op_id, stage="previewed", status="pending")
+        if not preview["changed"]:
+            result = {
+                "changed": False,
+                "applicationDefault": preview["target"],
+                "retroactive": False,
+                "operation_id": op_id,
+                "idempotent": False,
+            }
+            update_operation(reg, op_id, stage="no_change", status="succeeded", result=result)
+            return result
+        try:
+            new_policy = visibility.model_copy(update={"applicationDefault": target})
+            save_workspace_visibility(workspace, new_policy, expected_digest=raw_digest)
+        except VisibilityPolicyError as exc:
+            op = get_operation(reg, op_id)
+            if op is not None and op["status"] in ("pending", "running"):
+                code = getattr(exc, "code", None) or "rejected"
+                update_operation(
+                    reg,
+                    op_id,
+                    stage="rejected",
+                    status="rejected"
+                    if isinstance(exc, (VisibilityConflictError, VisibilityBlockedError))
+                    else "failed",
+                    error={"code": code, "message": str(exc)},
+                )
+            raise
+        except Exception as exc:  # noqa: BLE001
+            op = get_operation(reg, op_id)
+            if op is not None and op["status"] in ("pending", "running"):
+                update_operation(
+                    reg,
+                    op_id,
+                    stage="failed",
+                    status="failed",
+                    error={"code": "internal_error", "message": str(exc)},
+                )
+            raise
+        result = {
+            "changed": True,
+            "applicationDefault": target.model_dump(mode="json"),
+            "retroactive": False,
+            "note": "仅之后新实例采用该默认值；已有实例未改变",
+            "operation_id": op_id,
+            "idempotent": False,
+        }
+        update_operation(reg, op_id, stage="verified", status="succeeded", result=result)
+        return result
 
 
 __all__.extend(

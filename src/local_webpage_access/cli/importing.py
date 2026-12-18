@@ -305,9 +305,12 @@ def import_cmd(
                 _print_import_result(result, config)
         finally:
             reg.close()
-    except LwaError as exc:
-        log.error(str(exc), extra=exc.context)
-        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+    except (LwaError, ValueError) as exc:
+        log.error(str(exc), extra=getattr(exc, "context", None))
+        from local_webpage_access.visibility_status import _redact_text
+
+        message = _redact_text(str(exc))
+        typer.secho(str(message), fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1)
 
 
@@ -336,6 +339,8 @@ def _print_import_result(result, config) -> None:
     """渲染 :class:`ImportResult`（导入与更新共用）。"""
     typer.secho(f"已导入实例：{result.instance_id}", fg=typer.colors.GREEN)
     typer.echo(f"  名称：{result.manifest.name}")
+    for warning in getattr(result, "visibility_warnings", None) or []:
+        typer.secho(f"  可见范围提示：{warning}", fg=typer.colors.YELLOW)
     typer.echo(f"  形态：{result.detection.form}（置信度 {result.detection.confidence}）")
     typer.echo(f"  类型：{result.manifest.kind} / {result.manifest.runtime}")
     typer.echo(f"  目录：{result.app_dir}")

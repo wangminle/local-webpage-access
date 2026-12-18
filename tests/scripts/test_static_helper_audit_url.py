@@ -14,7 +14,7 @@ from local_webpage_access import security
 from local_webpage_access.dockerfile_templates import generate_dockerfile
 from local_webpage_access.models import InstanceManifest, Kind
 from local_webpage_access.paths import Workspace
-from tests.scripts.test_bug997_django_static_recipe import _app_root, _manifest, _write_tree
+from tests.scripts.test_dockerfile_templates import _app_root, _manifest, _write_tree
 
 
 _SHAPES = ("django", "python-without-recipe", "python-without-wrapper", "node", "generic")

@@ -328,17 +328,21 @@ def _manifest_host_ports(ws, registry) -> dict[str, int]:
 def _emit_cli_error(exc: Exception, json_output: bool) -> None:
     import json as json_mod
 
+    from local_webpage_access.visibility_status import _redact_text
+
+    raw = _redact_text(str(exc))
+    message = raw if isinstance(raw, str) else str(exc)
     code = getattr(exc, "code", None) or "visibility_error"
     if json_output:
         typer.echo(
             json_mod.dumps(
-                {"ok": False, "error": {"code": code, "message": str(exc)}},
+                {"ok": False, "error": {"code": code, "message": message}},
                 ensure_ascii=False,
                 indent=2,
             )
         )
     else:
-        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        typer.secho(message, fg=typer.colors.RED, err=True)
     raise typer.Exit(code=1)
 
 
@@ -425,6 +429,63 @@ def access_status(
     access_show(None, json_output)
 
 
+def _visibility_entry_label(item: dict) -> str:
+    kind = str(item.get("kind") or "")
+    if kind == "private":
+        return f"私网 {item.get('scope')}"
+    if kind == "public":
+        return (
+            f"公网 {item.get('mode')}@{item.get('listen_host')}:{item.get('listen_port')}"
+        )
+    if kind == "lan_network":
+        return f"LAN 网段 {item.get('network') or item.get('scope')}"
+    return str(item)
+
+
+def _visibility_preview_text(preview: dict, *, label: str) -> str:
+    added = [_visibility_entry_label(x) for x in (preview.get("added") or []) if isinstance(x, dict)]
+    removed = [_visibility_entry_label(x) for x in (preview.get("removed") or []) if isinstance(x, dict)]
+    blocked_reasons = [
+        str(x) for x in (preview.get("blocked_reasons") or preview.get("blockedReasons") or [])
+    ]
+    lines = [
+        f"{label}预览",
+        f"新增入口：{'、'.join(added) or '无'}",
+        f"撤销入口：{'、'.join(removed) or '无'}",
+    ]
+    checks = preview.get("security_checks") or preview.get("publicChecks") or []
+    if isinstance(checks, list) and checks:
+        lines.append("公开前检查：")
+        for item in checks:
+            if isinstance(item, dict):
+                lines.append(
+                    f"  - {item.get('name')}: {item.get('status')} {item.get('message') or ''}".rstrip()
+                )
+    capability = preview.get("capability") or preview.get("gateway_capability")
+    if isinstance(capability, dict):
+        lines.append(
+            f"网关能力：{'就绪' if capability.get('ready') else '不可用'}"
+            + (
+                f"（{'；'.join(str(r) for r in capability.get('reasons') or [])}）"
+                if capability.get("reasons")
+                else ""
+            )
+        )
+    lines.extend(
+        [
+            f"阻断：{'是' if (preview.get('blocked') or blocked_reasons) else '否'}",
+            f"阻断理由：{'；'.join(blocked_reasons) or '无'}",
+            f"需要确认：{'是' if preview.get('requires_confirmation', preview.get('requiresConfirmation')) else '否'}",
+            f"确认摘要：{preview.get('confirmation_digest') or preview.get('confirmationDigest')}",
+        ]
+    )
+    warnings = preview.get("warnings") or []
+    if isinstance(warnings, list) and warnings:
+        lines.append("提示：")
+        lines.extend(f"  - {w}" for w in warnings)
+    return "\n".join(lines)
+
+
 @app.command("outlet")
 def access_outlet(
     enable: bool = typer.Option(False, "--enable", help="激活工作区公网出口（不公开任何应用）"),
@@ -432,6 +493,7 @@ def access_outlet(
     preview_only: bool = typer.Option(False, "--preview", help="只预览影响与确认摘要"),
     preview_digest: str | None = typer.Option(None, "--preview-digest", help="预览确认摘要"),
     confirm: bool = typer.Option(False, "--confirm", help="确认停用出口影响"),
+    operation_id: str | None = typer.Option(None, "--operation-id", help="幂等操作 ID"),
     json_output: bool = typer.Option(False, "--json", help="输出脱敏 JSON"),
 ) -> None:
     """查询、激活或停用工作区逻辑公网出口。"""
@@ -488,9 +550,22 @@ def access_outlet(
             )
             if preview_only:
                 payload = {"ok": True, "preview": preview}
+                deps = [
+                    f"{d.get('instance_id')} ({d.get('mode')}@{d.get('listen_host')}:{d.get('listen_port')})"
+                    for d in preview.get("dependencies") or []
+                    if isinstance(d, dict)
+                ]
+                reasons = [str(r) for r in preview.get("blockedReasons") or []]
+                cap = preview.get("capability") or {}
+                if isinstance(cap, dict) and not cap.get("ready", True):
+                    reasons.extend(str(r) for r in cap.get("reasons") or [])
                 text = (
                     f"出口变更预览：{preview['currentEnabled']} -> {preview['targetEnabled']}\n"
-                    f"依赖实例：{', '.join(d['instance_id'] for d in preview['dependencies']) or '无'}\n"
+                    f"新增入口：{'出口启用（不自动公开应用）' if preview.get('targetEnabled') else '无'}\n"
+                    f"撤销入口：{'、'.join(deps) or '无'}\n"
+                    f"依赖实例：{', '.join(str(d.get('instance_id')) for d in preview.get('dependencies') or []) or '无'}\n"
+                    f"阻断：{'是' if preview.get('blocked') else '否'}\n"
+                    f"阻断理由：{'；'.join(reasons) or '无'}\n"
                     f"需要确认：{preview['requiresConfirmation']}\n"
                     f"确认摘要：{preview['confirmationDigest']}"
                 )
@@ -509,6 +584,7 @@ def access_outlet(
                 confirmed=confirm,
                 config=config,
                 gateway=gateway,
+                operation_id=operation_id,
             )
         finally:
             reg.close()
@@ -578,23 +654,34 @@ def access_set(
                 raise LwaError(f"实例 {instance_id} 缺少有效可见范围身份")
             current_private = list(state.get("private_scope") or [])
             gateway = _visibility_gateway(ws, config)
-            if private is not None:
-                target_private = list(private)
-            elif preset in {"local", "lan", "tailscale", "lan+tailscale", "tailscale+lan"}:
+            private_presets = {"local", "lan", "tailscale", "lan+tailscale", "tailscale+lan"}
+            if preset is not None and preset not in private_presets and preset != "public":
+                raise ValueError(f"未知可见范围预设：{preset!r}")
+            if not mode and any(v is not None for v in (listen_host, listen_port, address_family)):
+                raise ValueError("公网监听参数必须同时指定 --mode direct 或 loopback")
+            if preset in private_presets:
+                if private is not None:
+                    raise ValueError(
+                        f"私网预设 {preset!r} 与 --private 参数不能同时使用"
+                    )
+                if mode:
+                    raise ValueError("私网预设与 --mode 公网参数不能混用")
                 target_private = list(parse_instance_visibility(preset).private)
             elif preset == "public":
                 if not mode:
                     raise ValueError("public 预设必须显式选择 --mode direct 或 --mode loopback")
-                if private is not None or preset == "public":
-                    target_private = current_private
+                target_private = list(private) if private is not None else current_private
             elif preset is None:
-                if not mode:
-                    raise ValueError("请提供私网预设（local/lan/tailscale）或 public --mode")
-                target_private = current_private
-            else:
-                raise ValueError(f"未知可见范围预设：{preset!r}")
-            if private is None and preset in {"local", "lan", "tailscale", "lan+tailscale", "tailscale+lan"} and mode:
-                raise ValueError("私网预设与 --mode 公网参数不能混用")
+                if mode:
+                    target_private = list(private) if private is not None else current_private
+                else:
+                    if private is None:
+                        raise ValueError("请提供私网预设（local/lan/tailscale）或 public --mode")
+                    target_private = list(private)
+            if private is not None:
+                for item in private:
+                    if str(item) not in ("lan", "tailscale"):
+                        raise ValueError("--private 仅允许 lan / tailscale")
             if mode:
                 if listen_host is None or listen_port is None:
                     raise ValueError("公网申请必须提供 --listen-host 与 --listen-port")
@@ -615,8 +702,7 @@ def access_set(
                     payload = {"ok": True, "preview": preview}
                     text = (
                         f"公网预览：{preview.get('mode')} {preview.get('listen_host')}:{preview.get('listen_port')}\n"
-                        f"需要确认：{preview.get('requires_confirmation')}；阻塞：{preview.get('blocked')}\n"
-                        f"确认摘要：{preview.get('confirmation_digest')}"
+                        + _visibility_preview_text(preview, label="可见范围")
                     )
                     _print_payload(payload, json_output, text)
                     return
@@ -658,10 +744,8 @@ def access_set(
                 )
                 if preview_only:
                     payload = {"ok": True, "preview": preview}
-                    text = (
-                        f"私网预览：private={target_private}\n"
-                        f"需要确认：{preview.get('requires_confirmation')}；阻塞：{preview.get('blocked')}\n"
-                        f"确认摘要：{preview.get('confirmation_digest')}"
+                    text = f"私网预览：private={target_private}\n" + _visibility_preview_text(
+                        preview, label="可见范围"
                     )
                     _print_payload(payload, json_output, text)
                     return
@@ -833,7 +917,7 @@ def access_release_reservation(
                 "释放保留资源必须显式传入 --confirm",
                 code="missing_confirmation",
             )
-        _, _, registry = open_workspace_registry()
+        ws, config, registry = open_workspace_registry()
         try:
             evidence: dict[str, object] = {
                 "backend_clear": bool(backend_clear),
@@ -851,10 +935,13 @@ def access_release_reservation(
                 confirmed_by=confirmed_by,
                 release_reason=reason,
                 release_evidence=evidence,
+                workspace=ws,
+                config=config,
+                gateway=_visibility_gateway(ws, config),
             )
         finally:
             registry.close()
-    except (LwaError, ValueError) as exc:
+    except (LwaError, ValueError, OSError) as exc:
         _emit_cli_error(exc, json_output)
     payload = {"ok": True, "reservation": reservation}
     text = (

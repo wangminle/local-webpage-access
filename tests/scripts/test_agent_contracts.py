@@ -347,6 +347,8 @@ def test_operation_phases_frozen() -> None:
 def test_tool_names_frozen() -> None:
     assert set(c.TOOL_SPECS) == {
         "lwa_get_capabilities",
+        "lwa_get_visibility",
+        "lwa_preview_visibility",
         "lwa_list_instances",
         "lwa_get_instance",
         "lwa_plan_deployment",
@@ -366,6 +368,8 @@ def test_tool_annotations_honest() -> None:
     read_only = {n for n, s in c.TOOL_SPECS.items() if s.read_only}
     assert read_only == {
         "lwa_get_capabilities",
+        "lwa_get_visibility",
+        "lwa_preview_visibility",
         "lwa_list_instances",
         "lwa_get_instance",
         "lwa_get_operation",

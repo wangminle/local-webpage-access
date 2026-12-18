@@ -21,7 +21,7 @@ from local_webpage_access.instance_settings import update_instance_settings
 from local_webpage_access.lifecycle import rebuild_instance
 from local_webpage_access.models import DesiredState, InstanceManifest, Status
 from tests.scripts.test_agent_operations import _config, _ops, _run_worker_once, _service
-from tests.scripts.test_bug1003_zip_hostbuild_retry import _container_manifest, _seed
+from tests.scripts.test_hosting import _container_manifest, _seed
 from tests.scripts.test_git_source import GitEnv
 
 

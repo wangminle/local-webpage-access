@@ -1,6 +1,6 @@
 # LWA Agent 部署闭环指南
 
-> 适用版本：V0.10.9。面向通过 `/api/agent/v1/*`（或 `lwa mcp` 适配器）操作 LWA 的 Agent。
+> 适用版本：V0.10.10。面向通过 `/api/agent/v1/*`（或 `lwa mcp` 适配器）操作 LWA 的 Agent。
 > 前置阅读：`quickstart.md`（三条底线与工作区确认）。
 
 ## 1. 部署是一个两段式闭环：plan → apply → 轮询 operation
@@ -41,8 +41,8 @@
 
 ## 4. 部署后
 
-- `lwa_get_access_urls` 返回的是**服务器视角**观测；`localhost` 地址仅服务器本机有效，
-  `lan` 地址请自行验证客户端可达性（`clientReachability` 字段只是提示）。服务器若运行在
-  WSL2 NAT 模式，`lan` 条目仅 Windows 宿主可达，须以 `GET /api/instances` 的
-  `lanReachability` / `hostLanUrl` 或 `lwa doctor` 的 `wsl_lan_exposure` 判断真实局域网入口。
+- `lwa_get_access_urls` 返回的是**当前可见范围模型下**授权的入口（`localhost`/`lan`/`tailscale`/`public`，可用 `perspective` 过滤；条目含 `routeScope`/`accessMode`/`listenHost`/`listenPort`/`effective`）；`clientReachability=unknown` 只是提示，请自行验证客户端可达性。已撤回/未授权的 LAN 历史地址会被过滤并标记 `filteredHistoricalLanUrl`。
+- `lwa_get_instance` 的 `visibility` 与 Capabilities 返回的 `visibility`/`visibilitySnapshot` 是脱敏只读快照；`GET /api/agent/v1/visibility` 与 `POST /api/agent/v1/visibility/preview` 分别提供只读快照与预览。Agent 没有可见范围写入权限；需要修改时把预览（含确认摘要/阻断原因）交给维护者在管理页或 CLI 确认。
+- 部署 operation 成功结果包含 `visibility`（含路由元数据与脱敏快照）；Agent 临时 zip 传输不会改变实例真实来源身份（folder/git 身份仍写回 manifest 与可见范围记录）。
+- 服务器运行在 WSL2 NAT 模式时，`lan` 条目仅 Windows 宿主可达，须以 `GET /api/instances` 的 `lanReachability` / `hostLanUrl` 或 `lwa doctor` 的 `wsl_lan_exposure` 判断真实局域网入口。
 - `lwa_get_logs`（`instanceId` 或 `operationId` 二选一）排查运行问题。

@@ -82,6 +82,7 @@ log = get_logger("manager")
 # ---- 常量 -------------------------------------------------------------------
 
 TOKEN_FILENAME = "manager-token.json"  # 相对 run/
+AGENT_TOKEN_FILENAME = "agent-token.json"  # 相对 run/：受限 Agent/MCP 凭据，不能调用管理写 API
 MANAGER_STATIC_DIR = "manager_static"  # 相对包目录
 # BUG-379：首次延后刷新（等 gateway 晚于 manager 就绪），之后周期刷新完整能力。
 # 默认 300s 与 §23 / gateway 前台周期同量级，降低 Docker/Caddy 子进程开销。
@@ -137,10 +138,13 @@ def ensure_token(workspace: Workspace) -> str:
             data = json.loads(path.read_text(encoding="utf-8"))
             token = str(data.get("token", "")).strip()
             if token:
+                ensure_agent_token(workspace)
                 return token
         except (OSError, ValueError):
             pass  # 损坏则重新生成
-    return _write_token(workspace, secrets.token_urlsafe(24))
+    token = _write_token(workspace, secrets.token_urlsafe(24))
+    ensure_agent_token(workspace)
+    return token
 
 
 def rotate_token(workspace: Workspace) -> str:
@@ -219,6 +223,75 @@ def read_token_for_root(root: Path) -> str | None:
         return read_token(Workspace(Path(root)))
     except Exception:  # noqa: BLE001 — 根目录异常按无 token 处理
         return None
+
+
+def agent_token_path(workspace: Workspace) -> Path:
+    """Agent/MCP 专用凭据路径：``run/agent-token.json``。
+
+    与管理工作区管理 token 分离：Agent 通道只接受本机回环 + 该凭据，
+    管理 API（含 ``/api/visibility/*`` 写入）只认管理 token。
+    """
+    return workspace.run / AGENT_TOKEN_FILENAME
+
+
+def _write_agent_token(workspace: Workspace, token: str) -> str:
+    import contextlib
+    import json
+    import os
+
+    path = agent_token_path(workspace)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({"token": token, "createdAt": _now_iso()}, ensure_ascii=False, indent=2) + "\n"
+    tmp_path = path.with_name(f".agent-token.{os.getpid()}.{secrets.token_hex(8)}.tmp")
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with contextlib.suppress(OSError):
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(payload)
+            fh.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(fh.fileno())
+        os.replace(str(tmp_path), str(path))
+        tmp_path = None  # type: ignore[assignment]
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+    with contextlib.suppress(OSError):
+        os.chmod(path, 0o600)
+    return token
+
+
+def read_agent_token(workspace: Workspace) -> str | None:
+    """读取 Agent/MCP 凭据；未颁发返回 ``None``。"""
+    import json
+
+    path = agent_token_path(workspace)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    token = str(data.get("token", "")).strip()
+    return token or None
+
+
+def ensure_agent_token(workspace: Workspace) -> str:
+    """读取或生成 Agent/MCP 专用凭据（与管理 token 不同）。"""
+    existing = read_agent_token(workspace)
+    management = read_token(workspace)
+    if existing and existing != management:
+        return existing
+    new_token = secrets.token_urlsafe(24)
+    while new_token == management:
+        new_token = secrets.token_urlsafe(24)
+    return _write_agent_token(workspace, new_token)
 
 
 def read_token_metadata(workspace: Workspace) -> dict[str, str | None]:
@@ -360,6 +433,17 @@ def _verify_token(workspace: Workspace, candidate: str | None) -> bool:
         return False
 
 
+def _verify_agent_token(workspace: Workspace, candidate: str | None) -> bool:
+    """常数时间比较受限 Agent/MCP 凭据。"""
+    expected = read_agent_token(workspace)
+    if not expected or not candidate or not isinstance(candidate, str):
+        return False
+    try:
+        return hmac.compare_digest(expected.encode("utf-8"), candidate.encode("utf-8"))
+    except (AttributeError, TypeError, UnicodeEncodeError, ValueError):
+        return False
+
+
 def _now_iso() -> str:
     from local_webpage_access.logging import now_iso
 
@@ -384,6 +468,20 @@ _ERROR_STATUS: dict[str, int] = {
     "timeout": status.HTTP_400_BAD_REQUEST,
     "service_unavailable": status.HTTP_503_SERVICE_UNAVAILABLE,
     "internal": status.HTTP_500_INTERNAL_SERVER_ERROR,
+    # W10 可见范围/来源守卫业务错误码
+    "public_forbidden": status.HTTP_403_FORBIDDEN,
+    "visibility_confirmation_required": status.HTTP_409_CONFLICT,
+    "source_change_confirm": status.HTTP_409_CONFLICT,
+    "continue_public_confirm": status.HTTP_409_CONFLICT,
+    "ref_change_requires_allow": status.HTTP_409_CONFLICT,
+    "review_required": status.HTTP_409_CONFLICT,
+    "public_binding_missing": status.HTTP_409_CONFLICT,
+    "visibility_blocked": status.HTTP_409_CONFLICT,
+    "visibility_conflict": status.HTTP_409_CONFLICT,
+    "old_workspace": status.HTTP_409_CONFLICT,
+    "missing_confirmation": status.HTTP_409_CONFLICT,
+    "stale_preview": status.HTTP_409_CONFLICT,
+    "confirmation_required": status.HTTP_409_CONFLICT,
 }
 
 
@@ -396,9 +494,14 @@ def error_response(
         if status_code is not None
         else _ERROR_STATUS.get(code, status.HTTP_500_INTERNAL_SERVER_ERROR)
     )
-    body: dict[str, Any] = {"error": {"code": code, "message": message}}
+    from local_webpage_access.visibility_status import _redact_payload, _redact_text
+
+    safe_message = _redact_text(message)
+    body: dict[str, Any] = {
+        "error": {"code": code, "message": safe_message if isinstance(safe_message, str) else message}
+    }
     if detail is not None:
-        body["error"]["detail"] = detail
+        body["error"]["detail"] = _redact_payload(detail)
     return JSONResponse(status_code=http_status, content=body)
 
 
@@ -758,7 +861,40 @@ def _refresh_visibility_from_disk(app: FastAPI, workspace: Workspace) -> None:
         return
     if getattr(fresh, "visibility", None) is not None:
         app.state.config.visibility = fresh.visibility
+    try:
+        from local_webpage_access.config import tls_enabled
+
+        app.state.gateway_tls = tls_enabled(fresh)
+    except Exception:  # noqa: BLE001
+        pass
     app.state._visibility_config_stamp = stamp
+
+
+def refresh_visibility_runtime_state(app: FastAPI, workspace: Workspace) -> None:
+    """可见范围写操作后立即刷新常驻 manager 的 visibility/gateway_tls 状态。
+
+    仅替换既有 config 对象的 visibility 字段，保持 AgentWorker 等持有的配置引用
+    同步看到新策略（不整体替换 app.state.config）。
+    """
+    try:
+        from local_webpage_access.config import load_config, tls_enabled
+
+        fresh = load_config(workspace)
+    except Exception:  # noqa: BLE001
+        return
+    try:
+        if getattr(fresh, "visibility", None) is not None:
+            app.state.config.visibility = fresh.visibility
+        elif hasattr(app.state.config, "visibility"):
+            app.state.config.visibility = getattr(fresh, "visibility", None)
+        app.state.gateway_tls = tls_enabled(fresh)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        st = Path(workspace.config_path).stat()
+        app.state._visibility_config_stamp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        pass
 
 
 # ---- app 工厂 ---------------------------------------------------------------
@@ -1021,7 +1157,12 @@ def create_app(
     @app.exception_handler(HTTPException)
     async def _handle_http_exception(request: Request, exc: HTTPException):  # noqa: ARG001
         if isinstance(exc.detail, dict) and "error" in exc.detail:
-            return JSONResponse(status_code=exc.status_code, content=exc.detail)
+            from local_webpage_access.visibility_status import _redact_payload
+
+            return JSONResponse(
+                status_code=exc.status_code,
+                content=_redact_payload(exc.detail),
+            )
         return error_response(
             "bad_request" if exc.status_code < 500 else "internal",
             str(exc.detail),
@@ -1202,6 +1343,64 @@ def create_app(
     # 静态资源（管理页前端，WBS-22.02 / WBS-23）
     _mount_static(app)
     return app
+
+
+def _api_bool(payload: dict[str, Any], *keys: str, default: bool = False) -> bool:
+    for key in keys:
+        if key in payload and payload[key] is not None:
+            value = payload[key]
+            if type(value) is not bool:
+                raise LwaError(f"{key} 必须是布尔值", code="bad_request")
+            return value
+    return default
+
+
+def _api_import_visibility(raw: Any) -> Any:
+    """解析 import-from-dir/git 的 visibility 初始策略；拒绝 public。"""
+    from local_webpage_access.visibility_policy import (
+        VisibilityPolicyError,
+        parse_instance_visibility,
+    )
+
+    if raw is None:
+        return None
+    try:
+        if isinstance(raw, str):
+            text = raw.strip().lower()
+            if not text:
+                raise ValueError("visibility 不能为空")
+            if "public" in text:
+                raise LwaError(
+                    "导入时拒绝 public：公网授权必须在导入后单独预览确认发布",
+                    code="public_forbidden",
+                )
+            if text in ("local", "lan", "tailscale", "lan+tailscale", "tailscale+lan"):
+                parsed = parse_instance_visibility(text)
+            else:
+                parts = [p.strip() for p in text.replace("，", ",").split(",") if p.strip()]
+                if not parts or any(p not in ("lan", "tailscale") for p in parts):
+                    raise ValueError(
+                        "visibility 仅接受 local / lan / tailscale / lan+tailscale 或逗号列表"
+                    )
+                parsed = parse_instance_visibility({"private": sorted(set(parts))})
+        elif isinstance(raw, list):
+            if any(not isinstance(item, str) or item not in ("lan", "tailscale") for item in raw):
+                raise ValueError("visibility 列表仅允许 lan / tailscale")
+            parsed = parse_instance_visibility({"private": list(raw)})
+        elif isinstance(raw, dict):
+            parsed = parse_instance_visibility(raw)
+        else:
+            raise ValueError("visibility 必须是字符串、列表或对象")
+    except VisibilityPolicyError as exc:
+        raise LwaError(str(exc), code="bad_request") from exc
+    except ValueError as exc:
+        raise LwaError(str(exc), code="bad_request") from exc
+    if parsed.public is not None:
+        raise LwaError(
+            "导入时拒绝 public：公网授权必须在导入后单独预览确认发布",
+            code="public_forbidden",
+        )
+    return parsed.model_dump(mode="json")
 
 
 def _register_routes(app: FastAPI) -> None:
@@ -2107,6 +2306,12 @@ def _register_routes(app: FastAPI) -> None:
             dry_run=False,
             force_kind_change=force_kind_change,
             expected_revision=expected_revision,
+            allow_source_change=_api_bool(
+                payload, "allowSourceChange", "allow_source_change"
+            ),
+            confirm_continue_public=_api_bool(
+                payload, "confirmContinuePublic", "confirm_continue_public"
+            ),
         )
 
         restarted = False
@@ -2184,14 +2389,22 @@ def _register_routes(app: FastAPI) -> None:
         expected_revision = _body_optional_int(payload, "expectedRevision")
 
         importer = Importer(ctx.workspace, ctx.config, ctx.registry)
+        source_dir = payload.get("sourceDir") or payload.get("source_dir") or None
         result = importer.update_from_dir(
             instance_id,
+            source_dir=source_dir,
             restart=restart,
             keep_data=keep_data,
             yes=True,
             dry_run=False,
             force_kind_change=force_kind_change,
             expected_revision=expected_revision,
+            allow_source_dir_change=_api_bool(
+                payload, "allowSourceChange", "allow_source_change", "allowSourceDirChange"
+            ),
+            confirm_continue_public=_api_bool(
+                payload, "confirmContinuePublic", "confirm_continue_public"
+            ),
         )
 
         restarted = False
@@ -2266,6 +2479,7 @@ def _register_routes(app: FastAPI) -> None:
         if path_alias is not None:
             path_alias = str(path_alias).strip() or None
 
+        visibility = _api_import_visibility(payload.get("visibility"))
         importer = Importer(ctx.workspace, ctx.config, ctx.registry)
         try:
             result = importer.import_from_dir(
@@ -2273,6 +2487,7 @@ def _register_routes(app: FastAPI) -> None:
                 name=name,
                 path_alias=path_alias,
                 on_conflict="error",
+                visibility=visibility,
             )
         except LwaError as exc:
             code = _lwa_error_code(exc)
@@ -2299,6 +2514,8 @@ def _register_routes(app: FastAPI) -> None:
             "instanceId": result.instance_id,
             "action": "import-from-dir",
             "autoStart": auto_start,
+            "visibility": result.visibility,
+            "visibilityWarnings": list(result.visibility_warnings or []),
             "instance": snap.to_dict(),
         }
 
@@ -2339,6 +2556,7 @@ def _register_routes(app: FastAPI) -> None:
         if path_alias is not None:
             path_alias = str(path_alias).strip() or None
 
+        visibility = _api_import_visibility(payload.get("visibility"))
         importer = Importer(ctx.workspace, ctx.config, ctx.registry)
         # GitSourceError / ZipImportError 等经全局 LwaError 处理器出统一错误体
         # （error.detail.kind 为闭集 errorKind，前端据此出人话提示）
@@ -2349,6 +2567,7 @@ def _register_routes(app: FastAPI) -> None:
             name=name,
             path_alias=path_alias,
             on_conflict="error",
+            visibility=visibility,
         )
 
         # 对齐 daemon / import-from-dir：识别成功且档位轻量则自动部署（065.13）
@@ -2368,6 +2587,8 @@ def _register_routes(app: FastAPI) -> None:
             "instanceId": result.instance_id,
             "action": "import-from-git",
             "autoStart": auto_start,
+            "visibility": result.visibility,
+            "visibilityWarnings": list(result.visibility_warnings or []),
             "instance": snap.to_dict(),
         }
 
@@ -2410,6 +2631,8 @@ def _register_routes(app: FastAPI) -> None:
         expected_revision = _body_optional_int(payload, "expectedRevision")
 
         importer = Importer(ctx.workspace, ctx.config, ctx.registry)
+        ref = (str(payload.get("ref") or "").strip() or None) if payload.get("ref") else None
+        subdir = (str(payload.get("subdir") or "").strip() or None) if payload.get("subdir") else None
         result = importer.update_from_git(
             instance_id,
             url=url,
@@ -2419,6 +2642,14 @@ def _register_routes(app: FastAPI) -> None:
             dry_run=False,
             force_kind_change=force_kind_change,
             expected_revision=expected_revision,
+            allow_source_change=_api_bool(
+                payload, "allowSourceChange", "allow_source_change"
+            ),
+            confirm_continue_public=_api_bool(
+                payload, "confirmContinuePublic", "confirm_continue_public"
+            ),
+            ref=ref,
+            subdir=subdir,
         )
 
         restarted = False
@@ -2911,6 +3142,29 @@ def _lwa_error_code(exc: LwaError) -> str:
     # LifecycleError→internal / ZipImportError→bad_request 吞掉）
     if getattr(exc, "code", None) == "revision_conflict":
         return "revision_conflict"
+    raw_code = getattr(exc, "code", None)
+    if isinstance(raw_code, str) and raw_code:
+        lowered = raw_code.lower()
+        if lowered in {
+            "visibility_confirmation_required",
+            "source_change_confirm",
+            "continue_public_confirm",
+            "ref_change_requires_allow",
+            "review_required",
+            "public_binding_missing",
+            "visibility_blocked",
+            "visibility_conflict",
+            "public_forbidden",
+            "old_workspace",
+            "missing_confirmation",
+            "stale_preview",
+            "confirmation_required",
+            "operation_in_progress",
+            "reservation_in_use",
+            "port_conflict",
+            "visibility_policy_error",
+        }:
+            return raw_code
     for cls, code in _LWA_ERROR_CODE_BY_CLASS.items():
         if isinstance(exc, cls):
             return code
@@ -3071,6 +3325,9 @@ __all__ = [
     "ensure_token",
     "rotate_token",
     "read_token",
+    "read_agent_token",
+    "ensure_agent_token",
+    "agent_token_path",
     "read_token_for_root",
     "read_token_metadata",
     "should_rotate_token",

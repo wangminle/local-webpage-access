@@ -1,6 +1,6 @@
 """MCP 适配器包（AGC-W13）。
 
-把 13 个 Agent 工具以 MCP 协议（stdio 传输）暴露给本机 Agent 客户端；
+把 15 个 Agent 工具以 MCP 协议（stdio 传输）暴露给本机 Agent 客户端；
 业务转发走 :mod:`~local_webpage_access.mcp.client_bridge`（本机回环 HTTP →
 manager 的 ``/api/agent/v1/*``），协议层在 :mod:`~local_webpage_access.mcp.server`。
 

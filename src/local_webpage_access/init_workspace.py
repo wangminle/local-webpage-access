@@ -56,13 +56,34 @@ def init_workspace(
         )
     if application_default_private is not None:
         default_target = ApplicationDefaultPolicy(private=list(application_default_private))
+    if (
+        management_target is not None
+        and management_target.scope in ("lan", "tailscale")
+        and (static_gateway or "").strip().lower() == "builtin"
+    ):
+        raise ValueError(
+            f"staticGateway=builtin 仅支持本机回环静态预览，不能与管理范围 "
+            f"{management_target.scope} 同时初始化；请改用 --management-scope local，"
+            "或安装 Caddy 并使用 staticGateway=caddy"
+        )
 
     if root.exists():
         from local_webpage_access.visibility_store import classify_workspace
 
         state = classify_workspace(root)
         db_path = root / "registry" / "local-web.db"
-        db_without_config = not (root / "local-web.yml").is_file() and db_path.is_file() and (
+        config_exists = (root / "local-web.yml").is_file()
+        if config_exists and (
+            management_scope is not None
+            or management_networks
+            or application_default_private is not None
+        ):
+            raise ValueError(
+                "已有工作区不能通过 init 修改可见范围参数（配置按默认保留，未写入）；"
+                "管理范围请使用 `lwa manager visibility set ... --preview` 预览确认后应用，"
+                "应用默认范围请使用 `lwa manager visibility default ... --preview`"
+            )
+        db_without_config = not config_exists and db_path.is_file() and (
             Registry._is_legacy_workspace_db(db_path)
         )
         if state == "recovery_required" or (
@@ -81,20 +102,34 @@ def init_workspace(
     ws.ensure_workspace_dirs()
 
     # 2. 写入默认配置
-    config_written = _write_default_config(ws, force=force, static_gateway=static_gateway)
-    if management_target is not None or default_target is not None:
-        from local_webpage_access.config import load_config as _load_vis_cfg
-        from local_webpage_access.config_edit import save_workspace_visibility
+    from local_webpage_access.visibility_service import visibility_operation_lock
 
-        current = _load_vis_cfg(ws).visibility
-        if current is None:
-            raise ValueError("工作区配置缺少 visibility 段，无法应用初始化可见范围")
-        updates: dict[str, object] = {}
-        if management_target is not None:
-            updates["management"] = management_target
-        if default_target is not None:
-            updates["applicationDefault"] = default_target
-        save_workspace_visibility(ws, current.model_copy(update=updates))
+    # 与发布/撤回共用操作锁，避免检查通过后被并发发布抢先写入。
+    with visibility_operation_lock(ws):
+        if ws.config_path.exists() and (management_target is not None or default_target is not None):
+            raise ValueError("已有工作区不能通过 init 修改可见范围参数，请使用 manager visibility")
+        if force or not ws.config_path.exists():
+            active_public = _active_public_publishing(root)
+            if active_public:
+                raise ValueError(
+                    "工作区仍有公网发布或无法确认已清理（"
+                    + "；".join(active_public)
+                    + "），禁止使用 init 覆盖配置；请先撤回公网入口并核实监听关闭"
+                )
+        config_written = _write_default_config(ws, force=force, static_gateway=static_gateway)
+        if management_target is not None or default_target is not None:
+            from local_webpage_access.config import load_config as _load_vis_cfg
+            from local_webpage_access.config_edit import save_workspace_visibility
+
+            current = _load_vis_cfg(ws).visibility
+            if current is None:
+                raise ValueError("工作区配置缺少 visibility 段，无法应用初始化可见范围")
+            updates: dict[str, object] = {}
+            if management_target is not None:
+                updates["management"] = management_target
+            if default_target is not None:
+                updates["applicationDefault"] = default_target
+            save_workspace_visibility(ws, current.model_copy(update=updates))
 
     # 3. 复制默认模板（用于用户编辑）
     templates_written = _copy_default_templates(ws, force=force)
@@ -140,6 +175,49 @@ def init_workspace(
         db_version=db_version,
         manager_pid=manager_pid,
     )
+
+
+def _active_public_publishing(root: Path) -> list[str]:
+    """汇总工作区仍在生效的公网授权/保留/路由，用于阻断 init --force 绕过撤回。"""
+    import json
+    import sqlite3
+
+    reasons: list[str] = []
+    db_path = root / "registry" / "local-web.db"
+    if db_path.is_file():
+        try:
+            conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
+            try:
+                checks = {
+                    "visibility_grants": "scope = 'public' AND status != 'revoked'",
+                    "visibility_reservations": "state = 'reserved' AND purpose = 'public'",
+                    "visibility_identities": "public_mode IS NOT NULL AND state != 'deleted'",
+                }
+                for table, predicate in checks.items():
+                    count = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {predicate}").fetchone()[0]
+                    if count:
+                        reasons.append(f"{table}={count}")
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            reasons.append("registry_unreadable")
+    manifest_path = root / "static-gateway" / "visibility-routes.json"
+    if manifest_path.is_file():
+        try:
+            payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+            routes = payload.get("routes") if isinstance(payload, dict) else None
+            if not isinstance(routes, list) or not all(isinstance(r, dict) for r in routes):
+                raise ValueError("路由清单格式异常")
+            public_routes = [
+                route for route in routes
+                if route.get("scope") == "public"
+                or route.get("access_mode", route.get("accessMode")) in ("direct", "loopback")
+            ]
+            if public_routes:
+                reasons.append(f"public_routes={len(public_routes)}")
+        except (OSError, ValueError):
+            reasons.append("route_manifest_unreadable")
+    return reasons
 
 
 def _write_default_config(

@@ -452,15 +452,25 @@ def suspend_public_for_review(
 
 def resolve_initial_visibility(config: Any, *, explicit: Any = None) -> InstanceVisibilityPolicy:
     """导入/投递初始策略：仅显式私有选择或工作区私有默认；拒绝公网。"""
+    from local_webpage_access.visibility_runtime import uses_visibility_model
+
+    workspace_policy = getattr(config, "visibility", None)
     if explicit is not None:
+        if workspace_policy is None or not uses_visibility_model(config):
+            exc = VisibilityBlockedError(
+                "旧工作区尚未启用可见范围新模型，拒绝 --visibility/显式可见范围导入；"
+                "请先运行 `lwa workspace visibility-migrate-preview` 预览并执行 "
+                "`lwa workspace visibility-migrate-apply` 切换后再导入"
+            )
+            exc.code = "old_workspace"  # type: ignore[attr-defined]
+            raise exc
         policy = parse_instance_visibility(explicit)
         if policy.public is not None:
             raise VisibilityPolicyError(
                 "导入时只接受私有可见范围或工作区默认；公网授权须导入后单独发布"
             )
         return policy
-    workspace_policy = getattr(config, "visibility", None)
-    if workspace_policy is not None:
+    if workspace_policy is not None and uses_visibility_model(config):
         return InstanceVisibilityPolicy(private=list(workspace_policy.applicationDefault.private))
     return InstanceVisibilityPolicy()
 
@@ -534,7 +544,17 @@ def initialize_import_visibility(
     package_root: Path | None = None,
 ) -> tuple[dict[str, Any] | None, list[str]]:
     """在实例首次启动前写入初始私有策略与来源身份；不追溯已有实例。"""
-    if getattr(config, "visibility", None) is None and explicit is None:
+    from local_webpage_access.visibility_runtime import uses_visibility_model
+
+    if getattr(config, "visibility", None) is None or not uses_visibility_model(config):
+        if explicit is not None:
+            exc = VisibilityBlockedError(
+                "旧工作区尚未启用可见范围新模型，拒绝显式可见范围导入；"
+                "请先运行 `lwa workspace visibility-migrate-preview` 预览并执行 "
+                "`lwa workspace visibility-migrate-apply` 切换"
+            )
+            exc.code = "old_workspace"  # type: ignore[attr-defined]
+            raise exc
         return None, []
     policy = resolve_initial_visibility(config, explicit=explicit)
     warnings: list[str] = []
@@ -855,6 +875,27 @@ def _mark_apply_unknown(workspace: Any, detail: str) -> None:
         log.exception("记录持久化失败后的未知状态异常")
 
 
+def _validate_expected_revision(expected_revision: Any) -> int | None:
+    if expected_revision is None:
+        return None
+    if isinstance(expected_revision, bool) or not isinstance(expected_revision, int):
+        raise VisibilityPolicyError("expectedRevision 必须是整数")
+    if expected_revision < 1:
+        raise _error(
+            "expectedRevision 必须大于等于 1",
+            code=VisibilityServiceCode.STALE_PREVIEW,
+        )
+    return expected_revision
+
+
+def _validate_alias_arg(alias: Any) -> str | None:
+    if alias is None:
+        return None
+    if not isinstance(alias, str):
+        raise VisibilityPolicyError("alias 必须是字符串")
+    return alias
+
+
 def preview_instance_policy(
     registry: Any,
     instance_id: str,
@@ -865,6 +906,7 @@ def preview_instance_policy(
     public_binding: dict[str, Any] | None = None,
     gateway: Any = None,
     alias: str | None = None,
+    expected_revision: int | None = None,
 ) -> dict[str, Any]:
     """只读预览变更：返回增删入口、影响对象、当前修订与确认摘要。"""
     if not registry.instance_exists(instance_id):
@@ -872,6 +914,13 @@ def preview_instance_policy(
     state = get_instance_state(registry, instance_id)
     if not state or state.get("state") not in ACTIVE_STATES:
         raise VisibilityBlockedError(f"实例 {instance_id} 缺少有效可见范围身份")
+    expected_revision = _validate_expected_revision(expected_revision)
+    alias = _validate_alias_arg(alias)
+    if expected_revision is not None and int(state["policy_revision"]) != expected_revision:
+        raise _error(
+            f"策略修订冲突：期望 {expected_revision}，当前 {state['policy_revision']}",
+            code=VisibilityServiceCode.STALE_PREVIEW,
+        )
     policy = parse_instance_visibility(requested)
     identity = state["identity"]
     workspace = _workspace_from_context(gateway=gateway, registry=registry)
@@ -939,6 +988,31 @@ def preview_instance_policy(
     for scope in current_private:
         if scope not in target_private:
             removed.append({"kind": "private", "scope": scope})
+
+    # LAN 网段覆盖：按有效网段计算差异；收缩/替换旧网段必须重新确认。
+    from local_webpage_access.visibility_policy import normalize_lan_networks
+
+    cfg_visibility = getattr(config, "visibility", None)
+    if cfg_visibility is not None and hasattr(cfg_visibility, "application_lan_networks"):
+        default_lan_networks = list(cfg_visibility.application_lan_networks())
+    else:
+        default_lan_networks = list(getattr(cfg_visibility, "lanNetworks", None) or [])
+    current_lan_raw = state.get("lan_networks")
+    current_lan_networks = normalize_lan_networks(
+        list(current_lan_raw) if current_lan_raw is not None else default_lan_networks
+    )
+    if policy.lanNetworks is not None:
+        target_lan_networks = normalize_lan_networks(list(policy.lanNetworks))
+    elif current_lan_raw is not None:
+        target_lan_networks = list(current_lan_networks)
+    else:
+        target_lan_networks = list(current_lan_networks)
+    lan_added = [net for net in target_lan_networks if net not in current_lan_networks]
+    lan_removed = [net for net in current_lan_networks if net not in target_lan_networks]
+    for net in lan_added:
+        added.append({"kind": "lan_network", "network": net, "scope": net})
+    for net in lan_removed:
+        removed.append({"kind": "lan_network", "network": net, "scope": net})
 
     public_changed = not _same_binding(current_public, new_public)
     if pending_public_retraction and new_public is not None:
@@ -1016,6 +1090,8 @@ def preview_instance_policy(
         "target_policy": policy.model_dump(mode="json"),
         "public_binding": new_public,
         "current_private": current_private,
+        "current_lan_networks": current_lan_networks,
+        "target_lan_networks": target_lan_networks,
         "current_public_binding": current_public,
         "public_grant_lifecycle": public_lifecycle,
         "pending_public_retraction": pending_public_retraction,
@@ -1044,6 +1120,8 @@ def preview_instance_policy(
             "public": ({"mode": current_public["mode"]} if current_public is not None else None),
         },
         "current_public_binding": current_public,
+        "current_lan_networks": current_lan_networks,
+        "target_lan_networks": target_lan_networks,
         "target_policy": policy.model_dump(mode="json"),
         "public_binding": new_public,
         "added": added,
@@ -1137,6 +1215,8 @@ def apply_policy_change(
             code=VisibilityServiceCode.MISSING_CONFIRMATION,
         )
     policy = parse_instance_visibility(requested)
+    alias = _validate_alias_arg(alias)
+    expected_revision = _validate_expected_revision(expected_revision)
     normalized_raw_binding = dict(public_binding or {})
     payload = {
         "instance_id": instance_id,
@@ -1166,6 +1246,49 @@ def apply_policy_change(
         raise VisibilityBlockedError(f"实例 {instance_id} 缺少可见范围身份")
     if source_identity is not None and state.get("source_identity") != source_identity:
         raise VisibilityConflictError("实例来源身份已变化，旧预览/确认不能应用")
+
+    # 写入前在锁内重读配置；配置文件损坏时阻断，不回退调用方旧内存快照。
+    # 调用方显式传入 config 时以其为策略基线（管理 API 已在请求入口严格重读磁盘），
+    # 此处仍解析磁盘配置用于发现损坏。
+    fresh_config = config
+    ws_obj = _workspace_from_context(gateway=gateway, registry=registry)
+    cfg_path = getattr(ws_obj, "config_path", None) if ws_obj is not None else None
+    if cfg_path is not None and Path(cfg_path).is_file():
+        from local_webpage_access.config_edit import load_visibility_config_snapshot
+
+        disk_config, _raw_cfg_digest = load_visibility_config_snapshot(ws_obj)
+        if fresh_config is None:
+            fresh_config = disk_config
+
+    # W10.02 / BUG-1311：未通过摘要、修订与确认校验前不创建操作记录。
+    fresh = preview_instance_policy(
+        registry,
+        instance_id,
+        policy,
+        config=fresh_config,
+        existing_instance_ports=existing_instance_ports,
+        public_binding=public_binding,
+        gateway=gateway,
+        alias=alias,
+    )
+    if fresh["confirmation_digest"] != digest_arg:
+        raise _error(
+            "预览已过期或确认摘要与当前实例/策略不一致，请重新预览",
+            code=VisibilityServiceCode.STALE_PREVIEW,
+        )
+    if expected_revision is not None and int(fresh["policy_revision"]) != expected_revision:
+        raise _error(
+            f"策略修订冲突：期望 {expected_revision}，当前 {fresh['policy_revision']}",
+            code=VisibilityServiceCode.STALE_PREVIEW,
+        )
+    if fresh["blocked"]:
+        raise _error("变更被阻止：" + "；".join(fresh["blocked_reasons"]), code="blocked")
+    if fresh["requires_confirmation"] and not confirmed:
+        raise _error(
+            "缩减可见范围、切换或新增公网入口需要显式确认",
+            code=VisibilityServiceCode.CONFIRMATION_REQUIRED,
+        )
+
     if existing_op is None:
         create_operation(
             registry,
@@ -1183,35 +1306,6 @@ def apply_policy_change(
         update_operation(registry, op_id, stage="previewed", status="pending")
 
     try:
-        fresh = preview_instance_policy(
-            registry,
-            instance_id,
-            policy,
-            config=config,
-            existing_instance_ports=existing_instance_ports,
-            public_binding=public_binding,
-            gateway=gateway,
-            alias=alias,
-        )
-        if fresh["confirmation_digest"] != digest_arg:
-            raise _error(
-                "预览已过期或确认摘要与当前实例/策略不一致，请重新预览",
-                code=VisibilityServiceCode.STALE_PREVIEW,
-            )
-        if expected_revision is not None and int(fresh["policy_revision"]) != int(
-            expected_revision
-        ):
-            raise _error(
-                f"策略修订冲突：期望 {expected_revision}，当前 {fresh['policy_revision']}",
-                code=VisibilityServiceCode.STALE_PREVIEW,
-            )
-        if fresh["blocked"]:
-            raise _error("变更被阻止：" + "；".join(fresh["blocked_reasons"]), code="blocked")
-        if fresh["requires_confirmation"] and not confirmed:
-            raise _error(
-                "缩减可见范围、切换或新增公网入口需要显式确认",
-                code=VisibilityServiceCode.CONFIRMATION_REQUIRED,
-            )
         if gateway is None:
             raise VisibilityBlockedError("可见范围变更尚未接入路由网关")
 
@@ -1686,6 +1780,8 @@ def _change_summary(removed: list[dict[str, Any]], added: list[dict[str, Any]]) 
         for item in items:
             if item.get("kind") == "private":
                 out.append(f"{prefix}私网 {item['scope']}")
+            elif item.get("kind") == "lan_network":
+                out.append(f"{prefix}LAN 网段 {item.get('network') or item.get('scope')}")
             else:
                 out.append(
                     f"{prefix}公网 {item.get('mode')}@{item.get('listen_host')}:{item.get('listen_port')}"

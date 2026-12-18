@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -128,9 +129,33 @@ class GitEnv:
         return self.head_oid()
 
 
+    @classmethod
+    def from_template(cls, template: GitEnv, tmp: Path) -> GitEnv:
+        """从模块级模板目录拷贝一份独立 bare remote + seed，避免每用例重复跑 13 次 git。"""
+        obj = cls.__new__(cls)
+        obj.tmp = tmp
+        obj.remote = tmp / "remote.git"
+        obj.seed = tmp / "seed"
+        obj.head = template.head
+        shutil.copytree(template.remote, obj.remote)
+        shutil.copytree(template.seed, obj.seed)
+        cfg_path = obj.seed / ".git" / "config"
+        cfg_text = cfg_path.read_text(encoding="utf-8")
+        cfg_text = cfg_text.replace(str(template.remote), str(obj.remote)).replace(
+            template.remote.as_posix(), obj.remote.as_posix()
+        )
+        cfg_path.write_text(cfg_text, encoding="utf-8")
+        return obj
+
+
+@pytest.fixture(scope="module")
+def _git_env_template(tmp_path_factory: pytest.TempPathFactory) -> GitEnv:
+    return GitEnv(tmp_path_factory.mktemp("git_source_template"))
+
+
 @pytest.fixture()
-def git_env(tmp_path: Path) -> GitEnv:
-    return GitEnv(tmp_path)
+def git_env(tmp_path: Path, _git_env_template: GitEnv) -> GitEnv:
+    return GitEnv.from_template(_git_env_template, tmp_path)
 
 
 # ---- workspace / importer 夹具（对齐 test_folder_source.py）-----------------

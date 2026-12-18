@@ -93,6 +93,7 @@ def authenticate_local_owner(request: Request, workspace: Workspace) -> Principa
     from local_webpage_access.manager_api import (
         _host_header_is_local,
         _is_loopback_host,
+        _verify_agent_token,
         _verify_token,
     )
 
@@ -144,7 +145,9 @@ def authenticate_local_owner(request: Request, workspace: Workspace) -> Principa
             code="permission_denied",
         )
     candidate = _extract_agent_credentials(request)
-    if not _verify_token(workspace, candidate):
+    # 独立 Agent/MCP 凭据（run/agent-token.json）与管理 token 分离：
+    # 二者都可用于本机 Agent 通道，但 Agent 凭据不能调用管理/可见范围写 API。
+    if not (_verify_agent_token(workspace, candidate) or _verify_token(workspace, candidate)):
         raise AgentAuthError(
             "Agent 通道凭据无效或缺失（回环不免 token；仅 Authorization/X-LWA-Token 头）",
             code="unauthenticated",

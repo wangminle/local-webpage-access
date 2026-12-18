@@ -39,6 +39,7 @@ from local_webpage_access.agent.contracts import (
     OperationView,
     PlanDeploymentInput,
     PlanRecord,
+    VisibilityPreviewInput,
     json_safe_issues,
 )
 from local_webpage_access.agent.operations import AgentOperationService
@@ -67,15 +68,20 @@ class InvalidAgentRequest(Exception):
 
 
 def agent_error_payload(code: AgentErrorCode, message: str, **extra: Any) -> dict[str, Any]:
+    from local_webpage_access.visibility_status import _redact_payload, _redact_text
+
     spec = ERROR_SPECS.get(code)
+    safe_message = _redact_text(message)
     body: dict[str, Any] = {
         "code": code.value,
-        "message": message,
+        "message": safe_message if isinstance(safe_message, str) else message,
         "retryable": spec.retryable if spec else False,
     }
     detail = extra.pop("detail", None)
     if detail:
-        body["detail"] = detail
+        body["detail"] = _redact_payload(detail)
+    for key, value in list(extra.items()):
+        extra[key] = _redact_payload(value)
     body.update(extra)
     return {"error": body}
 
@@ -120,8 +126,19 @@ def register_agent_api(app: FastAPI) -> None:
     from local_webpage_access.registry import Registry
 
     workspace: Workspace = app.state.workspace
-    config: Config = app.state.config
+    initial_config: Config = app.state.config
     registry: Registry = app.state.registry
+
+    def _fresh_config() -> Config:
+        """W10 热更新：每请求从磁盘读取最新配置，避免使用创建 app 时的旧快照。"""
+        config_path = getattr(workspace, "config_path", None)
+        if config_path is None or not getattr(config_path, "exists", lambda: False)():
+            # 无配置文件（单元测试注入 Config）时沿用创建 app 的配置。
+            return getattr(app.state, "config", initial_config)
+        from local_webpage_access.config import load_config
+
+        # 配置文件存在时严格要求重读成功；损坏必须阻断，不能静默使用旧内存策略。
+        return load_config(workspace)
 
     # ---- 异常映射（MRO 上先于既有 LwaError 处理器） ----------------------------
 
@@ -143,10 +160,10 @@ def register_agent_api(app: FastAPI) -> None:
         return authenticate_local_owner(request, workspace)
 
     def _service(principal) -> AgentService:
-        return AgentService(workspace, config, registry, principal)
+        return AgentService(workspace, _fresh_config(), registry, principal)
 
     def _ops(principal) -> AgentOperationService:
-        return AgentOperationService(workspace, config, registry, principal)
+        return AgentOperationService(workspace, _fresh_config(), registry, principal)
 
     async def _read_body(request: Request) -> Any:
         try:
@@ -226,6 +243,38 @@ def register_agent_api(app: FastAPI) -> None:
         )
         return await run_in_threadpool(
             lambda: _service(principal).get_access_urls(parsed)
+        )
+
+    @app.get(f"{AGENT_API_PREFIX}/visibility")
+    async def get_visibility_snapshot(request: Request):
+        """W10.04 兼容扩展：脱敏可见范围只读快照（本机 owner 令牌）。"""
+        principal = _principal(request)
+        instance_id = request.query_params.get("instanceId") or request.query_params.get("instance_id")
+        return await run_in_threadpool(
+            lambda: _service(principal).get_visibility_snapshot(instance_id)
+        )
+
+    @app.get(f"{AGENT_API_PREFIX}/visibility/snapshot")
+    async def get_visibility_snapshot_alias(request: Request):
+        return await get_visibility_snapshot(request)
+
+    @app.get(f"{AGENT_API_PREFIX}/instances/{{instance_id}}/visibility")
+    async def get_instance_visibility(request: Request, instance_id: str):
+        principal = _principal(request)
+        return await run_in_threadpool(
+            lambda: _service(principal).get_visibility_snapshot(instance_id)
+        )
+
+    @app.post(
+        f"{AGENT_API_PREFIX}/visibility/preview",
+        openapi_extra={"requestBody": _BODY_PLACEHOLDER},
+    )
+    async def preview_visibility(request: Request):
+        """只读预览；没有本机可信确认通道时不提供写入，只返回预览供转交维护者。"""
+        principal = _principal(request)
+        parsed = _parse(VisibilityPreviewInput, await _read_body(request))
+        return await run_in_threadpool(
+            lambda: _service(principal).preview_visibility(parsed)
         )
 
     @app.get(f"{AGENT_API_PREFIX}/logs", response_model=LogsPage)
@@ -349,6 +398,7 @@ def register_agent_api(app: FastAPI) -> None:
         f"{AGENT_API_PREFIX}/instances/{{instance_id}}/stop": LifecycleInput,
         f"{AGENT_API_PREFIX}/instances/{{instance_id}}/restart": LifecycleInput,
         f"{AGENT_API_PREFIX}/instances/{{instance_id}}/rebuild": LifecycleInput,
+        f"{AGENT_API_PREFIX}/visibility/preview": VisibilityPreviewInput,
     }
     from fastapi.routing import APIRoute
 

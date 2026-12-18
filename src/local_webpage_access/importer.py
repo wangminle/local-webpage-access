@@ -443,6 +443,13 @@ class Importer:
         self.registry = registry
         self.scanner = scanner or Scanner()
 
+    def _precheck_import_visibility(self, visibility: Any) -> None:
+        """导入任何磁盘/网络副作用前校验显式/默认可见范围（旧工作区拒绝显式）。"""
+        if visibility is not None or getattr(self.config, "visibility", None) is not None:
+            from local_webpage_access.visibility_service import resolve_initial_visibility
+
+            resolve_initial_visibility(self.config, explicit=visibility)
+
     # ---- 主入口 ------------------------------------------------------------
 
     def import_zip(
@@ -454,6 +461,7 @@ class Importer:
         on_conflict: str = "rename",
         id_basis: str | None = None,
         visibility: Any = None,
+        source_identity: str | None = None,
     ) -> ImportResult:
         """导入一个 zip 包，返回 :class:`ImportResult`。
 
@@ -476,6 +484,7 @@ class Importer:
                 或 ``on_conflict="error"`` 时 slug 已被占用。
             PathError: 路径别名格式非法、命中保留字或已被占用。
         """
+        self._precheck_import_visibility(visibility)
         with import_activity_lock(self.ws):
             return self._import_zip_locked(
                 zip_path,
@@ -484,6 +493,7 @@ class Importer:
                 on_conflict=on_conflict,
                 id_basis=id_basis,
                 visibility=visibility,
+                _source_identity=source_identity,
             )
 
     def _import_zip_locked(
@@ -786,6 +796,7 @@ class Importer:
         ignore_alias_guard: bool = False,
         allow_source_change: bool = False,
         confirm_continue_public: bool = False,
+        source_identity: str | None = None,
     ) -> UpdateResult:
         """用新 zip 原地更新已存在的实例（IMP-009）。
 
@@ -847,7 +858,10 @@ class Importer:
 
             # W02.03：zip 原地更新必须以本次传入的规范化 zip 来源路径计算身份；
             # 旧的内部 original.zip 路径对同一实例恒定不变，会让换源守卫永不触发。
-            new_source_identity = source_identity_for("zip", path=str(Path(zip_path).resolve()))
+            # W10：调用方（如 AgentWorker 临时打包）已知真实源身份时优先采用。
+            new_source_identity = source_identity or source_identity_for(
+                "zip", path=str(Path(zip_path).resolve())
+            )
             guard = _visibility_update_guard(
                 self.registry,
                 instance_id,
@@ -1485,6 +1499,7 @@ class Importer:
 
         关联目录只是复制来源；运行根永远在 ``apps/<id>/current/``。
         """
+        self._precheck_import_visibility(visibility)
         with import_activity_lock(self.ws):
             return self._import_from_dir_locked(
                 source_dir,
@@ -1913,6 +1928,7 @@ class Importer:
             GitSourceError: URL / git / 克隆类闭集 errorKind。
             ZipImportError: 子目录不存在等导入管线错误。
         """
+        self._precheck_import_visibility(visibility)
         with import_activity_lock(self.ws):
             return self._import_from_git_locked(
                 url,

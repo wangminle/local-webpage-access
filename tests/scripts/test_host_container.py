@@ -231,6 +231,7 @@ def fake_runtime(monkeypatch):
 def test_host_container_success_generates_all_artifacts(
     workspace, registry, config, fake_runtime
 ) -> None:
+    config = config.model_copy(update={"lanIpStrategy": "manual", "manualLanIp": "192.168.1.50"})
     _seed_container_instance(workspace, registry, "api")
     manifest = host_container(workspace, config, registry, "api")
 

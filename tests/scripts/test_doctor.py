@@ -43,6 +43,51 @@ from local_webpage_access.init_workspace import init_workspace
 from local_webpage_access.paths import Workspace
 from local_webpage_access.registry import Registry
 
+# ---- merged imports ----
+import json
+from local_webpage_access import autostart as asm
+from local_webpage_access.doctor import check_restart_resilience
+from local_webpage_access.doctor import check_service_runtime_state
+from unittest.mock import MagicMock
+from local_webpage_access.host_bootstrap import ComponentNeed
+from local_webpage_access.host_bootstrap import DockerEngineState
+from local_webpage_access.host_bootstrap import DockerOfferResult
+from local_webpage_access.host_bootstrap import detect_caddy
+from local_webpage_access.host_bootstrap import detect_docker_compose
+from local_webpage_access.host_bootstrap import detect_docker_engine
+from local_webpage_access.host_bootstrap import plan_full_install
+from local_webpage_access.host_bootstrap import resolve_install_script
+from local_webpage_access.host_bootstrap import resolve_profile
+from local_webpage_access.host_bootstrap import run_full_bootstrap
+from local_webpage_access.host_bootstrap import should_offer_docker_install
+from local_webpage_access.host_bootstrap import maybe_offer_docker_install
+from local_webpage_access.version_requirements import MIN_CADDY_VERSION
+from local_webpage_access.version_requirements import MIN_COMPOSE_VERSION
+from local_webpage_access.version_requirements import MIN_DOCKER_VERSION
+import os
+import shlex
+from importlib.resources import files
+from local_webpage_access import setup as setup_mod
+from local_webpage_access.setup import format_setup_report
+from local_webpage_access.setup import render_setup_script
+from local_webpage_access.setup import run_setup
+from datetime import datetime
+from types import SimpleNamespace
+from local_webpage_access.config import default_config
+from local_webpage_access.doctor import check_service_version_drift
+from local_webpage_access.models import ContainerConfig
+from local_webpage_access.models import EntryConfig
+from local_webpage_access.models import InstanceManifest
+from local_webpage_access.models import Kind
+from local_webpage_access.models import ResourceProfile
+from local_webpage_access.models import Runtime
+from local_webpage_access.models import ServingMode
+from local_webpage_access.models import Status
+import sys
+import time
+from local_webpage_access import host_bootstrap
+from local_webpage_access.host_bootstrap import InstallPlanItem
+
 
 # ---- 辅助：可注入的假 runner / port checker --------------------------------
 
@@ -2272,3 +2317,2566 @@ def test_dev_server_fallback_check_skips_without_registry(env) -> None:
     ws, _config, _reg = env
     r = check_dev_server_fallback(ws, None)
     assert r.status == STATUS_SKIP
+
+
+def test_doctor_unknown_is_not_ok() -> None:
+    from local_webpage_access.doctor import STATUS_WARN, CheckResult, DoctorReport
+
+    report = DoctorReport(checks=[CheckResult("x", "unknown", "cannot tell")])
+    assert report.overall == "unknown"
+    assert report.overall != "ok"
+    warn = DoctorReport(checks=[CheckResult("x", STATUS_WARN, "w")])
+    assert warn.overall == "warn"
+
+
+# ---- merged from test_doctor_service_checks.py ----
+
+# ---- fixtures --------------------------------------------------------------
+
+
+@pytest.fixture()
+def workspace__doctor_service_checks(tmp_path: Path) -> Workspace:
+    ws = Workspace(tmp_path / "ws")
+    ws.ensure_workspace_dirs()
+    ws.config_path.write_text(
+        "managerPort: 17800\n"
+        "managerHost: 127.0.0.1\n"
+        "managerEnabled: true\n"
+        "portPool:\n"
+        "  start: 21000\n"
+        "  end: 21050\n"
+        "staticGateway: caddy\n",
+        encoding="utf-8",
+    )
+    return ws
+
+
+@pytest.fixture()
+def config__doctor_service_checks(workspace__doctor_service_checks: Workspace):
+    return load_config(workspace__doctor_service_checks)
+
+
+def _write_state(ws: Workspace, filename: str, payload: dict) -> None:
+    ws.run.mkdir(parents=True, exist_ok=True)
+    (ws.run / filename).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+def _proc__doctor_service_checks(returncode: int, stdout: str = "") -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr="")
+
+
+def _docker_runner(containers: dict[str, str] | None = None):
+    """docker 子命令 runner：ps 列容器名，inspect 返回 restart policy。"""
+
+    def runner(args: Sequence[str], **kwargs):  # noqa: ARG001
+        if args[:3] == ["docker", "ps", "--no-trunc"]:
+            names = "\n".join(containers or {})
+            return _proc__doctor_service_checks(0, names)
+        if args[:2] == ["docker", "inspect"]:
+            name = args[-1]
+            return _proc__doctor_service_checks(0, (containers or {}).get(name, "no"))
+        return _proc__doctor_service_checks(127)
+
+    return runner
+
+
+class _FakeBackend:
+    """假自启后端：单元文件按 installed 集合存在。
+
+    ``enabled`` 控制服务管理器层面的启用态（BUG-533：文件存在 ≠ enabled）；
+    缺省与 installed 相同，保持既有用例行为。
+    """
+
+    def __init__(self, installed: set[str], base: Path, enabled: set[str] | None = None) -> None:
+        self.installed = installed
+        self.enabled_set = set(installed) if enabled is None else enabled
+        self.base = base
+        base.mkdir(parents=True, exist_ok=True)
+        for name in installed:
+            (base / f"{name}.unit").write_text("unit", encoding="utf-8")
+
+    def unit_path(self, name: str) -> Path:
+        return self.base / f"{name}.unit"
+
+    def is_enabled(self, name: str, runner=None) -> bool:
+        return name in self.enabled_set
+
+
+# ---- 060.01 service_runtime_state -------------------------------------------
+
+
+def test_runtime_state_enabled_not_running_fails(workspace__doctor_service_checks, config__doctor_service_checks, monkeypatch) -> None:
+    _write_state(workspace__doctor_service_checks, "daemon.json", {"enabled": True})
+    _write_state(workspace__doctor_service_checks, "manager.json", {"enabled": True})
+    from local_webpage_access import daemon as daemon_mod
+    from local_webpage_access import gateway_service, manager_service
+
+    monkeypatch.setattr(daemon_mod, "is_running", lambda ws: False)
+    monkeypatch.setattr(manager_service, "is_running", lambda ws, cfg: False)
+    monkeypatch.setattr(gateway_service, "is_gateway_running", lambda ws, cfg: False)
+
+    result = check_service_runtime_state(workspace__doctor_service_checks, config__doctor_service_checks)
+    assert result.status == STATUS_FAIL
+    assert "daemon" in result.message and "manager" in result.message
+    assert "lwa daemon on" in (result.suggestion or "")
+    assert "lwa manager on" in (result.suggestion or "")
+
+
+def test_runtime_state_enabled_and_running_ok(workspace__doctor_service_checks, config__doctor_service_checks, monkeypatch) -> None:
+    # CHK-224#3：disabled+运行中会判残留 WARN，故凡 monkeypatch 为运行中的
+    # 服务都必须同时声明 enabled 意图，才是「enabled 且运行中 → OK」形态。
+    _write_state(workspace__doctor_service_checks, "daemon.json", {"enabled": True})
+    _write_state(workspace__doctor_service_checks, "manager.json", {"enabled": True})
+    _write_state(workspace__doctor_service_checks, "gateway.json", {"enabled": True})
+    from local_webpage_access import daemon as daemon_mod
+    from local_webpage_access import gateway_service, manager_service
+
+    monkeypatch.setattr(daemon_mod, "is_running", lambda ws: True)
+    monkeypatch.setattr(manager_service, "is_running", lambda ws, cfg: True)
+    monkeypatch.setattr(gateway_service, "is_gateway_running", lambda ws, cfg: True)
+
+    result = check_service_runtime_state(workspace__doctor_service_checks, config__doctor_service_checks)
+    assert result.status == STATUS_OK
+    assert "enabled 且运行中" in (result.detail or "")
+
+
+def test_runtime_state_disabled_intent_passes(workspace__doctor_service_checks, config__doctor_service_checks, monkeypatch) -> None:
+    """enabled=false → PASS + INFO「已按意图停用」，不误升 FAIL。"""
+    from local_webpage_access import daemon as daemon_mod
+    from local_webpage_access import gateway_service, manager_service
+
+    monkeypatch.setattr(daemon_mod, "is_running", lambda ws: False)
+    monkeypatch.setattr(manager_service, "is_running", lambda ws, cfg: False)
+    monkeypatch.setattr(gateway_service, "is_gateway_running", lambda ws, cfg: False)
+
+    result = check_service_runtime_state(workspace__doctor_service_checks, config__doctor_service_checks)
+    assert result.status == STATUS_OK
+    assert "已按意图停用" in (result.detail or "")
+
+
+def test_runtime_state_gateway_not_applicable(workspace__doctor_service_checks, monkeypatch) -> None:
+    workspace__doctor_service_checks.config_path.write_text(
+        workspace__doctor_service_checks.config_path.read_text(encoding="utf-8").replace(
+            "staticGateway: caddy", "staticGateway: builtin"
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_config(workspace__doctor_service_checks)
+    result = check_service_runtime_state(workspace__doctor_service_checks, cfg)
+    assert result.status == STATUS_OK
+    assert "不适用" in (result.detail or "")
+
+
+# ---- 060.02 restart_resilience ----------------------------------------------
+
+
+def test_resilience_no_units_warns_with_full_command(
+    workspace__doctor_service_checks, config__doctor_service_checks, monkeypatch, tmp_path
+) -> None:
+    """事故形态：enabled 服务 + 未装任何自启单元 → WARN + 完整修复命令。"""
+    _write_state(workspace__doctor_service_checks, "daemon.json", {"enabled": True})
+    backend = _FakeBackend(set(), tmp_path / "units")
+    monkeypatch.setattr(asm, "detect_platform", lambda: asm.PLATFORM_LINUX)
+    monkeypatch.setattr(asm, "select_backend", lambda *a, **k: backend)
+    monkeypatch.setattr(asm, "linger_enabled", lambda **k: False)
+
+    monkeypatch.setattr("local_webpage_access.doctor._default_runner", _docker_runner())
+    result = check_restart_resilience(workspace__doctor_service_checks, config__doctor_service_checks)
+    assert result.status == STATUS_WARN
+    assert "lwa autostart install --with-caddy --linger" in (result.suggestion or "")
+
+
+def test_resilience_gateway_unit_missing_warns(workspace__doctor_service_checks, config__doctor_service_checks, monkeypatch, tmp_path) -> None:
+    """caddy 在用但 gateway 单元缺失（缺 --with-caddy 的形态）→ WARN。"""
+    _write_state(workspace__doctor_service_checks, "daemon.json", {"enabled": True})
+    _write_state(workspace__doctor_service_checks, "gateway.json", {"enabled": True})
+    backend = _FakeBackend({"daemon"}, tmp_path / "units")
+    monkeypatch.setattr(asm, "detect_platform", lambda: asm.PLATFORM_LINUX)
+    monkeypatch.setattr(asm, "select_backend", lambda *a, **k: backend)
+    monkeypatch.setattr(asm, "linger_enabled", lambda **k: True)
+
+    monkeypatch.setattr("local_webpage_access.doctor._default_runner", _docker_runner())
+    result = check_restart_resilience(workspace__doctor_service_checks, config__doctor_service_checks)
+    assert result.status == STATUS_WARN
+    assert "--with-caddy" in (result.suggestion or "")
+    # CHK-224#1：逐项差集文案，缺 gateway 单元时点名 gateway + 别名入口失效
+    assert "gateway" in (result.detail or "")
+    assert "别名入口会失效" in (result.detail or "")
+
+
+def test_resilience_no_linger_warns(workspace__doctor_service_checks, config__doctor_service_checks, monkeypatch, tmp_path) -> None:
+    _write_state(workspace__doctor_service_checks, "daemon.json", {"enabled": True})
+    backend = _FakeBackend({"daemon"}, tmp_path / "units")
+    monkeypatch.setattr(asm, "detect_platform", lambda: asm.PLATFORM_LINUX)
+    monkeypatch.setattr(asm, "select_backend", lambda *a, **k: backend)
+    monkeypatch.setattr(asm, "linger_enabled", lambda **k: False)
+
+    monkeypatch.setattr("local_webpage_access.doctor._default_runner", _docker_runner())
+    result = check_restart_resilience(workspace__doctor_service_checks, config__doctor_service_checks)
+    assert result.status == STATUS_WARN
+    assert "enable-linger" in (result.suggestion or "")
+
+
+def test_resilience_container_policy_mismatch_warns(
+    workspace__doctor_service_checks, config__doctor_service_checks, monkeypatch, tmp_path
+) -> None:
+    _write_state(workspace__doctor_service_checks, "daemon.json", {"enabled": True})
+    backend = _FakeBackend({"daemon"}, tmp_path / "units")
+    monkeypatch.setattr(asm, "detect_platform", lambda: asm.PLATFORM_LINUX)
+    monkeypatch.setattr(asm, "select_backend", lambda *a, **k: backend)
+    monkeypatch.setattr(asm, "linger_enabled", lambda **k: True)
+
+    monkeypatch.setattr(
+        "local_webpage_access.doctor._default_runner",
+        _docker_runner({"lwa-v1": "no", "lwa-ok": "unless-stopped"}),
+    )
+    result = check_restart_resilience(workspace__doctor_service_checks, config__doctor_service_checks)
+    assert result.status == STATUS_WARN
+    assert "lwa-v1" in (result.detail or "")
+
+
+def test_resilience_all_green_no_warn(workspace__doctor_service_checks, config__doctor_service_checks, monkeypatch, tmp_path) -> None:
+    """全绿环境：单元齐 + linger + 策略符合 → OK，不引入噪声。"""
+    _write_state(workspace__doctor_service_checks, "daemon.json", {"enabled": True})
+    _write_state(workspace__doctor_service_checks, "manager.json", {"enabled": True})
+    _write_state(workspace__doctor_service_checks, "gateway.json", {"enabled": True})
+    backend = _FakeBackend({"daemon", "manager", "gateway"}, tmp_path / "units")
+    monkeypatch.setattr(asm, "detect_platform", lambda: asm.PLATFORM_LINUX)
+    monkeypatch.setattr(asm, "select_backend", lambda *a, **k: backend)
+    monkeypatch.setattr(asm, "linger_enabled", lambda **k: True)
+
+    monkeypatch.setattr(
+        "local_webpage_access.doctor._default_runner", _docker_runner({"lwa-v1": "unless-stopped"})
+    )
+    result = check_restart_resilience(workspace__doctor_service_checks, config__doctor_service_checks)
+    assert result.status == STATUS_OK
+
+
+def test_resilience_unit_installed_but_disabled_warns(
+    workspace__doctor_service_checks, config__doctor_service_checks, monkeypatch, tmp_path
+) -> None:
+    """BUG-533：单元文件存在但未被服务管理器启用 → WARN，不得报 OK。"""
+    _write_state(workspace__doctor_service_checks, "daemon.json", {"enabled": True})
+    _write_state(workspace__doctor_service_checks, "manager.json", {"enabled": True})
+    _write_state(workspace__doctor_service_checks, "gateway.json", {"enabled": True})
+    # 三份单元文件都在，但全部 disabled（实证事故形态）
+    backend = _FakeBackend({"daemon", "manager", "gateway"}, tmp_path / "units", enabled=set())
+    monkeypatch.setattr(asm, "detect_platform", lambda: asm.PLATFORM_LINUX)
+    monkeypatch.setattr(asm, "select_backend", lambda *a, **k: backend)
+    monkeypatch.setattr(asm, "linger_enabled", lambda **k: True)
+
+    monkeypatch.setattr(
+        "local_webpage_access.doctor._default_runner", _docker_runner({"lwa-v1": "unless-stopped"})
+    )
+    result = check_restart_resilience(workspace__doctor_service_checks, config__doctor_service_checks)
+    assert result.status == STATUS_WARN
+    assert "未被服务管理器启用" in (result.detail or "")
+    assert "lwa autostart enable" in (result.suggestion or "")
+
+
+def test_resilience_bare_process_stays_warn_not_fail(
+    workspace__doctor_service_checks, config__doctor_service_checks, monkeypatch, tmp_path
+) -> None:
+    """裸进程是合法模式：enabled + 无单元只 WARN，不升 FAIL。"""
+    _write_state(workspace__doctor_service_checks, "daemon.json", {"enabled": True})
+    backend = _FakeBackend(set(), tmp_path / "units")
+    monkeypatch.setattr(asm, "detect_platform", lambda: asm.PLATFORM_LINUX)
+    monkeypatch.setattr(asm, "select_backend", lambda *a, **k: backend)
+
+    monkeypatch.setattr("local_webpage_access.doctor._default_runner", _docker_runner())
+    result = check_restart_resilience(workspace__doctor_service_checks, config__doctor_service_checks)
+    assert result.status == STATUS_WARN
+
+
+# ---- 060.03 接入主报告 -------------------------------------------------------
+
+
+def test_run_doctor_includes_new_checks(workspace__doctor_service_checks, config__doctor_service_checks, monkeypatch) -> None:
+    """两项新检查进入默认 doctor 报告。"""
+    monkeypatch.setattr(
+        "local_webpage_access.doctor.check_service_runtime_state",
+        lambda ws, cfg: type("R", (), {"name": "service_runtime_state", "status": STATUS_OK})(),
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.doctor.check_restart_resilience",
+        lambda ws, cfg, **k: type("R", (), {"name": "restart_resilience", "status": STATUS_WARN})(),
+    )
+    report = run_doctor(workspace__doctor_service_checks, config__doctor_service_checks, runner=_docker_runner())
+    names = [c.name for c in report.checks]
+    assert "service_runtime_state" in names
+    assert "restart_resilience" in names
+
+
+# ---- CHK-224 复核修复 -------------------------------------------------------
+
+
+def test_resilience_partial_install_warns_missing_manager(
+    workspace__doctor_service_checks, config__doctor_service_checks, monkeypatch, tmp_path
+) -> None:
+    """CHK-224#1：daemon+manager enabled 但只装了 daemon 单元 → WARN（不误报 OK）。"""
+    _write_state(workspace__doctor_service_checks, "daemon.json", {"enabled": True})
+    _write_state(workspace__doctor_service_checks, "manager.json", {"enabled": True})
+    backend = _FakeBackend({"daemon"}, tmp_path / "units")
+    monkeypatch.setattr(asm, "detect_platform", lambda: asm.PLATFORM_LINUX)
+    monkeypatch.setattr(asm, "select_backend", lambda *a, **k: backend)
+    monkeypatch.setattr(asm, "linger_enabled", lambda **k: True)
+
+    monkeypatch.setattr("local_webpage_access.doctor._default_runner", _docker_runner())
+    result = check_restart_resilience(workspace__doctor_service_checks, config__doctor_service_checks)
+    assert result.status == STATUS_WARN
+    assert "manager" in (result.detail or "")
+    assert "缺自启单元" in (result.detail or "")
+    assert "lwa autostart install --with-caddy --linger" in (result.suggestion or "")
+
+
+def test_resilience_missing_daemon_unit_warns_even_if_gateway_present(
+    workspace__doctor_service_checks, config__doctor_service_checks, monkeypatch, tmp_path
+) -> None:
+    """差集对任一 enabled 服务生效（反向：缺 daemon 单元也告警）。"""
+    _write_state(workspace__doctor_service_checks, "daemon.json", {"enabled": True})
+    _write_state(workspace__doctor_service_checks, "gateway.json", {"enabled": True})
+    backend = _FakeBackend({"gateway"}, tmp_path / "units")
+    monkeypatch.setattr(asm, "detect_platform", lambda: asm.PLATFORM_LINUX)
+    monkeypatch.setattr(asm, "select_backend", lambda *a, **k: backend)
+    monkeypatch.setattr(asm, "linger_enabled", lambda **k: True)
+
+    monkeypatch.setattr("local_webpage_access.doctor._default_runner", _docker_runner())
+    result = check_restart_resilience(workspace__doctor_service_checks, config__doctor_service_checks)
+    assert result.status == STATUS_WARN
+    assert "daemon" in (result.detail or "")
+
+
+def test_runtime_state_disabled_but_running_warns_residual(workspace__doctor_service_checks, config__doctor_service_checks, monkeypatch) -> None:
+    """CHK-224#3：已停用但进程仍在（残留）→ WARN，不假绿。"""
+    from local_webpage_access import daemon as daemon_mod
+    from local_webpage_access import gateway_service, manager_service
+
+    monkeypatch.setattr(daemon_mod, "is_running", lambda ws: True)  # 残留
+    monkeypatch.setattr(manager_service, "is_running", lambda ws, cfg: False)
+    monkeypatch.setattr(gateway_service, "is_gateway_running", lambda ws, cfg: False)
+
+    result = check_service_runtime_state(workspace__doctor_service_checks, config__doctor_service_checks)
+    assert result.status == STATUS_WARN
+    assert "daemon" in result.message
+    assert "残留" in result.message
+    assert "lwa daemon off" in (result.suggestion or "")
+
+
+def test_runtime_state_fail_takes_precedence_over_residual(workspace__doctor_service_checks, config__doctor_service_checks, monkeypatch) -> None:
+    """同时存在 enabled 未运行与残留进程：FAIL 优先（更严重的故障先报）。"""
+    _write_state(workspace__doctor_service_checks, "manager.json", {"enabled": True})
+    from local_webpage_access import daemon as daemon_mod
+    from local_webpage_access import gateway_service, manager_service
+
+    monkeypatch.setattr(daemon_mod, "is_running", lambda ws: True)  # daemon 残留
+    monkeypatch.setattr(manager_service, "is_running", lambda ws, cfg: False)  # enabled 未运行
+    monkeypatch.setattr(gateway_service, "is_gateway_running", lambda ws, cfg: False)
+
+    result = check_service_runtime_state(workspace__doctor_service_checks, config__doctor_service_checks)
+    assert result.status == STATUS_FAIL
+    assert "manager" in result.message
+    assert "残留" in (result.detail or "")
+
+
+# ---- CHK-225（外部复核）修复回归 ---------------------------------------------
+
+
+def test_restart_resilience_decoupled_from_injected_runner() -> None:
+    """CHK-225 高③④：check_restart_resilience 不再接收注入 runner。
+
+    doctor 侧注入 runner 约定为单参数签名；autostart 后端/linger/docker 探测
+    需要 kwargs（capture_output 等）。透传会让 TypeError 被兜底 except 吞掉，
+    检查退化为死代码或恒定 WARN。此测试锁定解耦契约，防回归。
+    """
+    import inspect
+
+    params = inspect.signature(check_restart_resilience).parameters
+    assert "runner" not in params, "不得重新引入 runner 透传（单参签名不兼容 kwargs 探测）"
+
+
+def test_run_doctor_with_single_arg_runner_keeps_resilience_alive(
+    workspace__doctor_service_checks, config__doctor_service_checks, monkeypatch
+) -> None:
+    """单参数注入 runner（test_doctor 既有约定）下 run_doctor 不炸、韧性检查在。"""
+    from local_webpage_access.doctor import run_doctor
+
+    def single_arg_runner(args):
+        import subprocess as sp
+
+        return sp.CompletedProcess(args=args, returncode=127, stdout="", stderr="not found")
+
+    report = run_doctor(workspace__doctor_service_checks, config__doctor_service_checks, runner=single_arg_runner)
+    names = [c.name for c in report.checks]
+    assert "restart_resilience" in names
+    assert "service_runtime_state" in names
+
+
+# ---- merged from test_host_bootstrap.py ----
+
+def _proc__host_bootstrap(returncode: int, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+def test_resolve_install_script_docker_linux() -> None:
+    path = resolve_install_script("docker", "linux")
+    assert path.is_file()
+    assert path.name == "install-docker-linux.sh"
+
+
+def test_resolve_install_script_docker_macos() -> None:
+    path = resolve_install_script("docker", "macos")
+    assert path.is_file()
+    assert path.name == "install-docker-macos.sh"
+
+
+def test_resolve_install_script_caddy() -> None:
+    assert resolve_install_script("caddy", "linux").name == "install-caddy-linux.sh"
+    assert resolve_install_script("caddy", "macos").name == "install-caddy-macos.sh"
+
+
+def test_resolve_install_script_wsl_uses_linux() -> None:
+    assert resolve_install_script("docker", "wsl").name == "install-docker-linux.sh"
+
+
+def test_resolve_install_script_outlives_temporary_resource(tmp_path: Path, monkeypatch) -> None:
+    import contextlib
+    from local_webpage_access import host_bootstrap
+
+    extracted = tmp_path / "scripts" / "install-docker-linux.sh"
+    extracted.parent.mkdir(parents=True)
+    extracted.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+
+    @contextlib.contextmanager
+    def temporary_resource(_candidate):
+        extracted.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        yield extracted
+        extracted.unlink()
+
+    base_path = type(host_bootstrap.Path())
+
+    class ResourcePath(base_path):
+        def is_file(self) -> bool:
+            if str(self).endswith("local_webpage_access/scripts/install-docker-linux.sh"):
+                return False
+            return super().is_file()
+
+    monkeypatch.setattr(host_bootstrap, "Path", ResourcePath)
+    monkeypatch.setattr(host_bootstrap.Path, "home", lambda: tmp_path / "home")
+    monkeypatch.setattr(
+        host_bootstrap.resources,
+        "files",
+        lambda _package: tmp_path,
+    )
+    monkeypatch.setattr(host_bootstrap.resources, "as_file", temporary_resource)
+    path = host_bootstrap.resolve_install_script("docker", "linux")
+    assert path.is_file()
+    assert path.read_text(encoding="utf-8") == "#!/bin/sh\necho ok\n"
+    path.write_text("poisoned", encoding="utf-8")
+    extracted.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    repaired = host_bootstrap.resolve_install_script("docker", "linux")
+    assert repaired.read_text(encoding="utf-8") == "#!/bin/sh\necho ok\n"
+    assert repaired.parent.stat().st_mode & 0o777 == 0o700
+    repaired.chmod(0o666)
+    repaired.write_text("poisoned-world", encoding="utf-8")
+    extracted.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    repaired_mode = host_bootstrap.resolve_install_script("docker", "linux")
+    assert repaired_mode.read_text(encoding="utf-8") == "#!/bin/sh\necho ok\n"
+    assert repaired_mode.stat().st_mode & 0o077 == 0
+
+
+def test_resolve_profile_default_when_neither() -> None:
+    assert resolve_profile(default=False, full=False) == "default"
+
+
+def test_resolve_profile_rejects_both() -> None:
+    with pytest.raises(ValueError, match="互斥"):
+        resolve_profile(default=True, full=True)
+
+
+def test_resolve_profile_full() -> None:
+    assert resolve_profile(default=False, full=True) == "full"
+
+
+def test_detect_docker_engine_missing(monkeypatch) -> None:
+    monkeypatch.setattr("local_webpage_access.host_bootstrap.shutil.which", lambda _: None)
+    state = detect_docker_engine(runner=lambda _: _proc__host_bootstrap(127))
+    assert state.status == "missing"
+    assert should_offer_docker_install(state) is True
+
+
+def test_detect_docker_engine_daemon_down(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.shutil.which", lambda cmd: "/usr/bin/docker"
+    )
+
+    def runner(args):
+        if args[-1] == "{{.Client.Version}}":
+            return _proc__host_bootstrap(0, "29.1.0\n")
+        return _proc__host_bootstrap(1, stderr="Cannot connect to the Docker daemon")
+
+    state = detect_docker_engine(runner=runner)
+    assert state.status == "daemon_down"
+    assert should_offer_docker_install(state) is False
+
+
+def test_detect_docker_engine_outdated(monkeypatch) -> None:
+    monkeypatch.setattr("local_webpage_access.host_bootstrap.shutil.which", lambda _: "/bin/docker")
+
+    def runner(args):
+        if "Server" in args[-1]:
+            return _proc__host_bootstrap(0, "27.0.0\n")
+        return _proc__host_bootstrap(0, "27.0.0\n")
+
+    state = detect_docker_engine(runner=runner)
+    assert state.status == "outdated"
+    assert state.version == "27.0.0"
+    assert should_offer_docker_install(state) is False  # 询问升级路径，不默认重装
+
+
+def test_detect_docker_engine_ok(monkeypatch) -> None:
+    monkeypatch.setattr("local_webpage_access.host_bootstrap.shutil.which", lambda _: "/bin/docker")
+
+    def runner(args):
+        return _proc__host_bootstrap(0, f"{MIN_DOCKER_VERSION}\n")
+
+    state = detect_docker_engine(runner=runner)
+    assert state.status == "ok"
+    assert should_offer_docker_install(state) is False
+
+
+def test_detect_compose_and_caddy(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.shutil.which",
+        lambda cmd: "/bin/caddy" if cmd == "caddy" else "/bin/docker",
+    )
+
+    def runner(args):
+        if args[:3] == ["docker", "compose", "version"]:
+            return _proc__host_bootstrap(0, f"{MIN_COMPOSE_VERSION}\n")
+        if args[0] == "caddy":
+            return _proc__host_bootstrap(0, f"v{MIN_CADDY_VERSION}\n")
+        return _proc__host_bootstrap(127)
+
+    assert detect_docker_compose(runner=runner).status == "ok"
+    assert detect_caddy(runner=runner).status == "ok"
+
+
+def test_plan_full_install_lists_missing(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.detect_docker_engine",
+        lambda **_: DockerEngineState(status="missing"),
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.detect_docker_compose",
+        lambda **_: ComponentNeed(name="compose", status="missing"),
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.detect_caddy",
+        lambda **_: ComponentNeed(name="caddy", status="missing"),
+    )
+    plan = plan_full_install(platform="linux")
+    kinds = [p.kind for p in plan]
+    assert "docker" in kinds
+    assert "caddy" in kinds
+
+
+def test_run_full_bootstrap_requires_yes_without_tty(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.plan_full_install",
+        lambda **_: [MagicMock(kind="docker", script=Path("/tmp/x.sh"), reason="missing")],
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap._stdin_is_interactive",
+        lambda: False,
+    )
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return _proc__host_bootstrap(0)
+
+    result = run_full_bootstrap(
+        platform="linux",
+        yes=False,
+        confirm=None,
+        runner=fake_run,
+        workspace_root=tmp_path,
+    )
+    assert result.ok is False
+    assert result.skipped_no_confirm is True
+    assert calls == []
+
+
+def test_run_full_bootstrap_yes_runs_scripts(monkeypatch, tmp_path: Path) -> None:
+    from local_webpage_access.capability import CapabilityReport
+
+    script = tmp_path / "install-docker-linux.sh"
+    script.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.plan_full_install",
+        lambda **_: [type("P", (), {"kind": "docker", "script": script, "reason": "missing"})()],
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.detect_docker_engine",
+        lambda **_: DockerEngineState(status="ok", version=MIN_DOCKER_VERSION),
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.detect_docker_compose",
+        lambda **_: ComponentNeed(name="compose", status="ok", version=MIN_COMPOSE_VERSION),
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.detect_caddy",
+        lambda **_: ComponentNeed(name="caddy", status="ok", version=MIN_CADDY_VERSION),
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap._try_start_backends_for_capability",
+        lambda *_a, **_k: None,
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.capability.collect_capability_report",
+        lambda **_: CapabilityReport(profile="full", overall="ready"),
+    )
+    ran: list[Path] = []
+
+    def fake_run(cmd, **kwargs):
+        ran.append(Path(cmd[1]))
+        return _proc__host_bootstrap(0)
+
+    result = run_full_bootstrap(
+        platform="linux",
+        yes=True,
+        confirm=lambda _msg: False,
+        runner=fake_run,
+        workspace_root=tmp_path,
+    )
+    assert result.ok is True
+    assert ran == [script]
+
+
+def test_run_full_bootstrap_requires_initialized_workspace(monkeypatch) -> None:
+    """BUG-248：没有工作区时不得以 components-only 结果假报 Full ready。"""
+    called = {"plan": False}
+
+    def fake_plan(**kwargs):
+        called["plan"] = True
+        return []
+
+    monkeypatch.setattr("local_webpage_access.host_bootstrap.plan_full_install", fake_plan)
+    result = run_full_bootstrap(platform="linux", yes=True, workspace_root=None)
+    assert result.ok is False
+    assert result.overall == "unready"
+    assert result.exit_code == 1
+    assert called["plan"] is False
+    assert any("先执行 lwa init" in msg for msg in result.messages)
+
+
+def test_run_full_bootstrap_resume_reinstalls_missing_components(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """BUG-242：已记 components_installed 但组件缺失时 resume 必须重装。"""
+    from local_webpage_access.capability import CapabilityReport, save_profile_state
+
+    script = tmp_path / "install-caddy-linux.sh"
+    script.write_text("#!/bin/sh\n", encoding="utf-8")
+    save_profile_state(
+        tmp_path,
+        {
+            "profile": "full",
+            "completedSteps": ["components_installed"],
+        },
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.plan_full_install",
+        lambda **_: [type("P", (), {"kind": "caddy", "script": script, "reason": "missing"})()],
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.detect_docker_engine",
+        lambda **_: DockerEngineState(status="ok", version=MIN_DOCKER_VERSION),
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.detect_docker_compose",
+        lambda **_: ComponentNeed(name="compose", status="ok", version=MIN_COMPOSE_VERSION),
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.detect_caddy",
+        lambda **_: ComponentNeed(name="caddy", status="ok", version=MIN_CADDY_VERSION),
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap._try_start_backends_for_capability",
+        lambda *_a, **_k: None,
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.capability.collect_capability_report",
+        lambda **_: CapabilityReport(profile="full", overall="ready"),
+    )
+    ran: list[Path] = []
+    result = run_full_bootstrap(
+        platform="linux",
+        yes=True,
+        resume=True,
+        workspace_root=tmp_path,
+        runner=lambda cmd, **_: ran.append(Path(cmd[1])) or _proc__host_bootstrap(0),
+    )
+    assert result.ok is True
+    assert ran == [script]
+
+
+def test_run_full_bootstrap_rejects_without_backend_capability_loop(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """BUG-234：有工作区时不得仅凭 CLI Docker/Caddy 二进制假绿成功退出。"""
+    from local_webpage_access.capability import CapabilityReport
+    from local_webpage_access.config import example_config_text
+    from local_webpage_access.paths import Workspace
+
+    ws = Workspace(tmp_path)
+    ws.ensure_workspace_dirs()
+    ws.config_path.write_text(example_config_text(), encoding="utf-8")
+
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.plan_full_install",
+        lambda **_: [],
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.detect_docker_engine",
+        lambda **_: DockerEngineState(status="ok", version=MIN_DOCKER_VERSION),
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.detect_docker_compose",
+        lambda **_: ComponentNeed(name="compose", status="ok", version=MIN_COMPOSE_VERSION),
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.detect_caddy",
+        lambda **_: ComponentNeed(name="caddy", status="ok", version=MIN_CADDY_VERSION),
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.capability.probe_docker_access_state",
+        lambda: "ready",
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap._try_start_backends_for_capability",
+        lambda *_a, **_k: None,
+    )
+    # CLI ready，但 manager/daemon/gateway 仍 unknown → overall unready
+    monkeypatch.setattr(
+        "local_webpage_access.capability.collect_capability_report",
+        lambda **kwargs: CapabilityReport(
+            profile="full",
+            overall="unready",
+            cli_docker_access="ready",
+            caddy_binary="ready",
+            manager_docker_access="unknown",
+            daemon_docker_access="unknown",
+            gateway_access="unknown",
+            action="启动 manager/daemon 后 resume",
+        ),
+    )
+
+    result = run_full_bootstrap(
+        platform="linux",
+        yes=True,
+        workspace_root=tmp_path,
+        runner=lambda *a, **k: _proc__host_bootstrap(0),
+    )
+    assert result.ok is False
+    assert result.exit_code == 1
+    assert result.overall == "unready"
+    assert any("强制闭环" in m or "能力验收未通过" in m for m in result.messages)
+    from local_webpage_access.config import load_config
+
+    assert load_config(ws).profile == "default"
+
+
+def test_persist_full_config_only_writes_profile_when_ready(tmp_path: Path) -> None:
+    """BUG-305：验收失败时不得把 profile 持久化为 full。"""
+    from local_webpage_access.config import example_config_text, load_config
+    from local_webpage_access.host_bootstrap import _persist_full_config
+    from local_webpage_access.paths import Workspace
+
+    ws = Workspace(tmp_path)
+    ws.ensure_workspace_dirs()
+    ws.config_path.write_text(example_config_text(), encoding="utf-8")
+    assert load_config(ws).profile == "default"
+
+    _persist_full_config(tmp_path, "lwa", ready=False)
+    assert load_config(ws).profile == "default"
+
+    _persist_full_config(tmp_path, "lwa", ready=True)
+    assert load_config(ws).profile == "full"
+
+
+def test_maybe_offer_propagates_script_failure(monkeypatch, tmp_path: Path) -> None:
+    """BUG-197：脚本非零退出时 script_ok=False。"""
+    script = tmp_path / "install-docker-linux.sh"
+    script.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.detect_docker_engine",
+        lambda **_: DockerEngineState(status="missing"),
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.resolve_install_script",
+        lambda *a, **k: script,
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap._stdin_is_interactive",
+        lambda: False,
+    )
+
+    def fake_run(cmd, **kwargs):
+        return _proc__host_bootstrap(1)
+
+    result = maybe_offer_docker_install(install_docker=True, runner=fake_run)
+    assert isinstance(result, DockerOfferResult)
+    assert result.attempted is True
+    assert result.script_ok is False
+    assert result.recheck_ok is False
+
+
+def test_maybe_offer_script_failure_includes_stderr(monkeypatch, tmp_path: Path) -> None:
+    """审查 L5：Docker 安装脚本失败须带回 stderr，便于排障。"""
+    script = tmp_path / "install-docker-linux.sh"
+    script.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.detect_docker_engine",
+        lambda **_: DockerEngineState(status="missing"),
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.resolve_install_script",
+        lambda *a, **k: script,
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap._stdin_is_interactive",
+        lambda: False,
+    )
+
+    def fake_run(cmd, **kwargs):
+        return _proc__host_bootstrap(1, stderr="apt-get: package not found")
+
+    result = maybe_offer_docker_install(install_docker=True, runner=fake_run)
+    joined = "\n".join(result.messages)
+    assert "exit 1" in joined
+    assert "apt-get: package not found" in joined
+
+
+def test_run_full_bootstrap_script_failure_includes_stderr(monkeypatch, tmp_path: Path) -> None:
+    """审查 L5：full bootstrap 脚本失败消息须含 stderr 摘要。"""
+    script = tmp_path / "install-caddy-linux.sh"
+    script.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.plan_full_install",
+        lambda **_: [type("P", (), {"kind": "caddy", "script": script, "reason": "missing"})()],
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap._stdin_is_interactive",
+        lambda: False,
+    )
+
+    def fake_run(cmd, **kwargs):
+        return _proc__host_bootstrap(7, stderr="caddy: unsupported distro")
+
+    result = run_full_bootstrap(
+        platform="linux",
+        yes=True,
+        confirm=None,
+        runner=fake_run,
+        workspace_root=tmp_path,
+    )
+    assert result.ok is False
+    joined = "\n".join(result.messages)
+    assert "脚本失败" in joined
+    assert "exit 7" in joined
+    assert "caddy: unsupported distro" in joined
+
+
+def test_maybe_offer_rechecks_after_success(monkeypatch, tmp_path: Path) -> None:
+    """BUG-197：脚本成功后复检 Engine/Compose。"""
+    script = tmp_path / "install-docker-linux.sh"
+    script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    states = iter(
+        [
+            DockerEngineState(status="missing"),
+            DockerEngineState(status="ok", version=MIN_DOCKER_VERSION),
+        ]
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.detect_docker_engine",
+        lambda **_: next(states),
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.detect_docker_compose",
+        lambda **_: ComponentNeed(name="compose", status="ok", version=MIN_COMPOSE_VERSION),
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.resolve_install_script",
+        lambda *a, **k: script,
+    )
+
+    result = maybe_offer_docker_install(install_docker=True, runner=lambda *a, **k: _proc__host_bootstrap(0))
+    assert result.attempted is True
+    assert result.script_ok is True
+    assert result.recheck_ok is True
+
+
+# ---- issue #29：resume 验收遇后台 Docker 缓存未就绪时触发即时重探 -------------
+
+
+def _patch_full_bootstrap_components_ok(monkeypatch) -> None:
+    """公共 mock：组件全部就绪、无需安装、后台拉起短路。"""
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.plan_full_install",
+        lambda **_: [],
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.detect_docker_engine",
+        lambda **_: DockerEngineState(status="ok", version=MIN_DOCKER_VERSION),
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.detect_docker_compose",
+        lambda **_: ComponentNeed(name="compose", status="ok", version=MIN_COMPOSE_VERSION),
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap.detect_caddy",
+        lambda **_: ComponentNeed(name="caddy", status="ok", version=MIN_CADDY_VERSION),
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.capability.probe_docker_access_state",
+        lambda: "ready",
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap._try_start_backends_for_capability",
+        lambda *_a, **_k: None,
+    )
+
+
+def _write_minimal_workspace(tmp_path: Path) -> None:
+    from local_webpage_access.config import example_config_text
+    from local_webpage_access.paths import Workspace
+
+    ws = Workspace(tmp_path)
+    ws.ensure_workspace_dirs()
+    ws.config_path.write_text(example_config_text(), encoding="utf-8")
+
+
+def test_run_full_bootstrap_resume_triggers_manager_refresh(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """issue #29：CLI ready 而 manager/daemon 缓存 daemon_unavailable 时，
+    resume 须触发 manager 即时重探并等 daemon 快探收敛后复验为 ready。"""
+    from local_webpage_access.capability import CapabilityReport, load_profile_state
+
+    _write_minimal_workspace(tmp_path)
+    _patch_full_bootstrap_components_ok(monkeypatch)
+
+    reports = iter(
+        [
+            CapabilityReport(
+                profile="full",
+                overall="unready",
+                cli_docker_access="ready",
+                manager_docker_access="daemon_unavailable",
+                daemon_docker_access="daemon_unavailable",
+                caddy_binary="ready",
+                caddy_runtime="ready",
+                caddy_owner="lwa_service_user",
+                caddy_workspace_access="ready",
+                gateway_access="ready",
+                action="执行：lwa doctor --profile full 与 lwa setup --full --resume",
+            ),
+            CapabilityReport(
+                profile="full",
+                overall="ready",
+                cli_docker_access="ready",
+                manager_docker_access="ready",
+                daemon_docker_access="ready",
+                caddy_binary="ready",
+                caddy_runtime="ready",
+                caddy_owner="lwa_service_user",
+                caddy_workspace_access="ready",
+                gateway_access="ready",
+            ),
+        ]
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.capability.collect_capability_report",
+        lambda **_: next(reports),
+    )
+    called: dict[str, bool] = {"refresh": False, "await": False}
+
+    def fake_refresh(root, messages):  # noqa: ANN001, ANN202
+        called["refresh"] = True
+        messages.append("已触发本机 manager 即时能力重探（/api/capability?refresh=true）。")
+        return True
+
+    def fake_await(root, **kwargs):  # noqa: ANN001, ANN202
+        called["await"] = True
+        return True
+
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap._request_manager_capability_refresh",
+        fake_refresh,
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap._await_daemon_capability_ready",
+        fake_await,
+    )
+
+    result = run_full_bootstrap(
+        platform="linux",
+        yes=True,
+        resume=True,
+        workspace_root=tmp_path,
+        runner=lambda *a, **k: _proc__host_bootstrap(0),
+    )
+    assert result.ok is True
+    assert result.exit_code == 0
+    assert result.overall == "ready"
+    assert called["refresh"] is True
+    assert called["await"] is True
+    assert any("即时能力重探" in m for m in result.messages)
+    # 验收通过后持久化状态不得残留旧建议文案
+    assert load_profile_state(tmp_path).get("action") is None
+
+
+def test_run_full_bootstrap_resume_refresh_failure_keeps_real_blocker(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """issue #29：manager 重探触发失败时不空转，按原缓存给出真实失败原因。"""
+    from local_webpage_access.capability import CapabilityReport
+
+    _write_minimal_workspace(tmp_path)
+    _patch_full_bootstrap_components_ok(monkeypatch)
+    monkeypatch.setattr(
+        "local_webpage_access.capability.collect_capability_report",
+        lambda **_: CapabilityReport(
+            profile="full",
+            overall="unready",
+            cli_docker_access="ready",
+            manager_docker_access="daemon_unavailable",
+            daemon_docker_access="daemon_unavailable",
+            caddy_binary="ready",
+            caddy_runtime="ready",
+            caddy_owner="lwa_service_user",
+            caddy_workspace_access="ready",
+            gateway_access="ready",
+            action="执行：lwa doctor --profile full 与 lwa setup --full --resume",
+        ),
+    )
+
+    def fake_refresh(root, messages):  # noqa: ANN001, ANN202
+        messages.append("触发 manager 能力重探未成功（继续按缓存验收）：connection refused")
+        return False
+
+    def no_await(root, **kwargs):  # noqa: ANN001, ANN202
+        raise AssertionError("manager 重探未触发时不应等待 daemon 缓存")
+
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap._request_manager_capability_refresh",
+        fake_refresh,
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap._await_daemon_capability_ready",
+        no_await,
+    )
+
+    result = run_full_bootstrap(
+        platform="linux",
+        yes=True,
+        resume=True,
+        workspace_root=tmp_path,
+        runner=lambda *a, **k: _proc__host_bootstrap(0),
+    )
+    assert result.ok is False
+    assert result.exit_code == 1
+    assert any("触发 manager 能力重探未成功" in m for m in result.messages)
+    # 失败明细仍列出真实阻塞字段（daemonDocker=daemon_unavailable）
+    assert any("daemonDocker=daemon_unavailable" in m for m in result.messages)
+
+
+def test_run_full_bootstrap_no_refresh_when_cli_docker_not_ready(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """issue #29：CLI 视角 Docker 也未就绪时不触发 manager 重探（真阻塞，非缓存陈旧）。"""
+    from local_webpage_access.capability import CapabilityReport
+
+    _write_minimal_workspace(tmp_path)
+    _patch_full_bootstrap_components_ok(monkeypatch)
+    monkeypatch.setattr(
+        "local_webpage_access.capability.probe_docker_access_state",
+        lambda: "daemon_unavailable",
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.capability.collect_capability_report",
+        lambda **_: CapabilityReport(
+            profile="full",
+            overall="unready",
+            cli_docker_access="daemon_unavailable",
+            manager_docker_access="daemon_unavailable",
+            daemon_docker_access="daemon_unavailable",
+            action="执行：lwa doctor --profile full 与 lwa setup --full --resume",
+        ),
+    )
+
+    def no_refresh(root, messages):  # noqa: ANN001, ANN202
+        raise AssertionError("CLI Docker 未就绪时不应触发 manager 重探")
+
+    monkeypatch.setattr(
+        "local_webpage_access.host_bootstrap._request_manager_capability_refresh",
+        no_refresh,
+    )
+
+    result = run_full_bootstrap(
+        platform="linux",
+        yes=True,
+        resume=True,
+        workspace_root=tmp_path,
+        runner=lambda *a, **k: _proc__host_bootstrap(0),
+    )
+    assert result.ok is False
+    assert result.exit_code == 1
+
+
+def test_await_daemon_capability_ready(tmp_path: Path) -> None:
+    """issue #29：daemon 缓存就绪立即返回；仍 pending 且有界超时后返回 False。"""
+    from local_webpage_access.capability import CapabilityReport, write_capability_cache
+    from local_webpage_access.host_bootstrap import _await_daemon_capability_ready
+
+    write_capability_cache(
+        tmp_path,
+        "daemon",
+        CapabilityReport(daemon_docker_access="ready", details={"role": "daemon"}),
+    )
+    assert _await_daemon_capability_ready(tmp_path, timeout=5.0, interval=0.01) is True
+
+    write_capability_cache(
+        tmp_path,
+        "daemon",
+        CapabilityReport(
+            daemon_docker_access="daemon_unavailable", details={"role": "daemon"}
+        ),
+    )
+    assert _await_daemon_capability_ready(tmp_path, timeout=0.0, interval=0.01) is False
+
+
+def test_request_manager_capability_refresh_brackets_ipv6_host(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """BUG-628：managerHost=:: 时重探 URL 必须是 http://[::1]:port/...，不能是 ::1 裸字面。"""
+    from types import SimpleNamespace
+
+    from local_webpage_access.host_bootstrap import _request_manager_capability_refresh
+    from local_webpage_access.paths import Workspace
+
+    ws = Workspace(tmp_path)
+    ws.ensure_workspace_dirs()
+    ws.config_path.write_text("profile: full\n", encoding="utf-8")
+
+    captured: dict[str, str] = {}
+
+    def fake_urlopen(req, timeout=None):  # noqa: ANN001, ANN202
+        captured["url"] = req.full_url
+        raise AssertionError("stop-after-capture")
+
+    monkeypatch.setattr(
+        "local_webpage_access.config.load_config",
+        lambda _ws: SimpleNamespace(managerHost="::", managerPort=17800),
+    )
+    monkeypatch.setattr("local_webpage_access.probe.urlopen_direct", fake_urlopen)
+
+    messages: list[str] = []
+    assert _request_manager_capability_refresh(tmp_path, messages) is False
+    assert "url" in captured
+    assert captured["url"].startswith("http://[::1]:17800/api/capability?refresh=true")
+    assert "http://::1:" not in captured["url"]
+
+
+# ---- merged from test_debian_docker_conflicts.py ----
+
+_SCRIPT = (
+    Path(__file__).resolve().parents[2] / "src/local_webpage_access/scripts/install-docker-linux.sh"
+)
+_APT_CONFLICTS = (
+    "docker.io",
+    "docker-compose",
+    "docker-compose-v2",
+    "docker-doc",
+    "podman-docker",
+    "containerd",
+    "runc",
+)
+_CE_PACKAGES = (
+    "docker-ce",
+    "docker-ce-cli",
+    "containerd.io",
+    "docker-buildx-plugin",
+    "docker-compose-plugin",
+)
+_UNRELATED = ("docker-unrelated", "docker-buildx-plugin", "docker-ce-cli")
+
+
+def _install_commands(family: str, installed: tuple[str, ...]) -> list[list[str]]:
+    """执行真实 main/清理/安装函数，仅模拟系统探测和系统操作。"""
+    source = _SCRIPT.read_text(encoding="utf-8")
+    invocation = '\nmain "$@"\n'
+    assert source.endswith(invocation), "必须先移除入口调用，避免执行真实系统操作"
+    source = source.removesuffix(invocation)
+    stubs = r"""
+need_cmd() { :; }
+ensure_sudo() { :; }
+check_apt_pkg() { :; }
+already_good() { return 1; }
+detect_distro_family() { printf '%s\n%s\n' "$LWA_TEST_FAMILY" test-release; }
+setup_apt_repo() { :; }
+setup_dnf_repo() { :; }
+write_daemon_mirrors() { :; }
+start_docker() { :; }
+add_user_to_docker_group() { :; }
+verify_install() { :; }
+run_sudo() {
+  printf 'COMMAND'
+  printf ' %s' "$@"
+  printf '\n'
+}
+dpkg() {
+  [[ "$1" == "--get-selections" ]] || return 99
+  shift
+  local pkg
+  for pkg in "$@"; do
+    case " $LWA_TEST_INSTALLED " in
+      *" $pkg "*) printf '%s\tinstall\n' "$pkg" ;;
+    esac
+  done
+}
+rpm() {
+  [[ "$1" == "-q" ]] || return 99
+  case " $LWA_TEST_INSTALLED " in
+    *" $2 "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+main
+"""
+    result = subprocess.run(
+        ["bash", "-s"],
+        input=source + "\n" + stubs,
+        env={
+            **os.environ,
+            # macOS Bash 3.2 在 UTF-8 locale 下可能把中文标点误并入变量名。
+            "LC_ALL": "C",
+            "LWA_TEST_FAMILY": family,
+            "LWA_TEST_INSTALLED": " ".join(installed),
+            "LWA_APT_PKG_BROKEN": "0",
+        },
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return [
+        shlex.split(line.removeprefix("COMMAND "))
+        for line in result.stdout.splitlines()
+        if line.startswith(("COMMAND apt-get ", "COMMAND dnf "))
+    ]
+
+
+@pytest.mark.parametrize(
+    "conflicts",
+    [
+        ("docker-cli", "docker-buildx"),
+        ("docker-cli",),
+        ("docker-buildx",),
+        (*_APT_CONFLICTS, "docker-cli", "docker-buildx"),
+        (),
+    ],
+    ids=["cli-and-buildx", "cli-only", "buildx-only", "all-conflicts", "no-conflicts"],
+)
+def test_debian_removes_installed_conflicts_before_ce(conflicts: tuple[str, ...]) -> None:
+    commands = _install_commands("debian", (*conflicts, *_UNRELATED))
+    expected = []
+    if conflicts:
+        expected.append(["apt-get", "remove", "-y", *conflicts])
+    expected.append(["apt-get", "install", "-y", *_CE_PACKAGES])
+    assert commands == expected
+
+
+def test_ubuntu_keeps_original_apt_conflict_boundary() -> None:
+    installed = (*_APT_CONFLICTS, "docker-cli", "docker-buildx", *_UNRELATED)
+    assert _install_commands("ubuntu", installed) == [
+        ["apt-get", "remove", "-y", *_APT_CONFLICTS],
+        ["apt-get", "install", "-y", *_CE_PACKAGES],
+    ]
+
+
+def test_fedora_keeps_original_dnf_conflict_boundary() -> None:
+    conflicts = ("docker-cli", "moby-engine", "podman-docker")
+    installed = (*conflicts, "containerd", "runc", "docker-buildx", *_UNRELATED)
+    assert _install_commands("fedora", installed) == [
+        ["dnf", "remove", "-y", *conflicts],
+        ["dnf", "install", "-y", *_CE_PACKAGES],
+    ]
+
+
+# ---- merged from test_install_docker_scripts.py ----
+
+_SCRIPTS = Path(__file__).resolve().parents[2] / "src" / "local_webpage_access" / "scripts"
+_LINUX = _SCRIPTS / "install-docker-linux.sh"
+_MACOS = _SCRIPTS / "install-docker-macos.sh"
+
+
+@pytest.mark.parametrize("path", [_LINUX, _MACOS], ids=["linux", "macos"])
+def test_install_docker_script_exists_and_executable(path: Path) -> None:
+    assert path.is_file(), f"missing {path}"
+    text = path.read_text(encoding="utf-8")
+    assert text.startswith("#!/usr/bin/env bash")
+    assert "set -euo pipefail" in text
+    assert MIN_DOCKER_VERSION in text
+    assert MIN_COMPOSE_VERSION in text
+
+
+def test_linux_script_follows_official_ubuntu_apt_flow() -> None:
+    text = _LINUX.read_text(encoding="utf-8")
+    # 官方文档步骤关键词
+    assert "https://docs.docker.com/engine/install/ubuntu/" in text
+    assert "docker.sources" in text
+    assert "docker-ce" in text
+    assert "docker-ce-cli" in text
+    assert "containerd.io" in text
+    assert "docker-buildx-plugin" in text
+    assert "docker-compose-plugin" in text
+    assert "docker.io" in text  # 冲突包卸载
+    apt = _bash_function(text, "uninstall_conflicts_apt")
+    # BUG-945：Debian 13 把 CLI / buildx 拆成独立包，与 docker-ce-cli、
+    # docker-buildx-plugin 抢同一路径。必须在安装 CE 前卸掉。
+    assert "docker-cli" in apt
+    assert "docker-buildx" in apt
+    assert "docker-buildx-plugin" not in apt
+    assert "podman-docker" in text
+    # 阿里云默认包源
+    assert "mirrors.aliyun.com/docker-ce" in text
+    assert "--official" in text
+    assert "registry-mirrors" in text
+
+
+def test_linux_script_checks_apt_pkg() -> None:
+    """BUG-203：预检 apt_pkg，避免 Python 3.13 宿主上 apt-get update 假死。"""
+    text = _LINUX.read_text(encoding="utf-8")
+    assert "check_apt_pkg" in text
+    assert "import apt_pkg" in text
+    assert "LWA_APT_PKG_BROKEN" in text
+    assert "APT::Update::Post-Invoke" in text
+    assert "apt_get()" in text
+    # main 调用预检
+    assert "check_apt_pkg" in text.split("main()")[1]
+
+
+@pytest.mark.parametrize("path", [_LINUX, _MACOS], ids=["linux", "macos"])
+def test_docker_scripts_default_registry_mirrors_nonempty(path: Path) -> None:
+    """BUG-195：默认必须配置镜像拉取加速，不能空跳过。"""
+    text = path.read_text(encoding="utf-8")
+    assert "docker.m.daocloud.io" in text or "mirror.aliyuncs.com" in text
+    # 默认非空；仅 none/- 才跳过
+    assert "LWA_DOCKER_REGISTRY_MIRRORS:-" in text or "LWA_DOCKER_REGISTRY_MIRRORS-" in text
+    assert "跳过 registry-mirrors" in text or "跳过 ~/.docker/daemon.json" in text
+    # 跳过条件应是 none，而非默认空
+    assert '== "none"' in text
+
+
+def test_macos_script_uses_desktop_cask() -> None:
+    text = _MACOS.read_text(encoding="utf-8")
+    assert "brew install --cask docker" in text
+    assert "registry-mirrors" in text
+    assert ".docker/daemon.json" in text
+
+
+def test_scripts_packaged_with_importlib_resources() -> None:
+    root = files("local_webpage_access")
+    scripts = root.joinpath("scripts")
+    assert scripts.joinpath("install-docker-linux.sh").is_file()
+    assert scripts.joinpath("install-docker-macos.sh").is_file()
+    assert scripts.joinpath("install-caddy-linux.sh").is_file()
+    assert scripts.joinpath("install-caddy-macos.sh").is_file()
+
+
+def test_caddy_scripts_exist() -> None:
+    from local_webpage_access.version_requirements import MIN_CADDY_VERSION
+
+    for name in ("install-caddy-linux.sh", "install-caddy-macos.sh"):
+        path = _SCRIPTS / name
+        assert path.is_file()
+        text = path.read_text(encoding="utf-8")
+        assert "set -euo pipefail" in text
+        assert MIN_CADDY_VERSION in text
+
+
+def test_caddy_linux_guards_against_ubuntu_old_package() -> None:
+    """BUG-209：Cloudsmith 未就绪时不得静默装 Ubuntu universe 旧包；需候选门禁 + GitHub 回退。"""
+    text = (_SCRIPTS / "install-caddy-linux.sh").read_text(encoding="utf-8")
+    assert "dl.cloudsmith.io/public/caddy/stable" in text
+    assert "cloudsmith_candidate_ok" in text
+    assert "apt-cache policy caddy" in text
+    assert "install_via_github_release" in text
+    assert "github.com/caddyserver/caddy/releases" in text
+    assert "chmod o+r" in text
+    assert "disable --now caddy.service" in text
+    assert "refresh_apt_with_retry" in text
+    # IMP-033 / BUG-231：already_good 路径也必须 disable 系统 caddy
+    assert "仍检查并停用系统 caddy.service" in text
+    assert "Full Profile 禁止与系统 Caddy 双托管" in text
+    # 安装前必须确认候选 ≥ MIN，避免 apt 落到 universe 2.6.x
+    assert "避免 apt 静默装上 Ubuntu universe 旧包" in text
+    # curl 须带 -S，避免 -s 静默失败导致「无报错就回到 shell」
+    assert "curl -1sSfL" in text
+
+
+def test_linux_script_supports_debian_family_without_ubuntu_spoof() -> None:
+    """IMP-036：Debian 走 /linux/debian，不得伪装成 Ubuntu 代号。"""
+    text = _LINUX.read_text(encoding="utf-8")
+    assert "detect_distro_family" in text
+    assert "/linux/debian" in text or "linux/${family}" in text or "linux/${family}" in text
+    assert "bookworm" in text
+    # 不得在 Debian 分支写死 ubuntu apt 路径伪装
+    assert "严禁把 Debian 伪装成 Ubuntu 代号" in text
+
+
+def test_linux_script_rejects_debian_sid_and_ubuntu_non_lts() -> None:
+    """BUG-261：安装脚本拒绝 Debian sid 与 Ubuntu 非 LTS。"""
+    text = _LINUX.read_text(encoding="utf-8")
+    assert "sid|unstable|testing" in text
+    assert "die" in text
+    assert "jammy|noble" in text
+    assert "questing" not in text
+    caddy = (_SCRIPTS / "install-caddy-linux.sh").read_text(encoding="utf-8")
+    assert "LTS" in caddy
+    assert "sid|unstable|testing" in caddy
+    assert "jammy|noble" in caddy
+
+
+def test_caddy_linux_script_accepts_debian() -> None:
+    caddy = _SCRIPTS / "install-caddy-linux.sh"
+    text = caddy.read_text(encoding="utf-8")
+    assert "detect_distro_family" in text
+    assert "Debian" in text or "debian" in text
+
+
+def _bash_function(text: str, name: str) -> str:
+    marker = f"{name}() {{"
+    start = text.index(marker)
+    collected: list[str] = []
+    for line in text[start:].splitlines():
+        collected.append(line)
+        if line == "}":
+            break
+    return "\n".join(collected)
+
+
+# Docker Fedora 官方冲突包清单：
+# https://docs.docker.com/engine/install/fedora/#uninstall-old-versions
+_FEDORA_OFFICIAL_CONFLICTS = (
+    "docker",
+    "docker-client",
+    "docker-client-latest",
+    "docker-common",
+    "docker-latest",
+    "docker-latest-logrotate",
+    "docker-logrotate",
+    "docker-selinux",
+    "docker-engine-selinux",
+    "docker-engine",
+)
+
+
+def test_linux_script_supports_fedora_dnf_flow() -> None:
+    """Fedora：dnf 仓库直写（不依赖 config-manager 插件）+ rpm 导入 GPG key。"""
+    text = _LINUX.read_text(encoding="utf-8")
+    assert "https://docs.docker.com/engine/install/fedora/" in text
+    assert "fedora)" in text
+    assert "need_cmd dnf" in text
+    assert "/etc/yum.repos.d/docker-ce.repo" in text
+    assert "rpm --import" in text
+    assert "dnf install -y" in text
+    assert "moby-engine" in text  # Fedora 冲突包卸载（docker.io 是 Debian 系的）
+    assert "dnf remove -y" in text
+    # 阿里云镜像对 fedora 同样生效（$releasever/$basearch 由 dnf 展开）
+    assert '\\$releasever' in text
+    assert '\\$basearch' in text
+
+
+def test_fedora_uninstall_follows_official_conflict_list() -> None:
+    """BUG-622：Fedora 冲突包须严格采用官方清单；不得默认卸 containerd/runc。"""
+    import re
+
+    text = _LINUX.read_text(encoding="utf-8")
+    fn = _bash_function(text, "uninstall_conflicts_fedora")
+    for pkg in _FEDORA_OFFICIAL_CONFLICTS:
+        assert pkg in fn, f"漏掉官方冲突包 {pkg}"
+    # 已证明必要的发行版兼容包（注释须说明理由）
+    assert "moby-engine" in fn
+    assert "podman-docker" in fn
+    code_lines = [
+        ln for ln in fn.splitlines() if ln.strip() and not ln.lstrip().startswith("#")
+    ]
+    code = "\n".join(code_lines)
+    # Fedora 43/44 将 CLI 拆成可独立显式安装的 docker-cli 子包；它直接拥有
+    # /usr/bin/docker，不能依赖删除 moby-engine 时的依赖清理来顺带移除。
+    assert re.search(r"(?<![\w-])docker-cli(?![\w-])", code) is not None
+    assert "containerd" not in code
+    assert re.search(r"(?<![\w-])runc(?![\w-])", code) is None
+    # 已安装冲突包的卸载失败不得被 || true 吞掉
+    assert re.search(r"dnf remove[^\n]*\|\|\s*true", fn) is None
+
+
+def test_linux_script_fedora_window_synced_with_platform_support() -> None:
+    """Fedora 允许窗口须与 platform_support.SUPPORTED_FEDORA_RELEASES 一致。"""
+    from local_webpage_access.platform_support import SUPPORTED_FEDORA_RELEASES
+
+    releases = sorted(SUPPORTED_FEDORA_RELEASES)
+    docker = _LINUX.read_text(encoding="utf-8")
+    caddy = (_SCRIPTS / "install-caddy-linux.sh").read_text(encoding="utf-8")
+    for script, name in ((docker, "docker"), (caddy, "caddy")):
+        assert "|".join(str(r) for r in releases) in script, f"{name} 脚本 Fedora 窗口不同步"
+        for ver in releases:
+            assert f"低于最低要求 {releases[0]}" in script or str(ver) in script
+
+
+def test_caddy_linux_script_supports_fedora() -> None:
+    """Fedora：dnf 官方仓库优先，GitHub Release 二进制兜底；拒绝 Rawhide。"""
+    text = (_SCRIPTS / "install-caddy-linux.sh").read_text(encoding="utf-8")
+    assert "install_via_dnf" in text
+    assert "dnf install -y caddy" in text
+    assert "rawhide" in text
+    assert "install_via_github_release" in text  # 兜底路径发行版无关
+
+
+def test_linux_daemon_json_invalid_aborts_instead_of_empty_rebuild(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BUG-332：既有 daemon.json 非法 JSON 时必须中止，不得清空重建。"""
+    daemon = tmp_path / "daemon.json"
+    daemon.write_text("{not-json: true, keep: me}\n", encoding="utf-8")
+    original = daemon.read_text(encoding="utf-8")
+
+    # 抽取脚本内嵌 Python，替换目标路径后执行
+    text = _LINUX.read_text(encoding="utf-8")
+    start = text.index("import json, os, pathlib, shutil, tempfile")
+    end = text.index("tmp_path.replace(path)", start) + len("tmp_path.replace(path)")
+    snippet = text[start:end]
+    snippet = snippet.replace(
+        'path = pathlib.Path("/etc/docker/daemon.json")',
+        f"path = pathlib.Path({str(daemon)!r})",
+    )
+
+    monkeypatch.setenv("MIRRORS_CSV", "https://example.invalid/mirror")
+    with pytest.raises(SystemExit) as ei:
+        exec(snippet, {"__name__": "__main__"})  # noqa: S102 — 回归脚本内嵌逻辑
+    assert ei.value.code  # 非空消息 / 非零
+    assert "无法解析" in str(ei.value)
+    assert daemon.read_text(encoding="utf-8") == original
+    assert daemon.with_suffix(".json.bak-lwa").is_file()
+
+
+# ---- merged from test_imp068_ubuntu2204_bootstrap.py ----
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# 发行版自带的 python3 低于 3.13，仓库里也没有 python3.13 包。
+NO_PY313 = [
+    ("ubuntu", "22.04"),
+    ("ubuntu", "24.04"),  # BUG-1037：noble 只带 3.12，apt 索引里没有 python3.13
+    ("debian", "12"),
+    ("fedora", "40"),
+]
+# 发行版自带的 python3 已满足 ≥ 3.13。注意各发行版的默认主版本不同：
+# Ubuntu 24.10/25.x 是 3.13，26.04（resolute）是 3.14；Debian 13 是 3.13；
+# Fedora 41/42 是 3.13，43/44 是 3.14。指引不能写死 python3.13（BUG-1041）。
+PY313_PLUS = [
+    ("ubuntu", "24.10", "3.13"),
+    ("ubuntu", "26.04", "3.14"),
+    ("debian", "13", "3.13"),
+    ("fedora", "43", "3.14"),
+    ("fedora", "44", "3.14"),
+]
+
+
+def _proc__imp068_ubuntu2204_bootstrap(returncode: int, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+@pytest.fixture(autouse=True)
+def _force_linux_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    """测试机可能是 macOS；发行版分流只在 linux 分支生效，故固定平台。"""
+    monkeypatch.setattr(setup_mod, "detect_platform", lambda: "linux")
+
+
+def _runner(args: Sequence[str]) -> subprocess.CompletedProcess:
+    """让 docker/caddy/node 都报「未安装」，把关注点收敛到 python 提示。"""
+    return _proc__imp068_ubuntu2204_bootstrap(127, stderr="not found")
+
+
+def _python_hint(distro: tuple[str | None, str | None]) -> str:
+    report = run_setup(static_gateway="builtin", runner=_runner, distro=distro)
+    item = next(i for i in report.items if i.name == "python")
+    return item.install_hint
+
+
+# ---- 068.02：setup 的 Python 建议按发行版分流 --------------------------------
+
+
+@pytest.mark.parametrize(("distro_id", "version"), NO_PY313)
+def test_python_hint_without_py313_package_points_to_uv(distro_id: str, version: str) -> None:
+    hint = _python_hint((distro_id, version))
+    assert "apt install python3.13" not in hint, f"{distro_id} {version} 仓库没有 python3.13"
+    assert "dnf install python3.13" not in hint
+    assert "uv" in hint, "无 python3.13 包时应给出 uv 路径"
+    assert "--seed" in hint, "uv venv 必须带 --seed，否则后续 update 的 pip 链会断"
+    assert ".venv/bin/python -m pip" in hint, "须给出可自证的 pip 预检命令"
+
+
+@pytest.mark.parametrize(("distro_id", "version", "_py_ver"), PY313_PLUS)
+def test_python_hint_for_modern_distro_uses_system_interpreter(
+    distro_id: str, version: str, _py_ver: str
+) -> None:
+    """默认 python3 已 ≥ 3.13 时，直接用系统解释器建 venv，不装指定小版本包。
+
+    BUG-1041：Ubuntu 26.04 自带 3.14、仓库里没有 python3.13，
+    任何写死 ``python3.13`` 的安装建议在那里都装不上。
+    """
+    hint = _python_hint((distro_id, version))
+    assert "python3 -m venv" in hint, "应给出与版本无关的建 venv 命令"
+    assert "apt install python3.13" not in hint
+    assert "dnf install python3.13" not in hint
+    assert "python3.13-venv" not in hint
+    assert "uv" in hint or "pyenv" in hint, "仍应给出 uv/pyenv 备选路径"
+
+
+def test_python_hint_unknown_distro_is_conservative() -> None:
+    hint = _python_hint((None, None))
+    assert "apt install python3.13" not in hint
+    assert "dnf install python3.13" not in hint
+    assert "uv" in hint
+
+
+def test_ubuntu_2204_hint_explains_why_apt_is_not_viable() -> None:
+    hint = _python_hint(("ubuntu", "22.04"))
+    assert "22.04" in hint, "提示应点名具体发行版版本，方便用户判断"
+    assert "3.10" in hint, "应说明 22.04 自带的是 3.10"
+
+
+def test_ubuntu_derivative_label_preserves_actual_distro_name() -> None:
+    from local_webpage_access.python_bootstrap import (
+        distro_label,
+        linux_python_install_hint,
+    )
+
+    assert distro_label(("linuxmint", "22")) == "Linux Mint 22"
+    assert distro_label(("pop", "22.04")) == "Pop!_OS 22.04"
+    pop_hint = linux_python_install_hint(("pop", "22.04"))
+    assert "Pop!_OS 22.04" in pop_hint
+    assert "Ubuntu 22.04" not in pop_hint
+    # Mint 22 的 VERSION_ID 不是 Ubuntu 版本号，应走保守未知分支而非误用其它版本结论
+    mint_hint = linux_python_install_hint(("linuxmint", "22"))
+    assert "python3 -V" in mint_hint
+    assert "Ubuntu 22" not in mint_hint
+
+
+def test_format_renders_distro_aware_python_hint() -> None:
+    """渲染路径（非 OK 项才打印安装指引）同样不能出现不可执行的 apt 指令。"""
+    item = setup_mod.SetupItem(
+        name="python",
+        status="fail",
+        message="Python 3.10.12 低于 ≥ 3.13",
+        required="Python ≥ 3.13",
+        install_hint=setup_mod._python_install_hint("linux", ("ubuntu", "22.04")),
+    )
+    text = format_setup_report(setup_mod.SetupReport(platform="linux", items=[item]))
+    assert "apt install python3.13" not in text
+    assert "--seed" in text
+
+
+# ---- 068.04：参考脚本按发行版给出可执行路径 ----------------------------------
+
+
+def test_linux_script_ubuntu_2204_has_no_unusable_apt() -> None:
+    script = render_setup_script("linux", distro=("ubuntu", "22.04"))
+    assert "sudo apt install python3.13" not in script
+    assert "python3.13-venv" not in script
+    assert "uv venv --seed" in script
+    assert ".venv/bin/python -m pip --version" in script
+
+
+def test_linux_script_with_py313_package_may_use_apt() -> None:
+    """默认 python3 已 ≥ 3.13 的发行版走包管理器，但包名必须与版本无关。"""
+    script = render_setup_script("linux", distro=("ubuntu", "24.10"))
+    assert "apt install python3-venv" in script
+    assert "python3 -m venv .venv" in script
+
+
+def test_linux_script_never_auto_executes_uv_installer() -> None:
+    """068.e：参考脚本只给可审阅步骤，installer 必须保持注释/未执行。"""
+    for distro in (("ubuntu", "22.04"), ("ubuntu", "24.04"), (None, None)):
+        script = render_setup_script("linux", distro=distro)
+        for line in script.splitlines():
+            stripped = line.strip()
+            if "astral.sh/uv/install.sh" in stripped:
+                assert stripped.startswith("#"), (
+                    f"uv installer 不得在参考脚本里自动执行：{stripped!r}"
+                )
+
+
+def test_render_setup_script_default_linux_smoke() -> None:
+    """不传 distro 时仍返回可用脚本（按宿主 /etc/os-release 分流）。"""
+    assert "#!/usr/bin/env bash" in render_setup_script("linux")
+    assert "Docker Engine" in render_setup_script("linux")
+
+
+# ---- 068.05：pip / update 闭环静态断言 ---------------------------------------
+
+
+def test_readme_quickstart_activates_venv_before_workspace_cd() -> None:
+    text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    for heading, next_heading in (
+        ("## Quick start", "## Everyday operations"),
+        ("## 快速开始", "## 常用操作"),
+    ):
+        section = text.split(heading, 1)[1].split(next_heading, 1)[0]
+        activated = section.index("source .venv/bin/activate")
+        initialized = section.index("lwa init --workspace")
+        changed_directory = section.index("cd ~/lwa-workspace")
+        assert activated < initialized < changed_directory
+
+
+def test_bootstrap_docs_use_seeded_venv_and_absolute_pip_check() -> None:
+    """README 与装配指南必须先给 uv 引导，再给 --seed 与绝对 pip 自证。"""
+    for rel in ("README.md", "docs/operations-playbook.md"):
+        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "uv venv --seed" in text, f"{rel} 缺少 `uv venv --seed` 引导"
+        assert ".venv/bin/python -m pip --version" in text, (
+            f"{rel} 缺少 `.venv/bin/python -m pip --version` 自证步骤"
+        )
+        assert ".venv/bin/lwa" in text, f"{rel} 缺少 venv 内 lwa 的绝对入口"
+
+
+def test_bootstrap_docs_do_not_recommend_apt_python313() -> None:
+    """`apt install python3.13` 只能出现在「为什么行不通」的说明里，不能是推荐命令。"""
+    warning_markers = ("没有", "失败", "不要", "不能", "不存在")
+    for rel in ("README.md", "docs/operations-playbook.md"):
+        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if "apt install python3.13" not in line:
+                continue
+            assert any(marker in line for marker in warning_markers), (
+                f"{rel}:{lineno} 把 Ubuntu 22.04 不可执行的 apt 命令当成建议：{line.strip()!r}"
+            )
+            assert not line.lstrip().startswith("sudo apt"), (
+                f"{rel}:{lineno} 出现可直接复制的 sudo apt 安装 python3.13"
+            )
+
+
+def test_setup_host_skill_covers_seeded_venv() -> None:
+    skill = (
+        REPO_ROOT / "src/local_webpage_access/skills/lwa-setup-host-environment/SKILL.md"
+    ).read_text(encoding="utf-8")
+    assert "--seed" in skill
+    assert ".venv/bin/python -m pip" in skill
+
+
+def test_update_path_reuses_interpreter_pip() -> None:
+    """update 用当前解释器的 -m pip，故 venv 必须带 pip 模块（--seed）。"""
+    source = (REPO_ROOT / "src/local_webpage_access/updater.py").read_text(encoding="utf-8")
+    assert '"-m", "pip"' in source, "update 的 pip install 必须走当前解释器的 -m pip"
+
+
+def test_hint_platform_keeps_wsl_on_linux_guidance(monkeypatch) -> None:
+    """WSL 复用 Linux 指引，发行版信息同样生效。"""
+    monkeypatch.setattr(setup_mod, "detect_platform", lambda: "wsl")
+    monkeypatch.setattr(setup_mod, "detect_distro_identity", lambda: ("ubuntu", "22.04"))
+    report = run_setup(static_gateway="builtin", runner=_runner)
+    hint = next(i for i in report.items if i.name == "python").install_hint
+    assert "apt install python3.13" not in hint
+    assert "--seed" in hint
+
+# ---- BUG-1037：Ubuntu 24.04（noble）仓库没有 python3.13 -----------------------
+
+
+def test_ubuntu_2404_script_has_no_apt_python313() -> None:
+    """noble 只带 3.12，3.13 从 24.10 才有；参考脚本不能给 apt 安装命令。"""
+    script = render_setup_script("linux", distro=("ubuntu", "24.04"))
+    assert "sudo apt install python3.13" not in script
+    assert "python3.13-venv" not in script
+    assert "uv python install 3.13" in script
+
+
+def test_ubuntu_2404_hint_points_to_uv() -> None:
+    hint = _python_hint(("ubuntu", "24.04"))
+    assert "apt install python3.13" not in hint
+    assert "uv" in hint
+    assert "3.12" in hint, "应说明 24.04 自带的是 3.12"
+
+
+# ---- BUG-1038：命令必须钉住 3.13，并给出 uv 的 PATH 引导 ----------------------
+
+
+def test_bootstrap_docs_pin_python313() -> None:
+    """宿主的 .python-version 或更新的系统解释器会抢走 uv 的选择。"""
+    for rel in ("README.md", "docs/operations-playbook.md"):
+        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "--python 3.13" in text, f"{rel} 的 uv venv 未钉 --python 3.13"
+
+
+def test_reference_scripts_pin_python313() -> None:
+    for distro in (("ubuntu", "22.04"), ("ubuntu", "24.10"), (None, None)):
+        script = render_setup_script("linux", distro=distro)
+        assert "--python 3.13" in script, f"{distro} 参考脚本未钉 --python 3.13"
+
+
+def test_bootstrap_docs_explain_uv_path() -> None:
+    """uv installer 装到 ~/.local/bin，新 shell 里未必能直接敲 `uv`。"""
+    for rel in ("README.md", "docs/operations-playbook.md"):
+        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert ".local/bin" in text, f"{rel} 未说明 uv 装在 ~/.local/bin 及如何加进 PATH"
+
+
+def test_setup_host_skill_pins_python313() -> None:
+    skill = (
+        REPO_ROOT / "src/local_webpage_access/skills/lwa-setup-host-environment/SKILL.md"
+    ).read_text(encoding="utf-8")
+    assert "--python 3.13" in skill
+    assert ".local/bin" in skill
+
+
+# ---- BUG-1039：包管理器分支也要先建 venv -------------------------------------
+
+
+def test_package_manager_script_creates_venv_before_use() -> None:
+    for distro in (("ubuntu", "24.10"), ("debian", "13"), ("fedora", "43")):
+        script = render_setup_script("linux", distro=distro)
+        created = max(script.find("uv venv"), script.find("-m venv"))
+        used = script.find(".venv/bin/")
+        assert created != -1, f"{distro} 参考脚本从未创建 venv"
+        assert used != -1
+        assert created < used, f"{distro} 参考脚本先用了 .venv/bin/ 才创建 venv"
+
+
+def test_uv_branch_also_creates_venv_before_use() -> None:
+    script = render_setup_script("linux", distro=("ubuntu", "22.04"))
+    assert script.find("uv venv") < script.find(".venv/bin/")
+    assert "--seed" in script
+
+
+# ---- BUG-1040：doctor 的低版本提示要按发行版给 --------------------------------
+
+
+def test_doctor_python_suggestion_is_distro_aware() -> None:
+    from local_webpage_access.doctor import check_python_version
+
+    result = check_python_version(version_info=(3, 10, 12), distro=("ubuntu", "22.04"))
+    assert result.status == "fail"
+    suggestion = result.suggestion or ""
+    assert "uv" in suggestion
+    assert "--seed" in suggestion
+    assert "sudo apt install python3.13" not in suggestion
+
+
+def test_doctor_python_suggestion_keeps_package_manager_on_modern_distro() -> None:
+    """默认 3.13 的发行版：直接用系统解释器，不点名某个小版本的包（BUG-1041）。"""
+    from local_webpage_access.doctor import check_python_version
+
+    result = check_python_version(version_info=(3, 10, 12), distro=("debian", "13"))
+    suggestion = result.suggestion or ""
+    assert "python3 -m venv" in suggestion
+    assert "apt install python3.13" not in suggestion
+    assert "uv" in suggestion or "pyenv" in suggestion
+
+
+def test_doctor_python_ok_path_unchanged() -> None:
+    from local_webpage_access.doctor import check_python_version
+
+    result = check_python_version(version_info=(3, 13, 18), distro=("ubuntu", "22.04"))
+    assert result.status == "ok"
+
+
+# ---- BUG-1041：Ubuntu 26.04 自带 3.14，仓库里没有 python3.13 -------------------
+
+
+def test_ubuntu_2604_script_uses_its_own_python() -> None:
+    """"24.10 之后都有 python3.13" 的假设在 26.04（resolute）不成立。"""
+    script = render_setup_script("linux", distro=("ubuntu", "26.04"))
+    assert "3.14" in script, "26.04 自带的 python3 是 3.14，应点名实际版本"
+    assert "python3.13-venv" not in script
+    assert "python3 -m venv .venv" in script
+
+
+def test_ubuntu_2604_hint_uses_its_own_python() -> None:
+    hint = _python_hint(("ubuntu", "26.04"))
+    assert "3.14" in hint
+    assert "apt install python3.13" not in hint
+    assert "python3.13-venv" not in hint
+
+
+def test_fedora_43_does_not_install_python313() -> None:
+    script = render_setup_script("linux", distro=("fedora", "43"))
+    assert "dnf install python3.13" not in script
+    assert "3.14" in script
+
+
+def test_fedora_44_uses_system_python_and_dnf() -> None:
+    script = render_setup_script("linux", distro=("fedora", "44"))
+    assert "自带的 python3 已是 3.14" in script
+    assert "sudo dnf install python3-pip" in script
+    assert "python3 -m venv .venv" in script
+    assert "sudo apt install python3-venv" not in script
+
+
+def test_unknown_version_uses_known_package_manager() -> None:
+    script = render_setup_script("linux", distro=("fedora", "99"))
+    assert "sudo dnf install python3-pip" in script
+    assert "python3-venv" not in script
+
+
+def test_unknown_distro_does_not_assume_debian_packages() -> None:
+    for distro in (("arch", "2026.11"), (None, None)):
+        script = render_setup_script("linux", distro=distro)
+        assert "sudo apt install python3-venv" not in script
+        assert "本发行版的包管理器" in script
+
+
+@pytest.mark.parametrize(("distro_id", "version", "_py_ver"), PY313_PLUS)
+def test_modern_distro_script_hardcodes_no_minor_version(
+    distro_id: str, version: str, _py_ver: str
+) -> None:
+    """指引里出现的包名必须与具体小版本无关，否则下个发行版就会再次装不上。"""
+    script = render_setup_script("linux", distro=(distro_id, version))
+    for line in script.splitlines():
+        if line.lstrip().startswith("#") and ("apt install" in line or "dnf install" in line):
+            assert "python3.13-venv" not in line, line
+            assert "pip install python3.13" not in line, line
+
+
+def test_docs_do_not_promise_python313_on_2410_plus() -> None:
+    """文档也不能再写「24.10+ 自带 python3.13」——26.04 就是反例。"""
+    for rel in (
+        "README.md",
+        "docs/operations-playbook.md",
+        "src/local_webpage_access/skills/lwa-setup-host-environment/SKILL.md",
+    ):
+        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "python3 -m venv" in text, f"{rel} 缺少与版本无关的建 venv 命令"
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if "24.10+" in line:
+                # 允许提「老发行版装不上 python3.13」，不允许声称新版发行版自带它。
+                assert "自带 python3.13" not in line and "自带 `python3.13`" not in line, (
+                    f"{rel}:{lineno} 仍声称 24.10+ 自带 python3.13：{line.strip()!r}"
+                )
+                assert "3.14" in line or "默认" in line, (
+                    f"{rel}:{lineno} 应说明各发行版默认主版本不同：{line.strip()!r}"
+                )
+
+
+def test_readme_quickstart_activates_venv_before_workspace_commands() -> None:
+    """无全局 lwa 时，快速入门必须在切到工作区前激活 venv（BUG-1043）。
+
+    安装步骤用 ``.venv/bin/lwa`` 绝对入口；但下一节的 ``lwa init --workspace``
+    是裸命令，且切换目录后相对 ``.venv/bin`` 也失效。中英文两段都必须自己
+    含激活步骤，不能靠另一段或新 shell 的 PATH。
+    """
+    lines = (REPO_ROOT / "README.md").read_text(encoding="utf-8").splitlines()
+    for idx, line in enumerate(lines):
+        if "lwa init --workspace" not in line:
+            continue
+        block_start = max((i for i in range(idx) if lines[i].startswith("## ")), default=0)
+        block = "\n".join(lines[block_start:idx])
+        assert "source .venv/bin/activate" in block, (
+            f"README 第 {idx + 1} 行调用裸 lwa，但本段此前没有激活 venv"
+        )
+
+
+def test_macos_script_uses_version_check_and_venv_entries() -> None:
+    """BUG-1048：macOS 参考脚本不能只看 python3 是否存在，也不能裸调 lwa。
+
+    装了 Xcode CLT 的 Mac 自带 /usr/bin/python3（3.9），命令存在性检查会跳过
+    brew 安装，随后用 3.9 建环境；脚本又从未建 venv，最后的裸 lwa setup
+    在无全局 lwa 的机器上必然 command not found。
+    """
+    script = render_setup_script("macos")
+    assert "sys.version_info >= (3, 13)" in script
+    assert "command -v python3" not in script
+    assert ".venv/bin/python -m pip install -e ." in script
+    assert ".venv/bin/lwa setup" in script
+    assert "\nlwa setup" not in script
+    assert "\npython3 -m pip install -e ." not in script
+
+
+def test_linux_script_guards_missing_venv_before_verification() -> None:
+    """BUG-1049：创建 venv 属于参考步骤，验证段必须给明确提示而非 No such file。"""
+    for distro in (("ubuntu", "22.04"), ("ubuntu", "24.10"), ("fedora", "99")):
+        script = render_setup_script("linux", distro=distro)
+        assert "[ ! -x .venv/bin/python ]" in script
+        assert "请先按上面的 Python 段创建 venv" in script
+        assert "[ -x .venv/bin/lwa ]" in script
+
+
+def test_windows_script_does_not_recommend_bare_pip() -> None:
+    """BUG-1050：Windows/WSL 参考脚本也必须走 seed venv，而不是裸 pip。"""
+    script = render_setup_script("windows")
+    assert "uv venv --seed --python 3.13 .venv" in script
+    assert ".venv/bin/python -m pip install -e ." in script
+    assert "（在 WSL 内）pip install -e ." not in script
+
+
+# ---- merged from test_bug667_673.py ----
+
+def _container_manifest(iid: str = "demo") -> InstanceManifest:
+    return InstanceManifest(
+        id=iid,
+        name=iid,
+        version="1",
+        kind=Kind.PYTHON,
+        runtime=Runtime.DOCKER_COMPOSE,
+        servingMode=ServingMode.CONTAINER,
+        resourceProfile=ResourceProfile.SMALL,
+        container=ContainerConfig(
+            projectName=f"lwa-{iid}",
+            internalPort=8000,
+            composePath="docker/compose.yaml",
+            dockerfilePath="docker/Dockerfile",
+        ),
+        entry=EntryConfig(install="pip install .", start="uvicorn main:app"),
+    )
+
+
+def test_fill_missing_bind_version_does_not_mutate_or_clobber_child(
+    workspace: Workspace,
+) -> None:
+    """BUG-667：父进程 write_state 不得把子进程新 bind 覆写成盘上旧值。"""
+    from local_webpage_access.daemon import DaemonState, write_state, state_path
+    from local_webpage_access.version_info import fill_missing_bind_version
+
+    path = state_path(workspace)
+    write_state(
+        workspace,
+        DaemonState(
+            enabled=True,
+            pid=1,
+            bind_version="V0.8.16",
+            bind_revision="aaa111aaa111",
+        ),
+    )
+    parent = DaemonState(enabled=True, pid=1)
+    payload = fill_missing_bind_version(parent, path)
+    assert payload["bind_version"] == "V0.8.16"
+    assert parent.bind_version is None
+    assert parent.bind_revision is None
+
+    write_state(workspace, parent)
+    write_state(
+        workspace,
+        DaemonState(
+            enabled=True,
+            pid=42,
+            bind_version="V0.8.17",
+            bind_revision="bbb222bbb222",
+        ),
+    )
+    parent.pid = 42
+    write_state(workspace, parent)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["bind_version"] == "V0.8.17"
+    assert data["bind_revision"] == "bbb222bbb222"
+    assert parent.bind_version is None
+
+
+def test_persist_circuit_skips_deleted_manifest_and_merges_latest(
+    workspace: Workspace,
+) -> None:
+    """BUG-668：熔断落盘持锁、不复活已删实例，且不覆盖盘上其它字段。"""
+    from local_webpage_access.reconcile_circuit import persist_circuit, record_failure
+
+    iid = "gone"
+    workspace.ensure_app_dirs(iid)
+    path = workspace.app_manifest_path(iid)
+    live = _container_manifest(iid)
+    live.deploymentFingerprints = {"sourceHash": "abc"}
+    live.save(path)
+
+    stale = InstanceManifest.load(path)
+    stale.deploymentFingerprints = None
+    record_failure(stale)
+    persist_circuit(workspace, iid, stale)
+    merged = InstanceManifest.load(path)
+    assert merged.consecutiveReconcileFailures == 1
+    assert merged.deploymentFingerprints == {"sourceHash": "abc"}
+
+    snapshot = InstanceManifest.load(path)
+    record_failure(snapshot)
+    path.unlink()
+    persist_circuit(workspace, iid, snapshot)
+    assert not path.is_file()
+
+
+def test_node_toolchain_retries_distinct_tarball_urls(workspace: Workspace) -> None:
+    """BUG-670：Node tarball 各次尝试必须换 host，不能三次同一 URL。"""
+    from local_webpage_access.dockerfile_templates import generate_dockerfile
+
+    workspace.ensure_app_dirs("api")
+    (workspace.app_current("api") / "package.json").write_text(
+        '{"name":"app","dependencies":{}}', encoding="utf-8"
+    )
+    manifest = _container_manifest("api")
+    content = generate_dockerfile(manifest, workspace).read_text(encoding="utf-8")
+    urls = set()
+    for token in content.replace("\\\n", " ").split():
+        if "node-v24.22.1-linux-" in token and "http" in token:
+            urls.add(token.strip('"'))
+    assert len(urls) >= 2
+    apt_runs = [line for line in content.splitlines() if "apt-get" in line]
+    tarball_runs = [line for line in content.splitlines() if "node-v24.22.1-linux-" in line]
+    assert apt_runs
+    assert tarball_runs
+    assert all("node-v24.22.1-linux-" not in line for line in apt_runs)
+    assert "nodeDistBase" in content
+
+
+def test_doctor_probe_none_is_unknown_not_ok(workspace: Workspace, monkeypatch) -> None:
+    """BUG-671：探测异常不得整项假绿。"""
+    from local_webpage_access import doctor as doctor_mod
+
+    monkeypatch.setattr(
+        doctor_mod,
+        "_service_observed_running",
+        lambda name, ws, config: None,
+    )
+    result = check_service_version_drift(workspace, default_config())
+    assert result.status == STATUS_WARN
+    assert "未知" in result.message
+    assert result.status != STATUS_OK
+
+
+def test_read_manager_health_version_uses_bound_host(
+    workspace: Workspace, monkeypatch
+) -> None:
+    """BUG-671：manager 健康探测复用 _health_check_host，不用写死 127.0.0.1。"""
+    from local_webpage_access import doctor as doctor_mod
+    from local_webpage_access.manager_service import ManagerState
+    from local_webpage_access.ports import format_http_host
+
+    cfg = default_config()
+    cfg.managerHost = "::"
+    cfg.managerPort = 17800
+    monkeypatch.setattr(
+        "local_webpage_access.manager_service.read_state",
+        lambda ws: ManagerState(enabled=True, pid=1, host="::", port=17800),
+    )
+    seen: list[str] = []
+
+    class _Resp:
+        def read(self) -> bytes:
+            return b'{"version":"V0.8.16","ok":true}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_open(url, timeout=2.0):
+        seen.append(url)
+        return _Resp()
+
+    monkeypatch.setattr("local_webpage_access.probe.urlopen_direct", fake_open)
+    version = doctor_mod._read_manager_health_version(workspace, cfg)
+    assert version == "V0.8.16"
+    assert seen
+    assert format_http_host("::1") in seen[0]
+    assert "127.0.0.1" not in seen[0]
+
+
+def test_bind_process_revision_is_fixed_length(monkeypatch) -> None:
+    """BUG-673：git --short 变长时仍归一成 12 位，避免同提交误报漂移。"""
+    from local_webpage_access import version_info
+
+    monkeypatch.setattr(version_info, "_repo_root", lambda: "/tmp/lwa")
+
+    class _Result:
+        returncode = 0
+        stdout = "abcdef1234567\n"
+
+    monkeypatch.setattr(
+        version_info.subprocess,
+        "run",
+        lambda *a, **k: _Result(),
+    )
+    rev = version_info.bind_process_revision()
+    assert rev == "abcdef123456"
+    assert version_info.revisions_equivalent("abcdef123456", "abcdef1234567") is True
+    assert version_info.revisions_equivalent("abcdef123456", "ffffffff0000") is False
+
+
+def test_retry_at_uses_local_timezone() -> None:
+    """BUG-673：熔断下次重试时间按本地时区落盘。"""
+    from local_webpage_access.reconcile_circuit import record_failure
+
+    manifest = _container_manifest()
+    record_failure(manifest)
+    until = manifest.reconcileNextRetryAt
+    assert until
+    dt = datetime.fromisoformat(until)
+    assert dt.tzinfo is not None
+    assert dt.utcoffset() == datetime.now().astimezone().utcoffset()
+
+
+def test_inspect_state_swallows_status_errors(workspace, registry, monkeypatch) -> None:
+    """BUG-673：inspect_state 在 status() 抛错时返回空 dict。"""
+    from local_webpage_access.docker_runtime import DockerError, DockerRuntime
+
+    monkeypatch.setattr(
+        DockerRuntime,
+        "status",
+        lambda self, iid: (_ for _ in ()).throw(DockerError("boom")),
+    )
+    ins = DockerRuntime(workspace, registry).inspect_state("api")
+    assert ins == {}
+
+
+def test_probe_context_keeps_build_log_when_logs_fail(
+    workspace, registry, monkeypatch
+) -> None:
+    """BUG-673：logs() 失败不得丢掉 build_log。"""
+    from local_webpage_access import hosting
+    from local_webpage_access.docker_runtime import DockerRuntime
+
+    class _Boom(DockerRuntime):
+        def status(self, instance_id):
+            return SimpleNamespace(state="restarting", container_id="c1")
+
+        def inspect_state(self, instance_id):
+            return {"exit_code": 1, "oom_killed": False, "restart_count": 2}
+
+        def logs(self, instance_id, tail=80):
+            raise RuntimeError("logs unavailable")
+
+    monkeypatch.setattr(hosting, "DockerRuntime", _Boom)
+    extra = hosting._container_probe_context(workspace, registry, "api")
+    assert extra.get("build_log")
+    assert extra["build_log"].endswith("logs/build.log")
+
+
+def test_restart_clears_reconcile_circuit(
+    workspace: Workspace, registry, config, monkeypatch
+) -> None:
+    """BUG-672：lwa restart 成功路径必须清熔断。"""
+    from local_webpage_access import lifecycle
+    from local_webpage_access.reconcile_circuit import MANUAL_THRESHOLD, record_failure
+
+    iid = "demo"
+    workspace.ensure_app_dirs(iid)
+    manifest = _container_manifest(iid)
+    # 本例验证已部署实例重启清熔断；pending 实例应被 BUG-915 门禁拒绝。
+    manifest.status = Status.RUNNING
+    for _ in range(MANUAL_THRESHOLD):
+        record_failure(manifest)
+    assert manifest.reconcileCircuitManual is True
+    manifest.save(workspace.app_manifest_path(iid))
+    registry.upsert_from_manifest(manifest)
+
+    monkeypatch.setattr(
+        "local_webpage_access.hosting.stop_instance", lambda *a, **k: None
+    )
+    # S2-01：deployed 路径改走 stop_or_abort，直接打桩跳过真实 Docker 停止。
+    monkeypatch.setattr(
+        "local_webpage_access.hosting.stop_or_abort", lambda *a, **k: None
+    )
+    # S2-04：restart 先做收敛指纹决策，打桩为「无变化」走 stop+start 路径。
+    monkeypatch.setattr(
+        "local_webpage_access.lifecycle._deployed_action",
+        lambda *a, **k: ("none", []),
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.hosting.start_container",
+        lambda ws, cfg, reg, instance_id: InstanceManifest.load(
+            ws.app_manifest_path(instance_id)
+        ),
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.lifecycle._is_deployed_container", lambda m: True
+    )
+    monkeypatch.setattr("local_webpage_access.lifecycle._sync_alias_port", lambda *a, **k: None)
+
+    result = lifecycle.restart_instance(workspace, config, registry, iid)
+    assert result.reconcileCircuitManual is False
+    assert result.consecutiveReconcileFailures == 0
+    disk = InstanceManifest.load(workspace.app_manifest_path(iid))
+    assert disk.reconcileCircuitManual is False
+
+
+# ---- merged from test_bug766_768_bootstrap.py ----
+
+def _proc__bug766_768_bootstrap(returncode: int, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+# ---- BUG-766：忽略 SIGTERM 的子进程持 stdout 时不得永久挂起 -------------------
+
+
+def test_script_runner_reaps_group_held_by_term_ignoring_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """父进程响应 TERM 退出、子进程忽略 TERM 并持有 stdout 时，
+    runner 仍须按进程组是否仍存在强制收尾，并在总预算内返回。"""
+    monkeypatch.setattr(host_bootstrap, "_SCRIPT_KILL_GRACE", 0.1)
+    pidfile = tmp_path / "child.pid"
+    child = (
+        "import signal,time,os,pathlib;"
+        "signal.signal(signal.SIGTERM,signal.SIG_IGN);"
+        f"pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid()));"
+        "time.sleep(30)"
+    )
+    leader = (
+        "import subprocess,sys,time;"
+        f"subprocess.Popen([sys.executable,'-c',{child!r}]);"
+        "time.sleep(30)"
+    )
+    started = time.monotonic()
+    result = host_bootstrap._default_subprocess_run([sys.executable, "-c", leader], timeout=0.5)
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 10, "总时限到期后应强制收尾进程组，而不是永久挂起在 stdout EOF"
+    assert result.returncode != 0
+    assert "超过总时限" in result.stdout
+    child_pid = int(pidfile.read_text(encoding="utf-8"))
+
+    def _child_alive() -> bool:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    deadline = time.monotonic() + 5
+    while _child_alive():
+        if time.monotonic() >= deadline:
+            pytest.fail("返回后子进程仍在，进程组未收尾")
+        time.sleep(0.05)
+
+
+def test_script_runner_success_path_unchanged(tmp_path: Path) -> None:
+    """自然完成的脚本仍按退出码与输出返回，不触发强制收尾。"""
+    script = tmp_path / "ok.sh"
+    script.write_text("echo hello\n", encoding="utf-8")
+    result = host_bootstrap._default_subprocess_run(["bash", str(script)], timeout=20)
+    assert result.returncode == 0
+    assert "hello" in result.stdout
+
+
+def test_script_runner_early_eof_waits_for_natural_completion(tmp_path: Path) -> None:
+    """stdout 提前 EOF（进程关闭输出但继续静默工作）时，runner 须在剩余预算内
+    等待自然完成，不得提前终止尚未到期的进程组。"""
+    marker = tmp_path / "done"
+    script = (
+        "import os,time,pathlib;"
+        "os.close(1);"
+        "time.sleep(0.5);"
+        f"pathlib.Path({str(marker)!r}).write_text('done', encoding='utf-8')"
+    )
+    started = time.monotonic()
+    result = host_bootstrap._default_subprocess_run([sys.executable, "-c", script], timeout=10)
+    elapsed = time.monotonic() - started
+    assert result.returncode == 0
+    assert elapsed < 10
+    assert marker.read_text(encoding="utf-8") == "done"
+
+
+def test_script_runner_timeout_message_keeps_subsecond_precision(tmp_path: Path) -> None:
+    """亚秒级超时的提示消息不得因 ``:.0f`` 格式化成「0s」（生产预算 1800s 不受影响）。"""
+    result = host_bootstrap._default_subprocess_run(
+        [sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.2
+    )
+    assert result.returncode != 0
+    assert "超过总时限 0.2s" in result.stdout
+
+
+# ---- BUG-767：日志初始化失败不得泄漏已启动的安装进程 ---------------------------
+
+
+def test_script_runner_log_init_failure_starts_no_installer(tmp_path: Path) -> None:
+    """``logs`` 被同名普通文件占用时 mkdir/open 失败，安装进程不得已启动。"""
+    logs_blocker = tmp_path / "logs"
+    logs_blocker.write_text("occupied", encoding="utf-8")
+    pidfile = tmp_path / "installer.pid"
+    script = (
+        "import os,time,pathlib;"
+        f"pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid()));"
+        "time.sleep(30)"
+    )
+    with pytest.raises(OSError):
+        host_bootstrap._default_subprocess_run(
+            [sys.executable, "-c", script],
+            timeout=5,
+            log_path=logs_blocker / "bootstrap.log",
+        )
+    time.sleep(0.5)
+    assert not pidfile.exists(), "日志初始化失败时不得残留安装进程"
+
+
+def test_script_runner_log_write_failure_reaps_whole_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BUG-778：日志运行中写入失败（ENOSPC）走异常路径时，须按进程组是否存活收尾；
+    leader 已退出、同组子进程继续输出也不得泄漏。"""
+    real_open = Path.open
+    log_path = tmp_path / "failing.log"
+
+    class _FailingLog:
+        def __init__(self, fh):  # noqa: ANN001
+            self.fh = fh
+
+        def write(self, value):  # noqa: ANN001, ANN202
+            raise OSError(28, "No space left on device")
+
+        def flush(self) -> None:
+            self.fh.flush()
+
+        def close(self) -> None:
+            self.fh.close()
+
+    def failing_open(path, *a, **kw):  # noqa: ANN001, ANN002, ANN202
+        fh = real_open(path, *a, **kw)
+        return _FailingLog(fh) if path == log_path else fh
+
+    leader_pidfile = tmp_path / "leader.pid"
+    child_pidfile = tmp_path / "child.pid"
+    child_code = (
+        "import os,time,pathlib;"
+        f"pathlib.Path({str(child_pidfile)!r}).write_text(str(os.getpid()));"
+        'time.sleep(.4); print("child output",flush=True); time.sleep(30)'
+    )
+    leader_code = (
+        "import os,subprocess,sys,pathlib;"
+        f"pathlib.Path({str(leader_pidfile)!r}).write_text(str(os.getpid()));"
+        f"subprocess.Popen([sys.executable,'-c',{child_code!r}]);"
+    )
+    monkeypatch.setattr(Path, "open", failing_open)
+    with pytest.raises(OSError, match="No space left"):
+        host_bootstrap._default_subprocess_run(
+            [sys.executable, "-c", leader_code], timeout=10, log_path=log_path
+        )
+    child_pid = int(child_pidfile.read_text(encoding="utf-8"))
+    pgid = int(leader_pidfile.read_text(encoding="utf-8"))
+
+    def _child_alive() -> bool:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    deadline = time.monotonic() + 5
+    while _child_alive():
+        if time.monotonic() >= deadline:
+            pytest.fail("日志写入异常返回后同组子进程仍未被清理")
+        time.sleep(0.05)
+    with pytest.raises(ProcessLookupError):
+        os.killpg(pgid, 0)
+
+
+# ---- BUG-768：sudo 预认证按安装项目限定平台 ------------------------------------
+
+
+def _patch_full_install_env(
+    monkeypatch: pytest.MonkeyPatch,
+    plan: list[InstallPlanItem],
+) -> tuple[list, list]:
+    monkeypatch.setattr(host_bootstrap, "plan_full_install", lambda **_: plan)
+    monkeypatch.setattr(
+        host_bootstrap,
+        "detect_docker_engine",
+        lambda **_: DockerEngineState("ok", MIN_DOCKER_VERSION),
+    )
+    sudo_calls: list = []
+    script_calls: list = []
+    monkeypatch.setattr(
+        host_bootstrap,
+        "_sudo_preflight",
+        lambda: sudo_calls.append(1) and None,
+    )
+    return sudo_calls, script_calls
+
+
+def test_macos_caddy_only_plan_skips_sudo_preflight(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """macOS Caddy 脚本用普通用户 brew 安装，不得被 sudo 预检提前拒绝。"""
+    plan = [
+        InstallPlanItem(
+            "caddy",
+            host_bootstrap.resolve_install_script("caddy", "macos"),
+            "caddy=missing",
+        )
+    ]
+    sudo_calls, script_calls = _patch_full_install_env(monkeypatch, plan)
+    monkeypatch.setattr(
+        host_bootstrap,
+        "_default_subprocess_run",
+        lambda cmd, **_: script_calls.append(cmd) or _proc__bug766_768_bootstrap(1, stderr="install failed"),
+    )
+    result = run_full_bootstrap(platform="macos", yes=True, workspace_root=tmp_path)
+    assert sudo_calls == []
+    assert len(script_calls) == 1
+    assert result.ok is False
+    assert any("脚本失败" in m for m in result.messages)
+
+
+def test_linux_plan_still_preflights_sudo_and_blocks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Linux 安装脚本确需 sudo：预检拒绝时不得执行安装脚本。"""
+    plan = [
+        InstallPlanItem(
+            "docker",
+            host_bootstrap.resolve_install_script("docker", "linux"),
+            "docker=missing",
+        )
+    ]
+    sudo_calls: list = []
+    script_calls: list = []
+    monkeypatch.setattr(host_bootstrap, "plan_full_install", lambda **_: plan)
+    monkeypatch.setattr(
+        host_bootstrap,
+        "detect_docker_engine",
+        lambda **_: DockerEngineState("missing"),
+    )
+    def fake_preflight() -> str:
+        sudo_calls.append(1)
+        return "安装需要 sudo 权限，但当前为非交互环境"
+
+    monkeypatch.setattr(host_bootstrap, "_sudo_preflight", fake_preflight)
+    monkeypatch.setattr(
+        host_bootstrap,
+        "_default_subprocess_run",
+        lambda cmd, **_: script_calls.append(cmd) or _proc__bug766_768_bootstrap(0),
+    )
+    result = run_full_bootstrap(platform="linux", yes=True, workspace_root=tmp_path)
+    assert len(sudo_calls) == 1
+    assert script_calls == []
+    assert result.ok is False
+    assert any("sudo" in m for m in result.messages)
+
+
+def test_linux_plan_runs_script_after_sudo_ok(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Linux 安装脚本预检通过后正常执行。"""
+    plan = [
+        InstallPlanItem(
+            "caddy",
+            host_bootstrap.resolve_install_script("caddy", "linux"),
+            "caddy=outdated",
+        )
+    ]
+    sudo_calls, script_calls = _patch_full_install_env(monkeypatch, plan)
+    monkeypatch.setattr(
+        host_bootstrap,
+        "_default_subprocess_run",
+        lambda cmd, **_: script_calls.append(cmd) or _proc__bug766_768_bootstrap(1, stderr="install failed"),
+    )
+    result = run_full_bootstrap(platform="linux", yes=True, workspace_root=tmp_path)
+    assert len(sudo_calls) == 1
+    assert len(script_calls) == 1
+    assert result.ok is False

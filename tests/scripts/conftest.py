@@ -69,8 +69,27 @@ def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool:
 
 @pytest.fixture(autouse=True)
 def _isolate_visibility_ledger(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """任何经过实例生命周期的测试都不得读写真实主机的端口保留账本。"""
+    """任何经过实例生命周期的测试都不得读写真实主机的端口保留账本。
+
+    同时清空探测缓存，避免测试间共享网络/工作流发现结果。
+    """
     monkeypatch.setenv("LWA_HOST_STATE_DIR", str(tmp_path / "isolated-host-state"))
+    try:
+        from local_webpage_access import lan_network
+
+        lan_network._discover.cache_clear()
+    except Exception:  # noqa: BLE001
+        pass
+    for attr in ("clear", "cache_clear"):
+        try:
+            from local_webpage_access import access_workflow, build_queue
+
+            for mod in (access_workflow, build_queue):
+                cache = getattr(mod, "_cache", None)
+                if cache is not None and hasattr(cache, attr):
+                    getattr(cache, attr)()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 @pytest.fixture(autouse=True)
@@ -85,6 +104,65 @@ def _no_host_tailscale(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureR
     monkeypatch.setattr(
         tailscale_network, "probe_tailscale", lambda: tailscale_network._unavailable("not_installed")
     )
+
+
+@pytest.fixture(autouse=True)
+def _no_host_capability_probes(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    """隔离宿主机外部能力探测（docker/caddy/git 子进程），避免 TestClient lifespan 同步阻塞。"""
+    if request.module.__name__.endswith("test_capability"):
+        return
+    from local_webpage_access import capability
+
+    monkeypatch.setattr(capability, "probe_docker_access_state", lambda: "unavailable")
+    monkeypatch.setattr(capability, "probe_caddy_binary_state", lambda: "unavailable")
+    monkeypatch.setattr(
+        capability,
+        "probe_caddy_runtime_fields",
+        lambda _root: ("unknown", "unknown", None, "unknown"),
+    )
+    monkeypatch.setattr(capability, "probe_git_available", lambda: "unavailable")
+
+
+@pytest.fixture(autouse=True)
+def _no_host_lan_and_reset_caches(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    """屏蔽宿主机 networksetup/ifconfig 子进程探测，并隔离进程内节流/队列全局状态。"""
+    from local_webpage_access import access_workflow, build_queue, lan_network
+
+    orig_discover = lan_network._discover
+    if hasattr(orig_discover, "cache_clear"):
+        orig_discover.cache_clear()
+    access_workflow.reset_lan_refresh_throttle_state()
+    build_queue._reset_global_queue()
+    if not (
+        request.module.__name__.endswith("test_lan_policy")
+        or hasattr(request.module, "clear_lan_cache")
+    ):
+        monkeypatch.setattr(lan_network, "_discover", lambda _plat, _slot: None)
+    yield
+    if hasattr(orig_discover, "cache_clear"):
+        orig_discover.cache_clear()
+    access_workflow.reset_lan_refresh_throttle_state()
+    build_queue._reset_global_queue()
+
+
+@pytest.fixture(scope="session")
+def _template_registry_v9(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """每个 worker 仅建库迁移一次，作为空 v9 registry 快照供单测快速拷贝。"""
+    from local_webpage_access.registry import Registry
+
+    tpl_dir = tmp_path_factory.mktemp("registry_v9_template")
+    db_path = tpl_dir / "local-web.db"
+    reg = Registry(db_path)
+    reg.open()
+    try:
+        reg._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    finally:
+        reg.close()
+    return db_path
 
 
 @pytest.fixture()
@@ -102,12 +180,15 @@ def workspace(workspace_root: Path) -> Workspace:
 
 
 @pytest.fixture()
-def registry(workspace_root: Path):
-    """打开一个临时 registry，测试结束自动关闭。"""
+def registry(workspace_root: Path, _template_registry_v9: Path):
+    """打开一个临时 registry（从 v9 模板拷贝跳过重复 DDL），测试结束自动关闭。"""
     from local_webpage_access.registry import Registry
 
-    workspace_root.joinpath("registry").mkdir(parents=True, exist_ok=True)
-    reg = Registry(workspace_root / "registry" / "local-web.db")
+    reg_dir = workspace_root / "registry"
+    reg_dir.mkdir(parents=True, exist_ok=True)
+    db_path = reg_dir / "local-web.db"
+    shutil.copyfile(_template_registry_v9, db_path)
+    reg = Registry(db_path)
     reg.open()
     yield reg
     reg.close()
@@ -158,34 +239,17 @@ _REAL_PORT_FILES = frozenset(
         "test_agent_operations",
         "test_agent_recovery",
         "test_access",
-        "test_bug704_chk349_agent_guards",
-        "test_bug706_709_agent_m1_guards",
-        "test_bug753_stage_observability",
-        "test_bug783_admin_port",
-        "test_caddy_semantics",
         "test_daemon",
         "test_doctor",
         "test_e2e_acceptance",
         "test_host_container",
         "test_hosting",
-        "test_gateway_service",
-        "test_gateway_start_race",
-        "test_https_first_delivery",
-        "test_issue43_gateway_adopt",
         "test_lifecycle",
         "test_manager_service",
         "test_ports",
-        "test_s2_03_rebuild_txn",
-        "test_s2_07_ownership",
-        "test_s2_audit_p1_fixes",
-        "test_s3_02_consistency",
         "test_static_gateway",
-        "test_visibility_bugfixes",
-        "test_visibility_bugfixes_w1_w5",
+        "test_visibility_gateway",
         "test_visibility_migration",
-        "test_visibility_w09_fixes",
-        "test_visibility_w09_independent_fixes",
-        "test_visibility_w09_reopen_fixes",
     }
 )
 _REAL_PORT_GROUP = "real-ports"
@@ -251,7 +315,9 @@ def _pgrep_lf(pattern: str) -> str:
         return ""
 
 
-def _list_http_server_pids_on_test_ports() -> set[int]:
+def _list_http_server_pids_on_test_ports(
+    *, only_under: str | os.PathLike[str] | None = None,
+) -> set[int]:
     """枚举测试泄漏的 ``http.server`` 进程 PID。
 
     必须同时含 ``http.server`` 与 pytest 临时工作区路径标记。
@@ -261,8 +327,20 @@ def _list_http_server_pids_on_test_ports() -> set[int]:
     pids: set[int] = set()
     out = _pgrep_lf(r"http\.server" if os.name == "nt" else "http.server")
     for pid, cmdline in _parse_pid_cmdline_lines(out):
-        if re.search(r"\bhttp\.server\b", cmdline) and _PYTEST_WS_MARK.search(cmdline):
-            pids.add(pid)
+        if not re.search(r"\bhttp\.server\b", cmdline) or not _PYTEST_WS_MARK.search(cmdline):
+            continue
+        if only_under is not None:
+            # 差集也含其他尚未结束的 worker 新启动的进程，按 --directory 核对归属。
+            match = re.search(r"(?:^|\s)--directory(?:=|\s+)(.+?)(?=\s+--|$)", cmdline)
+            if not match:
+                continue
+            try:
+                directory = Path(match[1].strip('"')).resolve()
+                if not directory.is_relative_to(Path(only_under).resolve()):
+                    continue
+            except (ValueError, OSError, RuntimeError):
+                continue
+        pids.add(pid)
     return pids
 
 
@@ -390,7 +468,7 @@ def _kill_pid(pid: int) -> None:
 def _cleanup_orphan_test_processes(tmp_path_factory) -> None:
     """会话级 autouse：清理 http.server 与 pytest 临时工作区上的 manager/daemon 孤儿。
 
-    * http.server：session 差集（启动快照 → 结束差集），避免误杀会话前已有进程。
+    * http.server：仅回收当前 worker 临时根内的新增进程，保留并行会话。
     * manager/daemon：CHK-178/P2 前按 pytest 工作区路径**绝对清理**（起止各一次），
       会误杀并发 pytest 会话/xdist worker 仍在使用的服务进程。
 
@@ -412,9 +490,9 @@ def _cleanup_orphan_test_processes(tmp_path_factory) -> None:
     # DEV-166：先回收被中断旧会话遗留的陈旧 http.server，再取启动快照
     for pid in sorted(_list_stale_http_server_pids()):
         _kill_pid(pid)
-    initial_http = _list_http_server_pids_on_test_ports()
+    initial_http = _list_http_server_pids_on_test_ports(only_under=session_basetemp)
     yield
-    leaked_http = _list_http_server_pids_on_test_ports() - initial_http
+    leaked_http = _list_http_server_pids_on_test_ports(only_under=session_basetemp) - initial_http
     for pid in sorted(leaked_http):
         _kill_pid(pid)
     # 结束：只清理本会话自己拉起的进程，绝不触碰并发会话

@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import re
 import socket
+from pathlib import Path
 from typing import Any, Callable
 
 from local_webpage_access.config import load_config
@@ -137,9 +138,17 @@ def migration_journal_diagnostics(workspace: Any) -> dict[str, Any] | None:
 
 _SENSITIVE_VALUE_RE = re.compile(
     r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}|"
-    r"((?:token|secret|password|key|credential|authorization)\s*[=:]\s*)[^\s&,;\"']+"
+    r"(basic\s+)[A-Za-z0-9+/=]{8,}|"
+    r"(x-lwa-token\s*[:=]\s*)[^\s&,;\"']+|"
+    r"(authorization\s*[=:]\s*)(?:(?:bearer|basic|token)\s+)?[^\s&,;\"']+|"
+    r"((?:access[_-]?token|refresh[_-]?token|id[_-]?token|token|secret|passphrase|password|passwd|pwd|api[_-]?key|apikey|access[_-]?key|private[_-]?key|signing[_-]?key|key|credential|cookie|signature|sig)\s*[=:]\s*)[^\s&,;\"']+"
 )
 _URL_RE = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s\"'<>]+")
+_URL_USERINFO_RE = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://)([^/\s:@\"'<>]+):([^/\s@\"'<>]+)@")
+_PEM_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    re.DOTALL,
+)
 _POSIX_ABS_PATH_RE = re.compile(
     r"(?<![\w:])/(?:Users|home|private|tmp|var|etc|opt|root|srv|mnt|media|Volumes|data|workspace|workspaces)"
     r"(?:/[^\s\"'<>|?#&,;]+)+"
@@ -246,14 +255,35 @@ def _route_matches_grant(route: RouteEntry, grant: dict[str, Any], identity: str
 def _redact_text(value: Any, workspace_root: str | None = None) -> Any:
     if not isinstance(value, str):
         return value
+    out = _PEM_BLOCK_RE.sub("[redacted-private-key]", value)
+    out = _URL_USERINFO_RE.sub(lambda m: f"{m.group(1)}***:***@", out)
     out = _SENSITIVE_VALUE_RE.sub(
-        lambda m: (m.group(1) + "***") if m.group(1) else (m.group(2) + "***"),
-        value,
+        lambda m: (next((g for g in m.groups() if g), "") + "***"),
+        out,
     )
+    roots: list[str] = []
     if workspace_root:
-        root = str(workspace_root)
+        raw_root = str(workspace_root)
+        if raw_root:
+            roots.append(raw_root)
+            roots.append(raw_root.replace("\\", "/"))
+            try:
+                resolved = str(Path(raw_root).resolve())
+                if resolved:
+                    roots.append(resolved)
+                alt = (
+                    resolved.replace("/private/", "/")
+                    if resolved.startswith("/private/")
+                    else f"/private{resolved}"
+                    if resolved.startswith("/")
+                    else ""
+                )
+                if alt:
+                    roots.append(alt)
+            except OSError:
+                pass
+    for root in sorted({item for item in roots if item}, key=len, reverse=True):
         out = out.replace(root, "<workspace>")
-        out = out.replace(root.replace("\\", "/"), "<workspace>")
     urls: list[str] = []
 
     def preserve_url(match: re.Match[str]) -> str:
@@ -272,10 +302,26 @@ _SENSITIVE_PAYLOAD_KEYS = (
     "token",
     "secret",
     "password",
+    "passwd",
+    "pwd",
+    "passphrase",
     "credential",
     "authorization",
     "cookie",
+    "apikey",
+    "accesskey",
+    "privatekey",
+    "sessionid",
+    "signingkey",
+    "signature",
+    "key",
 )
+
+
+def _sensitive_key(key: Any) -> bool:
+    raw = str(key or "").lower()
+    compact = "".join(ch for ch in raw if ch.isalnum())
+    return any(word in raw or word in compact for word in _SENSITIVE_PAYLOAD_KEYS)
 
 
 def _redact_payload(value: Any, workspace_root: str | None = None) -> Any:
@@ -283,8 +329,7 @@ def _redact_payload(value: Any, workspace_root: str | None = None) -> Any:
     if isinstance(value, dict):
         cleaned: dict[str, Any] = {}
         for key, item in value.items():
-            lowered = str(key).lower()
-            if any(word in lowered for word in _SENSITIVE_PAYLOAD_KEYS):
+            if _sensitive_key(key):
                 cleaned[key] = "[redacted]"
             else:
                 cleaned[key] = _redact_payload(item, workspace_root)

@@ -7,17 +7,12 @@
 
 from __future__ import annotations
 
-import re
+import threading
+import time
 from dataclasses import dataclass
 from typing import Any
 
 from local_webpage_access.visibility_policy import VisibilityPolicyError
-
-_SENSITIVE_KEY_WORDS = ("token", "secret", "password", "credential", "authorization", "cookie")
-_SENSITIVE_VALUE_RE = re.compile(
-    r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}|([?&](?:token|key|secret)=)[^&\s]+"
-)
-
 
 @dataclass(frozen=True)
 class ConfirmationContext:
@@ -29,6 +24,71 @@ class ConfirmationContext:
     token_valid: bool = False
     request_source: str = ""
     loopback: bool = False
+
+
+#: Agent 预览确认摘要一次性登记（TTL + 成功应用后消费），防止相同摘要无限重放。
+_PREVIEW_TTL_SECONDS = 600
+_PREVIEW_LOCK = threading.Lock()
+_PREVIEW_GRANTS: dict[str, tuple[float, str]] = {}
+_CONSUMED_PREVIEWS: set[str] = set()
+
+
+def _preview_scope(workspace: Any, workspace_root: str | None = None) -> str:
+    if workspace_root:
+        return str(workspace_root)
+    return str(getattr(workspace, "root", "") or "")
+
+
+def _register_preview_grant(scope: str, digest: str | None) -> float | None:
+    if not digest:
+        return None
+    expires = time.time() + _PREVIEW_TTL_SECONDS
+    with _PREVIEW_LOCK:
+        _CONSUMED_PREVIEWS.discard(digest)
+        _PREVIEW_GRANTS[digest] = (expires, scope)
+        if len(_PREVIEW_GRANTS) > 2048:
+            now = time.time()
+            for key, (exp, _scope) in list(_PREVIEW_GRANTS.items()):
+                if exp <= now:
+                    _PREVIEW_GRANTS.pop(key, None)
+    return expires
+
+
+def _assert_preview_grant(scope: str, digest: str | None) -> None:
+    if not digest:
+        raise AgentVisibilityConfirmationError(
+            "缺少预览确认摘要（preview_digest）；请先调用可见范围预览",
+            code="missing_confirmation",
+        )
+    now = time.time()
+    with _PREVIEW_LOCK:
+        grant = _PREVIEW_GRANTS.get(digest)
+        consumed = digest in _CONSUMED_PREVIEWS
+    if consumed:
+        raise AgentVisibilityConfirmationError(
+            "该预览确认摘要已使用，不能重放；请重新预览后再确认",
+            code="stale_preview",
+        )
+    if grant is None or grant[1] != scope:
+        raise AgentVisibilityConfirmationError(
+            "预览确认摘要不是由本工作区 Agent 预览签发，或已失效；请先调用预览",
+            code="stale_preview",
+        )
+    if grant[0] <= now:
+        raise AgentVisibilityConfirmationError(
+            "预览确认摘要已过期；请重新预览后再确认",
+            code="stale_preview",
+        )
+
+
+def _consume_preview_grant(digest: str) -> None:
+    if not digest:
+        return
+    with _PREVIEW_LOCK:
+        _PREVIEW_GRANTS.pop(digest, None)
+        _CONSUMED_PREVIEWS.add(digest)
+        if len(_CONSUMED_PREVIEWS) > 4096:
+            _CONSUMED_PREVIEWS.clear()
 
 
 class AgentVisibilityConfirmationError(VisibilityPolicyError):
@@ -49,6 +109,8 @@ def agent_visibility_capabilities() -> dict[str, Any]:
         "write": "requires_trusted_local_maintainer_confirmation",
         "remoteAgentWrite": False,
         "previewOnlyWithoutTrustedConfirmation": True,
+        "previewTtlSeconds": _PREVIEW_TTL_SECONDS,
+        "previewSingleUse": True,
         "handoffToMaintainerWhenNoTrustedChannel": True,
         "managementPublicOption": False,
         "applicationDefaultPublicOption": False,
@@ -61,6 +123,8 @@ def agent_visibility_capabilities() -> dict[str, Any]:
             "automation",
             "none",
         ],
+        "snapshotEndpoint": "/api/agent/v1/visibility",
+        "previewEndpoint": "/api/agent/v1/visibility/preview",
         "description": (
             "可见范围默认仅本机。管理面与应用默认只允许私有范围；公网发布必须显式选择 "
             "direct/loopback 并先预览再确认。无本机可信确认通道时 Agent 只能预览并转交维护者；"
@@ -72,16 +136,14 @@ def agent_visibility_capabilities() -> dict[str, Any]:
 def validate_agent_confirmation(ctx: ConfirmationContext | dict[str, Any] | None) -> dict[str, Any]:
     """校验确认通道；返回决策字典，不抛异常（供只读能力/审计使用）。"""
     if isinstance(ctx, dict):
-        ctx = ConfirmationContext(
-            channel=str(ctx.get("channel") or "none"),
-            trusted_local=bool(ctx.get("trusted_local") or ctx.get("trustedLocal")),
-            operator_kind=str(ctx.get("operator_kind") or ctx.get("operatorKind") or "unknown"),
-            token_valid=bool(ctx.get("token_valid") or ctx.get("tokenValid")),
-            request_source=str(ctx.get("request_source") or ctx.get("requestSource") or ""),
-            loopback=bool(ctx.get("loopback")),
+        return _deny(
+            "invalid_confirmation_context",
+            "不接受调用方自报的确认字典；确认上下文必须由本机受信会话在服务端构造",
         )
     if ctx is None:
         return _deny("no_confirmation_context", "缺少确认上下文")
+    if not isinstance(ctx, ConfirmationContext):
+        return _deny("invalid_confirmation_context", "确认上下文类型无效")
     if ctx.channel in {"remote_agent", "import_metadata", "legacy_client", "automation"}:
         return _deny(
             "confirmation_channel_untrusted",
@@ -89,15 +151,18 @@ def validate_agent_confirmation(ctx: ConfirmationContext | dict[str, Any] | None
         )
     if ctx.channel != "local_trusted":
         return _deny("confirmation_channel_unavailable", "没有可信本机确认通道，只能预览并转交维护者")
+    if type(ctx.trusted_local) is not bool or type(ctx.loopback) is not bool or type(ctx.token_valid) is not bool:
+        return _deny("invalid_confirmation_context", "确认字段必须是严格布尔值")
     if not ctx.trusted_local or not ctx.loopback:
         return _deny("confirmation_channel_untrusted", "确认必须来自本机回环受信会话")
     if ctx.operator_kind != "maintainer":
         return _deny("operator_not_maintainer", "只有维护者可以确认可见范围变更")
-    if not ctx.token_valid:
+    if ctx.token_valid is not True:
         return _deny("unauthorized", "本机确认需要有效管理令牌/会话")
-    source = ctx.request_source or "127.0.0.1"
-    if not _is_loopback_source(source):
-        return _deny("confirmation_channel_untrusted", "确认来源必须是本机回环地址")
+    if not isinstance(ctx.request_source, str) or not ctx.request_source.strip():
+        return _deny("missing_request_source", "确认上下文必须提供有效的本机回环来源 IP")
+    if not _is_loopback_source(ctx.request_source):
+        return _deny("confirmation_channel_untrusted", "确认来源必须是有效本机回环 IP")
     return {
         "allowed": True,
         "reason": "ok",
@@ -118,41 +183,31 @@ def _deny(code: str, message: str) -> dict[str, Any]:
 
 
 def _is_loopback_source(source: str) -> bool:
-    text = (source or "").strip().lower()
-    if text in {"localhost", "::1"}:
+    """仅接受合法 IP 字面量且为回环地址；拒绝主机名、前缀伪造或缺失来源。"""
+    import ipaddress
+
+    raw = str(source or "").strip()
+    if not raw:
+        return False
+    if raw.startswith("[") and raw.endswith("]") and ":" in raw:
+        raw = raw[1:-1]
+    if "%" in raw:
+        return False
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+    if addr.is_loopback:
         return True
-    return text.startswith("127.") or text.startswith("::ffff:127.")
-
-
-def _redact_string(value: str, workspace_root: str | None) -> str:
-    out = _SENSITIVE_VALUE_RE.sub(
-        lambda m: (m.group(1) + "***") if m.group(1) else (m.group(2) + "***"),
-        value,
-    )
-    if workspace_root:
-        out = out.replace(workspace_root, "<workspace>")
-        out = out.replace(str(workspace_root).replace("\\", "/"), "<workspace>")
-    return out
+    mapped = getattr(addr, "ipv4_mapped", None)
+    return bool(mapped is not None and mapped.is_loopback)
 
 
 def redact_visibility_payload(payload: Any, *, workspace_root: str | None = None) -> Any:
-    """递归清理密钥/第三方令牌字段并隐去工作区绝对路径。"""
-    if isinstance(payload, dict):
-        cleaned: dict[str, Any] = {}
-        for key, value in payload.items():
-            lowered = str(key).lower()
-            if any(word in lowered for word in _SENSITIVE_KEY_WORDS):
-                cleaned[key] = "[redacted]"
-            else:
-                cleaned[key] = redact_visibility_payload(value, workspace_root=workspace_root)
-        return cleaned
-    if isinstance(payload, list):
-        return [redact_visibility_payload(item, workspace_root=workspace_root) for item in payload]
-    if isinstance(payload, tuple):
-        return [redact_visibility_payload(item, workspace_root=workspace_root) for item in payload]
-    if isinstance(payload, str):
-        return _redact_string(payload, workspace_root)
-    return payload
+    """递归清理密钥/第三方令牌字段并隐去工作区绝对路径（共用完整脱敏器）。"""
+    from local_webpage_access.visibility_status import _redact_payload
+
+    return _redact_payload(payload, workspace_root=workspace_root)
 
 
 def redacted_visibility_snapshot(
@@ -196,6 +251,73 @@ def _gateway_for(workspace: Any, config: Any, gateway: Any) -> Any:
     return StaticVisibilityGateway(workspace, config)
 
 
+def _workspace_root(workspace: Any, workspace_root: str | None) -> str | None:
+    if workspace_root:
+        return str(workspace_root)
+    root = str(getattr(workspace, "root", "") or "")
+    return root or None
+
+
+def _instance_target_policy(
+    registry: Any,
+    instance_id: str,
+    *,
+    private: list[str] | None,
+    lan_networks: list[str] | None,
+    preserve_public: bool,
+) -> tuple[Any, dict[str, Any] | None]:
+    """构造 set-private 目标策略：保留未提供的字段与既有公网绑定。"""
+    from local_webpage_access.visibility_policy import (
+        InstanceVisibilityPolicy,
+        PublicGrant,
+    )
+    from local_webpage_access.visibility_store import get_instance_state, list_grants
+
+    state = get_instance_state(registry, instance_id) or {}
+    target_private = (
+        list(private) if private is not None else list(state.get("private_scope") or [])
+    )
+    data: dict[str, Any] = {"private": target_private, "public": None}
+    if lan_networks is not None:
+        data["lanNetworks"] = list(lan_networks)
+    elif state.get("lan_networks") is not None:
+        data["lanNetworks"] = list(state.get("lan_networks") or [])
+    public_binding: dict[str, Any] | None = None
+    if preserve_public and state.get("public_mode"):
+        grants = [
+            grant
+            for grant in list_grants(registry, instance_id=instance_id)
+            if grant.get("scope") == "public"
+            and grant.get("status") in ("pending", "active")
+            and grant.get("instance_identity") == state.get("identity")
+        ]
+        if grants:
+            grants.sort(
+                key=lambda g: (0 if g.get("status") == "active" else 1, str(g.get("grant_id") or ""))
+            )
+            grant = grants[0]
+            host = grant.get("listen_host")
+            port = grant.get("listen_port")
+            mode = grant.get("public_mode")
+            family = grant.get("address_family")
+            if mode and host and port:
+                data["public"] = PublicGrant(
+                    mode=mode,
+                    protocol=grant.get("protocol") or "http",
+                    addressFamily=family,
+                    listenHost=host,
+                    listenPort=int(port),
+                )
+                public_binding = {
+                    "mode": mode,
+                    "protocol": grant.get("protocol") or "http",
+                    "address_family": family,
+                    "listen_host": host,
+                    "listen_port": int(port),
+                }
+    return InstanceVisibilityPolicy.model_validate(data), public_binding
+
+
 def agent_visibility_preview(
     workspace: Any,
     config: Any,
@@ -209,6 +331,12 @@ def agent_visibility_preview(
     listen_port: int | None = None,
     address_family: str | None = None,
     enabled: bool | None = None,
+    lan_networks: list[str] | None = None,
+    alias: str | None = None,
+    expected_revision: int | None = None,
+    session_source: str | None = None,
+    session_kind: str | None = None,
+    entry_host: str | None = None,
     gateway: Any = None,
     workspace_root: str | None = None,
 ) -> dict[str, Any]:
@@ -222,8 +350,11 @@ def agent_visibility_preview(
         preview_publish,
         preview_revoke_public,
     )
+    from local_webpage_access.visibility_policy import VisibilityBlockedError
     from local_webpage_access.visibility_service import preview_instance_policy
 
+    ws_root = _workspace_root(workspace, workspace_root)
+    selected_instance: str | None = instance_id
     if action == "outlet":
         if not isinstance(enabled, bool):
             raise ValueError("outlet 预览需要 enabled 布尔值")
@@ -233,16 +364,45 @@ def agent_visibility_preview(
     elif action in {"set-private", "set", "private"}:
         if not instance_id:
             raise ValueError("缺少 instance_id")
-        preview = preview_instance_policy(
+        selected_instance = instance_id
+        target, binding = _instance_target_policy(
             registry,
             instance_id,
-            {"private": list(private or [])},
-            config=config,
-            gateway=_gateway_for(workspace, config, gateway),
+            private=private,
+            lan_networks=lan_networks,
+            preserve_public=True,
         )
+        if target.public is not None:
+            grant = target.public
+            preview = preview_publish(
+                workspace,
+                registry,
+                instance_id,
+                mode=grant.mode,
+                listen_host=grant.listenHost or "",
+                listen_port=int(grant.listenPort or 0),
+                address_family=grant.addressFamily,
+                private=list(target.private),
+                lan_networks=target.lanNetworks,
+                config=config,
+                gateway=_gateway_for(workspace, config, gateway),
+                alias=alias,
+                expected_revision=expected_revision,
+            )
+        else:
+            preview = preview_instance_policy(
+                registry,
+                instance_id,
+                target,
+                config=config,
+                gateway=_gateway_for(workspace, config, gateway),
+                alias=alias,
+                expected_revision=expected_revision,
+            )
     elif action in {"publish", "switch"}:
         if not instance_id:
             raise ValueError("缺少 instance_id")
+        selected_instance = instance_id
         if not mode or not listen_host or listen_port is None:
             raise ValueError("公网发布必须显式选择 mode（direct/loopback）与监听地址/端口")
         preview = preview_publish(
@@ -254,43 +414,60 @@ def agent_visibility_preview(
             listen_port=listen_port,
             address_family=address_family,
             private=private,
+            lan_networks=lan_networks,
             config=config,
             gateway=_gateway_for(workspace, config, gateway),
+            alias=alias,
+            expected_revision=expected_revision,
         )
     elif action == "revoke":
         if not instance_id:
             raise ValueError("缺少 instance_id")
+        selected_instance = instance_id
         preview = preview_revoke_public(
             registry,
             instance_id,
             config=config,
             gateway=_gateway_for(workspace, config, gateway),
+            expected_revision=expected_revision,
+            alias=alias,
         )
     elif action == "defaults":
+        if private is None:
+            raise ValueError("defaults 预览必须显式提供 private（可为空列表）")
         preview = preview_application_default_change(
-            workspace, list(private or []), config=config
+            workspace, list(private), config=config
         )
     elif action == "management":
         visibility = getattr(config, "visibility", None)
         if visibility is None:
-            raise VisibilityPolicyError("旧工作区尚未启用可见范围新模型")
+            raise VisibilityBlockedError(
+                "旧工作区尚未启用可见范围新模型；请先运行 `lwa workspace visibility-migrate-preview` 预览并执行 `lwa workspace visibility-migrate-apply` 切换"
+            )
         target = {"scope": (mode or "local"), "networks": list(private or [])}
         preview = preview_management_change(
             visibility.management,
             target,
-            session_source=listen_host or "127.0.0.1",
-            session_kind="local",
+            session_source=session_source or "127.0.0.1",
+            session_kind=session_kind or "local",
+            entry_host=entry_host,
+            local_recovery_url=f"http://127.0.0.1:{getattr(config, 'managerPort', 17800)}/",
+            local_recovery_available=bool(getattr(config, "managerEnabled", True)),
+            workspace=workspace,
         )
     else:
         raise ValueError(f"未知可见范围预览动作：{action}")
+    digest = preview.get("confirmation_digest") or preview.get("confirmationDigest")
+    expires = _register_preview_grant(_preview_scope(workspace, ws_root), digest)
     return {
         "ok": True,
         "action": action,
         "mode": "preview",
-        "instanceId": instance_id,
+        "instanceId": selected_instance,
         "writesPerformed": False,
         "readOnly": True,
-        "preview": redact_visibility_payload(preview, workspace_root=workspace_root),
+        "preview": redact_visibility_payload(preview, workspace_root=ws_root),
+        "confirmationExpiresAt": expires,
         "capabilities": agent_visibility_capabilities(),
     }
 
@@ -309,16 +486,29 @@ def agent_visibility_apply(
     listen_port: int | None = None,
     address_family: str | None = None,
     enabled: bool | None = None,
+    lan_networks: list[str] | None = None,
+    alias: str | None = None,
+    expected_revision: int | None = None,
+    session_source: str | None = None,
+    session_kind: str | None = None,
+    entry_host: str | None = None,
     preview_digest: str | None = None,
     confirmed: bool = False,
     operation_id: str | None = None,
     gateway: Any = None,
     workspace_root: str | None = None,
 ) -> dict[str, Any]:
-    """受信写入：必须提供本机可信维护者确认；否则拒绝并转交维护者预览。"""
+    """受信写入：必须提供本机可信维护者确认与未过期未消费的预览摘要。"""
     decision = validate_agent_confirmation(confirmation)
     if not decision["allowed"]:
         raise AgentVisibilityConfirmationError(decision["reason"], code=decision["code"])
+    if confirmed is not True:
+        raise AgentVisibilityConfirmationError(
+            "写入可见范围变更必须显式 confirmed=true", code="missing_confirmation"
+        )
+    ws_root = _workspace_root(workspace, workspace_root)
+    scope = _preview_scope(workspace, ws_root)
+    _assert_preview_grant(scope, preview_digest)
     from local_webpage_access.visibility_manager import (
         apply_application_default_change,
         apply_management_change,
@@ -328,6 +518,7 @@ def agent_visibility_apply(
         apply_publish,
         revoke_public_instance,
     )
+    from local_webpage_access.visibility_policy import VisibilityBlockedError
     from local_webpage_access.visibility_service import apply_policy_change
 
     gateway_obj = _gateway_for(workspace, config, gateway)
@@ -339,7 +530,7 @@ def agent_visibility_apply(
             registry,
             enabled,
             preview_digest=preview_digest,
-            confirmed=confirmed,
+            confirmed=True,
             config=config,
             gateway=gateway_obj,
             operation_id=operation_id,
@@ -347,16 +538,46 @@ def agent_visibility_apply(
     elif action in {"set-private", "set", "private"}:
         if not instance_id:
             raise ValueError("缺少 instance_id")
-        result = apply_policy_change(
+        target, binding = _instance_target_policy(
             registry,
             instance_id,
-            {"private": list(private or [])},
-            gateway=gateway_obj,
-            preview_digest=preview_digest,
-            confirmed=confirmed,
-            operation_id=operation_id,
-            config=config,
+            private=private,
+            lan_networks=lan_networks,
+            preserve_public=True,
         )
+        if target.public is not None:
+            grant = target.public
+            result = apply_publish(
+                workspace,
+                registry,
+                instance_id,
+                mode=grant.mode,
+                listen_host=grant.listenHost or "",
+                listen_port=int(grant.listenPort or 0),
+                address_family=grant.addressFamily,
+                private=list(target.private),
+                lan_networks=target.lanNetworks,
+                preview_digest=preview_digest,
+                confirmed=True,
+                gateway=gateway_obj,
+                config=config,
+                expected_revision=expected_revision,
+                operation_id=operation_id,
+                alias=alias,
+            )
+        else:
+            result = apply_policy_change(
+                registry,
+                instance_id,
+                target,
+                gateway=gateway_obj,
+                preview_digest=preview_digest,
+                confirmed=True,
+                operation_id=operation_id,
+                config=config,
+                expected_revision=expected_revision,
+                alias=alias,
+            )
     elif action in {"publish", "switch"}:
         if not instance_id:
             raise ValueError("缺少 instance_id")
@@ -371,11 +592,14 @@ def agent_visibility_apply(
             listen_port=listen_port,
             address_family=address_family,
             private=private,
+            lan_networks=lan_networks,
             preview_digest=preview_digest,
-            confirmed=confirmed,
+            confirmed=True,
             gateway=gateway_obj,
             config=config,
             operation_id=operation_id,
+            alias=alias,
+            expected_revision=expected_revision,
         )
     elif action == "revoke":
         if not instance_id:
@@ -384,27 +608,44 @@ def agent_visibility_apply(
             registry,
             instance_id,
             preview_digest=preview_digest,
-            confirmed=confirmed,
+            confirmed=True,
             gateway=gateway_obj,
             config=config,
             operation_id=operation_id,
+            expected_revision=expected_revision,
         )
     elif action == "defaults":
+        if private is None:
+            raise ValueError("defaults 写入必须显式提供 private（可为空列表）")
         result = apply_application_default_change(
-            workspace, list(private or []), preview_digest=preview_digest or "", config=config
+            workspace,
+            list(private),
+            preview_digest=preview_digest or "",
+            config=config,
+            operation_id=operation_id,
+            registry=registry,
         )
     elif action == "management":
+        if getattr(config, "visibility", None) is None:
+            raise VisibilityBlockedError(
+                "旧工作区尚未启用可见范围新模型；请先运行 `lwa workspace visibility-migrate-preview` 预览并执行 `lwa workspace visibility-migrate-apply` 切换"
+            )
         result = apply_management_change(
             workspace,
             {"scope": (mode or "local"), "networks": list(private or [])},
             preview_digest=preview_digest or "",
-            confirmed=confirmed,
-            session_source=listen_host or "127.0.0.1",
-            session_kind="local",
+            confirmed=True,
+            session_source=session_source or "127.0.0.1",
+            session_kind=session_kind or "local",
+            entry_host=entry_host,
+            gateway=gateway_obj,
+            operation_id=operation_id,
+            registry=registry,
         )
     else:
         raise ValueError(f"未知可见范围写入动作：{action}")
-    return redact_visibility_payload(result, workspace_root=workspace_root)
+    _consume_preview_grant(str(preview_digest))
+    return redact_visibility_payload(result, workspace_root=ws_root)
 
 
 __all__ = [

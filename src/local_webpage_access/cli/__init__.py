@@ -130,7 +130,7 @@ def main_callback(
 
 @app.command()
 def version() -> None:
-    """显示版本号（与 Git commit 主题 ``V0.10.9-Build...`` 对齐）。"""
+    """显示版本号（与 Git commit 主题 ``V0.10.10-Build...`` 对齐）。"""
     from local_webpage_access.version_info import display_version
 
     typer.echo(display_version())
@@ -288,15 +288,19 @@ def init(
         if reuse_tip:
             typer.secho(reuse_tip, fg=typer.colors.YELLOW, err=True)
 
-        summary = init_workspace(
-            ws,
-            force=force,
-            static_gateway=gateway,
-            start_manager=False,
-            management_scope=init_management_scope,
-            management_networks=init_management_networks,
-            application_default_private=init_application_default or None,
-        )
+        try:
+            summary = init_workspace(
+                ws,
+                force=force,
+                static_gateway=gateway,
+                start_manager=False,
+                management_scope=init_management_scope,
+                management_networks=init_management_networks,
+                application_default_private=init_application_default or None,
+            )
+        except ValueError as exc:
+            typer.secho(str(exc), fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=2) from exc
         typer.secho(f"已初始化工作区：{ws}", fg=typer.colors.GREEN)
         typer.echo(summary)
 
@@ -381,6 +385,9 @@ def init(
         log.error(str(exc), extra=exc.context)
         typer.secho(str(exc), fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1)
+    except ValueError as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
 
 
 def _register_all() -> None:

@@ -433,6 +433,7 @@ def migrate(conn: sqlite3.Connection, *, target_version: int | None = None) -> i
 
     target = max(_SCHEMAS) if target_version is None else min(int(target_version), max(_SCHEMAS))
     while True:
+        applied: list[int] = []
         with transaction(conn) as tx:
             # BUG-294：版本读取必须在 BEGIN IMMEDIATE 之后；否则两个进程都读到
             # 旧版本，后获得写锁者会重复执行 ALTER TABLE。
@@ -440,16 +441,31 @@ def migrate(conn: sqlite3.Connection, *, target_version: int | None = None) -> i
             if current >= target:
                 log.debug("schema 已是最新版本 %d", current)
                 return current
-            version = current + 1
-            statements = _SCHEMAS[version]
-            for stmt in statements:
-                tx.execute(stmt)
-            # schema_version 表在 v1 第一批 DDL 中创建
-            tx.execute(
-                "INSERT OR REPLACE INTO schema_version(version, applied_at) VALUES (?, ?)",
-                (version, now_iso()),
-            )
-        log.info("已应用 schema 迁移到版本 %d", version)
+            if current == 0:
+                # 全新空库在单事务内批量应用 v1..target（10 次提交收敛为 1 次，等价且更原子）。
+                ts = now_iso()
+                for version in range(1, target + 1):
+                    for stmt in _SCHEMAS[version]:
+                        tx.execute(stmt)
+                    tx.execute(
+                        "INSERT OR REPLACE INTO schema_version(version, applied_at) VALUES (?, ?)",
+                        (version, ts),
+                    )
+                    applied.append(version)
+            else:
+                version = current + 1
+                for stmt in _SCHEMAS[version]:
+                    tx.execute(stmt)
+                # schema_version 表在 v1 第一批 DDL 中创建
+                tx.execute(
+                    "INSERT OR REPLACE INTO schema_version(version, applied_at) VALUES (?, ?)",
+                    (version, now_iso()),
+                )
+                applied.append(version)
+        for version in applied:
+            log.info("已应用 schema 迁移到版本 %d", version)
+        if applied and applied[-1] >= target:
+            return applied[-1]
 
 
 def init_db(

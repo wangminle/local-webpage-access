@@ -21,6 +21,14 @@ description: >-
 3. 当前 LAN IP、网关后端（`caddy` / `builtin`）与最近的 update / 换网 / switch 操作。
 4. 用户是否明确同意对 IMP-023 命中实例执行 rebuild。
 
+## 可见范围新模型（visibility v1）口径
+
+新版工作区默认 `management.scope=local`、`managerHost/instanceBindHost=127.0.0.1`，实例访问地址以 `lwa access show [id] --json` / `lwa access status --json` 的授权与路由核实结果为准（`recommendedUrls` 区分 `loopback`/`private-lan`/`private-tailscale`/`public-*`）：
+- 不要仅凭 manifest 里的旧 `lanUrl` 判断可用性；LAN/Tailscale/公网未授权或已撤回时 `lwa access show` 会给出 `addressWarnings` 与状态原因，`lwa access review` 的旧式 LAN/别名探活不替代可见范围授权。
+- 公网入口必须先启用 `lwa access outlet --enable` 并逐实例 `lwa access set <id> public --mode direct|loopback --listen-host <ip> --listen-port <port>` 预览确认；`loopback` 只是回环回源（不是互联网链接），`direct` 实际协议为 http，不宣称 TLS/外部可达。
+- 管理面默认仅本机，`lwa manager on` / `status` 不再输出虚假 LAN 入口；需要 LAN 管理时由维护者用 `lwa manager visibility set lan --network <CIDR>` 预览确认。
+- 旧工作区（无 `visibility` 段）先提示 `lwa workspace visibility-migrate-preview --json`，不要用 `lwa init --force` 覆盖或显式 `--visibility` 强行升级。
+
 ## 安全边界（默认只读）
 
 | 操作 | 默认 | 说明 |

@@ -120,6 +120,44 @@ def _canonical_listen_host(host: str | None) -> str:
         raise VisibilityPolicyError(f"监听地址非法：{host!r}") from exc
 
 
+def workspace_identity_scope(workspace: Any, registry: Any = None) -> dict[str, Any]:
+    """返回仅用于确认摘要绑定的工作区身份（不写入、不对外暴露绝对路径）。"""
+    root_obj = getattr(workspace, "root", workspace)
+    try:
+        root = str(Path(root_obj).resolve())
+    except (TypeError, OSError):
+        root = str(root_obj or "")
+    ws_id: str | None = None
+    try:
+        if registry is not None:
+            row = registry._fetchone(
+                "SELECT value FROM workspace_meta WHERE key = 'workspace_id'"
+            )
+            if row is not None:
+                ws_id = str(row[0])
+        elif root:
+            db_path = Path(root) / "registry" / "local-web.db"
+            if db_path.is_file():
+                conn = sqlite3.connect(
+                    db_path.resolve().as_uri() + "?mode=ro" + (
+                        "" if any(Path(str(db_path) + suffix).exists() for suffix in ("-wal", "-journal"))
+                        else "&immutable=1"
+                    ),
+                    uri=True, timeout=1.0,
+                )
+                try:
+                    row = conn.execute(
+                        "SELECT value FROM workspace_meta WHERE key = 'workspace_id'"
+                    ).fetchone()
+                    if row is not None:
+                        ws_id = str(row[0])
+                finally:
+                    conn.close()
+    except Exception:  # noqa: BLE001 — 缺失 workspace_id 时仍以根路径隔离
+        ws_id = None
+    return {"workspace_id": ws_id, "workspace_root": root}
+
+
 def _workspace_id(registry: Any, workspace_id: str | None) -> str:
     if workspace_id:
         return str(workspace_id)
@@ -546,8 +584,15 @@ def create_operation(
     """幂等写入操作日志：相同 operation_id 且请求哈希相同返回原记录，否则冲突。"""
     if status not in OPERATION_STATUSES:
         raise VisibilityPolicyError(f"非法操作状态：{status!r}")
-    req_hash = request_hash or digest_payload(payload)
     ws_id = _workspace_id(registry, workspace_id)
+    # 第一次写入可能才分配工作区 UUID。确认绑定预览时的快照，
+    # 日志和幂等键则绑定提交时的真实身份，保证首次操作可以重放。
+    if kind in {"visibility.management", "visibility.application_default", "visibility.outlet"}:
+        scope = payload.get("workspace")
+        if isinstance(scope, dict) and scope.get("workspace_id") is None:
+            payload = {**payload, "workspace": {**scope, "workspace_id": ws_id}}
+            request_hash = None
+    req_hash = request_hash or digest_payload(payload)
     with registry.txn() as tx:
         existing = tx.execute(
             "SELECT * FROM visibility_operations WHERE operation_id = ?", (operation_id,)
@@ -942,6 +987,78 @@ def _get_reservation(
     return dict(row)
 
 
+def _release_verification_blocker(
+    registry: Any,
+    *,
+    workspace: Any | None,
+    port: int,
+    address_family: str,
+    listen_host: str,
+    alias: str,
+) -> str | None:
+    """释放前的权威核对：有效授权、生效路由与实际监听任一仍存在则阻断。"""
+    try:
+        grants = list_grants(registry)
+    except Exception:  # noqa: BLE001 — 读取失败按阻断处理，避免误释放
+        return "无法核对当前可见范围授权记录"
+    for grant in grants:
+        if grant.get("scope") != "public":
+            continue
+        try:
+            grant_port = int(grant.get("listen_port") or 0)
+        except (TypeError, ValueError):
+            grant_port = 0
+        grant_host = _canonical_listen_host(grant.get("listen_host") or "")
+        if port > 0 and grant_port == port and (
+            not listen_host
+            or not grant_host
+            or listen_host == grant_host
+            or listen_host in {"0.0.0.0", "::"}
+            or grant_host in {"0.0.0.0", "::"}
+        ):
+            family = str(grant.get("address_family") or "")
+            if not family or family == address_family:
+                return (
+                    f"端口 {listen_host or grant_host}:{port} 仍存在有效公网授权"
+                    f"（实例 {grant.get('instance_id')}，状态 {grant.get('status')}）"
+                )
+    if workspace is None:
+        return None
+    try:
+        from local_webpage_access.visibility_routes import load_route_manifest
+
+        plan = load_route_manifest(workspace)
+        if plan is None and (Path(workspace.root) / "static-gateway" / "visibility-routes.json").exists():
+            return "生效路由清单不可读，不能确认旧入口已清除"
+    except Exception:  # noqa: BLE001 — 路由清单损坏时无法证明已清理
+        return "无法核对生效路由清单，不能确认旧入口已清除"
+    if plan is not None:
+        for route in getattr(plan, "routes", []) or []:
+            route_host = _canonical_listen_host(route.listen_host or "")
+            route_port = int(route.listen_port or 0)
+            route_aliases = {str(item).strip() for item in (getattr(route, "aliases", []) or [])}
+            if alias and alias in route_aliases:
+                return f"别名 {alias} 仍存在于生效路由清单"
+            if port > 0 and route_port == port and (
+                not listen_host
+                or not route_host
+                or listen_host == route_host
+                or listen_host in {"0.0.0.0", "::"}
+                or route_host in {"0.0.0.0", "::"}
+            ):
+                return f"端口 {listen_host or route_host}:{port} 仍存在于生效路由清单"
+    if port > 0:
+        from local_webpage_access.visibility_apply import listener_socket_state
+
+        state = listener_socket_state(listen_host or "0.0.0.0", port)
+        if state != "closed":
+            return (
+                f"端口 {listen_host or '0.0.0.0'}:{port} 仍处于监听状态或无法确认已关闭"
+                f"（探测结果：{state}）"
+            )
+    return None
+
+
 def release_reservation(
     registry: Any,
     *,
@@ -953,8 +1070,58 @@ def release_reservation(
     confirmed_by: str | None,
     release_reason: str,
     release_evidence: dict[str, Any] | None = None,
+    workspace: Any | None = None,
+    config: Any | None = None,
+    gateway: Any | None = None,
 ) -> dict[str, Any]:
-    """释放保留记录：必须核实旧监听/路由清除且有维护者明确确认。"""
+    """释放保留记录：必须核实旧监听/路由清除且有维护者明确确认。
+
+    W10：具备工作区上下文时在操作锁内核对有效授权、生效路由与实际监听，
+    不能只信任请求声明的证据；本地提交前保持主机保留，失败后重试可收敛。
+    """
+    if workspace is not None:
+        from local_webpage_access.visibility_service import visibility_operation_lock
+
+        with visibility_operation_lock(workspace):
+            return _release_reservation_impl(
+                registry,
+                port=port,
+                address_family=address_family,
+                listen_host=listen_host,
+                alias=alias,
+                verified_clear=verified_clear,
+                confirmed_by=confirmed_by,
+                release_reason=release_reason,
+                release_evidence=release_evidence,
+                workspace=workspace,
+            )
+    return _release_reservation_impl(
+        registry,
+        port=port,
+        address_family=address_family,
+        listen_host=listen_host,
+        alias=alias,
+        verified_clear=verified_clear,
+        confirmed_by=confirmed_by,
+        release_reason=release_reason,
+        release_evidence=release_evidence,
+        workspace=None,
+    )
+
+
+def _release_reservation_impl(
+    registry: Any,
+    *,
+    port: int,
+    address_family: str = "ipv4",
+    listen_host: str = "",
+    alias: str | None = None,
+    verified_clear: bool,
+    confirmed_by: str | None,
+    release_reason: str,
+    release_evidence: dict[str, Any] | None = None,
+    workspace: Any | None = None,
+) -> dict[str, Any]:
     if not verified_clear:
         raise VisibilityBlockedError("旧监听/路由尚未核实清除，不能释放保留资源")
     if not confirmed_by or not str(confirmed_by).strip():
@@ -988,35 +1155,79 @@ def release_reservation(
     )
     if port_value == 0 and not alias_key:
         raise VisibilityPolicyError("释放别名保留必须指定 alias")
-    now = now_iso()
-    with registry.txn() as tx:
-        row = tx.execute(
-            "SELECT * FROM visibility_reservations WHERE port = ? AND address_family = ? "
-            "AND listen_host = ? AND alias = ?",
-            (port_value, family, host, alias_key),
-        ).fetchone()
-        if row is None:
-            raise VisibilityBlockedError("保留记录不存在")
-        if row["state"] == "released":
-            return dict(row)
-        tx.execute(
-            "UPDATE visibility_reservations SET state = 'released', released_at = ?, "
-            "release_confirmed_by = ?, release_reason = ? "
-            "WHERE port = ? AND address_family = ? AND listen_host = ? AND alias = ?",
-            (now, confirmed_by, release_reason, port_value, family, host, alias_key),
-        )
-    hconn = _host_connect()
+    # 旧工作区（基础 schema 无可见范围保留表）不得触碰主机台账或抛裸 sqlite 500；
+    # 在核对授权/路由之前先识别并明确返回需先迁移的业务错误。
     try:
-        hconn.execute(
-            "UPDATE host_visibility_reservations SET state = 'released', released_at = ?, "
-            "release_confirmed_by = ?, release_reason = ? "
-            "WHERE port = ? AND address_family = ? AND listen_host = ? AND alias = ? "
-            "AND state = 'reserved'",
-            (now, confirmed_by, release_reason, port_value, family, host, alias_key),
+        probe = registry._fetchone(
+            "SELECT 1 AS present FROM visibility_reservations LIMIT 1"
         )
-        hconn.commit()
-    finally:
-        hconn.close()
+        del probe
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            blocked = VisibilityBlockedError(
+                "旧工作区尚未启用可见范围新模型，没有可释放的可见范围保留记录；"
+                "请先运行 `lwa workspace visibility-migrate-preview` 预览并执行 "
+                "`lwa workspace visibility-migrate-apply` 切换"
+            )
+            blocked.code = "old_workspace"  # type: ignore[attr-defined]
+            raise blocked from exc
+        raise
+    except AttributeError:
+        pass
+    blocker = _release_verification_blocker(
+        registry,
+        workspace=workspace,
+        port=port_value,
+        address_family=family,
+        listen_host=host,
+        alias=alias_key,
+    )
+    if blocker is not None:
+        exc = VisibilityBlockedError(blocker)
+        exc.code = "reservation_in_use"  # type: ignore[attr-defined]
+        raise exc
+    now = now_iso()
+    key = (port_value, family, host, alias_key)
+    # 先锁住主机账本，只有本地提交成功才让其他工作区看到已释放。
+    # 主机提交失败时仍保留资源，重试时即使本地已 released 也要收敛。
+    with contextlib.closing(_host_connect()) as hconn, hconn:
+        hconn.execute("BEGIN IMMEDIATE")
+        with registry.txn() as tx:
+            row = tx.execute(
+                "SELECT * FROM visibility_reservations WHERE port = ? AND address_family = ? "
+                "AND listen_host = ? AND alias = ?",
+                key,
+            ).fetchone()
+            if row is None:
+                raise VisibilityBlockedError("保留记录不存在")
+            owner = tx.execute(
+                "SELECT value FROM workspace_meta WHERE key = 'workspace_id'"
+            ).fetchone()
+            if owner is None:
+                raise VisibilityBlockedError("无法核对保留记录的工作区身份")
+            # 已释放的旧记录可能与其他工作区后来申请的资源同名，重放不能影响新所有者。
+            updated = hconn.execute(
+                "UPDATE host_visibility_reservations SET state = 'released', released_at = ?, "
+                "release_confirmed_by = ?, release_reason = ? "
+                "WHERE port = ? AND address_family = ? AND listen_host = ? AND alias = ? "
+                "AND state = 'reserved' AND workspace_id = ? AND instance_id = ? "
+                "AND instance_identity IS ? AND reserved_at = ?",
+                (now, confirmed_by, release_reason, *key, owner[0], row["instance_id"],
+                 row["instance_identity"], row["reserved_at"]),
+            )
+            if row["state"] != "released":
+                if not updated.rowcount and hconn.execute(
+                    "SELECT 1 FROM host_visibility_reservations WHERE port = ? "
+                    "AND address_family = ? AND listen_host = ? AND alias = ? AND state = 'reserved'",
+                    key,
+                ).fetchone():
+                    raise VisibilityBlockedError("主机保留记录归属已改变，请先核对资源")
+                tx.execute(
+                    "UPDATE visibility_reservations SET state = 'released', released_at = ?, "
+                    "release_confirmed_by = ?, release_reason = ? "
+                    "WHERE port = ? AND address_family = ? AND listen_host = ? AND alias = ?",
+                    (now, confirmed_by, release_reason, *key),
+                )
     return _get_reservation(registry, port_value, family, host, alias_key)
 
 

@@ -9,7 +9,7 @@
 - 时间戳一律 RFC 3339 字符串（UTC 存储）；
 - 错误码全集、HTTP 映射、retryable 语义冻结；
 - 分页默认 ``limit=50``、上界 200；
-- 操作状态机与 13 个工具名冻结。
+- 保留原有 13 个工具与操作状态机，W10 仅增加两个只读工具。
 
 契约版本独立于产品版本递增（``AGENT_CONTRACT_VERSION``）。
 """
@@ -407,14 +407,62 @@ class GetCapabilitiesInput(StrictModel):
     """``lwa_get_capabilities`` 无参数。"""
 
 
+class VisibilitySnapshotInput(StrictModel):
+    instanceId: str | None = Field(default=None, min_length=1, description="可选，筛选实例")
+
+
+class VisibilitySnapshotResult(BaseModel):
+    """状态诊断字段随工作区能力变化，保留 HTTP 原始脱敏快照。"""
+
+    model_config = ConfigDict(extra="allow")
+    ok: Literal[True]
+    readOnly: Literal[True]
+    instances: dict[str, Any]
+    capabilities: dict[str, Any]
+    redaction: dict[str, Any]
+
+
+class VisibilityPreviewResult(StrictModel):
+    ok: Literal[True]
+    action: str
+    mode: Literal["preview"]
+    instanceId: str | None
+    writesPerformed: Literal[False]
+    readOnly: Literal[True]
+    preview: dict[str, Any]
+    confirmationExpiresAt: float | None
+    capabilities: dict[str, Any]
+
+
+class VisibilityPreviewInput(StrictModel):
+    """兼容扩展：只读可见范围预览入参（不替代 CLI/管理 API 的写入确认）。"""
+
+    action: str
+    instanceId: str | None = None
+    private: list[str] | None = None
+    mode: str | None = None
+    listenHost: str | None = None
+    listenPort: StrictInt | None = None
+    addressFamily: str | None = None
+    enabled: StrictBool | None = None
+    lanNetworks: list[str] | None = None
+    alias: str | None = None
+    expectedRevision: StrictInt | None = None
+
+
 class CapabilitiesResult(StrictModel):
-    """``lwa_get_capabilities`` 输出：不强制同步重探，带观测时间。"""
+    """``lwa_get_capabilities`` 输出：不强制同步重探，带观测时间。
+
+    W10.04 兼容扩展：附加可选的脱敏可见范围能力/快照字段，不改变冻结工具名。
+    """
 
     workspaceId: str
     contractVersion: str
     inputTypes: list[str]
     runtime: dict[str, Any]
     observedAt: Rfc3339Timestamp
+    visibility: dict[str, Any] | None = None
+    visibilitySnapshot: dict[str, Any] | None = None
 
 
 class InstanceSummary(StrictModel):
@@ -430,6 +478,7 @@ class InstanceDetail(InstanceSummary):
     desiredState: str
     updatedAt: Rfc3339Timestamp
     recentOperation: OperationView | None = None
+    visibility: dict[str, Any] | None = None
 
 
 class InstanceListResult(StrictModel):
@@ -516,22 +565,35 @@ class LogsPage(StrictModel):
 
 class GetAccessUrlsInput(StrictModel):
     instanceId: str = Field(description="实例 ID——参数标准名是 instanceId（不接受 instance/id 变体）；取值来自 lwa_list_instances / GET /instances 返回的 instanceId 字段")
-    perspective: Literal["localhost", "lan"] | None = None
+    perspective: Literal["localhost", "lan", "tailscale", "public"] | None = None
 
 
 class AccessUrlEntry(StrictModel):
-    """访问 URL：区分服务端观测与客户端可达（§6.4，不承诺远端实测成功）。"""
+    """访问 URL：区分服务端观测与客户端可达（§6.4，不承诺远端实测成功）。
+
+    W10 兼容扩展：在原有 localhost/lan 基础上补充 tailscale/public 入口与
+    新模型路由元数据（不改变冻结工具名；字段可选，旧客户端可忽略）。
+    """
 
     url: str
-    audience: Literal["localhost", "lan"]
+    audience: Literal["localhost", "lan", "tailscale", "public"]
     serverProbe: Literal["ok", "failed", "unknown"] | None = None
     clientReachability: Literal["ok", "failed", "unknown"] = "unknown"
     observedAt: Rfc3339Timestamp
+    routeScope: Literal["private", "public"] | None = None
+    accessMode: str | None = None
+    protocol: str | None = None
+    addressFamily: str | None = None
+    listenHost: str | None = None
+    listenPort: StrictInt | None = None
+    effective: StrictBool | None = None
+    note: str | None = None
 
 
 class AccessUrlsResult(StrictModel):
     instanceId: str
     urls: list[AccessUrlEntry]
+    visibility: dict[str, Any] | None = None
 
 
 # ---- 规范化与请求摘要（§6.3） -------------------------------------------------------
@@ -584,9 +646,25 @@ TOOL_SPECS: dict[str, ToolSpec] = {
     "lwa_get_capabilities": ToolSpec(
         name="lwa_get_capabilities",
         title="获取能力",
-        description="返回 workspaceId、契约版本、支持的输入类型与 Runtime 能力及观测时间",
+        description="返回 workspaceId、契约版本、支持的输入类型、Runtime 能力、观测时间及脱敏可见范围能力/快照（只读）",
         input_model=GetCapabilitiesInput,
         output_model=CapabilitiesResult,
+        read_only=True,
+    ),
+    "lwa_get_visibility": ToolSpec(
+        name="lwa_get_visibility",
+        title="查看可见范围",
+        description="查询工作区或指定实例的脱敏授权、路由和监听状态",
+        input_model=VisibilitySnapshotInput,
+        output_model=VisibilitySnapshotResult,
+        read_only=True,
+    ),
+    "lwa_preview_visibility": ToolSpec(
+        name="lwa_preview_visibility",
+        title="预览可见范围变更",
+        description="只读预览 set-private、publish、switch、revoke、outlet、defaults 或 management，交由维护者确认",
+        input_model=VisibilityPreviewInput,
+        output_model=VisibilityPreviewResult,
         read_only=True,
     ),
     "lwa_list_instances": ToolSpec(
@@ -600,7 +678,7 @@ TOOL_SPECS: dict[str, ToolSpec] = {
     "lwa_get_instance": ToolSpec(
         name="lwa_get_instance",
         title="实例详情",
-        description="返回实例 revision、观测态与最近操作",
+        description="返回实例 revision、观测态、最近操作及脱敏可见范围状态（只读）",
         input_model=GetInstanceInput,
         output_model=InstanceDetail,
         read_only=True,

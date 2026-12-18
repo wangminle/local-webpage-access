@@ -5,7 +5,7 @@ import pytest
 from local_webpage_access import lifecycle
 from local_webpage_access.errors import BuildError, LifecycleError
 from local_webpage_access.models import InstanceManifest, Status
-from tests.scripts.test_bug1003_zip_hostbuild_retry import _container_manifest, _seed
+from tests.scripts.test_hosting import _container_manifest, _seed
 
 
 @pytest.mark.parametrize("operation", ["start", "rebuild"])

@@ -18,6 +18,7 @@ from local_webpage_access.visibility_policy import (
     InstanceVisibilityPolicy,
     PublicGrant,
     VisibilityBlockedError,
+    VisibilityConflictError,
     VisibilityPolicyError,
     digest_payload,
     validate_listen_target,
@@ -545,7 +546,10 @@ def preview_outlet_change(
     # 再次停用必须能进入处理流程清理残留，而不是因 current==target 提前返回。
     needs_revocation = bool(not target and dependencies)
     requires_confirmation = bool((not target) and dependencies)
+    from local_webpage_access.visibility_store import workspace_identity_scope
+
     payload = {
+        "workspace": workspace_identity_scope(workspace, registry),
         "current": current,
         "target": target,
         "dependencies": dependencies,
@@ -571,39 +575,20 @@ def preview_outlet_change(
     }
 
 
-@operation_locked
-def apply_outlet_change(
+def _apply_outlet_change_locked(
     workspace: Any,
     registry: Any,
     enabled: bool,
     *,
-    preview_digest: str,
-    confirmed: bool = False,
-    config: Any = None,
-    gateway: Any = None,
-    operation_id: str | None = None,
+    preview: dict[str, Any],
+    visibility: Any,
+    raw_digest: str | None,
+    cfg: Any,
+    gateway: Any,
+    operation_id: str | None,
 ) -> dict[str, Any]:
-    """启停工作区逻辑出口；停用时逐实例撤回公网授权并保留私网。"""
-    from local_webpage_access.config_edit import (
-        load_visibility_config_snapshot,
-        save_workspace_visibility,
-    )
+    from local_webpage_access.config_edit import save_workspace_visibility
 
-    cfg, raw_digest = load_visibility_config_snapshot(workspace)
-    visibility = _load_visibility(cfg)
-    preview = preview_outlet_change(workspace, registry, enabled, config=cfg, gateway=gateway)
-    if not preview_digest:
-        raise _confirmation_error("出口变更缺少预览确认摘要，请先执行预览", "missing_confirmation")
-    if preview["confirmationDigest"] != preview_digest:
-        raise _confirmation_error("出口变更预览已过期，请重新预览", "stale_preview")
-    if preview["blocked"]:
-        raise VisibilityBlockedError("出口变更被阻止：" + "；".join(preview["blockedReasons"]))
-    if preview["requiresConfirmation"] and not confirmed:
-        raise VisibilityBlockedError("停用出口将撤回全部公开实例，需要显式确认")
-    if not enabled and gateway is None:
-        raise VisibilityBlockedError(
-            "停用公网出口缺少网关适配器，无法核实清理 Caddy 公网监听"
-        )
     if not preview["changed"]:
         failed_noop: dict[str, str] = {}
         if not enabled and gateway is not None:
@@ -736,6 +721,128 @@ def apply_outlet_change(
         "reenableRule": "重新启用出口不会恢复旧授权",
     }
 
+@operation_locked
+def apply_outlet_change(
+    workspace: Any,
+    registry: Any,
+    enabled: bool,
+    *,
+    preview_digest: str,
+    confirmed: bool = False,
+    config: Any = None,
+    gateway: Any = None,
+    operation_id: str | None = None,
+) -> dict[str, Any]:
+    """启停工作区逻辑出口；停用时逐实例撤回公网授权并保留私网。"""
+    import uuid
+
+    from local_webpage_access.config_edit import load_visibility_config_snapshot
+    from local_webpage_access.visibility_store import (
+        create_operation,
+        get_operation,
+        update_operation,
+        workspace_identity_scope,
+    )
+
+    scope = workspace_identity_scope(workspace, registry)
+    op_payload = {
+        "workspace": scope,
+        "enabled": bool(enabled),
+        "preview_digest": preview_digest or None,
+    }
+    request_hash = digest_payload(op_payload)
+    op_id = operation_id or f"vis-outlet-{uuid.uuid4().hex[:12]}"
+    existing_op = get_operation(registry, op_id) if operation_id else None
+    if existing_op is not None:
+        if existing_op["request_hash"] != request_hash:
+            raise VisibilityConflictError(f"操作 {op_id} 已存在但请求参数不同")
+        if existing_op["status"] == "succeeded":
+            result = dict(existing_op.get("result") or {})
+            result["operation_id"] = op_id
+            result["idempotent"] = True
+            return result
+        if existing_op["status"] in ("pending", "running"):
+            raise VisibilityBlockedError(
+                f"操作 {op_id} 正在进行中，不能并发重试；请稍后查询操作状态"
+            )
+    cfg, raw_digest = load_visibility_config_snapshot(workspace)
+    visibility = _load_visibility(cfg)
+    preview = preview_outlet_change(workspace, registry, enabled, config=cfg, gateway=gateway)
+    if not preview_digest:
+        raise _confirmation_error("出口变更缺少预览确认摘要，请先执行预览", "missing_confirmation")
+    if preview["confirmationDigest"] != preview_digest:
+        raise _confirmation_error("出口变更预览已过期，请重新预览", "stale_preview")
+    if preview["blocked"]:
+        raise VisibilityBlockedError("出口变更被阻止：" + "；".join(preview["blockedReasons"]))
+    if preview["requiresConfirmation"] and not confirmed:
+        exc = VisibilityBlockedError("停用出口将撤回全部公开实例，需要显式确认")
+        exc.code = "confirmation_required"  # type: ignore[attr-defined]
+        raise exc
+    if not enabled and gateway is None:
+        raise VisibilityBlockedError(
+            "停用公网出口缺少网关适配器，无法核实清理 Caddy 公网监听"
+        )
+    if existing_op is None:
+        create_operation(
+            registry,
+            operation_id=op_id,
+            kind="visibility.outlet",
+            payload=op_payload,
+            request_hash=request_hash,
+            workspace_id=scope.get("workspace_id"),
+            stage="previewed",
+            status="pending",
+        )
+    else:
+        update_operation(registry, op_id, stage="previewed", status="pending")
+    try:
+        result = _apply_outlet_change_locked(
+            workspace,
+            registry,
+            enabled,
+            preview=preview,
+            visibility=visibility,
+            raw_digest=raw_digest,
+            cfg=cfg,
+            gateway=gateway,
+            operation_id=op_id,
+        )
+    except VisibilityPolicyError as exc:
+        op = get_operation(registry, op_id)
+        if op is not None and op["status"] in ("pending", "running"):
+            code = getattr(exc, "code", None) or "rejected"
+            update_operation(
+                registry,
+                op_id,
+                stage="rejected",
+                status="rejected"
+                if isinstance(exc, (VisibilityConflictError, VisibilityBlockedError))
+                else "failed",
+                error={"code": code, "message": str(exc)},
+            )
+        raise
+    except Exception as exc:  # noqa: BLE001
+        op = get_operation(registry, op_id)
+        if op is not None and op["status"] in ("pending", "running"):
+            update_operation(
+                registry,
+                op_id,
+                stage="failed",
+                status="failed",
+                error={"code": "internal_error", "message": str(exc)},
+            )
+        raise
+    stored = dict(result)
+    stored["operation_id"] = op_id
+    stored["idempotent"] = False
+    update_operation(
+        registry,
+        op_id,
+        stage="verified" if not stored.get("failed") else "partial_failure",
+        status="succeeded",
+        result=stored,
+    )
+    return stored
 
 def _probe_local_upstream(workspace: Any, instance_id: str) -> dict[str, Any] | None:
     """直连本机实例上游读取根路径响应头（不经代理、不跟随重定向）。"""
@@ -788,6 +895,10 @@ def preflight_public_checks(
     """公开前自检：真实探测本机上游响应头，未核实项保持 unknown，不默认 pass。"""
     from local_webpage_access.paths import validate_instance_id
 
+    if protocol not in ("http", "https"):
+        raise VisibilityPolicyError(f"未知公开协议：{protocol!r}（仅支持 http / https）")
+    if mode not in ("direct", "loopback"):
+        raise VisibilityPolicyError(f"未知公网接入方式：{mode!r}（仅支持 direct / loopback）")
     validate_instance_id(instance_id)
     obs = observations or {}
     roots: list[tuple[str, Path]] = []
@@ -955,17 +1066,28 @@ def preflight_public_checks(
             else ("warn", "响应未见缓存控制头，公开后请确认敏感内容不被缓存")
         )
     _observed("cache", cache_status, cache_msg)
-    checks.append(
-        {
+    if mode == "direct" and protocol == "https":
+        encryption_check = {
             "name": "encryption",
-            "status": "pass" if protocol == "https" else "warn",
+            "status": "fail",
             "message": (
-                "HTTPS 已由外部终止"
-                if protocol == "https"
-                else "专用入口实际协议为明文 http；不宣称已取得公网可信证书"
+                "direct 模式专用入口实际协议固定为明文 http，不能宣称 HTTPS/外部终止；"
+                "需要 HTTPS 请使用 loopback 交由上层代理终止 TLS"
             ),
         }
-    )
+    elif protocol == "https":
+        encryption_check = {
+            "name": "encryption",
+            "status": "pass",
+            "message": "HTTPS 已由外部终止（loopback 入口仅回环回源）",
+        }
+    else:
+        encryption_check = {
+            "name": "encryption",
+            "status": "warn",
+            "message": "专用入口实际协议为明文 http；不宣称已取得公网可信证书",
+        }
+    checks.append(encryption_check)
     if mode == "direct":
         _observed(
             "proxy_protection",
@@ -997,6 +1119,7 @@ def preview_publish(
     gateway: Any = None,
     existing_instance_ports: Any = (),
     alias: str | None = None,
+    expected_revision: int | None = None,
 ) -> dict[str, Any]:
     cfg = config or load_config(workspace)
     visibility = _load_visibility(cfg)
@@ -1027,6 +1150,7 @@ def preview_publish(
         public_binding=binding,
         gateway=gateway,
         alias=alias,
+        expected_revision=expected_revision,
     )
     blocked_reasons = list(preview["blocked_reasons"])
     if not visibility.outlet.enabled:
@@ -1188,6 +1312,7 @@ def preview_revoke_public(
     config: Any = None,
     gateway: Any = None,
     existing_instance_ports: Any = (),
+    expected_revision: int | None = None,
 ) -> dict[str, Any]:
     state = get_instance_state(registry, instance_id)
     if state is None or state.get("state") != "active":
@@ -1202,9 +1327,11 @@ def preview_revoke_public(
         config=config,
         existing_instance_ports=existing_instance_ports,
         gateway=gateway,
+        expected_revision=expected_revision,
     )
 
 
+@operation_locked
 def revoke_public_instance(
     registry: Any,
     instance_id: str,
@@ -1218,14 +1345,54 @@ def revoke_public_instance(
     operation_id: str | None = None,
 ) -> dict[str, Any]:
     """单实例撤回公网授权，保留 LAN/Tailscale 私网集合与其他实例。"""
+    import uuid
+
+    from local_webpage_access.visibility_service import _current_public_binding
+
     state = get_instance_state(registry, instance_id)
     if state is None or state.get("state") != "active":
         raise VisibilityBlockedError(f"实例 {instance_id} 缺少有效可见范围身份")
     if not preview_digest:
         raise _confirmation_error("撤回公开实例缺少预览确认摘要，请先预览", "missing_confirmation")
+    old_binding = _current_public_binding(registry, instance_id, state["identity"])
+    had_public = bool(old_binding is not None or state.get("public_mode"))
     target = InstanceVisibilityPolicy(
         private=list(state.get("private_scope") or []), public=None
     )
+    # 已成功撤回后当前授权为空；同 ID 重试仍需由通用提交逻辑校验原请求并重放。
+    from local_webpage_access.visibility_store import get_operation
+
+    existing = get_operation(registry, operation_id) if operation_id else None
+    if not had_public and existing is None:
+        preview = preview_instance_policy(
+            registry,
+            instance_id,
+            target,
+            config=config,
+            existing_instance_ports=existing_instance_ports,
+            gateway=gateway,
+            expected_revision=expected_revision,
+        )
+        if preview["confirmation_digest"] != preview_digest:
+            raise _confirmation_error("撤回公开实例预览已过期，请重新预览", "stale_preview")
+        return {
+            "operation_id": operation_id or f"vis-revoke-{instance_id}-{uuid.uuid4().hex[:12]}",
+            "instance_id": instance_id,
+            "instance_identity": state["identity"],
+            "policy_revision": int(state["policy_revision"]),
+            "route_version": int(state["route_version"]),
+            "added": [],
+            "removed": [],
+            "public_binding": None,
+            "verified": True,
+            "gateway": None,
+            "idempotent": False,
+            "changed": False,
+            "public": False,
+            "private": list(target.private),
+            "oldBindingRetained": False,
+            "note": "实例当前未公开公网，无旧绑定需要保留；未修改授权",
+        }
     result = apply_policy_change(
         registry,
         instance_id,
@@ -1238,12 +1405,41 @@ def revoke_public_instance(
         existing_instance_ports=existing_instance_ports,
         operation_id=operation_id,
     )
+    if result.get("idempotent"):
+        old_binding = next(
+            (item for item in result.get("removed", []) if item.get("kind") == "public"),
+            None,
+        )
+    retained = False
+    note = ""
+    if old_binding is not None:
+        from local_webpage_access.visibility_store import active_reservations
+
+        old_port = int(old_binding.get("listen_port") or 0)
+        old_host = str(old_binding.get("listen_host") or "").strip("[]")
+        old_family = str(old_binding.get("address_family") or "ipv4")
+        for row in active_reservations(registry):
+            if (
+                row.get("instance_id") == instance_id
+                and row.get("instance_identity") == result.get("instance_identity")
+                and int(row.get("port") or 0) == old_port
+                and str(row.get("address_family") or "") == old_family
+                and str(row.get("listen_host") or "").strip("[]") == old_host
+            ):
+                retained = True
+                break
+    if retained:
+        note = "旧对外端口/别名已进入保留，不会自动转给其他实例；释放须另行核实确认"
+    elif old_binding is None:
+        note = "实例当前无有效公网绑定，无需保留旧端口/别名"
+    else:
+        note = "旧绑定未能确认已进入保留记录，请核实旧入口关闭状态后再决定是否释放"
     result.update(
         {
             "public": False,
             "private": list(target.private),
-            "oldBindingRetained": True,
-            "note": "旧对外端口/别名已进入保留，不会自动转给其他实例；释放须另行核实确认",
+            "oldBindingRetained": retained,
+            "note": note,
         }
     )
     return result

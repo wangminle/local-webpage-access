@@ -693,3 +693,18 @@ def test_upsert_from_manifest_rolls_back_when_child_write_fails(
         registry.upsert_from_manifest(_static_manifest("demo"))
     assert registry.get_instance("demo") is None
     assert registry.get_static_site("demo") is None
+
+
+def test_registry_readonly_uri_handles_spaces(tmp_path: Path) -> None:
+    from local_webpage_access.registry.connection import init_db
+
+    db_path = tmp_path / "space dir#1" / "local-web.db"
+    db_path.parent.mkdir()
+    conn = init_db(db_path)
+    conn.close()
+    reg = Registry(db_path)
+    reg.open_readonly(immutable=True)
+    try:
+        assert reg.list_instances() == []
+    finally:
+        reg.close()

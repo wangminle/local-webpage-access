@@ -123,15 +123,19 @@ def _error_payload(
     detail: dict[str, Any] | None = None,
     next_actions: list[str] | None = None,
 ) -> dict[str, Any]:
+    from local_webpage_access.visibility_status import _redact_payload, _redact_text
+
     spec_retryable = {
         AgentErrorCode.quota_exceeded,
         AgentErrorCode.manager_unavailable,
         AgentErrorCode.busy,
     }
+    safe_message = _redact_text(message)
+    safe_detail = _redact_payload(detail) if detail is not None else None
     return AgentError(
         code=code,
-        message=message,
-        detail=detail,
+        message=safe_message if isinstance(safe_message, str) else message,
+        detail=safe_detail,
         retryable=code in spec_retryable,
         operationId=operation_id,
         nextActions=next_actions or [],
@@ -569,6 +573,12 @@ class AgentWorker:
         heartbeat = _LeaseHeartbeat(self, op_id)
         heartbeat.start()
         try:
+            # W10 热更新：每次执行前重读磁盘配置，避免使用 worker 启动时的可见范围旧快照。
+            config_path = getattr(self.workspace, "config_path", None)
+            if config_path is not None and getattr(config_path, "is_file", lambda: False)():
+                from local_webpage_access.config import load_config
+
+                self.config = load_config(self.workspace)
             if record["action"] == OperationAction.deploy.value:
                 self._run_deploy(record)
             else:
@@ -587,7 +597,12 @@ class AgentWorker:
             self._finish_agent_error(op_id, exc)
         except LwaError as exc:
             self._finish_lwa_error(op_id, exc, current_phase=heartbeat.phase)
-        except Exception as exc:  # noqa: BLE001 — 未知异常不得击穿 worker 循环
+        except Exception as exc:  # noqa: BLE001 — 可见范围策略异常需转成契约错误而非 interrupted
+            from local_webpage_access.visibility_policy import VisibilityPolicyError
+
+            if isinstance(exc, VisibilityPolicyError):
+                self._finish_visibility_error(op_id, exc)
+                return
             log.exception("操作 %s 执行出现未知异常", op_id)
             self._finish(
                 op_id,
@@ -696,6 +711,9 @@ class AgentWorker:
         from local_webpage_access.folder_source import pack_source_dir
 
         importer = Importer(self.workspace, self.config, self.registry)
+        # W10：临时 zip 只是传输载体；可见范围来源身份必须取计划中的真实源身份，
+        # 否则公开实例换源守卫会用临时路径身份误判为换源/无身份。
+        agent_source_identity = self._source_identity_for_plan(plan)
         fd, tmp_zip_path = tempfile.mkstemp(suffix=".zip", prefix="lwa-agent-deploy-")
         os.close(fd)
         tmp_zip = Path(tmp_zip_path)
@@ -705,6 +723,7 @@ class AgentWorker:
                 imported = importer.import_zip(
                     tmp_zip,
                     name=plan.displayName or self._default_instance_name(plan),
+                    source_identity=agent_source_identity,
                 )
                 instance_id = imported.instance_id
                 # 导入创建时持久关联 operationId ↔ instanceId（崩溃恢复依据）
@@ -725,6 +744,7 @@ class AgentWorker:
                     restart=True,
                     yes=True,
                     expected_revision=plan.expectedRevision,
+                    source_identity=agent_source_identity,
                 )
                 instance_id = target
                 needs_rebuild = updated.needs_rebuild
@@ -1040,6 +1060,49 @@ class AgentWorker:
             error=_error_payload(code, agent_exc_message(exc), operation_id=op_id),
         )
 
+    def _finish_visibility_error(self, op_id: str, exc: Exception) -> None:
+        from local_webpage_access.visibility_policy import VisibilityConflictError
+        from local_webpage_access.visibility_status import _redact_text
+
+        raw = _redact_text(str(exc))
+        message = raw if isinstance(raw, str) else str(exc)
+        code = str(getattr(exc, "code", "") or "")
+        conflict = isinstance(exc, VisibilityConflictError) or code in {
+            "revision_conflict",
+            "visibility_conflict",
+            "stale_preview",
+            "operation_in_progress",
+        }
+        if conflict:
+            agent_code = AgentErrorCode.revision_conflict
+            status = OperationStatus.failed.value
+            next_actions = [
+                "重新读取实例与可见范围状态后再提交",
+                f"执行 `lwa access show` 核对当前策略（{message[:120]}）",
+            ]
+        else:
+            agent_code = AgentErrorCode.needs_input
+            status = OperationStatus.needs_input.value
+            next_actions = [
+                "可见范围/公网发布需要维护者在管理页或 CLI 预览并明确确认；",
+                "若提示 review_required，请先执行 `lwa access complete-review <实例ID> --reviewed-by <复核人>`",
+                "核对后重新计划或由维护者处理",
+            ]
+        detail = {"handoffToMaintainer": agent_code != AgentErrorCode.revision_conflict}
+        if code:
+            detail["visibilityCode"] = code
+        self._finish(
+            op_id,
+            status=status,
+            error=_error_payload(
+                agent_code,
+                message,
+                operation_id=op_id,
+                detail=detail,
+                next_actions=next_actions,
+            ),
+        )
+
     def _finish_deploy_success(
         self, op_id: str, instance_id: str, *, warnings: list[str] | None = None
     ) -> None:
@@ -1048,10 +1111,16 @@ class AgentWorker:
         service = self._service()
         urls = service.get_access_urls(GetAccessUrlsInput(instanceId=instance_id))
         row = self.registry.get_instance(instance_id) or {}
+        visibility_info = dict(urls.visibility or {})
+        try:
+            visibility_info["snapshot"] = service.get_visibility_snapshot(instance_id)
+        except Exception:  # noqa: BLE001 — 快照失败不影响部署结果
+            pass
         result = {
             "instanceId": instance_id,
             "revision": self.registry.get_revision(instance_id),
             "access": [entry.model_dump(mode="json") for entry in urls.urls],
+            "visibility": visibility_info,
             "warnings": warnings or [],
             "nextActions": [],
         }
@@ -1077,6 +1146,25 @@ class AgentWorker:
             result=result,
             instance_id=instance_id,
         )
+
+    def _source_identity_for_plan(self, plan: PlanRecord) -> str | None:
+        from local_webpage_access.agent.auth import AgentAuthError, validate_source_root
+        from local_webpage_access.agent.contracts import GitSource, ServerDirectorySource
+        from local_webpage_access.visibility_store import source_identity_for
+
+        source = plan.source
+        if isinstance(source, GitSource):
+            return source_identity_for("git", repo=source.url, subdir=source.subdir)
+        if isinstance(source, ServerDirectorySource):
+            try:
+                real = validate_source_root(
+                    source.path,
+                    getattr(getattr(self.config, "agent", None), "allowedSourceRoots", []),
+                )
+            except AgentAuthError:
+                return None
+            return source_identity_for("folder", path=str(real))
+        return None
 
     def _writeback_source_identity(
         self, plan: PlanRecord, instance_id: str, snapshot: Path
@@ -1140,6 +1228,19 @@ class AgentWorker:
         manifest.touch()
         manifest.save(manifest_path)
         self.registry.add_event(instance_id, "update", note)
+        try:
+            from local_webpage_access.visibility_service import record_update_source_identity
+            from local_webpage_access.visibility_store import source_identity_for
+
+            if isinstance(plan.source, ServerDirectorySource):
+                visibility_identity = source_identity_for("folder", path=str(real))
+            else:
+                visibility_identity = source_identity_for(
+                    "git", repo=plan.source.url, subdir=plan.source.subdir
+                )
+            record_update_source_identity(self.registry, instance_id, visibility_identity)
+        except Exception:  # noqa: BLE001 — 旧工作区/无身份记录时不影响部署结果
+            pass
         return []
 
     @staticmethod
