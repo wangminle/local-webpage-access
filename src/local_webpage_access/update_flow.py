@@ -157,9 +157,19 @@ def _inline_tail(
     """HEAD 未变化/不适用源码阶段的内联路径：旧进程直接跑完整后半段。"""
     from local_webpage_access.config import load_config
     from local_webpage_access.registry import Registry
-    from local_webpage_access.updater import run_update
+    from local_webpage_access.updater import (
+        StepResult,
+        registry_busy_message,
+        run_update,
+        workspace_update_guard,
+    )
 
     ws = Workspace(workspace_root)
+    # W09-11：恢复态工作区不得 load/打开 registry 或执行任何运行时变更。
+    blocked = workspace_update_guard(ws.root)
+    if blocked:
+        report.steps.append(StepResult("workspaceState", "failed", blocked))
+        return report
     config = load_config(ws)
     if options.dry_run:
         # BUG-530：dry-run 零写入保证——打开 Registry 会创建 DB 文件或执行
@@ -167,7 +177,14 @@ def _inline_tail(
         sub = run_update(ws, config, None, options=options)
     else:
         reg = Registry(ws.db_path)
-        reg.open()
+        try:
+            reg.open()
+        except Exception as exc:  # noqa: BLE001
+            hint = registry_busy_message(ws.root, exc)
+            if hint is None:
+                raise
+            report.steps.append(StepResult("registryLock", "failed", hint))
+            return report
         try:
             sub = run_update(ws, config, reg, options=options)
         finally:
@@ -196,6 +213,14 @@ def run_update_flow(
         version_before=version_before,
         version_after=version_before,
     )
+
+    # W09-11：迁移/恢复未完成的工作区在源码阶段前即整段拒绝，避免破坏恢复现场。
+    from local_webpage_access.updater import StepResult, workspace_update_guard
+
+    blocked = workspace_update_guard(ws.root)
+    if blocked:
+        report.steps.append(StepResult("workspaceState", "failed", blocked))
+        return report
 
     # ---- 1. 识别 repo（不加载 Config/Registry）----
     repo: Path | None = None
@@ -226,16 +251,25 @@ def run_update_flow(
             else:
                 locks = us.acquire_workspace_only_lock(ws.root)
         except us.UpdateLockBusy as exc:
-            # BUG-529：锁忙说明已有 update 持锁执行中（可能正在 pip/迁移/重启
-            # 服务），此时绝不能再跑 Runtime 后半段。立即失败返回，不进
-            # _inline_tail。
-            report.steps.append(
-                StepResult(
-                    "sourceUpdate",
-                    "failed",
-                    f"更新锁被占用（{exc.scope}），已有 update 在执行：{exc}",
+            # BUG-529 / W09-C11：锁忙说明已有 update 或可见范围迁移持锁执行中，
+            # 此时绝不能再跑 Runtime 后半段。立即失败返回，不进 _inline_tail。
+            if exc.scope == "visibility":
+                from local_webpage_access.updater import migration_journal_status
+
+                status, consumed = migration_journal_status(ws.root)
+                state_desc = (
+                    f"当前迁移日志状态={status}"
+                    + ("（快照已消费）" if consumed else "")
+                    if status
+                    else "未找到迁移日志，可能是可见范围操作正在进行"
                 )
-            )
+                msg = (
+                    f"可见范围迁移/操作锁被占用（{state_desc}）：{exc}；"
+                    "请等待操作完成，或先按提示完成/恢复迁移后再 update"
+                )
+            else:
+                msg = f"更新锁被占用（{exc.scope}），已有 update 在执行：{exc}"
+            report.steps.append(StepResult("sourceUpdate", "failed", msg))
             report.version_after = resolve_version()
             return report
 
@@ -409,13 +443,31 @@ def run_update_flow(
 
         # ---- Runtime 后半段：内联 or continuation ----
         if not head_changed:
+            # W09-11：持锁后再次核对工作区状态，防止等待锁期间进入迁移/恢复态。
+            blocked_after_lock = workspace_update_guard(ws.root)
+            if blocked_after_lock:
+                report.steps.append(
+                    StepResult("workspaceState", "failed", blocked_after_lock)
+                )
+                report.version_after = resolve_version()
+                return report
             config = None
             from local_webpage_access.config import load_config
             from local_webpage_access.registry import Registry
 
+            from local_webpage_access.updater import registry_busy_message
+
             config = load_config(ws)
             reg = Registry(ws.db_path)
-            reg.open()
+            try:
+                reg.open()
+            except Exception as exc:  # noqa: BLE001
+                hint = registry_busy_message(ws.root, exc)
+                if hint is None:
+                    raise
+                report.steps.append(StepResult("registryLock", "failed", hint))
+                report.version_after = resolve_version()
+                return report
             try:
                 inline_options = dataclasses.replace(options, skip_pip=True)
                 _run_runtime_phase(ws, config, reg, inline_options, report)

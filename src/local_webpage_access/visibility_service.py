@@ -124,6 +124,18 @@ def operation_locked(fn: Any) -> Any:
         )
         if ws is None:
             return fn(*args, **kwargs)
+        if values.get("_migration_child_lock_bypass"):
+            # W09：迁移父进程已持有工作区操作锁并在等待子进程就绪；子进程
+            # 启动期的 verify_workspace_host 若再次取同一 flock 会形成死锁。
+            # 仅迁移受控窗口内、且调用方显式标注子进程启动路径时放行。
+            try:
+                from local_webpage_access.visibility_runtime import migration_start_allowed
+
+                allowed = migration_start_allowed(ws)
+            except Exception:  # noqa: BLE001
+                allowed = False
+            if allowed:
+                return fn(*args, **kwargs)
         with visibility_operation_lock(ws):
             return fn(*args, **kwargs)
 
@@ -294,6 +306,7 @@ def verify_workspace_host(
     config: Any = None,
     gateway: Any = None,
     withdraw_routes: bool | None = None,
+    _migration_child_lock_bypass: bool = False,
 ) -> dict[str, Any]:
     """核对工作区所属主机；身份变化时暂停全部公网入口并实际撤下网关路由。"""
     stored = get_workspace_host_identity(registry)
@@ -895,6 +908,16 @@ def preview_instance_policy(
         blocked_reasons.append(blocked_note)
     if alias_block:
         blocked_reasons.append(alias_block)
+    # W09-C15：迁移/恢复写入的 review_required 必须有真实约束力——
+    # 复核未完成前禁止任何公网发布，直到通过 complete_instance_review 明确复核。
+    if (
+        policy.public is not None
+        and state.get("operation_stage") == "review_required"
+    ):
+        blocked_reasons.append(
+            "review_required: 实例存在未完成复核标记，公网发布前需先执行 "
+            f"`lwa access complete-review {instance_id} --reviewed-by <复核人>` 完成复核"
+        )
     target_block = _route_target_block_reason(registry, gateway, workspace, instance_id)
     if target_block:
         blocked_reasons.append(target_block)
@@ -1194,6 +1217,7 @@ def apply_policy_change(
 
         state = get_instance_state(registry, instance_id)
         assert state is not None
+        preserve_review_required = state.get("operation_stage") == "review_required"
         identity = state["identity"]
         old_binding = fresh["current_public_binding"]
         new_binding = fresh["public_binding"]
@@ -1378,7 +1402,9 @@ def apply_policy_change(
                 policy,
                 expected_revision=int(state["policy_revision"]),
                 route_version=route_version,
-                operation_stage="verified",
+                operation_stage=(
+                    "review_required" if preserve_review_required else "verified"
+                ),
             )
             add, removed = fresh["added"], fresh["removed"]
             result = {
@@ -1540,7 +1566,11 @@ def apply_policy_change(
                 expected_revision=int(state["policy_revision"]),
                 public_binding=new_binding if policy.public is not None else None,
                 route_version=route_version,
-                operation_stage="verified" if verified else "applied_unverified",
+                operation_stage=(
+                    "review_required"
+                    if preserve_review_required
+                    else ("verified" if verified else "applied_unverified")
+                ),
             )
         except Exception as exc:  # noqa: BLE001 — 任何持久化失败都必须补偿回滚网关路由
             reason = "revision conflict" if isinstance(exc, VisibilityConflictError) else "persistence failure"
@@ -1876,6 +1906,100 @@ def precheck_update_visibility(
     return {"public": True, "source_changed": source_changed, "binding": binding}
 
 
+def complete_instance_review(
+    registry: Any,
+    instance_id: str,
+    *,
+    reviewed_by: str,
+    note: str = "",
+    source_identity: str | None = None,
+) -> dict[str, Any]:
+    """W09-C15：完成实例复核，清除 review_required 标记并收口待复核操作。
+
+    复核人必填并写入操作审计；若同时提供可核实的来源身份，则补写 source_identity。
+    完成后该实例才允许重新发起公网发布预览/应用。
+    """
+    reviewer = str(reviewed_by or "").strip()
+    if not reviewer:
+        raise VisibilityPolicyError("完成复核必须提供复核人（reviewed_by）")
+    state = get_instance_state(registry, instance_id)
+    if not state or state.get("state") not in ACTIVE_STATES:
+        raise VisibilityBlockedError(f"实例 {instance_id} 缺少有效可见范围身份")
+    if source_identity is not None and state.get("source_identity") not in (
+        None,
+        source_identity,
+    ):
+        raise VisibilityConflictError("实例来源身份与记录不一致，拒绝覆盖")
+    was_review_required = state.get("operation_stage") == "review_required"
+    now = now_iso()
+    with registry.txn() as tx:
+        if source_identity is not None:
+            tx.execute(
+                "UPDATE visibility_identities SET source_identity = ?, updated_at = ? "
+                "WHERE instance_id = ?",
+                (source_identity, now, instance_id),
+            )
+        tx.execute(
+            "UPDATE visibility_identities SET operation_stage = 'stable', updated_at = ? "
+            "WHERE instance_id = ?",
+            (now, instance_id),
+        )
+    from local_webpage_access.visibility_store import list_operations
+
+    operations = list_operations(registry, instance_id=instance_id, limit=200)
+    pending_reviews = [
+        op
+        for op in operations
+        if op.get("kind") == "visibility.review"
+        and op.get("status") in ("pending", "running")
+    ]
+    closed_ops: list[str] = []
+    result_payload = {
+        "event": "manual_review_completed",
+        "reviewed_by": reviewer,
+        "note": str(note or ""),
+        "reviewed_at": now,
+    }
+    for op in pending_reviews:
+        update_operation(
+            registry,
+            str(op["operation_id"]),
+            stage="reviewed",
+            status="succeeded",
+            result=result_payload,
+        )
+        closed_ops.append(str(op["operation_id"]))
+    if not closed_ops:
+        op_id = f"review-complete-{instance_id}-{uuid.uuid4().hex[:8]}"
+        create_operation(
+            registry,
+            operation_id=op_id,
+            kind="visibility.review",
+            payload={
+                "event": "manual_review_completed",
+                "instance_id": instance_id,
+                "instance_identity": state["identity"],
+                **result_payload,
+            },
+            workspace_id=state.get("workspace_id"),
+            instance_id=instance_id,
+            instance_identity=state["identity"],
+            stage="reviewed",
+            status="succeeded",
+        )
+        closed_ops.append(op_id)
+    return {
+        "instance_id": instance_id,
+        "review_required": False,
+        "was_review_required": was_review_required,
+        "operation_stage": "stable",
+        "reviewed_by": reviewer,
+        "note": str(note or ""),
+        "reviewed_at": now,
+        "operation_ids": closed_ops,
+    }
+
+
 def record_update_source_identity(
     registry: Any, instance_id: str, source_identity: str | None
 ) -> None:
@@ -2040,6 +2164,7 @@ __all__ = [
     "precheck_update_visibility",
     "preview_instance_policy",
     "publish_public_visibility",
+    "complete_instance_review",
     "record_update_source_identity",
     "resolve_initial_visibility",
     "revoke_public_visibility",

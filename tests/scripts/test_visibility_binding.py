@@ -188,6 +188,7 @@ def test_background_manager_writes_loopback_host_before_spawn(
     from local_webpage_access import manager_service
 
     ws = workspace
+    ws.config_path.write_text(new_workspace_config_text(), encoding="utf-8")
     cfg = _new_config(managerPort=23102)
     assert manager_service._effective_manager_host(cfg) == "127.0.0.1"
     monkeypatch.setattr(

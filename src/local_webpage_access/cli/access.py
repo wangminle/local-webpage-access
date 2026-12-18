@@ -394,10 +394,19 @@ def access_show(
             "recentOperations": snapshot.get("recentOperations"),
             "recentOperationsStatus": snapshot.get("recentOperationsStatus"),
         }
+        migration = snapshot.get("migrationRecovery")
+        if isinstance(migration, dict) and migration.get("message"):
+            payload["migrationRecovery"] = migration
         text = (
             f"实例 {instance_id}：{entry.get('statusLabel') or entry.get('status')}\n"
             f"原因：{entry.get('reason')}"
         )
+        if isinstance(migration, dict) and migration.get("message"):
+            text += f"\n迁移状态：{migration.get('message')}"
+            if migration.get("hint"):
+                text += f"\n下一步：{migration.get('hint')}"
+            for command in migration.get("nextCommands") or []:
+                text += f"\n  - {command}"
         if entry.get("possiblyPublic") and entry.get("status") != "effective":
             text += "\n风险：公网入口可能仍未清理，请核实运行网关配置"
         for url in entry.get("recommendedUrls") or []:
@@ -689,6 +698,43 @@ def access_set(
         text += f"\n接入方式：{result['mode']} {result.get('listen_host')}:{result.get('listen_port')}"
     if result.get("warning"):
         text += f"\n提示：{result['warning']}"
+    _print_payload(payload, json_output, text)
+
+
+@app.command("complete-review")
+def access_complete_review(
+    instance_id: str = typer.Argument(..., help="实例 ID"),
+    reviewed_by: str = typer.Option(..., "--reviewed-by", help="复核人（必填，写入审计操作）"),
+    note: str = typer.Option("", "--note", help="复核说明"),
+    source_identity: str | None = typer.Option(
+        None, "--source-identity", help="可选：复核时补充核实到的来源身份摘要"
+    ),
+    json_output: bool = typer.Option(False, "--json", help="输出脱敏 JSON"),
+) -> None:
+    """完成 review_required 实例的人工复核，解除公网发布阻断。"""
+    from local_webpage_access.visibility_service import complete_instance_review
+
+    try:
+        ws, config, reg = open_workspace_registry()
+        try:
+            result = complete_instance_review(
+                reg,
+                instance_id,
+                reviewed_by=reviewed_by,
+                note=note,
+                source_identity=source_identity,
+            )
+        finally:
+            reg.close()
+    except (LwaError, ValueError) as exc:
+        _emit_cli_error(exc, json_output)
+    payload = {"ok": True, **result}
+    text = (
+        f"实例 {instance_id} 复核完成\n"
+        f"复核人：{result.get('reviewed_by')}\n"
+        f"操作阶段：{result.get('operation_stage')}\n"
+        f"已收口操作：{', '.join(result.get('operation_ids') or []) or '无'}"
+    )
     _print_payload(payload, json_output, text)
 
 

@@ -335,12 +335,68 @@ def find_listening_pid(port: int) -> int | None:
     return None
 
 
+def _normalized_path_text(value: str) -> str:
+    try:
+        return str(Path(value).expanduser().resolve())
+    except OSError:
+        return str(value)
+
+
 def _manager_pid_matches(pid: int, workspace: Workspace) -> bool:
-    return pid_cmdline_contains(
+    # 先保留既有快速匹配路径（测试可注入 pid_cmdline_contains）。
+    if pid_cmdline_contains(
         pid,
         "local_webpage_access.manager_service",
         str(workspace.root),
+    ):
+        return True
+    # W09-C08：符号链接工作区（macOS /tmp → /private/tmp）可能让状态文件与
+    # 进程命令行使用不同拼写；按 --workspace 参数解析后比较真实路径。
+    from local_webpage_access.daemon import read_pid_cmdline
+
+    cmdline = read_pid_cmdline(pid)
+    if not cmdline or "local_webpage_access.manager_service" not in cmdline:
+        return False
+    raw_value = ""
+    parts = cmdline.split()
+    for idx, token in enumerate(parts):
+        if token == "--workspace" and idx + 1 < len(parts):
+            raw_value = parts[idx + 1]
+            break
+        if token.startswith("--workspace="):
+            raw_value = token.split("=", 1)[1]
+            break
+    if not raw_value:
+        return False
+    return _normalized_path_text(raw_value.strip("'\"")) == _normalized_path_text(
+        str(workspace.root)
     )
+
+
+def _pid_mismatch_is_live_manager(workspace: Workspace, state: ManagerState) -> bool:
+    """PID 身份不匹配但端口仍健康属于本工作区时，不能当作已停止（W09-C08）。"""
+    try:
+        return bool(
+            getattr(state, "port", None)
+            and health_matches_workspace(
+                _effective_manager_host(workspace_config_safe(workspace)),
+                state.port,
+                workspace.root,
+                state=state,
+            )
+        )
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def workspace_config_safe(workspace: Workspace) -> Config:
+    """读取配置；失败时返回最小默认 Config 以安全探测健康端点。"""
+    from local_webpage_access.config import load_config
+
+    try:
+        return load_config(workspace)
+    except Exception:  # noqa: BLE001
+        return Config()
 
 
 def _terminate_pid(
@@ -789,6 +845,14 @@ def start_manager(workspace: Workspace, config: Config, *, source: str = "manual
             "managerEnabled=false，管理页未启用；可在 local-web.yml 设为 true 后执行 lwa manager on",
         )
 
+    # W09-B16：启动守卫先于 spawn；避免恢复态工作区先写状态再等子进程失败超时。
+    from local_webpage_access.visibility_runtime import assert_workspace_startable
+
+    try:
+        assert_workspace_startable(workspace, config)
+    except ValueError as exc:
+        raise LifecycleError(str(exc)) from exc
+
     # BUG-235：能力缓存改由子进程 run_service_main 以真实身份写入，父 CLI 不得冒充
 
     try:
@@ -909,8 +973,16 @@ def stop_manager(workspace: Workspace) -> bool:
     if pid:
         if is_pid_alive(pid) and not _manager_pid_matches(pid, workspace):
             if state.pid is not None:
-                # 已记录 PID 身份不匹配，说明 PID 被复用；清理陈旧状态即可。
-                log.warning("管理页 PID %s 身份不匹配，按陈旧状态清理", pid)
+                if _pid_mismatch_is_live_manager(workspace, state):
+                    log.error(
+                        "管理页 PID %s 身份不匹配，但端口 %s 仍为本工作区提供服务，拒绝按已停止处理",
+                        pid,
+                        state.port,
+                    )
+                    stopped = False
+                else:
+                    # 已记录 PID 身份不匹配且无本工作区健康响应，按陈旧状态清理。
+                    log.warning("管理页 PID %s 身份不匹配，按陈旧状态清理", pid)
             else:
                 # 端口监听者不是本工作区 manager，不能终止。
                 pid = None
@@ -963,7 +1035,15 @@ def stop_manager_internal(workspace: Workspace) -> bool:
     if pid:
         if is_pid_alive(pid) and not _manager_pid_matches(pid, workspace):
             if state.pid is not None:
-                log.warning("管理页 PID %s 身份不匹配，按陈旧状态清理", pid)
+                if _pid_mismatch_is_live_manager(workspace, state):
+                    log.error(
+                        "管理页 PID %s 身份不匹配，但端口 %s 仍为本工作区提供服务，拒绝按已停止处理",
+                        pid,
+                        state.port,
+                    )
+                    stopped = False
+                else:
+                    log.warning("管理页 PID %s 身份不匹配，按陈旧状态清理", pid)
             else:
                 pid = None
         else:
@@ -1135,6 +1215,17 @@ def run_service_main() -> int:
     if not config.managerEnabled:
         log.error("managerEnabled=false，拒绝启动管理页子进程")
         return 2
+
+    # W09-C11：启动守卫必须在任何 Registry.open/ensure_workspace_dirs 之前执行，
+    # 避免冲突态/恢复态工作区被子进程入口先升级 schema 或写入文件。
+    from local_webpage_access.visibility_policy import VisibilityBlockedError
+    from local_webpage_access.visibility_runtime import assert_workspace_startable
+
+    try:
+        assert_workspace_startable(workspace, config)
+    except VisibilityBlockedError as exc:
+        log.error("管理页启动被安全守卫拒绝：%s", exc)
+        return MANAGER_LOCK_FAILURE_EXIT_CODE
 
     # BUG-235 / BUG-254：能力探测改到 lifespan 后台线程，避免阻塞 uvicorn 监听；
     # /api/health 只读启动缓存，不再同步跑 Docker/Caddy 探测。

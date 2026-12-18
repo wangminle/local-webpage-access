@@ -57,6 +57,84 @@ STATUS_LABELS = {
     "gateway_not_running": "网关未运行",
 }
 
+def migration_journal_diagnostics(workspace: Any) -> dict[str, Any] | None:
+    """W09-C13：只读诊断可见范围迁移日志（restored / 中断恢复态）。
+
+    供 status/list/access show/doctor/capabilities 共用，避免整套恢复后
+    工作区对“已回滚、旧服务未启动、快照已消费”完全无提示，或中断态缺少
+    可执行的下一步命令。
+    """
+    if workspace is None:
+        return None
+    try:
+        from local_webpage_access.visibility_migration import read_journal_detailed
+        from local_webpage_access.visibility_store import MIGRATION_UNRESOLVED_STATES
+    except Exception:  # noqa: BLE001
+        return None
+    journal, error = read_journal_detailed(workspace)
+    if error:
+        return {
+            "status": "corrupt",
+            "snapshotConsumed": False,
+            "unresolved": True,
+            "restored": False,
+            "message": f"可见范围迁移日志损坏：{error}",
+            "hint": "检查 run/visibility-migration-journal.json，必要时从快照整套恢复或人工核对",
+            "nextCommands": [
+                "lwa workspace visibility-migrate-preview --json",
+                "lwa workspace visibility-migrate-restore --confirm-old-ports-reopen",
+            ],
+        }
+    if not isinstance(journal, dict):
+        return None
+    status = str(journal.get("status") or "unknown")
+    consumed = bool(journal.get("snapshotConsumed"))
+    unresolved = status in MIGRATION_UNRESOLVED_STATES or status == "autostart_pending"
+    restored = status == "restored"
+    if not (unresolved or restored):
+        return None
+    if restored:
+        message = (
+            "可见范围迁移已整套回滚（restored）：旧服务未自动启动，迁移快照已消费，"
+            "不能对同一快照重复恢复；请确认旧部署无新版混跑后手动启动旧服务并核对端口"
+        )
+        hint = "确认旧部署后启动旧版本（如 lwa start / lwa manager on / lwa gateway on）并核对端口"
+        if journal.get("abortedBeforeSnapshot"):
+            message = "迁移在创建快照前取消，旧配置和数据库保持原状，请核对旧服务运行状态"
+            hint = "核对旧部署和端口后再决定是否重新迁移"
+        ports = journal.get("reopenedPorts")
+        if isinstance(ports, list) and ports:
+            message = "恢复结束时仍发现端口监听：" + ", ".join(map(str, ports))
+            hint = "先检查监听进程和自启状态，避免重复启动服务"
+        if journal.get("restoreCleanupWarnings"):
+            message += "。清理未完成，请检查迁移日志"
+        next_commands = ["lwa status", "lwa access show"]
+    else:
+        message = f"可见范围迁移/恢复未完成（journal status={status}），工作区处于恢复阻断态"
+        if status == "autostart_pending":
+            message = "新版服务已核验，自启安装尚未确认完成，请核对后续跑迁移"
+        hint = (
+            "先运行 `lwa workspace visibility-migrate-preview --json` 取得确认摘要，"
+            "再执行 `lwa workspace visibility-migrate-apply --preview-digest <摘要> "
+            "--backup-confirmed --confirm-recovery --confirm-external-dependencies` 重入，"
+            "或执行 `lwa workspace visibility-migrate-restore --confirm-old-ports-reopen` 整套恢复"
+        )
+        next_commands = [
+            "lwa workspace visibility-migrate-preview --json",
+            "lwa workspace visibility-migrate-apply --preview-digest <摘要> --backup-confirmed --confirm-recovery",
+            "lwa workspace visibility-migrate-restore --confirm-old-ports-reopen",
+        ]
+    return {
+        "status": status,
+        "snapshotConsumed": consumed,
+        "unresolved": unresolved,
+        "restored": restored,
+        "message": message,
+        "hint": hint,
+        "nextCommands": next_commands,
+    }
+
+
 _SENSITIVE_VALUE_RE = re.compile(
     r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}|"
     r"((?:token|secret|password|key|credential|authorization)\s*[=:]\s*)[^\s&,;\"']+"
@@ -2575,6 +2653,9 @@ def collect_visibility_snapshot(
     notes: list[str] = []
     if not new_model:
         notes.append("旧工作区未启用可见范围新模型；不自动迁移、不将 0.0.0.0 转为 public")
+    migration_recovery = migration_journal_diagnostics(workspace)
+    if migration_recovery and migration_recovery.get("message"):
+        notes.append(str(migration_recovery["message"]))
     workspace_root = str(getattr(workspace, "root", workspace) or "") or None
 
     auto_detected_gateway = False
@@ -3133,6 +3214,7 @@ def collect_visibility_snapshot(
             for r in group["reservations"]
         ],
         "notes": notes,
+        "migrationRecovery": migration_recovery,
     }
     if instance_id is not None:
         snapshot["recentOperationsInstanceId"] = instance_id
@@ -3145,6 +3227,13 @@ def collect_visibility_snapshot(
 def format_visibility_snapshot_text(snapshot: dict[str, Any]) -> str:
     lines: list[str] = []
     lines.append(f"可见范围模型：{snapshot['model']}")
+    migration = snapshot.get("migrationRecovery")
+    if isinstance(migration, dict) and migration.get("message"):
+        lines.append(f"迁移状态：{migration.get('message')}")
+        if migration.get("hint"):
+            lines.append(f"下一步：{migration.get('hint')}")
+        for command in migration.get("nextCommands") or []:
+            lines.append(f"  - {command}")
     gw = snapshot.get("gateway") or {}
     lines.append(f"网关：期望 {gw.get('expectedGateway')} / 实际 {gw.get('actualGateway')}")
     if gw.get("running") is False:
@@ -3266,11 +3355,22 @@ def visibility_doctor_checks(
         except Exception as exc:  # noqa: BLE001
             guard_reason = f"无法核实工作区恢复/主机绑定状态：{exc}"
         if guard_reason:
+            recovery_diag = migration_journal_diagnostics(workspace) if workspace is not None else None
+            recovery_hint = (
+                recovery_diag.get("hint")
+                if isinstance(recovery_diag, dict)
+                else None
+            ) or (
+                "检查 local-web.yml、run/ 与 registry 迁移标记；先运行 "
+                "`lwa workspace visibility-migrate-preview --json`，再按提示执行 "
+                "`visibility-migrate-apply --confirm-recovery` 或 "
+                "`visibility-migrate-restore --confirm-old-ports-reopen`"
+            )
             add(
                 "workspace_recovery",
                 "fail",
                 guard_reason,
-                "检查 local-web.yml、run/ 与 registry 迁移标记后按恢复流程处理",
+                recovery_hint,
             )
         else:
             add("workspace_recovery", "ok", "工作区未处于迁移/恢复阻断态")
@@ -3518,6 +3618,7 @@ __all__ = [
     "build_visibility_probes",
     "collect_visibility_snapshot",
     "format_visibility_snapshot_text",
+    "migration_journal_diagnostics",
     "instance_visibility_snapshot",
     "visibility_doctor_checks",
 ]

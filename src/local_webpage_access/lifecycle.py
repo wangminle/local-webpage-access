@@ -428,8 +428,9 @@ def start_instance(
         uses_visibility_model,
     )
 
+    # W09-B16：所有模型都必须先过启动守卫，旧配置的恢复态/冲突态同样拦截。
+    assert_workspace_startable(workspace, config)
     if uses_visibility_model(config):
-        assert_workspace_startable(workspace, config)
         from local_webpage_access.visibility_service import verify_workspace_host
 
         verify_workspace_host(
@@ -2301,6 +2302,17 @@ def restart_instance(
     与 rebuild 一致走「先建后切」（BUG-864：构建成功前不拆除旧服务）。
     IMP-021：重启后若实例有路径别名且 hostPort 发生漂移，重写别名片段并 reload。
     """
+    from local_webpage_access.visibility_runtime import (
+        assert_workspace_startable,
+        uses_visibility_model,
+    )
+
+    assert_workspace_startable(workspace, config)
+    if uses_visibility_model(config):
+        from local_webpage_access.visibility_service import verify_workspace_host
+
+        verify_workspace_host(registry, workspace=workspace, config=config)
+
     with instance_lock(workspace, instance_id):
         _ensure_revision_locked(registry, instance_id, expected_revision)
         return _restart_instance_locked(
@@ -2408,6 +2420,16 @@ def recover_instance(
     与其他生命周期操作不一致，存在 TOCTOU 窗口）。
     """
     from local_webpage_access.gateway_service import maybe_start_gateway
+    from local_webpage_access.visibility_runtime import (
+        assert_workspace_startable,
+        uses_visibility_model,
+    )
+
+    assert_workspace_startable(workspace, config)
+    if uses_visibility_model(config):
+        from local_webpage_access.visibility_service import verify_workspace_host
+
+        verify_workspace_host(registry, workspace=workspace, config=config)
 
     with instance_lock(workspace, instance_id):
         _ensure_revision_locked(registry, instance_id, expected_revision)
@@ -2549,6 +2571,16 @@ def rebuild_instance(
     from local_webpage_access.errors import RegistryError
     from local_webpage_access.hosting import host_container, host_instance
     from local_webpage_access.reconcile_circuit import clear_circuit
+    from local_webpage_access.visibility_runtime import (
+        assert_workspace_startable,
+        uses_visibility_model,
+    )
+
+    assert_workspace_startable(workspace, config)
+    if uses_visibility_model(config):
+        from local_webpage_access.visibility_service import verify_workspace_host
+
+        verify_workspace_host(registry, workspace=workspace, config=config)
 
     # BUG-706 前的旧局部名 expected_revision 改为 observed：让位给
     # 「调用方锁定的期望 revision」参数语义（收尾 CAS 基准同 BUG-704 importer）

@@ -3275,6 +3275,28 @@ def run_doctor(
             # IMP-062：版本滞后提示（复用 update --check + 24h 缓存；网络失败 SKIP）
             check_version_freshness(ws),
         ]
+        # W09-C13：无论当前模型是否为 visibility v1，都输出迁移/整套恢复诊断。
+        try:
+            from local_webpage_access.visibility_status import migration_journal_diagnostics
+
+            migration_diag = migration_journal_diagnostics(ws)
+        except Exception:  # noqa: BLE001
+            migration_diag = None
+        if isinstance(migration_diag, dict) and migration_diag.get("message"):
+            if migration_diag.get("unresolved"):
+                migration_status = STATUS_FAIL
+            elif migration_diag.get("restored"):
+                migration_status = STATUS_WARN
+            else:
+                migration_status = STATUS_OK
+            report.checks.append(
+                CheckResult(
+                    "visibility_migration",
+                    migration_status,
+                    str(migration_diag.get("message") or ""),
+                    suggestion=str(migration_diag.get("hint") or "") or None,
+                )
+            )
         # W08-B03：新模型工作区使用与 CLI/管理页/Agent 完全一致的状态核验结论。
         if visibility_model_active:
             from local_webpage_access.visibility_status import visibility_doctor_checks

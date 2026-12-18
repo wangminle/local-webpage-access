@@ -18,6 +18,17 @@ from local_webpage_access.paths import Workspace
 # 用 ``@pytest.mark.requires_docker`` 或 ``@requires_docker`` 守卫。
 
 
+@pytest.fixture
+def empty_migration_docker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """迁移样本包含 Compose 清单，但测试环境中不存在真实容器。"""
+    from local_webpage_access.docker_runtime import DockerRuntime
+
+    monkeypatch.setattr(DockerRuntime, "is_available", staticmethod(lambda: True))
+    monkeypatch.setattr(
+        DockerRuntime, "container_id_strict", lambda self, iid, *, all_containers=False: None
+    )
+
+
 def _docker_available() -> bool:
     """宿主机是否存在 docker 命令（不保证守护进程运行）。"""
     return shutil.which("docker") is not None
@@ -169,6 +180,12 @@ _REAL_PORT_FILES = frozenset(
         "test_s2_audit_p1_fixes",
         "test_s3_02_consistency",
         "test_static_gateway",
+        "test_visibility_bugfixes",
+        "test_visibility_bugfixes_w1_w5",
+        "test_visibility_migration",
+        "test_visibility_w09_fixes",
+        "test_visibility_w09_independent_fixes",
+        "test_visibility_w09_reopen_fixes",
     }
 )
 _REAL_PORT_GROUP = "real-ports"
@@ -179,7 +196,10 @@ def _xdist_group_for(module_stem: str) -> str:
     return _REAL_PORT_GROUP if module_stem in _REAL_PORT_FILES else module_stem
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:  # noqa: ARG001
+    # W09-C03：必须先于 xdist worker 的 collection hook 添加分组标记，否则
+    # loadgroup 看不到 xdist_group，固定端口文件会被分散到不同 worker 撞端口。
     for item in items:
         item.add_marker(pytest.mark.xdist_group(_xdist_group_for(item.path.stem)))
 

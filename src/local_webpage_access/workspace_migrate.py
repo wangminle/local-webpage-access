@@ -348,6 +348,40 @@ def _list_path_holders(workspace: Workspace) -> list[str]:
     return holders
 
 
+def _visibility_migration_block_reason(workspace: Workspace) -> str | None:
+    """W09-C10：目录搬迁预检/验收必须识别未完成的可见范围迁移/恢复态。"""
+    if not workspace.config_path.is_file():
+        return None
+    try:
+        from local_webpage_access.visibility_migration import read_journal_detailed
+        from local_webpage_access.visibility_store import (
+            MIGRATION_UNRESOLVED_STATES,
+            classify_workspace,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    journal, journal_error = read_journal_detailed(workspace)
+    if journal_error:
+        return f"可见范围迁移日志损坏（{journal_error}），请先执行 lwa workspace visibility-migrate-preview 并恢复"
+    status = str((journal or {}).get("status") or "")
+    if status in MIGRATION_UNRESOLVED_STATES:
+        return (
+            f"可见范围迁移/恢复未完成（journal status={status}），"
+            "禁止目录搬迁；请先完成 lwa workspace visibility-migrate-apply --confirm-recovery "
+            "或 lwa workspace visibility-migrate-restore --confirm-old-ports-reopen"
+        )
+    try:
+        classification = classify_workspace(Path(workspace.root))
+    except Exception as exc:  # noqa: BLE001
+        return f"无法确认工作区迁移状态，拒绝目录搬迁：{exc}"
+    if classification == "recovery_required":
+        return (
+            "工作区处于恢复阻断态（recovery_required，旧配置/数据库/迁移标记冲突），"
+            "请先完成可见范围迁移或整套恢复后再搬迁目录"
+        )
+    return None
+
+
 def preflight_migrate(old: Path, new: Path) -> PreflightReport:
     """只读预检。"""
     old_r = old.resolve()
@@ -359,6 +393,10 @@ def preflight_migrate(old: Path, new: Path) -> PreflightReport:
         blocking.append(
             MigrateIssue("not_workspace", f"旧路径不是 LWA 工作区（缺 local-web.yml）：{old_r}")
         )
+    else:
+        vis_block = _visibility_migration_block_reason(Workspace(old_r))
+        if vis_block:
+            blocking.append(MigrateIssue("visibility_migration_pending", vis_block))
 
     if new_r.exists():
         blocking.append(MigrateIssue("target_exists", f"目标路径已存在：{new_r}"))
@@ -1011,7 +1049,20 @@ def regenerate_after_move(
             if getattr(config, "visibility", None) is not None and workspace.db_path.is_file():
                 reg_doc.open()
                 try:
-                    refresh_workspace_route_manifest(workspace, config, reg_doc)
+                    plan = refresh_workspace_route_manifest(workspace, config, reg_doc)
+                    if plan is not None and moved_from is not None:
+                        from local_webpage_access.visibility_apply import (
+                            rebase_apply_state_after_move,
+                        )
+
+                        rebased = rebase_apply_state_after_move(
+                            workspace,
+                            plan,
+                            old_root=str(moved_from),
+                            new_root=str(workspace.root),
+                        )
+                        if rebased:
+                            actions.append("visibility_apply_state_rebased")
                 finally:
                     reg_doc.close()
         except Exception as exc:  # noqa: BLE001
@@ -1133,13 +1184,19 @@ def verify_migrate(
     if root != str(Path(new).resolve()):
         notes.append(f"当前工作区根 {root} ≠ 期望 {new}")
         ok = False
+    vis_block = _visibility_migration_block_reason(workspace)
+    if vis_block:
+        notes.append(vis_block)
+        ok = False
 
-    # 关键配置不应再含 OLD（日志除外）；含 sites/aliases 片段（BUG-404）
+    # 关键配置不应再含 OLD（日志除外）；含 sites/aliases 与可见范围 apply state
     for pattern in (
         "apps/*/local-web.json",
         "static-gateway/Caddyfile",
         "static-gateway/sites/*.conf",
         "static-gateway/aliases/*.conf",
+        "static-gateway/visibility-routes.json",
+        "run/visibility-gateway-state.json",
     ):
         for path in workspace.root.glob(pattern):
             try:

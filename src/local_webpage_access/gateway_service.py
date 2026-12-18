@@ -33,6 +33,7 @@ from typing import Any, Iterator
 
 from local_webpage_access.config import Config
 from local_webpage_access.errors import LifecycleError
+from local_webpage_access.visibility_policy import VisibilityBlockedError
 from local_webpage_access.file_lock import (
     ensure_lockable,
     release_exclusive,
@@ -723,6 +724,18 @@ def start_gateway(
     不传 registry（失败不阻断），故不执行收尾。
     """
     gateway = StaticGateway(workspace, config)
+    # W09-B16：启动守卫无条件且先于后端检查执行；旧配置 recovery_required
+    # 也不得启动网关或生成路由。
+    try:
+        from local_webpage_access.visibility_runtime import assert_workspace_startable
+
+        assert_workspace_startable(workspace, config)
+    except VisibilityBlockedError as exc:
+        raise LifecycleError(str(exc)) from exc
+    except LifecycleError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise LifecycleError(f"工作区启动守卫检查失败：{exc}") from exc
     _require_caddy_backend(gateway)
     # W07-B07：手工 gateway on 与自动重载共用主机身份/迁移守卫，复制的工作区
     # 或迁移未完成时拒绝启动并生成旧公网路由。
@@ -1342,15 +1355,25 @@ def run_service_main() -> int:
     require_supported_platform()
 
     workspace = Workspace(Path(args.workspace).resolve())
-    setup_logging(
-        level=args.log_level.upper(),
-        log_dir=workspace.logs if workspace.config_path.is_file() else None,
-        log_filename="gateway.log",
-    )
     if not workspace.config_path.is_file():
+        setup_logging(level=args.log_level.upper(), log_dir=None)
         log.error("工作区未初始化：%s", workspace.root)
         return 2
     config = load_config(workspace)
+    # W09-B16：前台监管入口先过启动守卫（不写工作区），避免恢复态工作区被监督器拉起。
+    try:
+        from local_webpage_access.visibility_runtime import assert_workspace_startable
+
+        assert_workspace_startable(workspace, config)
+    except Exception as exc:  # noqa: BLE001
+        setup_logging(level=args.log_level.upper(), log_dir=None)
+        log.error("工作区不可启动网关：%s", exc)
+        return 1
+    setup_logging(
+        level=args.log_level.upper(),
+        log_dir=workspace.logs,
+        log_filename="gateway.log",
+    )
 
     # BUG-270：能力探测移入 run_gateway_foreground（start_gateway 成功之后），
     # 此处不再提前 collect，避免缓存长期误报 admin_unavailable。

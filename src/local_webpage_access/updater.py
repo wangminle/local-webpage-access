@@ -507,6 +507,12 @@ def _plan_config_migration(raw: str, defaults: dict) -> _ConfigMigration:
     existing = yaml.safe_load(raw) or {}
     if not isinstance(existing, dict):
         return _ConfigMigration(raw, {}, [], {}, False)
+    # W09-11：旧配置不自动追加 visibility: null（新模型由显式迁移写入）。
+    defaults = {
+        key: value
+        for key, value in defaults.items()
+        if not (key == "visibility" and value is None)
+    }
     missing = [key for key in defaults if key not in existing]
     nested = _nested_missing_defaults(defaults, existing)
     nested_done: dict[str, dict] = {}
@@ -607,6 +613,72 @@ def _verify_migrated_config(text: str, expected: dict) -> str | None:
     return None
 
 
+RECOVERY_UPDATE_BLOCK_MESSAGE = (
+    "工作区处于旧模型迁移/恢复未完成状态（recovery_required），"
+    "拒绝执行 update 以避免改写迁移现场；请先完成 visibility-migrate-apply/restore 恢复流程"
+)
+
+
+def workspace_update_guard(workspace_root: Path | str) -> str | None:
+    """W09-11：update 前只读检查工作区；迁移恢复态必须整段拒绝。"""
+    from local_webpage_access.visibility_store import classify_workspace
+
+    try:
+        classification = classify_workspace(Path(workspace_root))
+    except Exception as exc:  # noqa: BLE001
+        return f"无法确认工作区迁移状态，拒绝 update：{exc}"
+    if classification == "recovery_required":
+        return RECOVERY_UPDATE_BLOCK_MESSAGE
+    return None
+
+
+def migration_journal_status(workspace_root: Path | str) -> tuple[str | None, bool]:
+    """只读读取可见范围迁移日志状态，供 update/CLI 诊断提示使用。"""
+    import json as _json
+
+    path = Path(workspace_root) / "run" / "visibility-migration-journal.json"
+    if not path.is_file():
+        return None, False
+    try:
+        data = _json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "corrupt", False
+    if not isinstance(data, dict):
+        return "corrupt", False
+    return str(data.get("status") or "unknown"), bool(data.get("snapshotConsumed"))
+
+
+def registry_busy_message(workspace_root: Path | str, exc: Exception) -> str | None:
+    """W09-C11：库锁竞争时补充当前迁移状态与下一步命令，避免通用报错。"""
+    text = str(exc)
+    lowered = text.lower()
+    if "locked" not in lowered and "busy" not in lowered:
+        return None
+    status, consumed = migration_journal_status(workspace_root)
+    if status is None:
+        state_text = "无迁移日志"
+    elif status in ("restored", "completed"):
+        state_text = f"迁移日志状态={status}" + ("（快照已消费）" if consumed else "")
+    else:
+        state_text = (
+            f"迁移日志状态={status}；如迁移/恢复中断，请先执行 "
+            "`lwa workspace visibility-migrate-preview --json` 后按提示 "
+            "apply --confirm-recovery 或 restore --confirm-old-ports-reopen"
+        )
+    return (
+        f"registry 数据库被占用（{text}）：{state_text}。"
+        "请等待其它写事务结束或完成迁移/恢复后重试 update"
+    )
+
+
+def _config_migration_defaults() -> dict[str, Any]:
+    """配置缺省补齐使用的默认值；旧工作区不得被写入 ``visibility: null``。"""
+    defaults = Config().model_dump()
+    if defaults.get("visibility") is None:
+        defaults.pop("visibility", None)
+    return defaults
+
+
 def migrate_config_defaults(ws: Workspace, config: Config) -> tuple[list[str], bool]:
     """补齐 ``local-web.yml`` 缺失的顶层字段（IMP-008.02，非破坏性）。
 
@@ -624,7 +696,7 @@ def migrate_config_defaults(ws: Workspace, config: Config) -> tuple[list[str], b
     config_path = ws.config_path
     if not config_path.is_file():
         return [], False
-    defaults = Config().model_dump()
+    defaults = _config_migration_defaults()
     try:
         existing = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
     except (OSError, yaml.YAMLError) as exc:
@@ -1376,6 +1448,13 @@ def _run_runtime_phase(
     """
     from local_webpage_access.version_info import resolve_version
 
+    # W09-11：恢复态工作区禁止任何 update 运行时动作（技能/配置迁移/重启/路由重写/access）。
+    blocked = workspace_update_guard(workspace.root)
+    if blocked:
+        report.steps.append(StepResult("workspaceState", "failed", blocked))
+        report.version_after = resolve_version()
+        return
+
     # ---- 3. 同步 skills ----
     if options.sync_skills:
         try:
@@ -1496,20 +1575,32 @@ def _run_runtime_phase(
             report.steps.append(StepResult("restartDaemon", "failed", str(exc)))
 
     # ---- 7.9 S1-01：重写存量别名片段（旧 redir 首参被 Caddy 当匹配器，N1）----
-    try:
-        from local_webpage_access.gateway_switch import rewrite_alias_fragments
+    from local_webpage_access.visibility_runtime import uses_visibility_model
 
-        rewritten = rewrite_alias_fragments(workspace, registry, config)
+    if uses_visibility_model(config):
+        # W09-11：新模型路由由可见范围编译器生成，禁止旧别名片段重写覆盖新路由。
         report.steps.append(
             StepResult(
                 "rewriteAliasFragments",
-                "ok" if rewritten else "skipped",
-                f"重写 {len(rewritten)} 个别名片段" if rewritten else "别名片段已是最新",
-                extra={"instances": rewritten},
+                "skipped",
+                "新可见范围模型工作区跳过旧别名片段重写",
             )
         )
-    except Exception as exc:  # noqa: BLE001
-        report.steps.append(StepResult("rewriteAliasFragments", "failed", str(exc)))
+    else:
+        try:
+            from local_webpage_access.gateway_switch import rewrite_alias_fragments
+
+            rewritten = rewrite_alias_fragments(workspace, registry, config)
+            report.steps.append(
+                StepResult(
+                    "rewriteAliasFragments",
+                    "ok" if rewritten else "skipped",
+                    f"重写 {len(rewritten)} 个别名片段" if rewritten else "别名片段已是最新",
+                    extra={"instances": rewritten},
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            report.steps.append(StepResult("rewriteAliasFragments", "failed", str(exc)))
 
     # ---- 8. 重启 Gateway ----
     gateway_restarted = False

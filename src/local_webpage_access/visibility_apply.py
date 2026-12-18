@@ -78,6 +78,62 @@ def read_apply_state(workspace: Any) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def _rewrite_state_root_paths(value: Any, old: str, new: str) -> Any:
+    """Boundary-safe rewrite of workspace path strings inside apply state JSON."""
+    import re
+
+    if not old or old == new:
+        return value
+    if isinstance(value, dict):
+        return {
+            key: _rewrite_state_root_paths(item, old, new)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_rewrite_state_root_paths(item, old, new) for item in value]
+    if not isinstance(value, str):
+        return value
+    out = value
+    for sep in ("/", "\\"):
+        needle = old + sep
+        if needle in out:
+            out = out.replace(needle, new + sep)
+    return re.sub(re.escape(old) + r"(?![A-Za-z0-9_./\\-])", new, out)
+
+
+def rebase_apply_state_after_move(
+    workspace: Any,
+    plan: Any,
+    *,
+    old_root: str,
+    new_root: str,
+) -> dict[str, Any]:
+    """W09-C12：目录搬迁后把 apply state 的路径/摘要与新编译清单对齐。
+
+    applied_plan 中静态路由 root 等绝对路径随搬迁变化，导致旧 applied_digest
+    与重编译 plan.digest() 不相等并触发无谓的全量 apply/reload。仅在原状态为
+    verified 且未 block_reuse 时更新清单与摘要；其它异常状态保持原语义。
+    """
+    state = read_apply_state(workspace)
+    if not isinstance(state, dict):
+        return {}
+    rewritten = _rewrite_state_root_paths(state, old_root, new_root)
+    if not isinstance(rewritten, dict):
+        return {}
+    if "root" in rewritten:
+        rewritten["root"] = str(Path(getattr(workspace, "root", workspace)).resolve())
+    elif isinstance(rewritten.get("applied_plan"), dict):
+        rewritten["root"] = str(Path(getattr(workspace, "root", workspace)).resolve())
+    if rewritten.get("status") == "verified" and not rewritten.get("block_reuse"):
+        rewritten["applied_plan"] = plan.to_dict()
+        rewritten["applied_digest"] = plan.digest()
+    rewritten["updated_at"] = now_iso()
+    if rewritten != state:
+        _write_state(workspace, rewritten)
+        return {"rebased": True, "appliedDigest": rewritten.get("applied_digest")}
+    return {}
+
+
 def _write_state(workspace: Any, payload: dict[str, Any]) -> None:
     path = state_path(workspace)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -2348,6 +2404,7 @@ __all__ = [
     "assert_workspace_gateway_owned",
     "conflict_report",
     "read_apply_state",
+    "rebase_apply_state_after_move",
     "recover_blocked_plan",
     "rollback_intersection",
     "runtime_config_diagnostics",

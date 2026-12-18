@@ -2997,8 +2997,10 @@ def run_manager(
         uses_visibility_model,
     )
 
+    # W09-B16：启动守卫必须先于新旧模型判断执行，旧配置的 recovery_required
+    # 工作区同样不得绕过。
+    assert_workspace_startable(workspace, config)
     if uses_visibility_model(config):
-        assert_workspace_startable(workspace, config)
         bind_host = resolve_manager_bind(config, host=host, explicit_host=host is not None)
     else:
         bind_host = host or config.managerHost
@@ -3025,9 +3027,13 @@ def run_manager(
     try:
         if uses_visibility_model(config):
             from local_webpage_access.visibility_service import verify_workspace_host
+            from local_webpage_access.visibility_runtime import migration_start_allowed
 
             host_check = verify_workspace_host(
-                reg, workspace=workspace, config=config
+                reg,
+                workspace=workspace,
+                config=config,
+                _migration_child_lock_bypass=migration_start_allowed(workspace),
             )
             if host_check.get("restored"):
                 log.warning(

@@ -638,8 +638,15 @@ def test_workspace_classification_and_markers(tmp_path: Path) -> None:
     save_workspace_visibility(legacy, default_workspace_visibility())
     assert classify_workspace(legacy.root) == "recovery_required"
 
+    # W09-C11：冲突态默认 open() 不得自动升库到 v9，须显式 migrate_schema=True 才升级。
     reg = Registry(legacy.db_path)
     reg.open()
+    try:
+        assert get_schema_version(reg.conn) == 8
+    finally:
+        reg.close()
+    reg = Registry(legacy.db_path)
+    reg.open(migrate_schema=True)
     try:
         assert get_schema_version(reg.conn) == 9
         mark_workspace_model_ready(reg)

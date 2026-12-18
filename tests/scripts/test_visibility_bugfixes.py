@@ -19,6 +19,8 @@ from typing import Any
 
 import pytest
 
+from tests.scripts._helpers import free_loopback_ports
+
 from local_webpage_access.config import Config, PortPool, load_config, new_workspace_config_text
 from local_webpage_access.config_edit import save_workspace_visibility
 from local_webpage_access.init_workspace import init_workspace
@@ -908,9 +910,10 @@ def test_bug02_migration_records_source_identity_and_missing_source_requires_rev
 
     ws = Workspace(tmp_path / "legacy")
     ws.ensure_workspace_dirs()
+    album_port, mystery_port, manager_port = free_loopback_ports(3)
     ws.config_path.write_text(
         "staticGateway: builtin\n"
-        "managerPort: 17800\n"
+        f"managerPort: {manager_port}\n"
         "managerHost: 0.0.0.0\n"
         "instanceBindHost: 0.0.0.0\n",
         encoding="utf-8",
@@ -929,7 +932,7 @@ def test_bug02_migration_records_source_identity_and_missing_source_requires_rev
             runtime=Runtime.SHARED_STATIC,
             servingMode=ServingMode.SHARED_STATIC,
             resourceProfile=ResourceProfile.TINY,
-            static=StaticConfig(hostPort=21001),
+            static=StaticConfig(hostPort=album_port),
             desiredState=DesiredState.STOPPED,
             status=Status.STOPPED,
             sourceKind="zip",
@@ -945,7 +948,7 @@ def test_bug02_migration_records_source_identity_and_missing_source_requires_rev
             runtime=Runtime.SHARED_STATIC,
             servingMode=ServingMode.SHARED_STATIC,
             resourceProfile=ResourceProfile.TINY,
-            static=StaticConfig(hostPort=21002),
+            static=StaticConfig(hostPort=mystery_port),
             desiredState=DesiredState.STOPPED,
             status=Status.STOPPED,
             sourceKind="zip",
@@ -958,7 +961,16 @@ def test_bug02_migration_records_source_identity_and_missing_source_requires_rev
     by_id = {p["instanceId"]: p for p in preview["projects"]}
     assert by_id["album"]["sourceIdentityKnown"] is True
     assert by_id["mystery"]["sourceIdentityKnown"] is False
-    execute_migration(ws, preview_digest=preview["confirmationDigest"])
+    execute_migration(
+        ws,
+        preview_digest=preview["confirmationDigest"],
+        stop_old=lambda info: True,
+        migrate_project=lambda project: None,
+        rebuild_project=lambda project: None,
+        start_new=lambda info: True,
+        verify_project=lambda project: True,
+        confirm_source_review=True,
+    )
     reg = Registry(ws.db_path)
     reg.open()
     try:

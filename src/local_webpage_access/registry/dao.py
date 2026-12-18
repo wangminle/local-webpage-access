@@ -108,7 +108,29 @@ class Registry:
             raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
         except Exception:  # noqa: BLE001
             return True
-        return not isinstance(raw, dict) or raw.get("visibility") is None
+        if not isinstance(raw, dict) or raw.get("visibility") is None:
+            return True
+        # W09-C11：配置已声明 visibility，但既有库仍停在旧 schema（1~8），
+        # 属于未完成迁移/人工冲突态；open() 不得擅自升到 v9 或切换 WAL。
+        if not db_path.is_file():
+            return False
+        try:
+            uri = f"{db_path.resolve().as_uri()}?mode=ro"
+            wal = db_path.with_name(db_path.name + "-wal")
+            shm = db_path.with_name(db_path.name + "-shm")
+            if wal.is_file() and wal.stat().st_size > 0 and shm.is_file() and shm.stat().st_size > 0:
+                uri = f"{db_path.resolve().as_uri()}?mode=ro"
+            else:
+                uri = f"{db_path.resolve().as_uri()}?mode=ro&immutable=1"
+            conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+            try:
+                row = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
+                version = int(row[0]) if row and row[0] is not None else 0
+            finally:
+                conn.close()
+        except (OSError, sqlite3.Error, TypeError, ValueError):
+            return False
+        return 1 <= version < CURRENT_SCHEMA_VERSION
 
     def open(self, *, migrate_schema: bool | None = None) -> Registry:
         """打开并升级到最新 schema；旧模型工作区默认只打开不升级也不启 WAL。"""

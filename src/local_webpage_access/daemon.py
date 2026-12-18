@@ -1615,6 +1615,12 @@ def start_daemon(
     若已有 watcher 在跑，直接返回其 PID。返回当前 watcher PID。
     """
     # BUG-235：能力缓存改由 watcher 子进程 _main 以真实身份写入，父 CLI 不得冒充
+    from local_webpage_access.visibility_runtime import assert_workspace_startable
+
+    try:
+        assert_workspace_startable(workspace, config)
+    except ValueError as exc:
+        raise LifecycleError(str(exc)) from exc
 
     with daemon_start_lock(workspace):
         state = read_state(workspace)
@@ -1888,15 +1894,6 @@ def _main() -> int:
         log.error("工作区未初始化：%s", workspace.root)
         return 2
 
-    workspace.ensure_workspace_dirs()
-    attach_daemon_log_handler(workspace, level=args.log_level.upper())
-    # issue #16 / BUG-603、S2-08 / issue #59：标记本进程为 daemon——阶段记录
-    # 按来源把 lifecycle_stage 镜像到 lwa.log，运维盯主日志也能看到恢复路径
-    # 的阶段。LWA_OP_SOURCE 强制赋值（本进程由 CLI spawn，env 可能继承 cli）。
-    os.environ.setdefault(_DAEMON_PROCESS_MARKER, "1")
-    from local_webpage_access.logging import set_op_source
-
-    set_op_source("daemon")
     from local_webpage_access.config import load_config
 
     config = load_config(workspace)
@@ -1906,12 +1903,24 @@ def _main() -> int:
     )
     from local_webpage_access.visibility_service import verify_workspace_host
 
-    if uses_visibility_model(config):
-        try:
-            assert_workspace_startable(workspace, config)
-        except Exception as exc:  # noqa: BLE001 — 恢复/冲突状态拒绝启动 daemon
-            log.error("工作区不可启动：%s", exc)
-            return 1
+    # W09-B16：启动守卫先于 ensure_workspace_dirs/日志落盘/Registry，旧配置的
+    # recovery_required 同样拒绝启动 daemon。
+    try:
+        assert_workspace_startable(workspace, config)
+    except Exception as exc:  # noqa: BLE001 — 恢复/冲突状态拒绝启动 daemon
+        setup_logging(level=args.log_level.upper())
+        log.error("工作区不可启动：%s", exc)
+        return 1
+
+    workspace.ensure_workspace_dirs()
+    attach_daemon_log_handler(workspace, level=args.log_level.upper())
+    # issue #16 / BUG-603、S2-08 / issue #59：标记本进程为 daemon——阶段记录
+    # 按来源把 lifecycle_stage 镜像到 lwa.log，运维盯主日志也能看到恢复路径
+    # 的阶段。LWA_OP_SOURCE 强制赋值（本进程由 CLI spawn，env 可能继承 cli）。
+    os.environ.setdefault(_DAEMON_PROCESS_MARKER, "1")
+    from local_webpage_access.logging import set_op_source
+
+    set_op_source("daemon")
     # 抢占单实例锁；已有 daemon 在跑则直接退出
     try:
         with daemon_lock(workspace):
@@ -1936,8 +1945,15 @@ def _main() -> int:
             reg.open()
             if uses_visibility_model(config):
                 try:
+                    from local_webpage_access.visibility_runtime import (
+                        migration_start_allowed,
+                    )
+
                     host_check = verify_workspace_host(
-                        reg, workspace=workspace, config=config
+                        reg,
+                        workspace=workspace,
+                        config=config,
+                        _migration_child_lock_bypass=migration_start_allowed(workspace),
                     )
                     if host_check.get("restored"):
                         log.warning(

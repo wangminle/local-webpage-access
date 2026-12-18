@@ -350,30 +350,55 @@ def workspace_visibility_migrate_preview(
     try:
         ws = require_workspace()
         result = preview_migration(ws)
-        payload = {"ok": not bool(result.get("blockingReasons")), **result}
-        lines = [
-            f"分类：{result.get('classification')}",
-            f"确认摘要：{result.get('confirmationDigest')}",
-            f"项目数：{len(result.get('projects') or [])}",
-        ]
-        for reason in result.get("blockingReasons") or []:
-            lines.append(f"阻断：{reason}")
-        for warn in result.get("warnings") or []:
-            lines.append(f"提示：{warn}")
-        if result.get("newApplicationDefault") is not None:
-            default_value = result["newApplicationDefault"]
-            if isinstance(default_value, dict):
-                default_text = ", ".join(default_value.get("private") or []) or "local"
-            else:
-                default_text = str(default_value)
-            lines.append(f"新应用默认私有范围：{default_text}")
-        lines.append("noAutoPublic：是（公网须迁移后逐实例显式申请）")
-        _migration_emit(payload, json_output=json_output, text="\n".join(lines))
-        if result.get("blockingReasons") and not json_output:
-            raise typer.Exit(code=1)
     except Exception as exc:  # noqa: BLE001
         _migration_error(exc, json_output=json_output)
         raise typer.Exit(code=1) from exc
+    blocked = bool(result.get("blockingReasons"))
+    payload = {"ok": not blocked, **result}
+    lines = [
+        f"分类：{result.get('classification')}",
+        f"确认摘要：{result.get('confirmationDigest')}",
+        f"项目数：{len(result.get('projects') or [])}",
+    ]
+    # W09-C09：文本模式同样逐项列出迁移/重建方式、失效旧链接与替代地址。
+    for project in result.get("projects") or []:
+        iid = str(project.get("instanceId") or "?")
+        action = str(project.get("action") or "unknown")
+        lines.append(f"项目 {iid}：{action}")
+        if project.get("unregistered"):
+            lines.append("  登记状态：未登记在 registry")
+        old_links = list(project.get("oldLinks") or [])
+        lines.append("  旧链接：" + (", ".join(str(x) for x in old_links) if old_links else "无"))
+        old_aliases = list(project.get("oldAliases") or [])
+        if old_aliases:
+            lines.append("  旧别名：" + ", ".join(str(x) for x in old_aliases))
+        candidate = project.get("newCandidates")
+        if isinstance(candidate, dict):
+            target_url = candidate.get("loopbackUrl") or candidate.get("lanUrl")
+            lines.append(f"  替代地址：{target_url or '无'}")
+        elif candidate is None:
+            lines.append("  替代地址：无（缺少有效入口/端口）")
+        lookup = project.get("lookupMode") or project.get("routeMode")
+        if lookup:
+            lines.append(f"  接入方式：{lookup}")
+        if project.get("externalProxyRisk") == "unknown":
+            lines.append("  外部依赖：去向未知（需确认）")
+    for reason in result.get("blockingReasons") or []:
+        lines.append(f"阻断：{reason}")
+    for warn in result.get("warnings") or []:
+        lines.append(f"提示：{warn}")
+    if result.get("newApplicationDefault") is not None:
+        default_value = result["newApplicationDefault"]
+        if isinstance(default_value, dict):
+            default_text = ", ".join(default_value.get("private") or []) or "local"
+        else:
+            default_text = str(default_value)
+        lines.append(f"新应用默认私有范围：{default_text}")
+    lines.append("noAutoPublic：是（公网须迁移后逐实例显式申请）")
+    _migration_emit(payload, json_output=json_output, text="\n".join(lines))
+    # W09-B25：JSON 与文本模式统一阻断语义，阻断预览必须非零退出且只输出一次结果。
+    if blocked:
+        raise typer.Exit(code=1)
 
 
 @app.command("visibility-migrate-apply")
@@ -387,33 +412,50 @@ def workspace_visibility_migrate_apply(
     confirm_recovery: bool = typer.Option(
         False, "--confirm-recovery", help="确认处理恢复/重入状态（如存在）"
     ),
+    confirm_external_dependencies: bool = typer.Option(
+        False,
+        "--confirm-external-dependencies",
+        help="确认已知旧别名/外部代理依赖的去向并允许继续切换",
+    ),
+    confirm_source_review: bool = typer.Option(
+        False,
+        "--confirm-source-review",
+        help="确认来源身份缺失项目已人工复核来源，允许继续切换并记录复核",
+    ),
     json_output: bool = typer.Option(False, "--json", help="输出 JSON"),
 ) -> None:
     """确认并执行旧工作区到可见范围新模型的整体切换。"""
     from local_webpage_access.paths import require_workspace
-    from local_webpage_access.visibility_migration import execute_migration
+    from local_webpage_access.visibility_migration import MigrationError, execute_migration
 
     try:
         if not backup_confirmed:
-            exc = RuntimeError("整体切换前必须显式 --backup-confirmed 确认已备份")
-            exc.code = "backup_not_confirmed"  # type: ignore[attr-defined]
-            raise exc
+            raise MigrationError("整体切换前必须显式 --backup-confirmed 确认已备份", code="backup_not_confirmed")
         ws = require_workspace()
         result = execute_migration(
             ws,
             preview_digest=preview_digest,
             backup_confirmed=True,
+            confirm_external_dependencies=confirm_external_dependencies,
+            confirm_source_review=confirm_source_review,
             confirm_recovery=confirm_recovery,
         )
         payload = {"ok": True, **result}
-        _migration_emit(
-            payload,
-            json_output=json_output,
-            text=(
-                f"迁移完成：{result.get('classification') or result.get('status')}；"
-                f"项目 {len(result.get('projects') or [])} 个；公网授权未自动创建"
-            ),
+        project_count = result.get("projectCount")
+        if project_count is None:
+            raw_projects = result.get("projects")
+            project_count = raw_projects if isinstance(raw_projects, int) else len(raw_projects or [])
+        preserved = list(result.get("preservedData") or [])
+        text = (
+            f"迁移完成：{result.get('classificationAfter') or result.get('classification') or result.get('status')}；"
+            f"项目 {project_count} 个；公网授权未自动创建"
         )
+        if preserved:
+            text += "\n已保留迁移前数据副本（未删除）：" + "\n  " + "\n  ".join(preserved)
+        autostart_installed = list(result.get("autostartInstalled") or [])
+        if autostart_installed:
+            text += "\n已按新模型重建并启用自启动：" + "、".join(autostart_installed)
+        _migration_emit(payload, json_output=json_output, text=text)
     except Exception as exc:  # noqa: BLE001
         _migration_error(exc, json_output=json_output)
         raise typer.Exit(code=1) from exc
@@ -438,14 +480,15 @@ def workspace_visibility_migrate_restore(
             ws, confirm_old_ports_reopen=confirm_old_ports_reopen
         )
         payload = {"ok": True, **result}
-        _migration_emit(
-            payload,
-            json_output=json_output,
-            text=(
-                "已按快照恢复旧工作区配置/数据/静态网关清单；旧服务未自动启动。\n"
-                "确认旧部署无新版混跑后，再按原方式启动旧版本并核对端口。"
-            ),
-        )
+        preserved = list(result.get("preservedData") or [])
+        restored_text = str(result.get("note") or "已恢复旧工作区。")
+        if result.get("reopenedPorts"):
+            restored_text += "\n当前仍在监听的端口：" + ", ".join(map(str, result["reopenedPorts"]))
+        if result.get("cleanupWarnings"):
+            restored_text += "\n恢复完成，清理时有警告：\n  " + "\n  ".join(result["cleanupWarnings"])
+        if preserved:
+            restored_text += "\n已保留恢复前数据副本（未删除）：\n  " + "\n  ".join(preserved)
+        _migration_emit(payload, json_output=json_output, text=restored_text)
     except Exception as exc:  # noqa: BLE001
         _migration_error(exc, json_output=json_output)
         raise typer.Exit(code=1) from exc

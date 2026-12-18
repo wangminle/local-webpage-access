@@ -998,6 +998,7 @@ def install(
     allow_foreign_overwrite: bool = False,
     allow_unknown_units: bool = False,
     moved_from: Path | None = None,
+    services: list[str] | None = None,
     runner: SubprocessRunner = _default_runner,
 ) -> InstallResult:
     """生成（并可选启用）自启动单元。
@@ -1010,6 +1011,7 @@ def install(
     * ``linger=None``（缺省）：Linux/WSL 默认**尝试** enable-linger，失败仅
       WARN 不失败；``--no-linger`` 显式跳过；旧命令 ``--linger`` 行为不变。
 
+    ``services`` 显式指定目标服务，覆盖根据当前配置推导出的集合。
     ``preserve_installed=True`` 时并入磁盘上已安装的服务（含 gateway），
     避免 repair 把既有单元当 orphan 卸载（BUG-384）。``with_caddy`` 只控制
     是否**新增** gateway，不表示“是否保留”。``enable=True`` 时仅启用
@@ -1064,7 +1066,16 @@ def install(
     # （None=False 会把"缺省尝试"折叠成 False，故用 is not False 判定）
     effective_with_caddy = resolve_with_caddy(config, with_caddy)
     effective_linger = linger is not False
-    target_services = select_services(config, with_caddy=effective_with_caddy)
+    if services is not None:
+        # W09-B20/BUG-1285：恢复/重建旧自启时精确还原记录的服务集合，
+        # 不由当前配置重新推导（避免多装 manager/gateway）。
+        requested = {str(item) for item in services}
+        unknown = requested.difference(ALL_SERVICES)
+        if unknown:
+            raise AutostartError("自启清单包含未知服务：" + ", ".join(sorted(unknown)))
+        target_services = [name for name in ALL_SERVICES if name in requested]
+    else:
+        target_services = select_services(config, with_caddy=effective_with_caddy)
     services = list(target_services)
     permitted_installed = [
         name

@@ -503,8 +503,19 @@ def capabilities_cmd(
             role="cli",
             config_profile=getattr(config, "profile", None),
         )
+        try:
+            from local_webpage_access.visibility_status import (
+                migration_journal_diagnostics,
+            )
+
+            migration_diag = migration_journal_diagnostics(ws)
+        except Exception:  # noqa: BLE001
+            migration_diag = None
         if json_output:
-            typer.echo(json_mod.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+            payload = report.to_dict()
+            if migration_diag is not None:
+                payload["migrationRecovery"] = migration_diag
+            typer.echo(json_mod.dumps(payload, ensure_ascii=False, indent=2))
         else:
             typer.echo(
                 f"profile={report.profile} overall={report.overall} "
@@ -513,6 +524,10 @@ def capabilities_cmd(
             caps = report.to_dict()["capabilities"]
             for k, v in caps.items():
                 typer.echo(f"  {k}: {v}")
+            if isinstance(migration_diag, dict) and migration_diag.get("message"):
+                typer.echo(f"迁移状态：{migration_diag['message']}")
+                if migration_diag.get("hint"):
+                    typer.echo(f"下一步：{migration_diag['hint']}")
             if report.action:
                 typer.echo(f"action: {report.action}")
         if report.overall == "unready":

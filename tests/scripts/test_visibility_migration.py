@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.scripts._helpers import free_loopback_ports
+
 from local_webpage_access.config import load_config
 from local_webpage_access.models import (
     ContainerConfig,
@@ -39,11 +41,12 @@ def host_ledger(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def _legacy_workspace(tmp_path: Path) -> Workspace:
     ws = Workspace(tmp_path / "legacy-ws")
     ws.ensure_workspace_dirs()
+    album_port, api_port, manager_port, gateway_port = free_loopback_ports(4)
     ws.config_path.write_text(
         "# legacy comment\n"
         "staticGateway: builtin\n"
-        "staticGatewayPort: 8080\n"
-        "managerPort: 17800\n"
+        f"staticGatewayPort: {gateway_port}\n"
+        f"managerPort: {manager_port}\n"
         "managerHost: 0.0.0.0\n"
         "instanceBindHost: 0.0.0.0\n",
         encoding="utf-8",
@@ -51,7 +54,7 @@ def _legacy_workspace(tmp_path: Path) -> Workspace:
     # 旧路由生成物（残留 conf 不应进入新模型）
     ws.static_sites.mkdir(parents=True, exist_ok=True)
     ws.static_aliases.mkdir(parents=True, exist_ok=True)
-    (ws.static_sites / "album.conf").write_text(":21001 { file_server }\n", encoding="utf-8")
+    (ws.static_sites / "album.conf").write_text(f":{album_port} {{ file_server }}\n", encoding="utf-8")
     (ws.static_aliases / "album.conf").write_text("handle_path /album/* { respond `old` }\n", encoding="utf-8")
     (ws.static_gateway / "Caddyfile").write_text("import sites/album.conf\n", encoding="utf-8")
 
@@ -66,14 +69,16 @@ def _legacy_workspace(tmp_path: Path) -> Workspace:
             runtime=Runtime.SHARED_STATIC,
             servingMode=ServingMode.SHARED_STATIC,
             resourceProfile=ResourceProfile.TINY,
-            static=StaticConfig(hostPort=21001, routeMode="name", routeHost="album"),
+            static=StaticConfig(hostPort=album_port, routeMode="name", routeHost="album"),
             network=NetworkConfig(
-                hostPort=21001,
+                hostPort=album_port,
                 routeMode="name",
                 routeHost="album",
-                lanUrl="http://192.168.1.50:21001/",
+                lanUrl=f"http://192.168.1.50:{album_port}/",
                 routeUrl="http://192.168.1.50:8080/album/",
             ),
+            sourceKind="folder",
+            sourceDirPath="/srv/lwa-source/album",
             desiredState=DesiredState.RUNNING,
             status=Status.RUNNING,
         )
@@ -93,11 +98,13 @@ def _legacy_workspace(tmp_path: Path) -> Workspace:
             container=ContainerConfig(
                 projectName="lwa-api",
                 internalPort=8000,
-                hostPort=21002,
+                hostPort=api_port,
                 composePath="docker/compose.yaml",
                 dockerfilePath="docker/Dockerfile",
             ),
-            network=NetworkConfig(hostPort=21002, lanUrl="http://192.168.1.50:21002/"),
+            network=NetworkConfig(hostPort=api_port, lanUrl=f"http://192.168.1.50:{api_port}/"),
+            sourceKind="folder",
+            sourceDirPath="/srv/lwa-source/api",
             desiredState=DesiredState.RUNNING,
             status=Status.RUNNING,
         )
@@ -134,7 +141,7 @@ def test_preview_is_read_only_and_maps_all_projects_and_links(tmp_path: Path) ->
     assert projects["album"]["oldPublicMode"] is None
     assert projects["album"]["externalProxyRisk"] == "unknown"
     assert any("192.168.1.50:8080/album/" in link for link in projects["album"]["oldLinks"])
-    assert preview["managementRecovery"]["loopbackUrl"] == "http://127.0.0.1:17800/"
+    assert preview["managementRecovery"]["loopbackUrl"] == f"http://127.0.0.1:{load_config(ws).managerPort}/"
     assert preview["noAutoPublic"] is True
     assert any("持久数据" in reason for reason in preview["blockingReasons"])
     # 稳定摘要：同一输入重复预览一致
@@ -179,6 +186,7 @@ def test_execute_blocks_without_backup_and_switches_with_callbacks(tmp_path: Pat
         ws,
         preview_digest=preview["confirmationDigest"],
         backup_confirmed=True,
+        confirm_external_dependencies=True,
         stop_old=stop_old,
         migrate_project=migrate,
         rebuild_project=rebuild,
@@ -228,6 +236,7 @@ def test_execute_blocks_without_backup_and_switches_with_callbacks(tmp_path: Pat
     assert again["status"] == "already_current"
 
 
+@pytest.mark.usefixtures("empty_migration_docker")
 def test_interrupted_migration_blocks_start_and_restore_snapshot(tmp_path: Path) -> None:
     ws = _legacy_workspace(tmp_path)
     preview = preview_migration(ws)
@@ -244,9 +253,11 @@ def test_interrupted_migration_blocks_start_and_restore_snapshot(tmp_path: Path)
             ws,
             preview_digest=preview["confirmationDigest"],
             backup_confirmed=True,
+            confirm_external_dependencies=True,
             migrate_project=lambda p: None,
             rebuild_project=failing_rebuild,
         )
+    assert "simulated build failure" in str(exc.value)
     assert exc.value.code == "interrupted"
     assert classify_workspace(ws.root) == "recovery_required"
     config = load_config(ws)

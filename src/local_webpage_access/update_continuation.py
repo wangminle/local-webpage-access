@@ -94,7 +94,12 @@ def main() -> None:
     from local_webpage_access.config import load_config
     from local_webpage_access.paths import Workspace
     from local_webpage_access.registry import Registry
-    from local_webpage_access.updater import UpdateReport
+    from local_webpage_access.updater import (
+        StepResult,
+        UpdateReport,
+        registry_busy_message,
+        workspace_update_guard,
+    )
     from local_webpage_access.version_info import resolve_version
 
     ws = Workspace(Path(workspace))
@@ -104,8 +109,34 @@ def main() -> None:
         version_before=resolve_version(),
         version_after=resolve_version(),
     )
+    # W09-11：接力进程同样不得对恢复态工作区打开/升级 Registry 或重启服务。
+    blocked = workspace_update_guard(ws.root)
+    if blocked:
+        report.steps.append(StepResult("workspaceState", "failed", blocked))
+        ack = {
+            "schemaVersion": HANDOFF_SCHEMA_VERSION,
+            "ok": False,
+            "codeHead": code_head,
+            "report": report.to_dict(),
+        }
+        print(json.dumps(ack, ensure_ascii=False))
+        raise SystemExit(1)
     reg = Registry(ws.db_path)
-    reg.open()
+    try:
+        reg.open()
+    except Exception as exc:  # noqa: BLE001
+        hint = registry_busy_message(ws.root, exc)
+        if hint is None:
+            raise
+        report.steps.append(StepResult("registryLock", "failed", hint))
+        ack = {
+            "schemaVersion": HANDOFF_SCHEMA_VERSION,
+            "ok": False,
+            "codeHead": code_head,
+            "report": report.to_dict(),
+        }
+        print(json.dumps(ack, ensure_ascii=False))
+        raise SystemExit(1)
     try:
         config = load_config(ws)
         _run_runtime_phase(ws, config, reg, options, report)

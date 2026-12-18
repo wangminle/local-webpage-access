@@ -317,28 +317,38 @@ def _read_holder(path: Path) -> dict[str, Any] | None:
 
 
 class UpdateLocks:
-    """repo + workspace 双锁（§15.1.9）。
+    """repo + workspace + 可见范围操作三锁（§15.1.9 / W09-C11）。
 
-    * 锁顺序固定 ``repo → workspace``；
+    * 锁顺序固定 ``repo → workspace(update.lock) → visibility-operation.lock``；
     * **不释放**语义：FD 由持有进程保持到退出（或显式 :meth:`close`）；
     * 可经 ``pass_fds`` 继承给 continuation，父子任一存活锁即有效；
     * 忙时 :class:`UpdateLockBusy` fail-fast 并附持有者信息。
     """
 
-    def __init__(self, repo_fd: int, repo_path: Path, ws_fd: int, ws_path: Path):
+    def __init__(
+        self,
+        repo_fd: int,
+        repo_path: Path,
+        ws_fd: int,
+        ws_path: Path,
+        visibility_fd: int = -1,
+        visibility_path: Path | None = None,
+    ):
         self.repo_fd = repo_fd
         self.repo_path = repo_path
         self.ws_fd = ws_fd
         self.ws_path = ws_path
+        self.visibility_fd = visibility_fd
+        self.visibility_path = visibility_path or Path("/nonexistent")
 
     @property
     def fds(self) -> tuple[int, ...]:
-        return (self.repo_fd, self.ws_fd)
+        return (self.repo_fd, self.ws_fd, self.visibility_fd)
 
     def close(self) -> None:
         from local_webpage_access.file_lock import release_exclusive
 
-        for fd in (self.repo_fd, self.ws_fd):
+        for fd in (self.repo_fd, self.ws_fd, self.visibility_fd):
             if fd < 0:
                 continue  # 仅持部分锁（如 --check 只有 repo 锁）
             release_exclusive(fd)
@@ -346,7 +356,7 @@ class UpdateLocks:
                 os.close(fd)
             except OSError:
                 pass
-        self.repo_fd = self.ws_fd = -1
+        self.repo_fd = self.ws_fd = self.visibility_fd = -1
 
 
 def acquire_repo_lock(repo: Path, workspace: Path | None = None) -> int:
@@ -404,7 +414,7 @@ def acquire_update_locks(repo: Path, workspace: Path) -> UpdateLocks:
     """完整 update 锁序：repo → workspace（§15.1.9 固定顺序）。"""
     repo_fd = acquire_repo_lock(repo, workspace)
     try:
-        ws_fd = acquire_workspace_lock(workspace)
+        ws_fd, vis_fd = _acquire_workspace_and_visibility(workspace)
     except Exception:
         from local_webpage_access.file_lock import release_exclusive
 
@@ -416,7 +426,61 @@ def acquire_update_locks(repo: Path, workspace: Path) -> UpdateLocks:
         _git_common_dir(repo) / REPO_LOCK_FILENAME,
         ws_fd,
         workspace / "run" / WORKSPACE_LOCK_FILENAME,
+        vis_fd,
+        workspace / "run" / "visibility-operation.lock",
     )
+
+
+def _read_lock_holder(path: Path) -> dict[str, Any] | None:
+    """兼容 JSON 与可见范围锁的 ``pid\n时间`` 两行格式。"""
+    holder = _read_holder(path)
+    if holder is not None:
+        return holder
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    if not lines:
+        return None
+    try:
+        pid = int(lines[0].strip())
+    except ValueError:
+        return {"raw": lines[0][:200]}
+    return {"pid": pid, "raw": "\n".join(lines[:3])[:200]}
+
+
+def acquire_visibility_operation_lock(workspace: Path) -> int:
+    """取可见范围操作锁，使 update 与迁移/恢复/可见范围变更互斥（W09-C11）。"""
+    from local_webpage_access.file_lock import ensure_lockable, try_acquire_exclusive
+
+    path = workspace / "run" / "visibility-operation.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try_acquire_exclusive(fd)
+    except BlockingIOError:
+        holder = _read_lock_holder(path)
+        os.close(fd)
+        raise UpdateLockBusy("visibility", holder) from None
+    ensure_lockable(fd)
+    os.lseek(fd, 0, os.SEEK_SET)
+    payload = _holder_payload(workspace)
+    os.write(fd, payload)
+    os.ftruncate(fd, len(payload))
+    return fd
+
+
+def _acquire_workspace_and_visibility(workspace: Path) -> tuple[int, int]:
+    ws_fd = acquire_workspace_lock(workspace)
+    try:
+        vis_fd = acquire_visibility_operation_lock(workspace)
+    except Exception:
+        from local_webpage_access.file_lock import release_exclusive
+
+        release_exclusive(ws_fd)
+        os.close(ws_fd)
+        raise
+    return ws_fd, vis_fd
 
 
 def acquire_workspace_only_lock(workspace: Path) -> UpdateLocks:
@@ -424,14 +488,16 @@ def acquire_workspace_only_lock(workspace: Path) -> UpdateLocks:
 
     用于无源码阶段的路径（``--no-pull`` / 非 git 安装 / 未识别 repo /
     git 不可用）——它们不改 ``.git``，无需 repo 锁，但 Runtime 变更仍须
-    与其它 update 互斥。repo FD 置 -1（:class:`UpdateLocks` 已兼容）。
+    与其它 update / 可见范围迁移互斥。repo FD 置 -1（:class:`UpdateLocks` 已兼容）。
     """
-    ws_fd = acquire_workspace_lock(workspace)
+    ws_fd, vis_fd = _acquire_workspace_and_visibility(workspace)
     return UpdateLocks(
         -1,
         Path("/nonexistent") / REPO_LOCK_FILENAME,
         ws_fd,
         workspace / "run" / WORKSPACE_LOCK_FILENAME,
+        vis_fd,
+        workspace / "run" / "visibility-operation.lock",
     )
 
 
@@ -984,6 +1050,7 @@ __all__ = [
     "acquire_workspace_lock",
     "acquire_update_locks",
     "acquire_workspace_only_lock",
+    "acquire_visibility_operation_lock",
     "RepoStatus",
     "inspect_repo",
     "CommitDescriptor",

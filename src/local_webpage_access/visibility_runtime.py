@@ -12,6 +12,8 @@
 from __future__ import annotations
 
 import shutil
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -24,8 +26,118 @@ BUILTIN_RESTRICTION_REASON = (
 )
 
 
+_MIGRATION_START_WINDOWS: ContextVar[frozenset[str]] = ContextVar(
+    "lwa_migration_start_windows", default=frozenset()
+)
+MIGRATION_START_WINDOW_FILE = "visibility-migration-start.json"
+_MIGRATION_START_WINDOW_TTL = 1800.0
+
+
 def uses_visibility_model(config: Any) -> bool:
     return getattr(config, "visibility", None) is not None
+
+
+def _workspace_root_key(workspace: Any) -> str:
+    root = getattr(workspace, "root", workspace)
+    try:
+        return str(Path(root).resolve())
+    except OSError:
+        return str(root)
+
+
+def _migration_window_path(workspace: Any) -> Path:
+    root = getattr(workspace, "root", workspace)
+    return Path(root) / "run" / MIGRATION_START_WINDOW_FILE
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        import os
+
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except (ProcessLookupError, OSError):
+        return False
+
+
+@contextmanager
+def migration_start_window(workspace: Any):
+    """W09-B10 / C02：允许迁移流程及它启动的子进程受控启动新版并核验。
+
+    同进程使用 ContextVar；跨进程不再向子进程继承长期环境变量，而是在工作区
+    ``run/`` 下写入短期窗口文件（含所属进程 PID、迁移 ID 和过期时间），退出
+    上下文立即删除。子进程只在文件存在、PID 存活且未过期时放行，因此长期存活
+    的 manager/daemon 不会永久绕过后续启动守卫。
+    """
+    import json
+    import os
+    import time
+    import uuid
+
+    key = _workspace_root_key(workspace)
+    current = _MIGRATION_START_WINDOWS.get()
+    token = _MIGRATION_START_WINDOWS.set(current | {key})
+    window_path = _migration_window_path(workspace)
+    migration_id = uuid.uuid4().hex
+    window_written = False
+    try:
+        window_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "version": 1,
+            "workspaceRoot": key,
+            "migrationId": migration_id,
+            "ownerPid": os.getpid(),
+            "createdAt": time.time(),
+            "expiresAt": time.time() + _MIGRATION_START_WINDOW_TTL,
+        }
+        tmp = window_path.with_name(f"{window_path.name}.tmp-{migration_id[:8]}")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(window_path)
+        window_written = True
+        yield
+    finally:
+        _MIGRATION_START_WINDOWS.reset(token)
+        if window_written:
+            try:
+                existing = json.loads(window_path.read_text(encoding="utf-8"))
+                if isinstance(existing, dict) and existing.get("migrationId") == migration_id:
+                    window_path.unlink(missing_ok=True)
+            except (OSError, ValueError):
+                pass
+
+
+def migration_start_allowed(workspace: Any) -> bool:
+    import json
+    import time
+
+    key = _workspace_root_key(workspace)
+    if key in _MIGRATION_START_WINDOWS.get():
+        return True
+    window_path = _migration_window_path(workspace)
+    if not window_path.is_file():
+        return False
+    try:
+        payload = json.loads(window_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    if str(payload.get("workspaceRoot") or "") != key:
+        return False
+    try:
+        expires_at = float(payload.get("expiresAt"))
+        owner_pid = int(payload.get("ownerPid"))
+    except (TypeError, ValueError):
+        return False
+    if time.time() > expires_at:
+        return False
+    if not _pid_is_alive(owner_pid):
+        return False
+    return True
 
 
 def assert_workspace_startable(workspace: Any, config: Any) -> str:
@@ -34,10 +146,13 @@ def assert_workspace_startable(workspace: Any, config: Any) -> str:
 
     root = getattr(workspace, "root", workspace)
     classification = classify_workspace(Path(root))
-    if uses_visibility_model(config) and classification in (
-        "recovery_required",
-        "new",
-    ):
+    if classification == "recovery_required":
+        if migration_start_allowed(workspace):
+            return "migration_in_progress"
+        raise VisibilityBlockedError(
+            f"工作区状态为 {classification}，需要先完成迁移/恢复流程后再启动服务"
+        )
+    if uses_visibility_model(config) and classification == "new":
         raise VisibilityBlockedError(
             f"工作区状态为 {classification}，需要先完成迁移/恢复流程后再启动服务"
         )
@@ -173,6 +288,8 @@ __all__ = [
     "GatewayRuntimeStatus",
     "LOOPBACK_BIND",
     "assert_builtin_preview_allowed",
+    "migration_start_allowed",
+    "migration_start_window",
     "assert_workspace_startable",
     "caddy_available",
     "compose_publish_bind",

@@ -133,6 +133,24 @@ def _echo_compatibility_line(status: object) -> None:
     )
 
 
+def _echo_migration_journal_notice(ws) -> None:
+    """W09-C13：在 status/list 中显示迁移恢复态/已回滚提示。"""
+    try:
+        from local_webpage_access.visibility_status import migration_journal_diagnostics
+
+        diag = migration_journal_diagnostics(ws)
+    except Exception:  # noqa: BLE001
+        return
+    if not isinstance(diag, dict) or not diag.get("message"):
+        return
+    color = typer.colors.YELLOW if diag.get("restored") else typer.colors.RED
+    typer.secho(f"迁移状态：{diag['message']}", fg=color)
+    if diag.get("hint"):
+        typer.echo(f"下一步：{diag['hint']}")
+    for command in diag.get("nextCommands") or []:
+        typer.echo(f"  - {command}")
+
+
 def status(
     instance_id: str = typer.Argument(None, help="实例 ID（省略则显示全部）"),
 ) -> None:
@@ -173,6 +191,7 @@ def status(
         finally:
             reg.close()
 
+        _echo_migration_journal_notice(ws)
         if not statuses:
             typer.echo("（暂无实例）")
             _echo_service_modes(instance_id)
@@ -330,6 +349,7 @@ def list_cmd() -> None:
             statuses = all_statuses(ws, config, reg, refresh_names=not new_model)
         finally:
             reg.close()
+        _echo_migration_journal_notice(ws)
         if not statuses:
             typer.echo("（暂无实例）")
             return

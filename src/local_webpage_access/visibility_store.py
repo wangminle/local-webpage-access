@@ -1123,7 +1123,14 @@ __all__ = [
 WORKSPACE_MODEL_VERSION_KEY = "visibility_model_version"
 MIGRATION_STATE_KEY = "visibility_migration_state"
 MIGRATION_UNRESOLVED_STATES = frozenset(
-    {"in_progress", "failed", "recovery_required", "rolled_back_pending"}
+    {
+        "in_progress",
+        "failed",
+        "recovery_required",
+        "rolled_back_pending",
+        "restore_in_progress",
+        "restore_failed",
+    }
 )
 
 
@@ -1159,6 +1166,18 @@ def classify_workspace(root: Path) -> str:
     from local_webpage_access.visibility_policy import parse_workspace_visibility
 
     ws = Workspace(root)
+    # W09-B18：迁移日志本身属于未完成标记；即使数据库尚未升级/尚未写 meta，
+    # 中断的 in_progress/restore_* 日志也必须使工作区进入恢复态。
+    journal_path = ws.root / "run" / "visibility-migration-journal.json"
+    if journal_path.is_file():
+        try:
+            journal_data = __import__("json").loads(journal_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return "recovery_required"
+        if not isinstance(journal_data, dict) or str(
+            journal_data.get("status") or ""
+        ) in MIGRATION_UNRESOLVED_STATES:
+            return "recovery_required"
     has_config = ws.config_path.is_file()
     has_visibility = False
     if has_config:
@@ -1180,7 +1199,26 @@ def classify_workspace(root: Path) -> str:
     legacy_rows = False
     if has_db:
         try:
-            uri = f"{ws.db_path.resolve().as_uri()}?mode=ro"
+            # W09-B24：无旁路文件时用 immutable=1，只读分类不得生成 -wal/-shm；
+            # W09-B06：只要 -wal 或 -journal 非空（即使缺少 -shm 旁路），
+            # 就必须用 mode=ro 读取最新提交，否则会读到旧页并漏判恢复态。
+            wal_side = ws.db_path.with_name(ws.db_path.name + "-wal")
+            journal_side = ws.db_path.with_name(ws.db_path.name + "-journal")
+            try:
+                has_wal_or_journal = (
+                    wal_side.is_file()
+                    and wal_side.stat().st_size > 0
+                ) or (
+                    journal_side.is_file()
+                    and journal_side.stat().st_size > 0
+                )
+            except OSError:
+                # 无法探测旁路文件时保守关闭 immutable，避免读到旧页漏判恢复态。
+                has_wal_or_journal = True
+            if has_wal_or_journal:
+                uri = f"{ws.db_path.resolve().as_uri()}?mode=ro"
+            else:
+                uri = f"{ws.db_path.resolve().as_uri()}?mode=ro&immutable=1"
             conn = sqlite3.connect(uri, uri=True, timeout=2.0)
             conn.row_factory = sqlite3.Row
             try:
@@ -1277,7 +1315,16 @@ def workspace_compile_guard(registry: Any, workspace: Any = None) -> str | None:
     except Exception as exc:  # noqa: BLE001
         return f"无法读取迁移状态，拒绝生成/重载路由：{exc}"
     if migration_state in MIGRATION_UNRESOLVED_STATES:
-        return f"工作区迁移状态为 {migration_state}，完成迁移/恢复前拒绝生成或重载路由"
+        allowed = False
+        if workspace is not None:
+            try:
+                from local_webpage_access.visibility_runtime import migration_start_allowed
+
+                allowed = migration_start_allowed(workspace)
+            except Exception:  # noqa: BLE001
+                allowed = False
+        if not allowed:
+            return f"工作区迁移状态为 {migration_state}，完成迁移/恢复前拒绝生成或重载路由"
     try:
         stored = get_workspace_host_identity(registry)
     except Exception as exc:  # noqa: BLE001

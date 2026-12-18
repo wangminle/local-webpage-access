@@ -640,6 +640,9 @@ def test_stopped_static_port_not_reassigned(
     workspace: Workspace, registry: Registry, config: Config
 ) -> None:
     """BUG-045 回归：静态实例 stop 后保留的端口不会被分配给另一实例。"""
+    # 该用例连续启动两次真实服务，避免和其他测试会话共享 21000 端口池。
+    start = min(_free_port(), 65525)
+    config.portPool = PortPool(start=start, end=start + 10)
     _seed_static_instance(workspace, registry, "demo")
     _seed_static_instance(workspace, registry, "other")
     host_static(workspace, config, registry, "demo")

@@ -30,6 +30,7 @@ import sys
 from enum import StrEnum
 
 import typer
+from typer.core import TyperGroup
 
 from local_webpage_access import PRODUCT_NAME
 from local_webpage_access.cli._common import bootstrap, log
@@ -48,11 +49,29 @@ class StaticGatewayChoice(StrEnum):
     builtin = "builtin"
 
 
+class _LwaTyperGroup(TyperGroup):
+    """根命令组：在回调执行前记录原始子命令 token，供只读预览判定日志策略。
+
+    Click 8.5 在调用根 callback 前已清空 ``ctx.args``/``ctx._protected_args``，
+    根回调仅能看到 ``invoked_subcommand == "workspace"``；无法区分
+    ``lwa workspace visibility-migrate-preview`` 与其它 workspace 子命令。
+    """
+
+    def invoke(self, ctx: typer.Context):  # type: ignore[override]
+        if ctx.parent is None:
+            ctx.meta["lwa_raw_args"] = [
+                *getattr(ctx, "_protected_args", []),
+                *getattr(ctx, "args", []),
+            ]
+        return super().invoke(ctx)
+
+
 app = typer.Typer(
     name="lwa",
     help=f"{PRODUCT_NAME} — 面向局域网小主机的本地网页部署基座",
     no_args_is_help=True,
     add_completion=False,
+    cls=_LwaTyperGroup,
 )
 
 
@@ -76,7 +95,23 @@ def main_callback(
 
     tokens = push_cli_workspace(workspace)
     ctx.call_on_close(lambda: pop_cli_workspace(tokens))
-    bootstrap("DEBUG" if verbose else "INFO")
+    # W09-B24：只读迁移预览不得写 logs/lwa.log。
+    token_args = list(ctx.meta.get("lwa_raw_args", []) or []) + list(sys.argv[1:])
+    readonly_preview = (
+        ctx.invoked_subcommand == "visibility-migrate-preview"
+        or "visibility-migrate-preview" in token_args
+    )
+    bootstrap(
+        "DEBUG" if verbose else "INFO",
+        allow_file_logging=not readonly_preview,
+    )
+    if readonly_preview:
+        def _reset_logging_after_preview() -> None:
+            import local_webpage_access.logging as _logging
+
+            _logging._CONFIGURED = False
+
+        ctx.call_on_close(_reset_logging_after_preview)
     # S2-08 / issue #59：CLI 入口标记操作来源（默认即 cli；manager/daemon
     # 子进程入口会强制覆盖，spawn 继承的 cli 值不会失聪）。
     from local_webpage_access.logging import set_op_source
@@ -95,7 +130,7 @@ def main_callback(
 
 @app.command()
 def version() -> None:
-    """显示版本号（与 Git commit 主题 ``V0.10.8-Build...`` 对齐）。"""
+    """显示版本号（与 Git commit 主题 ``V0.10.9-Build...`` 对齐）。"""
     from local_webpage_access.version_info import display_version
 
     typer.echo(display_version())
