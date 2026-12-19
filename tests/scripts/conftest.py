@@ -250,6 +250,8 @@ _REAL_PORT_FILES = frozenset(
         "test_static_gateway",
         "test_visibility_gateway",
         "test_visibility_migration",
+        "test_visibility_acceptance",
+        "test_visibility_w12_evidence",
     }
 )
 _REAL_PORT_GROUP = "real-ports"

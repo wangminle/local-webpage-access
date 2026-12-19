@@ -25,8 +25,51 @@ TAILSCALE_V4 = ipaddress.IPv4Network("100.64.0.0/10")
 TAILSCALE_V6 = ipaddress.IPv6Network("fd7a:115c:a1e0::/48")
 # platform_detect 统一返回 "macos"；保留 "darwin" 兼容旧调用/测试数据。
 # WSL 必须是单独平台值（"wsl"），不能被误放行。
-SUPPORTED_TAILSCALE_PLATFORMS = frozenset({"darwin", PLATFORM_MACOS, PLATFORM_LINUX})
+# Linux 不能整族放行：仅 W00.06 已实测的发行版+版本进入开放集合，其它发行版
+# 或缺少发行版证据时一律 fail-closed（单一 Ubuntu 24.04 不能代签 Debian/Fedora 等）。
+SUPPORTED_TAILSCALE_PLATFORMS = frozenset({"darwin", PLATFORM_MACOS})
+VERIFIED_TAILSCALE_LINUX_TARGETS: dict[str, tuple[str, ...]] = {"ubuntu": ("24.04",)}
+SUPPORTED_TAILSCALE_LINUX_PLATFORMS = frozenset({PLATFORM_LINUX})
 UNSUPPORTED_TAILSCALE_PATH_KINDS = frozenset({"wsl", "user_space", "container", "unknown"})
+
+
+def _read_os_release() -> dict[str, str]:
+    """只读解析 /etc/os-release；缺失/不可读返回空映射（随后按未验拒绝）。"""
+    data: dict[str, str] = {}
+    try:
+        with open("/etc/os-release", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                text = line.strip()
+                if not text or text.startswith("#") or "=" not in text:
+                    continue
+                key, value = text.split("=", 1)
+                data[key.strip()] = value.strip().strip('"').strip("'")
+    except OSError:
+        return {}
+    return data
+
+
+def _verified_linux_target(
+    distro_id: str | None = None,
+    distro_version: str | None = None,
+) -> tuple[bool, str]:
+    """判断 Linux 发行版是否落在 W00.06 已实测集合内；无证据时拒绝。"""
+    if distro_id is None or distro_version is None:
+        info = _read_os_release()
+        if distro_id is None:
+            raw_id = info.get("ID")
+            # 不采信 ID_LIKE：衍生发行版不能继承 Ubuntu 等已验目标的入站路径资格。
+            distro_id = raw_id if raw_id else None
+        if distro_version is None:
+            distro_version = info.get("VERSION_ID")
+    ident = str(distro_id or "").strip().lower()
+    version = str(distro_version or "").strip()
+    if not ident or not version:
+        return False, "缺少可核实的 Linux 发行版/版本证据"
+    for allowed_version in VERIFIED_TAILSCALE_LINUX_TARGETS.get(ident, ()):
+        if version == allowed_version or version.startswith(allowed_version + "."):
+            return True, f"{ident} {version}"
+    return False, f"Linux 发行版 {ident} {version} 未取得 Tailscale 入站路径实测"
 
 
 class SourceDenied(VisibilityBlockedError):
@@ -295,6 +338,9 @@ def tailscale_path_evidence(
     runtime_path: str | None = None,
     wsl: bool = False,
     user_space: bool = False,
+    distro_id: str | None = None,
+    distro_version: str | None = None,
+    os_version: str | None = None,
 ) -> SourceDecision:
     """返回 Tailscale 路径判定、证据来源、适用条件与失效原因（fail-closed）。
 
@@ -326,7 +372,7 @@ def tailscale_path_evidence(
     conditions = (
         "Tailscale 本机状态 Running 且 Online=true",
         "本机 Tailscale 地址存在且未处于控制面离线/超时未知状态",
-        f"运行平台在已验证集合内：{', '.join(sorted(SUPPORTED_TAILSCALE_PLATFORMS))}",
+        "运行平台在已验证集合内：macOS；Linux 仅 Ubuntu 24.04.x（其它发行版未验）",
         "非 WSL/user-space/容器等未验证路径",
     )
     if wsl or plat == "wsl" or runtime_path == "wsl":
@@ -359,7 +405,37 @@ def tailscale_path_evidence(
             conditions=conditions,
             invalid_reason=f"path_{runtime_path}",
         )
-    if plat not in SUPPORTED_TAILSCALE_PLATFORMS:
+    if plat in SUPPORTED_TAILSCALE_LINUX_PLATFORMS:
+        verified, target_detail = _verified_linux_target(distro_id, distro_version)
+        if not verified:
+            return SourceDecision(
+                allowed=False,
+                scope="tailscale",
+                reason=f"当前 {target_detail}，Tailscale 入站路径未验证，拒绝对应入口",
+                code="tailscale_path_unverified",
+                evidence_source="platform",
+                conditions=conditions,
+                invalid_reason="platform_unverified",
+                diagnostics={"distro": target_detail},
+            )
+    elif plat in SUPPORTED_TAILSCALE_PLATFORMS:
+        if plat in {"darwin", PLATFORM_MACOS} and os_version:
+            try:
+                major = int(str(os_version).split(".")[0])
+            except ValueError:
+                major = 0
+            if major and major < 14:
+                return SourceDecision(
+                    allowed=False,
+                    scope="tailscale",
+                    reason=f"macOS {os_version} 低于支持范围（macOS 14+），Tailscale 入站路径未验证",
+                    code="tailscale_path_unverified",
+                    evidence_source="platform",
+                    conditions=conditions,
+                    invalid_reason="platform_unverified",
+                    diagnostics={"osVersion": str(os_version)},
+                )
+    else:
         return SourceDecision(
             allowed=False,
             scope="tailscale",
@@ -595,6 +671,9 @@ def tailscale_source_decision(
     runtime_path: str | None = None,
     wsl: bool = False,
     user_space: bool = False,
+    distro_id: str | None = None,
+    distro_version: str | None = None,
+    os_version: str | None = None,
 ) -> SourceDecision:
     ev = tailscale_path_evidence(
         snapshot,
@@ -602,6 +681,9 @@ def tailscale_source_decision(
         runtime_path=runtime_path,
         wsl=wsl,
         user_space=user_space,
+        distro_id=distro_id,
+        distro_version=distro_version,
+        os_version=os_version,
     )
     if not ev.allowed:
         return ev
@@ -638,6 +720,9 @@ def evaluate_private_source(
     runtime_path: str | None = None,
     wsl: bool = False,
     user_space: bool = False,
+    distro_id: str | None = None,
+    distro_version: str | None = None,
+    os_version: str | None = None,
 ) -> SourceDecision:
     if scope == "lan":
         return lan_source_decision(
@@ -654,6 +739,9 @@ def evaluate_private_source(
             runtime_path=runtime_path,
             wsl=wsl,
             user_space=user_space,
+            distro_id=distro_id,
+            distro_version=distro_version,
+            os_version=os_version,
         )
     return SourceDecision(
         allowed=False,
@@ -713,6 +801,9 @@ def reconcile_private_routes(
     runtime_path: str | None = None,
     wsl: bool = False,
     user_space: bool = False,
+    distro_id: str | None = None,
+    distro_version: str | None = None,
+    os_version: str | None = None,
 ) -> dict[str, Any]:
     """按当前证据重算受影响入口；一条路径失效不撤销另一条已核实路径。"""
     scopes = list(dict.fromkeys(authorized_scopes))
@@ -741,6 +832,9 @@ def reconcile_private_routes(
                 runtime_path=runtime_path,
                 wsl=wsl,
                 user_space=user_space,
+                distro_id=distro_id,
+                distro_version=distro_version,
+                os_version=os_version,
             )
             if ev.allowed:
                 active.append("tailscale")
@@ -777,6 +871,8 @@ def root_path_restricted_port(
 
 __all__ = [
     "SUPPORTED_TAILSCALE_PLATFORMS",
+    "SUPPORTED_TAILSCALE_LINUX_PLATFORMS",
+    "VERIFIED_TAILSCALE_LINUX_TARGETS",
     "SourceDecision",
     "SourceDenied",
     "candidate_network",

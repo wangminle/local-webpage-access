@@ -590,6 +590,7 @@ def preview_management_change(
     local_recovery_available: bool = True,
     workspace: Any = None,
     workspace_scope: Any = None,
+    config: Any = None,
 ) -> dict[str, Any]:
     """返回管理范围变更影响、当前会话是否失联、确认摘要与恢复指引。"""
     cur = current if isinstance(current, ManagementPolicy) else parse_management_policy(current)
@@ -637,13 +638,30 @@ def preview_management_change(
     added_entries: list[str] = []
     removed_entries: list[str] = []
     if cur.scope != tgt.scope:
-        removed_entries.append(cur.scope)
-        added_entries.append(tgt.scope)
+        if cur.scope != "local":
+            removed_entries.append(cur.scope)
+        if tgt.scope != "local":
+            added_entries.append(tgt.scope)
     if cur.scope == "lan" and tgt.scope == "lan":
         for net in sorted(set(cur.networks) - set(tgt.networks)):
             removed_entries.append(net)
         for net in sorted(set(tgt.networks) - set(cur.networks)):
             added_entries.append(net)
+    requirements: dict[str, Any] | None = None
+    if workspace is not None:
+        cfg = config
+        if cfg is None:
+            from local_webpage_access.config import load_config
+
+            cfg = load_config(workspace)
+        if getattr(cfg, "visibility", None) is not None:
+            target_config = cfg.model_copy(
+                update={
+                    "visibility": cfg.visibility.model_copy(update={"management": tgt})
+                }
+            )
+            requirements = management_tls_requirements(workspace, target_config)
+            requirements.pop("rootCertPath", None)
     payload: dict[str, Any] = {
         "current": cur_data,
         "target": tgt_data,
@@ -651,6 +669,7 @@ def preview_management_change(
         "sessionKind": session_kind,
         "entryHost": normalized_entry_host,
         "losesSessionAccess": loses_access,
+        "managementTransport": requirements,
     }
     if workspace_scope is not None:
         payload["workspace"] = workspace_scope
@@ -682,6 +701,10 @@ def preview_management_change(
         "localRecoveryUrl": local_recovery_url,
         "localRecoveryAvailable": recovery_available,
         "localRecoveryHint": recovery_hint,
+        "localRecoveryRetained": True,
+        "managementTransport": requirements,
+        "blocked": bool(requirements is not None and not requirements["ready"]),
+        "blockedReasons": list(requirements["reasons"]) if requirements is not None else [],
     }
 
 
@@ -945,6 +968,7 @@ def apply_management_change(
             local_recovery_available=recovery_available,
             workspace=workspace,
             workspace_scope=scope,
+            config=config,
         )
         if not preview_digest:
             exc = VisibilityPolicyError("管理范围变更缺少预览确认摘要，请先执行预览")

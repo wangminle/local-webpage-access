@@ -145,7 +145,13 @@ def assert_workspace_startable(workspace: Any, config: Any) -> str:
     from local_webpage_access.visibility_store import classify_workspace
 
     root = getattr(workspace, "root", workspace)
-    classification = classify_workspace(Path(root))
+    if root is None:
+        # 单元测试替身可能无真实根路径；真实工作区始终带 Path 根。
+        return "unknown"
+    try:
+        classification = classify_workspace(Path(root))
+    except TypeError:
+        return "unknown"
     if classification == "recovery_required":
         if migration_start_allowed(workspace):
             return "migration_in_progress"

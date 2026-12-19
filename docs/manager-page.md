@@ -1,4 +1,4 @@
-# 管理页说明（WBS-30.06）
+# 管理页说明
 
 默认用 `lwa manager on` 后台启动管理页（`lwa init` 在 `managerEnabled=true` 时也会自动拉起）。
 需要前台调试时可用 `lwa manager start`。
@@ -16,16 +16,16 @@ lwa manager off         # 停止
 # lwa manager start
 ```
 
-* 默认监听 `0.0.0.0:17800`（由 `local-web.yml` 的 `managerPort` / `managerHost` 控制）。
-* **本机读免 token、写需同源或 token**：浏览器打开 http://127.0.0.1:17800/ 即可进入（IMP-003）；本机 `GET`/`HEAD`/`OPTIONS` 免 token，**写操作**（POST/PATCH/…）须同源 Fetch Metadata（`Sec-Fetch-Site: same-origin`）或匹配的 `Origin`，否则 403 `csrf_forbidden`；也可直接带 token。
-* 从局域网 IP 访问时仍须 token。token 写入工作区 `run/manager-token.json`（权限 `0600`）；
+* 新工作区模板默认仅回环监听 `127.0.0.1:17800`（`local-web.yml` 写入 `managerHost: 127.0.0.1`）；旧模型/旧工作区才可能保留 `0.0.0.0:17800` 的通配明文监听。新模型远程管理需显式设置管理面范围（`lan` / `tailscale`）、启用内部 HTTPS，并通过允许的来源/网段访问，同时携带当前 token。
+* **旧工作区只读提示**：未启用可见范围新模型的旧工作区，管理页顶部会显示旧工作区提示条（`data-legacy-banner`）："当前是旧工作区（未启用可见范围新模型），不提供可编辑配置。请先运行 `lwa workspace visibility-migrate-preview` 预览迁移，再执行 `lwa workspace visibility-migrate-apply` 切换。"
+* **本机读免 token、写必须带 token**：浏览器打开 http://127.0.0.1:17800/ 即可查看（IMP-003）；本机 `GET`/`HEAD`/`OPTIONS` 免 token，但**任何写操作**（POST/PATCH/…）都必须携带有效管理 token（`Authorization: Bearer <token>` 或 `X-LWA-Token`）。服务端不再信任可伪造的 `Origin` / `Sec-Fetch-Site` 自报头，缺少 token 的回环写请求返回 403 `csrf_forbidden`；管理页首次写操作会提示输入 token（也可用 `http://127.0.0.1:17800/?token=<token>` 打开一次）。
+* 从局域网 IP 访问时（无论旧模型明文端口还是新模型经内部 HTTPS 网关）仍须先通过管理面来源/网段限制并携带 token；管理静态页面与基础健康响应可在允许来源内免 token 加载，但业务读写 API 必须 token（详见安全边界）。token 写入工作区 `run/manager-token.json`（权限 `0600`）；
   `lwa manager on` / `lwa manager start` 首次启动会生成并**仅在终端打印**（不会写入
   `logs/lwa.log` / `logs/manager.log`），例如：
 
   ```
   token：ab12cd34-...
   本机：http://127.0.0.1:17800/
-  局域网：http://192.168.1.10:17800/
   ```
 
 * 也可事后查阅 `run/manager-token.json`。重置：删除该文件后重启管理页。
@@ -34,9 +34,8 @@ lwa manager off         # 停止
 ## 局域网 / Tailscale 地址切换
 
 实例表头“访问地址”右侧的浅色开关默认显示“局域网”，点击可切换为“tailscale”。
-局域网模式沿用原有地址；Tailscale 模式将列表“端口”、路径别名及详情抽屉“打开路径入口”的主机地址替换为
-LWA 运行环境自身的 Tailscale IP，并隐藏“本机”回环链接。切回局域网会恢复原链接；
-抽屉已打开时也会随模式或组网地址更新，不额外请求详情。端口数字、映射、路径及原协议保持不变；IPv4 优先，也支持仅 IPv6 的组网地址。
+新工作区按实例显示对应私网入口的完整地址。LAN 和 Tailscale 的端口可能不同，未核实的入口不显示链接。切换显示不会修改授权或监听。
+仅旧模型按原协议、端口和路径替换主机地址。详情抽屉会随显示模式更新。
 
 管理服务每次启动即在后台检查 Tailscale，之后每30秒检查一次；页面沿用15秒刷新读取缓存，
 点击开关本身不执行系统探测。正常前台页面通常在约47秒内反映状态变化。
@@ -51,15 +50,15 @@ LWA 运行环境自身的 Tailscale IP，并隐藏“本机”回环链接。切
 应在 **LWA 进程所在环境** 安装并连接 Tailscale；仅在 Windows 宿主机安装时，
 不能据此认定 WSL/容器内的 LWA 已组网。macOS 支持常规 CLI 和 `/Applications/Tailscale.app` 安装。
 组网可用不代表每个应用都已从另一节点验证可达；原有别名 `passed` 徽标不代表 Tailscale 远程验收。
-原有 HTTPS 链接保留 HTTPS；网关已自动将在线 Tailscale IPv4/IPv6 纳入 TLS 主机与证书签发集合（覆盖别名 :8443 与管理面 :9443，BUG-1025），但客户端仍须信任工作区根证书，跨节点连通性需另行验证；不会自动降级到 HTTP。
+HTTPS 链接仍需客户端信任工作区根证书。组网在线、证书可用及应用授权须分别核实。
 
 实例详情顶部会显示 IMP-066 开发服务器 fallback 警告：Flask/Django 无法唯一推断 WSGI 入口而仍用 `flask run` / `manage.py runserver` 时，页面与 `lwa doctor` 使用同一启动命令判定，提示声明 Gunicorn 或调整源码布局；该警告不阻断内部快速部署。
 
 ## 鉴权
 
-* 所有 `/api/*` 路由（`/api/health` 除外）默认要求请求头 `Authorization: Bearer <token>`（WBS-22.12）。
+* 业务 `/api/*` 路由（`/api/health` 与静态资源外壳除外）要求有效管理 token；静态页面外壳与基础健康信息在允许的管理来源内可免 token 加载，但实例列表、日志、配置及可见范围读写 API 均须 token，缺失/错误返回 401。
 * 另支持 `X-LWA-Token` 头，以及查询参数 `?token=`（管理页打开新标签等场景；见下方泄漏面说明）。
-* **本机调试例外（IMP-003 / BUG-295）**：从 `127.0.0.1` / `localhost` / `::1` 访问时，**读请求**（GET/HEAD/OPTIONS）免 token；**写请求**无有效 token 时须 `Sec-Fetch-Site: same-origin` 或 `Origin` 与请求 host 一致，否则 **403 `csrf_forbidden`**。浏览器打开同源管理页仍可正常操作；裸 `curl`/跨站脚本对本机写 API 须带 token。局域网 IP 访问仍须 token。loopback 免鉴权还要求 **Host 头主机名为 `127.0.0.1` / `localhost` / `::1`**（BUG-576 DNS rebinding 加固：外部域名解析到 127.0.0.1 冒充同源的请求一律按非本机处理）。**WSL NAT 例外（BUG-980）**：Windows portproxy → `127.0.0.1` 的回环转发会丢失真实来源，回环无法证明本机身份——WSL NAT（或网络模式探测失败）时上述回环豁免整体停用，本机访问同样须带 token；WSL mirrored 与其他平台不受影响。
+* **本机读例外（IMP-003）与写鉴权**：从 `127.0.0.1` / `localhost` / `::1` 访问时，**读请求**（GET/HEAD/OPTIONS）免 token；**写请求**（POST/PATCH/DELETE/…）无论是否携带 `Origin` 或 `Sec-Fetch-Site`，都必须有有效管理 token，否则 **403 `csrf_forbidden`**（Agent 凭据不能调用管理写接口）。本机显式携带错误 token 的读请求也返回 401；管理页在收到该 403 时弹出 token 输入框。loopback 判定还要求 **Host 头主机名为 `127.0.0.1` / `localhost` / `::1`**（BUG-576 DNS rebinding 加固）。**WSL NAT 例外（BUG-980）**：Windows portproxy → `127.0.0.1` 的回环转发会丢失真实来源，WSL NAT（或网络模式探测失败）时连本机读请求也须带 token；WSL mirrored 与其他平台读请求保持免 token。
 * `/api/health` **无需 token 即可探活**；但完整 CapabilityReport（`capabilities` / `action` 等）仅对本机客户端或**携带有效 token** 的局域网请求返回（BUG-236）。未鉴权 LAN 仅见 `profile` / `overall`；`workspaceRoot` 仍仅本机可见（BUG-169；WSL NAT 下回环不可信，改为凭有效 token 解锁，BUG-980）。
 * 缺失或错误 token 返回 `401`，统一错误格式 `{"error": {"code": "unauthorized", "message": "..."}}`。
 * **HTTPS 模式（V0.9.0）**：`gatewayTls: internal` 时本页经 `https://<LAN-IP>:<managerTlsPort>/` 访问（独立 HTTPS origin，manager 收敛仅回环监听），实例访问地址按 TLS 入口显示 `https://…:8443/<别名>/`（lanUrl 直连地址保持明文语义）；客户端需先 `lwa ca export` 导出并信任根证书——见 [https.md](https.md)。V0.9.1 起 LAN IP 变化后，在线 Caddy 会随地址刷新重载 8443/9443 绑定，不必再手工 `gateway on` 才能恢复别名入口。
@@ -71,7 +70,7 @@ LWA 运行环境自身的 Tailscale IP，并隐藏“本机”回环链接。切
 
 管理页启动后，后台线程以 **168 小时（7×24）** 为周期自动轮换 API token（可通过 `local-web.yml` 的 `managerTokenRotateHours` 配置，单位小时，默认 168）。
 
-* **本机 loopback 访问不受影响**——`127.0.0.1` / `localhost` / `::1` 继续免 token（IMP-003）。
+* **本机 loopback 读请求不受影响**——`127.0.0.1` / `localhost` / `::1` 的 GET/HEAD/OPTIONS 继续免 token（IMP-003）；写请求仍须携带当前 token。
 * **局域网访问**：轮换后旧 token 立即失效，使用旧 token 的请求收到 `401`。局域网用户需获取新 token。
 * **获取新 token**：
   * 在管理页所在机器上运行 `lwa manager token`（打印明文 token + 颁发时间 + 下次轮换时间）。
@@ -86,7 +85,7 @@ LWA 运行环境自身的 Tailscale IP，并隐藏“本机”回环链接。切
 产品策略：**保留** `?token=`，方便从已登录页用带 token 的链接打开新标签；同时须知：
 
 * token 会进入浏览器历史、可能的 Referer，以及反向代理 / 访问日志。
-* 服务端已对回环**写请求**强制同源 Fetch Metadata / `Origin`（无 token 时 403 `csrf_forbidden`）；`?token=` 仍是额外泄漏面，日常优先用 Header。
+* 回环**写请求**必须携带 token（缺 token 返回 403 `csrf_forbidden`），服务端不信任可伪造的 `Origin` / `Sec-Fetch-Site`；`?token=` 仍是额外泄漏面，日常优先用 Header。
 * 推荐日常请求只用 `Authorization: Bearer` / `X-LWA-Token`；用完 `?token=` 后尽快从地址栏去掉（管理页会在读入后尝试 `history.replaceState` 清除）。
 
 ## API 端点
@@ -144,7 +143,7 @@ LWA 运行环境自身的 Tailscale IP，并隐藏“本机”回环链接。切
 {"error": {"code": "not_found", "message": "实例 xxx 不存在"}}
 ```
 
-常见 code：`unauthorized`、`csrf_forbidden`（回环非同源写请求）、`not_found`、`bad_request`、`conflict`、`data_nonempty`（IMP-035：purge 遇非空 data/）、`confirmation_required`（purge/force 删除缺确认：单实例缺 `confirmId` 返回 400，批量缺 `confirm=true` 返回 409）、`destructive_build_hooks`（issue #141：旧产物拷贝钩子）、`lifecycle_error`、`capability_denied`、`recognition_error`、`internal`。
+常见 code：`unauthorized`、`csrf_forbidden`（回环写请求缺少有效管理 token）、`not_found`、`bad_request`、`conflict`、`data_nonempty`（IMP-035：purge 遇非空 data/）、`confirmation_required`（purge/force 删除缺确认：单实例缺 `confirmId` 返回 400，批量缺 `confirm=true` 返回 409）、`destructive_build_hooks`（issue #141：旧产物拷贝钩子）、`lifecycle_error`、`capability_denied`、`recognition_error`、`internal`。
 
 ### 能力降级（IMP-033）
 
@@ -505,9 +504,8 @@ Authorization: Bearer <token>
 
 ## 绑定安全
 
-`managerHost` 默认 `0.0.0.0`（便于局域网访问）。`local_webpage_access/security.py`
-的 `validate_manager_binding` 会在启动时校验：若绑定到 LAN/通配地址，
-**必须存在 token**，否则拒绝启动。详见 [安全边界](security-boundary.md)。
+新工作区模板默认 `managerHost: 127.0.0.1`（仅本机回环），不会默认监听 `0.0.0.0`，实例后端同样固定回环。需要远程管理时，通过管理面可见范围（`lan` / `tailscale`）、内部 HTTPS（`gatewayTls: internal`）以及来源/网段授权启用；远程请求仍需有效 token。旧模型/旧工作区可能仍使用 `managerHost: 0.0.0.0` 的局域网明文监听；
+`local_webpage_access/security.py` 的 `validate_manager_binding` 会在启动时校验：若绑定到 LAN/通配地址，**必须存在 token**，否则拒绝启动。详见 [安全边界](security-boundary.md)。
 
 ## 相关文档
 
@@ -544,14 +542,17 @@ Authorization: Bearer <token>
 暴露 `systemDeps` / `buildHooks`，推荐用 `lwa configure <id> --system-deps /
 --build-hook`（含 `--clear-*` 清空变体）操作。
 
-## 网络可见范围面板（五处配置）
+## 网络可见范围面板（六节：五处配置 + 支持区）
 
-管理页新增「网络可见范围」面板（`/api/visibility/*`，沿用统一令牌/来源守卫），维护者可在同一页面完成五处配置，所有写操作均先预览再确认：
+管理页新增「网络可见范围」面板（`/api/visibility/*`，沿用统一令牌/来源与写 token 守卫；可见范围响应携带 `X-LWA-API-Version: 1`，前端与 `/api/health` 的 `apiVersion` 协商版本，不匹配时显式提示并停止写入）。维护者可在同一页面完成六节内容（五处配置与只读支持区），配置写操作均先预览再确认：
 
 1. **工作区管理面**：选择 `local` / `lan` / `tailscale` 并填写 LAN 网段（CIDR 逗号分隔）。界面与应用均不提供 `public` 选项；预览显示当前会话失联风险，变更不关闭本机回环恢复通道，页面显示 `http://127.0.0.1:<managerPort>/`。实际网关受限（如 builtin）时顶部显示受限原因与补装/切换提示。
 2. **工作区应用默认值**：仅提供 LAN 与 Tailscale 多选，仅影响后续新实例，不追溯已有实例；界面与 API 同时拒绝 `public`。
 3. **工作区公网出口**：独立开关，显示当前状态与依赖实例；激活空出口不会公开任何应用，停用前预览列出将撤回的实例并需二次确认；重新启用不会复活旧授权。不要求登记代理、域名、账号或密钥，也不检测上层代理。
-4. **实例私网设置**：与地址显示切换、公网发布分离；支持 LAN/Tailscale 多选，从集合切回单项不会静默丢失授权，预览显示新增/撤销项。
-5. **实例公网发布**：先运行「公开前自检」（未核实项显示 unknown，不默认通过），再显式二选一 `loopback` / `direct` 并填写监听地址与专用端口，预览后确认应用。直接模式显示实际协议 `http` 与监听地址/端口；回环模式提供可复制的回环回源地址并明确标注“不是互联网链接”。支持切换、单独撤回公网与失败重试；旧预览不可复用，刷新或重复提交不会再次发布。
+4. **实例私网设置**：与地址显示切换、公网发布分离；支持 LAN/Tailscale 多选，从集合切回单项不会静默丢失授权，预览显示新增/撤销项。每实例的 `lanNetworks` 网段输入留空并应用会**显式清空**该实例的 LAN 网段覆盖（恢复使用工作区应用网段）；未提交该字段的 API/Agent 局部更新才保持现有覆盖。未取得复核的 `review_required` 实例在此显示阻断原因，可从支持区完成人工复核。
+5. **实例公网发布**：先显式二选一 `loopback` / `direct`（未选方式时自检会被拒绝），填写监听地址与专用端口；随后运行「公开前自检」（未核实项显示 unknown，不默认通过）；自检后预览并确认应用。更改接入方式、监听地址、端口或地址族会清空旧自检结果与旧预览，必须重新自检并预览。直接模式显示实际协议 `http` 与监听地址/端口；回环模式提供可复制的回环回源地址并明确标注“不是互联网链接”。支持切换、单独撤回公网与失败重试；旧预览不可复用，刷新或重复提交不会再次发布。
+6. **只读风险、复核、受保护恢复与保留释放（支持区）**：展示实例 `possiblyPublic`/状态原因、未完成操作与资源保留；对 `review_required` 实例可填写复核说明完成人工复核（`POST /api/visibility/instances/{id}/complete-review`）；路由应用处于 `block_reuse` 时可执行受保护恢复（`POST /api/visibility/recover`），只重放仍授权且上次已应用的交集；已撤回但端口/别名仍在保留中的实例显示 `retracted_reserved`（已撤回，待释放保留），仅在确认旧监听关闭、无活跃连接且外部映射已解除后释放保留（`POST /api/visibility/reservations/release`）。本区不提供无预览直接改写授权的入口。
+
+**`/api/visibility/*` 正式路由（18 条，均需管理 token 与来源守卫）**：`GET /api/visibility`（快照，含 `X-LWA-API-Version`）、`GET /api/visibility/doctor`、`GET /api/visibility/outlet`、`GET /api/visibility/instances/{id}`、`POST /api/visibility/instances/{id}/preview|apply|revoke|complete-review`、`POST /api/visibility/outlet/preview|apply`、`POST /api/visibility/defaults/preview|apply`、`POST /api/visibility/management/preview|apply`、`POST /api/visibility/preflight`、`POST /api/visibility/reservations/release`、`POST /api/visibility/recover`、`POST /api/visibility/recover-blocked`。所有写接口必须携带有效管理 token；预览返回一次性 `confirmation_digest`，确认请求须复用同一目标参数。
 
 远程来源与跨源写请求仍受管理面范围/Origin/令牌校验；API 与 CLI 执行同一服务层规则，不因入口不同而放宽。

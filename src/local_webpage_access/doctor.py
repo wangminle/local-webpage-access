@@ -66,7 +66,7 @@ _ALIAS_CHECK_TIME_BUDGET = 10.0
 LEGACY_ADMIN_DOCTOR_PORT = 2019
 
 # W08：未知（unknown）必须按不通过/需关注处理，不能落到默认 0 被当成 ok。
-_ORDER = {STATUS_OK: 0, STATUS_SKIP: 1, "unknown": 2, STATUS_WARN: 2, STATUS_FAIL: 3}
+_ORDER = {STATUS_OK: 0, STATUS_SKIP: 1, STATUS_WARN: 2, "unknown": 3, STATUS_FAIL: 4}
 
 
 @dataclass
@@ -78,6 +78,7 @@ class CheckResult:
     message: str
     detail: str | None = None
     suggestion: str | None = None
+    advisory: bool = False
 
     @property
     def passed(self) -> bool:
@@ -93,6 +94,8 @@ class CheckResult:
             d["detail"] = self.detail
         if self.suggestion:
             d["suggestion"] = self.suggestion
+        if self.advisory:
+            d["advisory"] = True
         return d
 
 
@@ -110,18 +113,27 @@ class DoctorReport:
     access_review: Any = None
     # BUG-923：WSL 网络快照（非 WSL 为 None）
     wsl_network: Any = None
+    # W12：结构化可见范围诊断摘要（doctor --json 直接输出）
+    visibility: dict[str, Any] | None = None
+
+    def _graded_checks(self) -> list[CheckResult]:
+        return [
+            c
+            for c in self.checks + self.instance_checks
+            if not getattr(c, "advisory", False)
+        ]
 
     @property
     def overall(self) -> str:
         worst = STATUS_OK
-        for c in self.checks + self.instance_checks:
+        for c in self._graded_checks():
             if _ORDER.get(c.status, 0) > _ORDER.get(worst, 0):
                 worst = c.status
         return worst
 
     @property
     def has_failures(self) -> bool:
-        return any(c.status == STATUS_FAIL for c in self.checks + self.instance_checks)
+        return any(c.status == STATUS_FAIL for c in self._graded_checks())
 
     def failures(self) -> list[CheckResult]:
         return [c for c in self.checks + self.instance_checks if c.status == STATUS_FAIL]
@@ -642,6 +654,19 @@ def check_caddy(config: Config, runner: SubprocessRunner = _default_runner) -> C
             f"staticGateway={config.staticGateway}，跳过 Caddy 版本检查",
         )
     if not shutil.which("caddy"):
+        from local_webpage_access.visibility_runtime import uses_visibility_model
+
+        if uses_visibility_model(config):
+            return CheckResult(
+                "caddy",
+                STATUS_WARN,
+                "配置 staticGateway=caddy 但未找到 caddy；新模型仅保留受限本机 builtin 预览，"
+                "可见范围路由/内部 HTTPS 不可用",
+                suggestion=(
+                    f"安装 Caddy ≥ {MIN_CADDY_VERSION} 并加入 PATH；"
+                    "新模型不会把可见范围网关降级为 builtin 对外提供入口"
+                ),
+            )
         return CheckResult(
             "caddy",
             STATUS_WARN,
@@ -824,7 +849,11 @@ def check_registry(ws: Workspace) -> CheckResult:
                 "registry",
                 STATUS_WARN,
                 f"registry schema 版本 {version}，当前代码期望 {CURRENT_SCHEMA_VERSION}",
-                suggestion="运行 `lwa init`（幂等）以应用迁移",
+                suggestion=(
+                    "旧工作区不要直接重跑 `lwa init`；先执行 `lwa workspace "
+                    "visibility-migrate-preview --json` 查看整套迁移/恢复计划，"
+                    "再按提示执行 apply 或 restore"
+                ),
             )
         return CheckResult(
             "registry",
@@ -2144,7 +2173,23 @@ def check_port_contention(
     elif config.staticGatewayPort is not None:
         entry_ports.add(int(config.staticGatewayPort))
     entry_port: int | None = None
-    for entry_port in sorted(entry_ports):
+    from local_webpage_access.visibility_runtime import uses_visibility_model
+
+    visibility_ports: set[int] = set()
+    if uses_visibility_model(config):
+        try:
+            from local_webpage_access.visibility_routes import load_route_manifest
+
+            plan = load_route_manifest(ws)
+        except Exception:  # noqa: BLE001 — 清单损坏由 visibility 检查报告
+            plan = None
+        if plan is not None:
+            for route in plan.routes:
+                if route.scope in ("public", "private", "management"):
+                    with contextlib.suppress(TypeError, ValueError):
+                        visibility_ports.add(int(route.listen_port))
+    all_checked_ports = sorted(entry_ports | visibility_ports)
+    for entry_port in all_checked_ports:
         entry_listeners = _list_listeners(int(entry_port))
         if entry_listeners:
             probed += 1
@@ -2152,8 +2197,9 @@ def check_port_contention(
                 {name.lower() for name, _ in entry_listeners if "caddy" not in name.lower()}
             )
             if non_caddy:
+                label = "别名入口" if entry_port in entry_ports else "可见范围专用/远程管理入口"
                 findings.append(
-                    f":{entry_port}（别名入口）存在非 caddy 监听者（{', '.join(non_caddy)}）"
+                    f":{entry_port}（{label}）存在非 caddy 监听者（{', '.join(non_caddy)}）"
                 )
     if probed == 0:
         if shutil.which("lsof") is None:
@@ -2178,10 +2224,13 @@ def check_port_contention(
             suggestion="确认监听者来源：测试泄漏用 pkill 清理；外部进程改用其他端口；"
             "本工作区用 `lwa gateway off` 再 `lwa gateway on`",
         )
+    checked_label = ", ".join(
+        ":" + str(port) for port in [admin_port, *all_checked_ports]
+    )
     return CheckResult(
         "port_contention",
         STATUS_OK,
-        f"关键端口（:{admin_port}{f'/:{entry_port}' if entry_port else ''}）监听者符合预期",
+        f"关键端口（{checked_label}）监听者符合预期",
     )
 
 
@@ -2284,6 +2333,30 @@ def check_memory() -> CheckResult:
 
 
 # ---- 单实例诊断（WBS-26.10/11）---------------------------------------------
+
+
+def _redact_checks(checks: list[CheckResult], ws: Workspace | None = None) -> list[CheckResult]:
+    """统一脱敏诊断项文本（凭据/私钥/宿主机路径），避免导出泄漏。"""
+    from local_webpage_access.redaction import redact_text
+
+    root = str(getattr(ws, "root", "") or "") or None
+    output: list[CheckResult] = []
+    for c in checks:
+        if not isinstance(c, CheckResult):
+            # 测试替身可能只提供 name/status；保持原对象，不尝试脱敏。
+            output.append(c)
+            continue
+        output.append(
+            CheckResult(
+                c.name,
+                c.status,
+                redact_text(c.message, root) or c.message,
+                detail=redact_text(c.detail, root) if c.detail else c.detail,
+                suggestion=redact_text(c.suggestion, root) if c.suggestion else c.suggestion,
+                advisory=c.advisory,
+            )
+        )
+    return output
 
 
 def diagnose_instance(ws: Workspace, registry: Registry, instance_id: str) -> list[CheckResult]:
@@ -2470,7 +2543,7 @@ def diagnose_instance(ws: Workspace, registry: Registry, instance_id: str) -> li
     except Exception:  # noqa: BLE001 - 兼容性检查不阻断诊断
         pass
 
-    return results
+    return _redact_checks(results, ws)
 
 
 # ---- 自有服务运行态与重启韧性（IMP-060）-------------------------------------
@@ -2667,8 +2740,13 @@ def _read_manager_health_version(ws: Workspace, config: Config) -> str | None:
     state = read_state(ws)
     if state is None or not state.port:
         return None
+    from local_webpage_access.manager_service import _effective_manager_host
+
+    # 实际启动记录 state.host 优先；缺省时按当前模型生效绑定解析（新模型固定回环）。
     bind = str(
-        getattr(config, "managerHost", None) or getattr(state, "host", None) or "0.0.0.0"
+        getattr(state, "host", None)
+        or _effective_manager_host(config)
+        or "127.0.0.1"
     )
     host = format_http_host(_health_check_host(bind))
     url = f"http://{host}:{int(state.port)}/api/health"
@@ -3314,6 +3392,7 @@ def run_doctor(
                     )
                 )
             else:
+                report.visibility = visibility
                 status_map = {
                     "ok": STATUS_OK,
                     "info": STATUS_OK,
@@ -3329,6 +3408,7 @@ def run_doctor(
                             mapped,
                             str(item.get("detail") or ""),
                             suggestion=item.get("hint"),
+                            advisory=bool(item.get("advisory")),
                         )
                     )
         if access_review and caddy_probe_registry is not None:
@@ -3352,7 +3432,8 @@ def run_doctor(
     if instance_id:
         report.instance_id = instance_id
         if not ws.db_path.is_file():
-            # 评审-组5：reg.open() 缺库时会创建空 DB，违背诊断只读承诺
+            # 评审-组5：reg.open() 缺库时会创建空 DB，违背诊断只读承诺。
+            # 不提前 return，确保后续统一脱敏仍覆盖缺库错误中的宿主机路径。
             report.instance_checks = [
                 CheckResult(
                     f"instance:{instance_id}",
@@ -3360,21 +3441,28 @@ def run_doctor(
                     f"registry 不存在：{ws.db_path}（实例诊断不创建数据库）",
                 )
             ]
-            return report
-        try:
-            reg = _open_registry_readonly(ws.db_path)
+        else:
             try:
-                report.instance_checks = diagnose_instance(ws, reg, instance_id)
-            finally:
-                reg.close()
-        except Exception as exc:
-            report.instance_checks = [
-                CheckResult(
-                    f"instance:{instance_id}",
-                    STATUS_FAIL,
-                    f"实例诊断失败：{exc}",
-                )
-            ]
+                reg = _open_registry_readonly(ws.db_path)
+                try:
+                    report.instance_checks = diagnose_instance(ws, reg, instance_id)
+                finally:
+                    reg.close()
+            except Exception as exc:
+                report.instance_checks = [
+                    CheckResult(
+                        f"instance:{instance_id}",
+                        STATUS_FAIL,
+                        f"实例诊断失败：{exc}",
+                    )
+                ]
+    # 统一脱敏所有输出项（含 visibility/异常/实例诊断），避免导出泄漏路径或凭据。
+    report.checks = _redact_checks(report.checks, ws)
+    report.instance_checks = _redact_checks(report.instance_checks, ws)
+    if isinstance(report.visibility, dict):
+        from local_webpage_access.redaction import redact_payload
+
+        report.visibility = redact_payload(report.visibility, str(ws.root))
     return report
 
 
@@ -3768,23 +3856,25 @@ def _allocated_ports_for_workspace(ws: Workspace) -> set[int]:
 
 def format_report(report: DoctorReport) -> str:
     """把报告渲染成人类可读文本（供 CLI 输出）。"""
+    from local_webpage_access.redaction import redact_text
+
     lines: list[str] = []
     lines.append("── 环境检查 ──")
     for c in report.checks:
-        lines.append(f"  [{c.status.upper():4}] {c.name}: {c.message}")
+        lines.append(f"  [{c.status.upper():4}] {c.name}: {redact_text(c.message)}")
         if c.detail:
-            lines.append(f"           详情：{c.detail}")
+            lines.append(f"           详情：{redact_text(c.detail)}")
         if c.suggestion:
-            lines.append(f"           建议：{c.suggestion}")
+            lines.append(f"           建议：{redact_text(c.suggestion)}")
     if report.instance_id:
         lines.append("")
         lines.append(f"── 实例诊断：{report.instance_id} ──")
         for c in report.instance_checks:
-            lines.append(f"  [{c.status.upper():4}] {c.message}")
+            lines.append(f"  [{c.status.upper():4}] {redact_text(c.message)}")
             if c.detail:
-                lines.append(f"           详情：{c.detail}")
+                lines.append(f"           详情：{redact_text(c.detail)}")
             if c.suggestion:
-                lines.append(f"           建议：{c.suggestion}")
+                lines.append(f"           建议：{redact_text(c.suggestion)}")
     lines.append("")
     n_fail = len([c for c in report.checks + report.instance_checks if c.status == STATUS_FAIL])
     n_warn = len([c for c in report.checks + report.instance_checks if c.status == STATUS_WARN])

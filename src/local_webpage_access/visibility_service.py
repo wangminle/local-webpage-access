@@ -35,6 +35,7 @@ from local_webpage_access.visibility_policy import (
     PublicGrant,
     VisibilityBlockedError,
     VisibilityConflictError,
+    VisibilityNotFoundError,
     VisibilityPolicyError,
     digest_payload,
     forbidden_port_reason,
@@ -1009,9 +1010,11 @@ def preview_instance_policy(
 ) -> dict[str, Any]:
     """只读预览变更：返回增删入口、影响对象、当前修订与确认摘要。"""
     if not registry.instance_exists(instance_id):
-        raise VisibilityBlockedError(f"实例 {instance_id} 不在 registry 中")
+        raise VisibilityNotFoundError(f"实例 {instance_id} 不存在")
     state = get_instance_state(registry, instance_id)
-    if not state or state.get("state") not in ACTIVE_STATES:
+    if state is None:
+        raise VisibilityNotFoundError(f"实例 {instance_id} 不存在")
+    if state.get("state") not in ACTIVE_STATES:
         raise VisibilityBlockedError(f"实例 {instance_id} 缺少有效可见范围身份")
     expected_revision = _validate_expected_revision(expected_revision)
     alias = _validate_alias_arg(alias)
@@ -1067,7 +1070,9 @@ def preview_instance_policy(
             f"`lwa access complete-review {instance_id} --reviewed-by <复核人>` 完成复核"
         )
     target_block = _route_target_block_reason(registry, gateway, workspace, instance_id)
-    if target_block:
+    adds_private_scope = any(scope not in current_private for scope in policy.private)
+    changes_public_binding = new_public is not None and not _same_binding(current_public, new_public)
+    if target_block and (adds_private_scope or changes_public_binding):
         blocked_reasons.append(target_block)
     try:
         from local_webpage_access.visibility_store import workspace_compile_guard
@@ -2181,7 +2186,9 @@ def complete_instance_review(
     if not reviewer:
         raise VisibilityPolicyError("完成复核必须提供复核人（reviewed_by）")
     state = get_instance_state(registry, instance_id)
-    if not state or state.get("state") not in ACTIVE_STATES:
+    if state is None:
+        raise VisibilityNotFoundError(f"实例 {instance_id} 不存在")
+    if state.get("state") not in ACTIVE_STATES:
         raise VisibilityBlockedError(f"实例 {instance_id} 缺少有效可见范围身份")
     if source_identity is not None and state.get("source_identity") not in (
         None,

@@ -7,7 +7,7 @@
     识别上下文 → 预检（dry-run）→ pip install -e . → 同步 skills/templates
     → 配置缺省字段补齐 → 重启 manager/daemon/gateway → 可选重启实例 → lwa doctor
 
-设计约束（见 ``docs/plan/待改进功能点记录-20260706.md`` IMP-008；IMP-059 修订）：
+设计约束（内部设计记录 IMP-008；IMP-059 修订）：
 
 * 每步**独立失败不中断后续**，最终退出码反映是否存在失败；
 * pip 成功但 manager 重启失败**不回滚** Python 包；提示查 ``run/manager.json``；

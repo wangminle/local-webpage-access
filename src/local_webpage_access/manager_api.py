@@ -801,26 +801,27 @@ def require_token(request: Request) -> None:
     request_method = getattr(request, "method", "GET")
     if not isinstance(request_method, str):
         request_method = "GET"
-    if is_local and request_method.upper() in {"GET", "HEAD", "OPTIONS"}:
-        return
     workspace: Workspace = request.app.state.workspace
     candidate = _extract_token(request)
-    if _verify_token(workspace, candidate):
+    if is_local and request_method.upper() in {"GET", "HEAD", "OPTIONS"}:
+        # 本机读免 token；但显式携带错误 token 时仍按 401 处理，便于管理页校验输入。
+        if candidate is not None and not _verify_token(workspace, candidate):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={"error": {"code": "unauthorized", "message": "API token 无效或缺失"}},
+            )
+        return
+    if candidate is not None and _verify_token(workspace, candidate):
         return
     if is_local:
-        fetch_site = request.headers.get("sec-fetch-site", "").lower()
-        if fetch_site == "same-origin":
-            return
-        origin = request.headers.get("origin", "").rstrip("/")
-        expected_origin = f"{request.url.scheme}://{request.url.netloc}".rstrip("/")
-        if origin and origin == expected_origin:
-            return
+        # 不再信任可伪造的 Origin / Sec-Fetch-Site 头：本机任意进程都能自报同源，
+        # 回环写请求同样必须携带有效管理 token，确保 Agent 通道凭据无法调用管理写接口。
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={
                 "error": {
                     "code": "csrf_forbidden",
-                    "message": "回环地址的非同源写请求需要 API token",
+                    "message": "回环地址的写请求需要 API token（Authorization: Bearer 或 X-LWA-Token）",
                 }
             },
         )

@@ -553,7 +553,7 @@ def test_cli_manager_start_prints_rotated_token(
         def close(self) -> None:
             return None
 
-    monkeypatch.setattr(manager_cli, "open_workspace_registry", lambda: (ws, config, _FakeReg()))
+    monkeypatch.setattr(manager_cli, "open_workspace_registry_readonly", lambda: (ws, config, _FakeReg()))
     monkeypatch.setattr(
         "local_webpage_access.manager_api.run_manager",
         lambda *a, **k: None,
@@ -649,17 +649,18 @@ def test_loopback_allows_mutating_with_x_lwa_token(manager_env: EnvBundle) -> No
     assert resp.status_code != 403
 
 
-def test_loopback_allows_same_origin_mutating(manager_env: EnvBundle) -> None:
-    """BUG-295：Sec-Fetch-Site=same-origin 的回环写请求可放行。"""
+def test_loopback_rejects_forged_same_origin_without_token(manager_env: EnvBundle) -> None:
+    """BUG-1363：回环写请求不再信任可伪造的 Origin/Sec-Fetch-Site，必须携带 token。"""
     with TestClient(
         manager_env.app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1"
     ) as local_client:
         resp = local_client.post(
             f"/api/instances/{manager_env.instance_id}/stop",
-            headers={"Sec-Fetch-Site": "same-origin"},
+            headers={"Sec-Fetch-Site": "same-origin", "Origin": "http://127.0.0.1"},
         )
 
-    assert resp.status_code != 403
+    assert resp.status_code == 403
+    assert resp.json()["error"]["code"] == "csrf_forbidden"
 
 
 def test_api_localhost_bypass_without_token(manager_env: EnvBundle) -> None:
@@ -675,6 +676,7 @@ def test_api_localhost_bypass_without_token(manager_env: EnvBundle) -> None:
         request.client = Mock(host=host)
         request.method = "GET"
         request.headers = {"host": "127.0.0.1"}  # 评审-组4：loopback 判定含 Host 校验
+        request.query_params = Mock(get=lambda _k, default=None: default)
         assert _is_localhost_client(request) is True
         require_token(request)  # 不应抛错
 

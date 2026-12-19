@@ -299,5 +299,5 @@ curl -s http://127.0.0.1:<managerPort>/api/health   # version 字段确认运行
 
 - 新模型下前台启动与自启使用相同的监听校验：`lwa manager start --host` 只接受 `127.0.0.1`（省略时默认回环）；通配、LAN 或 Tailscale 地址会在监听前报错，不会只给警告。
 - `builtin` 为受限后端，自启后仅本机回环静态预览；需要 LAN/Tailscale/公网专用入口时请安装并启用 Caddy 网关。
-- 迁移失败或恢复标记未清理时，新版管理服务会拒绝启动相关入口；按 `lwa workspace visibility-migrate-restore --confirm-old-ports-reopen` 或修复清单后再启动。
-- 修改管理面范围不会关闭本机回环恢复通道；远程失联时可在本机执行 `lwa manager visibility set local --preview` 并按提示确认恢复。
+- 迁移失败、迁移日志/标记未清理，或工作区处于 `recovery_required` 冲突态时，`autostart install` / `enable` 与后台管理服务会拒绝启动（不会自动降级或绕过守卫）。先运行 `lwa workspace visibility-migrate-preview --json` 查看下一步：中断的迁移在修复原因后执行 `visibility-migrate-apply --preview-digest <digest> --backup-confirmed --confirm-recovery`；已进入切换后的失败在停止新版服务后执行 `visibility-migrate-restore --confirm-old-ports-reopen` 整套恢复，均完成后再 `lwa autostart enable` / 启动服务。
+- 修改管理面范围不会关闭本机回环恢复通道；本机读请求仍免 token，写请求须携带管理 token（`lwa manager token`）。远程失联时可先在本机执行 `lwa manager visibility set local --preview --json`，按同一参数加 `--preview-digest <digest> --confirm` 确认恢复。

@@ -19,6 +19,7 @@ from local_webpage_access.visibility_policy import (
     PublicGrant,
     VisibilityBlockedError,
     VisibilityConflictError,
+    VisibilityNotFoundError,
     VisibilityPolicyError,
     digest_payload,
     validate_listen_target,
@@ -1177,7 +1178,9 @@ def preview_publish(
     mode = validate_public_mode(mode)
     family, host, port = validate_listen_target(mode, listen_host, listen_port, address_family)
     state = get_instance_state(registry, instance_id)
-    if state is None or state.get("state") != "active":
+    if state is None:
+        raise VisibilityNotFoundError(f"实例 {instance_id} 不存在")
+    if state.get("state") != "active":
         raise VisibilityBlockedError(f"实例 {instance_id} 缺少有效可见范围身份")
     target_private = list(state.get("private_scope") or []) if private is None else list(private)
     target = InstanceVisibilityPolicy(
@@ -1298,7 +1301,9 @@ def apply_publish(
     if not preview_digest:
         raise _confirmation_error("公开申请缺少预览确认摘要，请先执行预览", "missing_confirmation")
     state = get_instance_state(registry, instance_id)
-    if state is None or state.get("state") != "active":
+    if state is None:
+        raise VisibilityNotFoundError(f"实例 {instance_id} 不存在")
+    if state.get("state") != "active":
         raise VisibilityBlockedError(f"实例 {instance_id} 缺少有效可见范围身份")
     preflight = preflight_public_checks(workspace, instance_id, protocol="http", mode=mode)
     failing_preflight = [item for item in preflight if item.get("status") == "fail"]
@@ -1362,9 +1367,12 @@ def preview_revoke_public(
     gateway: Any = None,
     existing_instance_ports: Any = (),
     expected_revision: int | None = None,
+    alias: str | None = None,
 ) -> dict[str, Any]:
     state = get_instance_state(registry, instance_id)
-    if state is None or state.get("state") != "active":
+    if state is None:
+        raise VisibilityNotFoundError(f"实例 {instance_id} 不存在")
+    if state.get("state") != "active":
         raise VisibilityBlockedError(f"实例 {instance_id} 缺少有效可见范围身份")
     target = InstanceVisibilityPolicy(
         private=list(state.get("private_scope") or []), public=None
@@ -1377,6 +1385,7 @@ def preview_revoke_public(
         existing_instance_ports=existing_instance_ports,
         gateway=gateway,
         expected_revision=expected_revision,
+        alias=alias,
     )
 
 
@@ -1392,6 +1401,7 @@ def revoke_public_instance(
     existing_instance_ports: Any = (),
     expected_revision: int | None = None,
     operation_id: str | None = None,
+    alias: str | None = None,
 ) -> dict[str, Any]:
     """单实例撤回公网授权，保留 LAN/Tailscale 私网集合与其他实例。"""
     import uuid
@@ -1399,7 +1409,9 @@ def revoke_public_instance(
     from local_webpage_access.visibility_service import _current_public_binding
 
     state = get_instance_state(registry, instance_id)
-    if state is None or state.get("state") != "active":
+    if state is None:
+        raise VisibilityNotFoundError(f"实例 {instance_id} 不存在")
+    if state.get("state") != "active":
         raise VisibilityBlockedError(f"实例 {instance_id} 缺少有效可见范围身份")
     if not preview_digest:
         raise _confirmation_error("撤回公开实例缺少预览确认摘要，请先预览", "missing_confirmation")
@@ -1421,6 +1433,7 @@ def revoke_public_instance(
             existing_instance_ports=existing_instance_ports,
             gateway=gateway,
             expected_revision=expected_revision,
+            alias=alias,
         )
         if preview["confirmation_digest"] != preview_digest:
             raise _confirmation_error("撤回公开实例预览已过期，请重新预览", "stale_preview")
@@ -1434,7 +1447,7 @@ def revoke_public_instance(
                 "public_binding": {},
                 "preview_digest": preview_digest,
                 "expected_revision": expected_revision,
-                "alias": None,
+                "alias": alias,
             }
             noop_result = {
                 "operation_id": noop_op_id,
@@ -1485,6 +1498,7 @@ def revoke_public_instance(
         config=config,
         existing_instance_ports=existing_instance_ports,
         operation_id=operation_id,
+        alias=alias,
     )
     if result.get("idempotent"):
         old_binding = next(

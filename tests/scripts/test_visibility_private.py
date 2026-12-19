@@ -30,7 +30,6 @@ from local_webpage_access.visibility_sources import (
 
 # ---- merged imports ----
 import os
-import shutil
 import socket
 import threading
 import time
@@ -86,6 +85,7 @@ from local_webpage_access.visibility_store import ensure_instance_identity
 from local_webpage_access.visibility_store import get_instance_state
 from local_webpage_access.visibility_store import list_grants
 from local_webpage_access.visibility_store import list_operations
+from tests.scripts._caddy import caddy_binary, requires_caddy
 
 
 @pytest.fixture(autouse=True)
@@ -263,19 +263,24 @@ def test_tailscale_path_evidence_positive_and_failure_branches(
     assert ok.allowed is True and "tailscale.status+darwin" in ok.evidence_source
     assert ok.conditions
     assert tailscale_source_decision(
-        "100.64.1.2", snapshot=online, platform="linux"
+        "100.64.1.2", snapshot=online, platform="linux", distro_id="ubuntu", distro_version="24.04"
     ).allowed is True
     assert tailscale_source_decision(
-        "192.168.1.2", snapshot=online, platform="linux"
+        "192.168.1.2", snapshot=online, platform="linux", distro_id="ubuntu", distro_version="24.04"
     ).code == "source_denied"
+    # 其他 Linux 发行版未实测，必须拒绝
+    assert tailscale_source_decision(
+        "100.64.1.2", snapshot=online, platform="linux", distro_id="debian", distro_version="12"
+    ).allowed is False
     # 离线、未知、超时都拒绝
     offline = tailscale_source_decision(
-        "100.64.1.2", snapshot={"available": False, "state": "Stopped", "reason": "not_connected"}, platform="linux"
+        "100.64.1.2", snapshot={"available": False, "state": "Stopped", "reason": "not_connected"}, platform="linux",
+        distro_id="ubuntu", distro_version="24.04",
     )
     assert offline.allowed is False and offline.code == "tailscale_offline"
     uncertain = tailscale_path_evidence(
         {"available": True, "state": "Running", "reason": "timeout", "ipv4": "100.64.0.8"},
-        platform="linux",
+        platform="linux", distro_id="ubuntu", distro_version="24.04",
     )
     assert uncertain.allowed is False and uncertain.code == "tailscale_evidence_invalid"
     # 未验证平台/路径拒绝
@@ -318,6 +323,8 @@ def test_drift_reconciliation_revokes_only_affected_scope() -> None:
         tailscale_snapshot={"available": False, "state": "Stopped", "reason": "not_connected"},
         platform="linux",
         runtime_path="systemd",
+        distro_id="ubuntu",
+        distro_version="24.04",
     )
     assert result["changed"] is True
     assert result["activeScopes"] == ["lan"]
@@ -342,6 +349,8 @@ def test_drift_reconciliation_revokes_only_affected_scope() -> None:
         lan_candidates=moved,
         tailscale_snapshot=online,
         platform="linux",
+        distro_id="ubuntu",
+        distro_version="24.04",
     )
     assert result2["activeScopes"] == ["tailscale"]
     assert result2["revokedScopes"] == ["lan"]
@@ -553,21 +562,29 @@ def _http_get(url: str) -> tuple[int, str]:
         return exc.code, exc.read().decode("utf-8", "replace")
 
 
-@pytest.mark.skipif(shutil.which("caddy") is None, reason="caddy not installed")
+def _distinct_free_ports(count: int, max_attempts: int = 50) -> list[int]:
+    ports: list[int] = []
+    for _ in range(max_attempts):
+        candidate = _free_port()
+        if candidate not in ports:
+            ports.append(candidate)
+        if len(ports) == count:
+            return ports
+    raise AssertionError(f"无法在 {max_attempts} 次尝试内分配 {count} 个互异端口：{ports}")
+
+
+@requires_caddy
 def test_g1_real_isolated_caddy_compares_plan_runtime_and_positive_negative_access(
     tmp_path: Path,
 ) -> None:
     if os.environ.get("LWA_PYTEST_ALLOW_CADDY_ADMIN") == "1":
         pytest.skip("隔离测试自行控制随机 admin 端口，不使用生产 admin 开关")
+    binary = caddy_binary()
+    assert binary is not None
     upstream, upstream_port = _start_upstream("APP_A_OK")
     caddy_proc: subprocess.Popen[bytes] | None = None
     try:
-        admin_port = _free_port()
-        gateway_port = _free_port()
-        management_port = _free_port()
-        management_upstream = _free_port()
-        while len({admin_port, gateway_port, management_port, management_upstream}) < 4:
-            admin_port = _free_port()
+        admin_port, gateway_port, management_port, management_upstream = _distinct_free_ports(4)
         ws_root = tmp_path / "isolated-ws"
         ws = Workspace(ws_root)
         ws.ensure_workspace_dirs()
@@ -608,9 +625,9 @@ def test_g1_real_isolated_caddy_compares_plan_runtime_and_positive_negative_acce
             }
         )
         caddy_proc = subprocess.Popen(
-            ["caddy", "run", "--config", str(main), "--adapter", "caddyfile"],
+            [binary, "run", "--config", str(main), "--adapter", "caddyfile"],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             env=env,
         )
         _wait_url(f"http://127.0.0.1:{admin_port}/config/")
@@ -654,7 +671,7 @@ def test_g1_real_isolated_caddy_compares_plan_runtime_and_positive_negative_acce
             def _reload_with_self_heal(self) -> tuple[bool, str]:
                 result = subprocess.run(
                     [
-                        "caddy",
+                        binary,
                         "reload",
                         "--config",
                         str(main),
@@ -676,7 +693,7 @@ def test_g1_real_isolated_caddy_compares_plan_runtime_and_positive_negative_acce
             plan,
             admin_port=admin_port,
             access_log=ws.logs / "static-access.log",
-            caddy_bin="caddy",
+            caddy_bin=binary,
             runtime_config_loader=lambda: json.loads(
                 urllib.request.urlopen(f"http://127.0.0.1:{admin_port}/config/", timeout=2)
                 .read()
@@ -865,7 +882,9 @@ def test_round6_virtual_bridge_veth_vlan_rejected_as_trusted_lan(monkeypatch: py
 
 def test_round6_tailscale_interface_ownership_and_runtime_path_fail_closed() -> None:
     unverified = {"available": True, "state": "Running", "ipv4": "100.64.0.8"}
-    denied = tailscale_path_evidence(unverified, platform="linux")
+    denied = tailscale_path_evidence(
+        unverified, platform="linux", distro_id="ubuntu", distro_version="24.04"
+    )
     assert denied.allowed is False
     assert denied.code == "tailscale_path_unverified"
     assert denied.invalid_reason == "interface_evidence_missing"
@@ -880,7 +899,9 @@ def test_round6_tailscale_interface_ownership_and_runtime_path_fail_closed() -> 
             "ipv6": {"address": "fd7a:115c:a1e0::8", "owned": False, "interface": None},
         },
     }
-    assert tailscale_path_evidence(both, platform="linux").allowed is False
+    assert tailscale_path_evidence(
+        both, platform="linux", distro_id="ubuntu", distro_version="24.04"
+    ).allowed is False
 
     ok = {
         "available": True,
@@ -891,10 +912,14 @@ def test_round6_tailscale_interface_ownership_and_runtime_path_fail_closed() -> 
             "ipv6": {"address": None, "owned": None, "interface": None},
         },
     }
-    assert tailscale_path_evidence(ok, platform="linux").allowed is True
+    assert tailscale_path_evidence(
+        ok, platform="linux", distro_id="ubuntu", distro_version="24.04"
+    ).allowed is True
     # 生产快照运行形态（userSpace/runtimePath）必须传入并 fail-closed。
     user_space = {**ok, "userSpace": True, "runtimePath": "user_space"}
-    assert tailscale_path_evidence(user_space, platform="linux").allowed is False
+    assert tailscale_path_evidence(
+        user_space, platform="linux", distro_id="ubuntu", distro_version="24.04"
+    ).allowed is False
 
 
 def test_round6_private_ports_stable_across_other_instance_delete_and_identity_binding(
@@ -995,20 +1020,13 @@ def test_round6_tailscale_dual_stack_probe_timeout_split_and_cert_subjects(
         text = render_plan_config(plan, admin_port=20199, global_options=["auto_https disable_redirects", "skip_install_trust"])
         assert "https://100.64.0.8:8443" in text
         assert "https://[fd7a:115c:a1e0::8]:8443" in text
-        if shutil.which("caddy"):
-            result = subprocess.run(
-                ["caddy", "adapt", "--config", str(ws.static_gateway / "Caddyfile"), "--adapter", "caddyfile", "--validate=false"],
-                input=text,
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
+        binary = caddy_binary()
+        if binary:
             # caddy adapt 从 stdin 仅在 config - 时读取；用临时文件保证稳定。
             tmp = tmp_path / "Caddyfile"
             tmp.write_text(text, encoding="utf-8")
             result = subprocess.run(
-                ["caddy", "adapt", "--config", str(tmp), "--adapter", "caddyfile"],
+                [binary, "adapt", "--config", str(tmp), "--adapter", "caddyfile"],
                 capture_output=True,
                 text=True,
                 timeout=15,
@@ -1305,9 +1323,11 @@ def test_round6_gateway_start_and_config_generation_respect_host_identity_and_mi
                 (MIGRATION_STATE_KEY, "in_progress"),
             )
         from local_webpage_access.static_gateway import StaticGateway
+        from local_webpage_access.errors import GatewayError
 
-        text = StaticGateway(ws, cfg)._assemble_visibility_config()
-        assert "42530" not in text
+        # P1-01：编译异常必须显式抛出，不能吞掉并回退为空路由配置。
+        with pytest.raises(GatewayError, match="迁移"):
+            StaticGateway(ws, cfg)._assemble_visibility_config()
 
         # 手工 gateway on 同样被守卫拒绝启动。
         from local_webpage_access import gateway_service

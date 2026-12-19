@@ -1,4 +1,4 @@
-"""应用版本解析：优先从 Git 最新 commit 主题读取 ``V0.10.11-Build...`` 前缀。"""
+"""应用版本解析：优先从 Git 最新 commit 主题读取 ``V0.10.12-Build...`` 前缀。"""
 
 from __future__ import annotations
 
@@ -11,9 +11,14 @@ from importlib.metadata import PackageNotFoundError, version as pkg_version
 from pathlib import Path
 from typing import Any
 
-_VERSION_PREFIX = re.compile(r"^V(\d+\.\d+\.\d+)", re.IGNORECASE)
+# 仅接受 V 前缀正式版或「-rc1/-beta.2」预发布后缀；忽略 -BuildNNNN-日期 构建后缀。
+_VERSION_PREFIX = re.compile(
+    r"^V((?:\d+\.\d+\.\d+)(?:-(?!Build(?:\d|[-.]|$))[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?)"
+    r"(?=(?:-Build(?:\d|[-.]|$)|$))",
+    re.IGNORECASE,
+)
 _PACKAGE_NAME = "local-webpage-access"
-_FALLBACK_VERSION = "0.10.11"
+_FALLBACK_VERSION = "0.10.12"
 
 
 def _is_lwa_repo(path: Path) -> bool:
@@ -26,25 +31,15 @@ def _is_lwa_repo(path: Path) -> bool:
 
 
 def _repo_root() -> Path | None:
-    """editable 安装时定位仓库根（``src/local_webpage_access`` 的上两级）。"""
+    """仅当包以源码/editable 布局位于 LWA 仓库内时返回仓库根。
+
+    打包安装到 site-packages 后绝不回退探测调用者 CWD 的 git 仓库，避免用
+    无关项目或旧 checkout 劫持已安装包版本与提交号。
+    """
     here = Path(__file__).resolve().parent
     candidate = here.parent.parent
     if _is_lwa_repo(candidate):
         return candidate
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-        if result.returncode == 0:
-            root = Path(result.stdout.strip())
-            if root.is_dir() and _is_lwa_repo(root):
-                return root
-    except (OSError, subprocess.SubprocessError):
-        pass
     return None
 
 
@@ -53,7 +48,7 @@ def _version_from_git(root: Path | None) -> str | None:
         return None
     try:
         result = subprocess.run(
-            ["git", "log", "-1", "--format=%s"],
+            ["git", "log", "--format=%s", "-n", "200"],
             capture_output=True,
             text=True,
             timeout=2,
@@ -64,11 +59,14 @@ def _version_from_git(root: Path | None) -> str | None:
         return None
     if result.returncode != 0:
         return None
-    subject = (result.stdout or "").strip()
-    match = _VERSION_PREFIX.match(subject)
-    if not match:
-        return None
-    return match.group(1)
+    for line in (result.stdout or "").splitlines():
+        subject = line.strip()
+        if not subject:
+            continue
+        match = _VERSION_PREFIX.match(subject)
+        if match:
+            return match.group(1)
+    return None
 
 
 def _version_from_metadata() -> str | None:
@@ -80,7 +78,7 @@ def _version_from_metadata() -> str | None:
 
 @lru_cache(maxsize=1)
 def resolve_version() -> str:
-    """返回 semver 字符串（如 ``0.10.11``），不含 ``V`` 前缀。"""
+    """返回 semver 字符串（如 ``0.10.12``），不含 ``V`` 前缀。"""
     git_ver = _version_from_git(_repo_root())
     if git_ver:
         return git_ver
@@ -91,9 +89,10 @@ def resolve_version() -> str:
 
 
 def version_from_subject(subject: str | None) -> str | None:
-    """从 commit 主题解析 ``V0.10.11-Build...`` 前缀（IMP-063）。
+    """从 commit 主题解析 ``V0.10.12-Build...`` 前缀（IMP-063）。
 
-    主题不含 ``Vx.y.z`` 时返回 ``None``——不伪造版本号，报告降级为短 SHA。
+    保留预发布后缀（如 ``-rc1``），仅忽略 ``-Build...`` 构建元数据。主题不含
+    ``Vx.y.z`` 时返回 ``None``——不伪造版本号，报告降级为短 SHA。
     """
     if not subject:
         return None
@@ -102,7 +101,7 @@ def version_from_subject(subject: str | None) -> str | None:
 
 
 def display_version() -> str:
-    """UI/CLI 展示用（如 ``V0.10.11``）。"""
+    """UI/CLI 展示用（如 ``V0.10.12``）。"""
     return f"V{resolve_version()}"
 
 

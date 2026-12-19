@@ -391,7 +391,9 @@ def access_show(
     if instance_id is not None:
         entry = (snapshot.get("instances") or {}).get(instance_id)
         if entry is None:
-            _emit_cli_error(LwaError(f"实例 {instance_id} 不存在"), json_output)
+            _emit_cli_error(
+                LwaError(f"实例 {instance_id} 不存在", code="not_found"), json_output
+            )
         payload = {
             "ok": True,
             **entry,
@@ -629,15 +631,21 @@ def access_set(
     preview_digest: str | None = typer.Option(None, "--preview-digest", help="预览确认摘要"),
     confirm: bool = typer.Option(False, "--confirm", help="确认缩减/切换/新增公网入口"),
     operation_id: str | None = typer.Option(None, "--operation-id", help="幂等操作 ID"),
+    expected_revision: int | None = typer.Option(
+        None, "--expected-revision", min=1, help="预期实例策略修订，防止并发覆盖"
+    ),
+    alias: str | None = typer.Option(None, "--alias", help="已持久化的实例路径别名"),
     json_output: bool = typer.Option(False, "--json", help="输出脱敏 JSON"),
 ) -> None:
     """预览/申请/切换实例可见范围；公网必须显式方式并先预览确认。"""
     from local_webpage_access.visibility_policy import (
         InstanceVisibilityPolicy,
+        PublicGrant,
         parse_instance_visibility,
     )
     from local_webpage_access.visibility_publish import apply_publish, preview_publish
     from local_webpage_access.visibility_service import (
+        _current_public_binding,
         apply_policy_change,
         preview_instance_policy,
     )
@@ -650,8 +658,12 @@ def access_set(
             ws, config, reg = open_workspace_registry()
         try:
             state = get_instance_state(reg, instance_id)
-            if state is None or state.get("state") != "active":
-                raise LwaError(f"实例 {instance_id} 缺少有效可见范围身份")
+            if state is None:
+                raise LwaError(f"实例 {instance_id} 不存在", code="not_found")
+            if state.get("state") != "active":
+                raise LwaError(
+                    f"实例 {instance_id} 缺少有效可见范围身份", code="visibility_blocked"
+                )
             current_private = list(state.get("private_scope") or [])
             gateway = _visibility_gateway(ws, config)
             private_presets = {"local", "lan", "tailscale", "lan+tailscale", "tailscale+lan"}
@@ -675,9 +687,9 @@ def access_set(
                 if mode:
                     target_private = list(private) if private is not None else current_private
                 else:
-                    if private is None:
-                        raise ValueError("请提供私网预设（local/lan/tailscale）或 public --mode")
-                    target_private = list(private)
+                    if private is None and lan_networks is None:
+                        raise ValueError("请提供私网预设（local/lan/tailscale）、--private、--lan-network 或 public --mode")
+                    target_private = list(private) if private is not None else current_private
             if private is not None:
                 for item in private:
                     if str(item) not in ("lan", "tailscale"):
@@ -697,6 +709,8 @@ def access_set(
                     lan_networks=lan_networks,
                     config=config,
                     gateway=gateway,
+                    alias=alias,
+                    expected_revision=expected_revision,
                 )
                 if preview_only:
                     payload = {"ok": True, "preview": preview}
@@ -726,21 +740,44 @@ def access_set(
                     gateway=gateway,
                     config=config,
                     operation_id=operation_id,
+                    alias=alias,
+                    expected_revision=expected_revision,
                 )
             else:
+                partial_private = preset is None
+                preserved_binding = None
+                target_public = None
+                if partial_private:
+                    # --private 是局部编辑：保留已存在的公网绑定，与管理 API 的
+                    # 缺省 public 语义一致。整组预设（local/lan/...）才替换整组策略。
+                    identity = state.get("identity") or state.get("instance_identity")
+                    binding = (
+                        _current_public_binding(reg, instance_id, str(identity))
+                        if identity
+                        else None
+                    )
+                    if isinstance(binding, dict) and binding.get("mode"):
+                        target_public = PublicGrant(
+                            mode=binding["mode"],
+                            protocol=binding.get("protocol") or "http",
+                        )
+                        preserved_binding = dict(binding)
                 target = InstanceVisibilityPolicy(
                     private=target_private,
-                    public=None,
+                    public=target_public,
                     **({"lanNetworks": list(lan_networks)} if lan_networks is not None else {}),
                 )
                 existing_public = state.get("public_mode") is not None
-                # 将 local/私网预设视为撤销现有公网；preview 会列出 removed 并要求确认。
+                # 整组私网预设视为撤销现有公网；preview 会列出 removed 并要求确认。
                 preview = preview_instance_policy(
                     reg,
                     instance_id,
                     target,
                     config=config,
+                    public_binding=preserved_binding,
                     gateway=gateway,
+                    alias=alias,
+                    expected_revision=expected_revision,
                 )
                 if preview_only:
                     payload = {"ok": True, "preview": preview}
@@ -761,11 +798,14 @@ def access_set(
                     gateway=gateway,
                     preview_digest=preview_digest,
                     confirmed=confirm,
+                    public_binding=preserved_binding,
                     operation_id=operation_id,
                     config=config,
+                    alias=alias,
+                    expected_revision=expected_revision,
                 )
-                result["public"] = False
-                if existing_public:
+                result["public"] = target_public is not None
+                if existing_public and target_public is None:
                     result["removedPublic"] = True
         finally:
             reg.close()
@@ -829,6 +869,10 @@ def access_revoke(
     preview_digest: str | None = typer.Option(None, "--preview-digest", help="预览确认摘要"),
     confirm: bool = typer.Option(False, "--confirm", help="确认撤回公网授权"),
     operation_id: str | None = typer.Option(None, "--operation-id", help="幂等操作 ID"),
+    expected_revision: int | None = typer.Option(
+        None, "--expected-revision", min=1, help="预期实例策略修订，防止并发撤回"
+    ),
+    alias: str | None = typer.Option(None, "--alias", help="已持久化的实例路径别名"),
     json_output: bool = typer.Option(False, "--json", help="输出脱敏 JSON"),
 ) -> None:
     """只撤回实例公网授权，保留 LAN/Tailscale 私网与其他实例。"""
@@ -845,7 +889,14 @@ def access_revoke(
         try:
             gateway = _visibility_gateway(ws, config)
             if preview_only:
-                preview = preview_revoke_public(reg, instance_id, config=config, gateway=gateway)
+                preview = preview_revoke_public(
+                    reg,
+                    instance_id,
+                    config=config,
+                    gateway=gateway,
+                    expected_revision=expected_revision,
+                    alias=alias,
+                )
                 payload = {"ok": True, "preview": preview}
                 text = (
                     f"撤回预览：实例 {instance_id}\n"
@@ -867,6 +918,8 @@ def access_revoke(
                 gateway=gateway,
                 config=config,
                 operation_id=operation_id,
+                expected_revision=expected_revision,
+                alias=alias,
             )
         finally:
             reg.close()

@@ -1,4 +1,4 @@
-# V1 已知限制（WBS-30.12）
+# V1 已知限制
 
 本文明确 `lwa` V1 **不支持**或**有条件支持**的范围，帮助用户正确设定期望。
 不在列表中的能力即为 V1 支持范围。
@@ -61,11 +61,11 @@ swap=4GB
 
 ### LAN 访问与防火墙
 
-* LWA 面向**局域网 HTTP**：统一入口默认 `:8080`（`staticGatewayPort`），管理页默认 `:17800`（`managerPort`），实例另占端口池（常见 `18000–19999`）。
-* **端口最小化**：防火墙只放行**实际在用**的业务口（例如当前实例 `18000`），不要把 `portPool` 整段 `18000–19999` 默认全开；管理页 `17800` 仅在确需 LAN 管理时开放，并依赖 manager token。
+* LWA 新模型默认只监听**本机回环**；LAN/Tailscale 访问须先为实例显式授予私网范围（LAN 需选本机子网），经受限网关入口（路径别名 `:8080`/`:8443` 或网关分配的专用端口）访问。管理页默认回环 `:17800`，远程管理须显式授权管理面范围并启用内部 HTTPS。旧模型/旧工作区才可能沿用 `:8080` 局域网 HTTP 与 `http://<LAN-IP>:<hostPort>` 直连语义。
+* **端口最小化**：防火墙只放行**实际在用**的获授权入口端口（例如已授权网关入口或某实例的专用入口端口），不要把 `portPool` 整段 `18000–19999` 或后端 hostPort 对 LAN 开放；新模型下管理页后端 `17800` 固定只监听本机回环，确需 LAN/Tailscale 远程管理时应放行内部 HTTPS 端口 `managerTlsPort`（默认 `9443`）并依赖管理范围授权、内部 CA 与 manager token（仅旧模型才可能开放 `17800` 明文）。
 * **不要**把 Caddy **admin 端口**（`:2019` 或 `run/admin-port` 登记的分配端口）暴露到 LAN 或公网——仅供本机 `127.0.0.1` 管理 reload。
 * **WSL 网络模式按运行态判断**（BUG-923）：不要用「WSL 2.x / 3.x」或「Windows 10.0」字样代替实际模式。WSL 软件包 2.x 与 3.x 都是 WSL2 架构；Win10/Win11 都可能报告 NT `10.0`，须看 Build（≥22000 为 Windows 11）。`lwa status` / 管理页 / `lwa doctor` 的 `wsl_lan_exposure` 会区分：guest 内网地址、Windows 本机入口、局域网候选。**LWA 只读发现已有监听、转发与防火墙配置文件，不会自动改 Windows 网卡、portproxy、防火墙或 `networkingMode`。** Windows TCP 监听、Windows 防火墙配置文件、Hyper-V 防火墙各自失败时只把该项标为 unknown，不连带把网卡或 portproxy 说成不可读。guest 或 Windows 本机打开成功不能写成「外部已验证」；独立设备的结果用 `lwa access record-observation`（或管理 API）按观察位置/协议/响应/时间记录。网络或映射变化后旧记录失效，须重新验证。
-  * **NAT（Windows 10 默认；Windows 11 未开 mirrored 时同样）**：`lwa` 报出的 `172.x` guest 地址只对 Windows 宿主可达。局域网设备要走 Windows 物理网卡 IP + 已有转发。`lanAddressStale=false` / `lan_url_stale` 一致只说明地址没漂，**不能**证明局域网已通。不要把 `manualLanIp` 设成 Windows 地址来改 guest `lanUrl`——该值只在读不到网卡时作为局域网候选。若缺少对应端口转发，doctor 会 WARN 并给出**供管理员审阅**的命令（默认建议 `portproxy` 指向 `127.0.0.1`，依赖 localhost 转发；`.wslconfig` 声明 `localhostForwarding=false` 时会说明回环目标不可用）。检查与命令按实例入口端口取值——有路径别名取网关入口（默认 `:8080`），无别名实例取其 hostPort（如 `:18000`），标题与建议命令同一端口。HTTPS 开启时证书 SAN 会额外纳入 Windows 局域网 IP；Caddy 不绑定该地址。此时回环、guest、Windows IP 落在**同一张**由工作区 CA 根直签的证书上——按 IP 访问的客户端不发 SNI，Caddy 按连接的本地地址选证书，分开签发时经 portproxy 到达的连接永远选不到 Windows IP 那张（BUG-944）；签发依赖 guest 内的 `openssl`，缺失时退回逐地址签发并在网关日志告警，按 Windows IP 访问的 HTTPS 会报证书名称不匹配。实例直连端口的候选地址和回环检查保持 `http`；只有匹配到网关 TLS 入口时才用 `https`。
+  * **NAT（Windows 10 默认；Windows 11 未开 mirrored 时同样）**：`lwa` 报出的 `172.x` guest 地址只对 Windows 宿主可达。局域网设备要走 Windows 物理网卡 IP + 已有转发。`lanAddressStale=false` / `lan_url_stale` 一致只说明地址没漂，**不能**证明局域网已通。不要把 `manualLanIp` 设成 Windows 地址来改 guest `lanUrl`——该值只在读不到网卡时作为局域网候选。若缺少对应端口转发，doctor 会 WARN 并给出**供管理员审阅**的命令（默认建议 `portproxy` 指向 `127.0.0.1`，依赖 localhost 转发；`.wslconfig` 声明 `localhostForwarding=false` 时会说明回环目标不可用）。检查与命令按实例实际入口端口取值——新模型取获授权的网关入口（路径别名默认 `:8080`/`:8443`）或无别名时网关分配的专用端口；仅旧模型才取无别名的实例 hostPort（如 `:18000`）。标题与建议命令同一端口。HTTPS 开启时证书 SAN 会额外纳入 Windows 局域网 IP；Caddy 不绑定该地址。此时回环、guest、Windows IP 落在**同一张**由工作区 CA 根直签的证书上——按 IP 访问的客户端不发 SNI，Caddy 按连接的本地地址选证书，分开签发时经 portproxy 到达的连接永远选不到 Windows IP 那张（BUG-944）；签发依赖 guest 内的 `openssl`，缺失时退回逐地址签发并在网关日志告警，按 Windows IP 访问的 HTTPS 会报证书名称不匹配。实例直连端口的候选地址和回环检查保持 `http`；只有匹配到网关 TLS 入口时才用 `https`。
   * **mirrored（仅 Windows 11 22H2+，且实际已启用）**：guest 可与 Windows 共用局域网 IP，一般不需要 portproxy。入站由 **Hyper-V firewall** 管理（WSL 包 ≥2.0.9）。Windows 10 上写 `networkingMode=mirrored` 会回退 NAT，LWA 按实际模式说明，不声称已启用。
   * **其他/未知模式、interop 超时或规则读取被拒**：保留 unknown，不报局域网 OK。网络配置文件（Domain/Private/Public）只读；Public 时提示入站可能被拦，不改网络类别。
 * **WSL NAT 下回环免 token 停用（BUG-980，已修复）**：Windows portproxy 指向 `127.0.0.1` 再进入 WSL 时丢失真实来源，回环连接可能来自远端转发，Host/XFF/Origin/Fetch-Site 均可伪造。因此 **WSL NAT（或网络模式探测失败）时回环免 token 豁免整体停用**：所有 `/api/*` 一律要求有效 token，`/api/health` 的 `workspaceRoot` 也须凭 token 解锁；本机专属目录选择器在此模式下不可用（403 `loopback_required`），请粘贴绝对路径。从 Windows 浏览器经 localhost 打开管理页会被要求输入 token（`lwa manager token` 查看）。CLI 的管理 API 调用（自检/停止/更新）自动携带工作区 token，不受影响；**Agent 专用通道（HTTP `/api/agent/v1/*` 与 `lwa mcp` stdio 桥）在该模式下整体暂停（BUG-983，`403 permission_denied`，有效 token 亦不例外）**——M1 仅本机、没有凭 token 的远程通道，切换 WSL mirrored 网络后重启 manager 可恢复；`lwa agent connection-info` 的 `manager.loopbackIdentityTrusted` 会提示该状态。该判定在 manager 启动时由单条 `wslinfo --networking-mode` 轻量探测完成（BUG-982：短超时、不串行跑完整网络诊断，避免拖慢启动）；`wslinfo` 不可用或超时同样按不可信处理。WSL mirrored 与非 WSL 平台维持既有回环豁免。
@@ -175,7 +175,7 @@ swap=4GB
 
 ## 管理页与 API
 
-* **鉴权**：单一 API token；**每 168h（可配 `managerTokenRotateHours`）自动轮换**（IMP-046），旧 token 立即失效；本机 loopback 免 token，LAN 须带有效 token。查询/取新 token：`lwa manager token`（含 `--json`）。不做多 token 宽限期、无角色分级。多用户场景不适用。
+* **鉴权**：单一 API token；**每 168h（可配 `managerTokenRotateHours`）自动轮换**（IMP-046），旧 token 立即失效；本机 loopback 仅读请求免 token（WSL NAT 例外），任何回环写请求以及 LAN/Tailscale 请求均须带有效 token。查询/取新 token：`lwa manager token`（含 `--json`）。不做多 token 宽限期、无角色分级。多用户场景不适用。
 * **构建钩子与 .dockerignore 口径（V0.8.5 / issue #6·#7）**：manifest 可声明 `buildHooks`（镜像构建期 RUN 层）与 `preStart`（启动前命令，CMD 走 `sh -c "<preStart> && exec <start>"`），仍受 `audit_dockerfile` 把关（如 `curl|sh` 拒绝）。生成 `.dockerignore` **只排除构建上下文根级的 `current/dist`、`current/build`**（BUG-581 收窄），应用自带的嵌套产物目录（如 `dist/skills`）会进入上下文并可用--此前全局 `**/dist` 排除曾致 home-bookshelf skills zip 404。
 * **rebuild 源码陈旧检测（V0.8.5 / issue #8）**：`lwa rebuild` 前自动检测（folder 比对内容指纹、git 短超时 `ls-remote`；检出打印警告并写 `source_stale` 事件，不阻断；git 离线静默）。管理页 rebuild API 响应已带 `sourceStaleWarnings`，但**前端暂未消费展示**，目前仅 CLI 可见。
 * **别名转发头（V0.8.5 / issue #9）**：Caddy 别名片段显式注入 `X-Real-IP {remote_host}`（XFF 系为 Caddy 默认）；**存量运行中实例需重新 `alias set`（或 rebuild 别名）才生效**。转发头仅用于来源展示，不可作鉴权依据（无 HMAC 签名头）。
@@ -216,10 +216,8 @@ swap=4GB
 
 ## 升级路径
 
-* V1 不提供内置的版本迁移工具。跨版本升级前请备份工作区，
-  并关注版本变更说明。
-* `local-web.json` schema 有版本字段（`version: "1"`），
-  未来破坏性变更会升版本号并提供迁移脚本。
+* **旧工作区升级到 visibility v1（schema v8 → v9）**：提供整套迁移工具，但不会自动迁移旧工作区。先备份工作区并执行只读 `lwa workspace visibility-migrate-preview --json`，核对项目清单、阻断项与替代入口，再用 `lwa workspace visibility-migrate-apply --preview-digest <digest> --backup-confirmed --json` 整套切换；存在旧别名/外部代理依赖或来源身份未知时需按提示人工核实后追加对应条件确认参数；中断/失败用 `visibility-migrate-restore --confirm-old-ports-reopen` 整套恢复（先停新版服务，两代服务不混跑）。
+* **备份与降级限制**：升级后 SQLite 已升至 v9，旧版 LWA 不能读取；降级必须恢复升级前备份，不能只切回旧代码。迁移工具不托管外部代理配置，也不验证外部映射是否清理；恢复旧快照会重新打开旧端口，须在维护窗口确认外部可达性。
 
 ## 一键更新通道（IMP-063 / V0.8.0）
 

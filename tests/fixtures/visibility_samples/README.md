@@ -14,4 +14,4 @@
 | `root-beta/` | `LWA-SAMPLE-ROOT-BETA-1f5a8c7d` | 私网独立受限端口 | 与 `root-alpha` 同时使用根路径，验证无串站 |
 
 `manifest.json` 同时列出旧版对照变体（有别名 / 无别名 / Docker / builtin），供 W04、W06、W07、W09、W12 复用。
-测试见 `tests/scripts/test_visibility_baseline.py`。
+可见范围验收见 `tests/scripts/test_visibility_acceptance.py`、`tests/scripts/test_visibility_w12_evidence.py` 及 `tests/scripts/test_visibility_{policy,private,gateway,public,status,manager,migration}.py`。

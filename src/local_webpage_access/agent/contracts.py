@@ -148,17 +148,21 @@ def json_safe_issues(issues: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]
 
     跨字段校验（``model_validator``）的 issue 会带 ``ctx.error`` 原始异常；
     直接放进 JSONResponse / ``json.dumps`` 会 500 / TypeError。递归转成
-    JSON 安全值（非基础类型降级为 ``str``），HTTP 与 MCP 通道共源使用。
+    JSON 安全值并统一脱敏（非基础类型先降级为 ``str``），HTTP 与 MCP 通道共源使用。
     """
 
     def _convert(value: Any) -> Any:
+        from local_webpage_access.redaction import redact_text
+
         if isinstance(value, Mapping):
             return {str(k): _convert(v) for k, v in value.items()}
         if isinstance(value, (list, tuple)):
             return [_convert(v) for v in value]
-        if isinstance(value, (str, int, float, bool)) or value is None:
+        if isinstance(value, str):
+            return redact_text(value)
+        if isinstance(value, (int, float, bool)) or value is None:
             return value
-        return str(value)
+        return redact_text(str(value))
 
     return [_convert(issue) for issue in issues]
 

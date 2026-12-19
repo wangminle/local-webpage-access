@@ -454,6 +454,7 @@ def agent_visibility_preview(
             local_recovery_url=f"http://127.0.0.1:{getattr(config, 'managerPort', 17800)}/",
             local_recovery_available=bool(getattr(config, "managerEnabled", True)),
             workspace=workspace,
+            config=config,
         )
     else:
         raise ValueError(f"未知可见范围预览动作：{action}")
@@ -534,6 +535,7 @@ def agent_visibility_apply(
             config=config,
             gateway=gateway_obj,
             operation_id=operation_id,
+            expected_revision=expected_revision,
         )
     elif action in {"set-private", "set", "private"}:
         if not instance_id:
@@ -613,6 +615,7 @@ def agent_visibility_apply(
             config=config,
             operation_id=operation_id,
             expected_revision=expected_revision,
+            alias=alias,
         )
     elif action == "defaults":
         if private is None:
@@ -624,6 +627,7 @@ def agent_visibility_apply(
             config=config,
             operation_id=operation_id,
             registry=registry,
+            expected_revision=expected_revision,
         )
     elif action == "management":
         if getattr(config, "visibility", None) is None:
@@ -641,6 +645,7 @@ def agent_visibility_apply(
             gateway=gateway_obj,
             operation_id=operation_id,
             registry=registry,
+            expected_revision=expected_revision,
         )
     else:
         raise ValueError(f"未知可见范围写入动作：{action}")

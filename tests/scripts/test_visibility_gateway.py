@@ -52,6 +52,7 @@ from http.server import BaseHTTPRequestHandler
 from http.server import ThreadingHTTPServer
 from typing import Any
 from tests.scripts._helpers import free_loopback_ports
+from tests.scripts._caddy import caddy_binary, isolated_adapter_binary, requires_caddy
 from local_webpage_access.config import load_config
 from local_webpage_access.config_edit import save_workspace_visibility
 from local_webpage_access.init_workspace import init_workspace
@@ -2247,19 +2248,26 @@ def _get(url: str, *, insecure: bool = False) -> tuple[int, str]:
         return exc.code, exc.read().decode("utf-8", "replace")
 
 
-@pytest.mark.skipif(shutil.which("caddy") is None, reason="caddy not installed")
-def test_real_isolated_caddy_public_static_and_management_tls(tmp_path: Path) -> None:
+def _distinct_free_ports__visibility_isolated(count: int, max_attempts: int = 50) -> list[int]:
+    ports: list[int] = []
+    for _ in range(max_attempts):
+        candidate = _free_port()
+        if candidate not in ports:
+            ports.append(candidate)
+        if len(ports) == count:
+            return ports
+    raise AssertionError(f"无法在 {max_attempts} 次尝试内分配 {count} 个互异端口：{ports}")
+
+
+@requires_caddy
+def test_real_isolated_caddy_public_static_and_management_tls(tmp_path: Path, monkeypatch) -> None:
     if os.environ.get("LWA_PYTEST_ALLOW_CADDY_ADMIN") == "1":
         pytest.skip("隔离测试自行控制随机 admin 端口")
+    binary = isolated_adapter_binary(monkeypatch)
     upstream, upstream_port = _start_upstream()
     proc: subprocess.Popen[bytes] | None = None
     try:
-        admin_port = _free_port()
-        static_port = _free_port()
-        pub_port = _free_port()
-        mgmt_port = _free_port()
-        while len({admin_port, static_port, pub_port, mgmt_port}) < 4:
-            admin_port = _free_port()
+        admin_port, static_port, pub_port, mgmt_port = _distinct_free_ports__visibility_isolated(4)
         root = tmp_path / "site"
         root.mkdir()
         (root / "index.html").write_text("STATIC_FILE_OK", encoding="utf-8")
@@ -2327,9 +2335,9 @@ def test_real_isolated_caddy_public_static_and_management_tls(tmp_path: Path) ->
             }
         )
         proc = subprocess.Popen(
-            ["caddy", "run", "--config", str(main), "--adapter", "caddyfile"],
+            [binary, "run", "--config", str(main), "--adapter", "caddyfile"],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             env=env,
         )
         deadline = time.monotonic() + 8
@@ -2369,7 +2377,7 @@ def test_real_isolated_caddy_public_static_and_management_tls(tmp_path: Path) ->
             def _reload_with_self_heal(self) -> tuple[bool, str]:
                 result = subprocess.run(
                     [
-                        "caddy",
+                        binary,
                         "reload",
                         "--config",
                         str(main),
@@ -2763,13 +2771,15 @@ def test_workspace_restore_replaces_identity_and_discards_public_on_host_change(
         reg.close()
 
 
-@pytest.mark.skipif(shutil.which("caddy") is None, reason="caddy not installed")
+@requires_caddy
 def test_runtime_verification_detects_instance_identity_mismatch(tmp_path: Path) -> None:
+    binary = caddy_binary()
+    assert binary is not None
     plan = _route_plan([_private_entry("app", "alpha")])
     config = tmp_path / "Caddyfile"
     config.write_text(render_plan_config(plan, admin_port=48765), encoding="utf-8")
     adapted = subprocess.run(
-        ["caddy", "adapt", "--config", str(config), "--adapter", "caddyfile"],
+        [binary, "adapt", "--config", str(config), "--adapter", "caddyfile"],
         check=True,
         capture_output=True,
         text=True,
@@ -2791,17 +2801,20 @@ def test_runtime_verification_detects_instance_identity_mismatch(tmp_path: Path)
     assert "身份" in detail
 
 
-@pytest.mark.skipif(shutil.which("caddy") is None, reason="caddy not installed")
-def test_real_default_manager_and_caddy_coexist_without_port_conflict(tmp_path: Path) -> None:
+@requires_caddy
+def test_real_default_manager_and_caddy_coexist_without_port_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     if os.environ.get("LWA_PYTEST_ALLOW_CADDY_ADMIN") == "1":
         pytest.skip("隔离测试自行控制随机 admin 端口")
+    binary = isolated_adapter_binary(monkeypatch)
     manager, manager_port = _start_upstream()
     proc: subprocess.Popen[bytes] | None = None
     try:
         root = tmp_path / "ws"
         init_workspace(root, start_manager=False)
         ws = Workspace(root)
-        static_port = _free_port()
+        static_port, admin_port = free_loopback_ports(2)
         public = ws.app_public("demo")
         public.mkdir(parents=True, exist_ok=True)
         (public / "index.html").write_text("DEFAULT_STATIC_OK", encoding="utf-8")
@@ -2815,7 +2828,6 @@ def test_real_default_manager_and_caddy_coexist_without_port_conflict(tmp_path: 
         finally:
             reg.close()
         assert plan.by_scope("management") == []
-        admin_port = _free_port()
         main = ws.static_gateway / "Caddyfile"
         main.write_text(render_plan_config(plan, admin_port=admin_port), encoding="utf-8")
         env = dict(
@@ -2825,9 +2837,9 @@ def test_real_default_manager_and_caddy_coexist_without_port_conflict(tmp_path: 
             XDG_CONFIG_HOME=str(tmp_path / "caddy-config"),
         )
         proc = subprocess.Popen(
-            ["caddy", "run", "--config", str(main), "--adapter", "caddyfile"],
+            [binary, "run", "--config", str(main), "--adapter", "caddyfile"],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             env=env,
         )
         deadline = time.monotonic() + 8
@@ -2856,21 +2868,18 @@ def test_real_default_manager_and_caddy_coexist_without_port_conflict(tmp_path: 
         manager.server_close()
 
 
-@pytest.mark.skipif(shutil.which("caddy") is None, reason="caddy not installed")
-def test_real_private_root_routes_enforce_allowed_and_denied_sources(tmp_path: Path) -> None:
+@requires_caddy
+def test_real_private_root_routes_enforce_allowed_and_denied_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     if os.environ.get("LWA_PYTEST_ALLOW_CADDY_ADMIN") == "1":
         pytest.skip("隔离测试自行控制随机 admin 端口")
+    binary = isolated_adapter_binary(monkeypatch)
     allowed_upstream, allowed_upstream_port = _start_upstream()
     denied_upstream, denied_upstream_port = _start_upstream()
     proc: subprocess.Popen[bytes] | None = None
     try:
-        allowed_port = _free_port()
-        denied_port = _free_port()
-        while denied_port == allowed_port:
-            denied_port = _free_port()
-        admin_port = _free_port()
-        while admin_port in {allowed_port, denied_port}:
-            admin_port = _free_port()
+        allowed_port, denied_port, admin_port = free_loopback_ports(3)
         plan = compile_route_plan(
             "ws",
             [
@@ -2915,9 +2924,9 @@ def test_real_private_root_routes_enforce_allowed_and_denied_sources(tmp_path: P
             XDG_CONFIG_HOME=str(tmp_path / "caddy-config"),
         )
         proc = subprocess.Popen(
-            ["caddy", "run", "--config", str(main), "--adapter", "caddyfile"],
+            [binary, "run", "--config", str(main), "--adapter", "caddyfile"],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             env=env,
         )
         deadline = time.monotonic() + 8
@@ -3851,20 +3860,19 @@ class _Upstream(BaseHTTPRequestHandler):
         return
 
 
-@pytest.mark.skipif(shutil.which("caddy") is None, reason="caddy not installed")
+@requires_caddy
 def test_w04_real_isolated_caddy_no_alias_public_and_revoke_closes_old_port(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     if os.environ.get("LWA_PYTEST_ALLOW_CADDY_ADMIN") == "1":
         pytest.skip("隔离测试自行控制随机 admin 端口")
+    binary = isolated_adapter_binary(monkeypatch)
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
     upstream_port = int(server.server_address[1])
     threading.Thread(target=server.serve_forever, daemon=True).start()
     proc: subprocess.Popen[bytes] | None = None
     try:
-        admin_port, static_port, pub_port = _free_port__visibility_bugfixes_w1_w5(), _free_port__visibility_bugfixes_w1_w5(), _free_port__visibility_bugfixes_w1_w5()
-        while len({admin_port, static_port, pub_port}) < 3:
-            admin_port, static_port, pub_port = _free_port__visibility_bugfixes_w1_w5(), _free_port__visibility_bugfixes_w1_w5(), _free_port__visibility_bugfixes_w1_w5()
+        admin_port, static_port, pub_port = free_loopback_ports(3)
         site = tmp_path / "site"
         site.mkdir()
         (site / "index.html").write_text("STATIC_OK", encoding="utf-8")
@@ -3914,9 +3922,9 @@ def test_w04_real_isolated_caddy_no_alias_public_and_revoke_closes_old_port(
             }
         )
         proc = subprocess.Popen(
-            ["caddy", "run", "--config", str(main), "--adapter", "caddyfile"],
+            [binary, "run", "--config", str(main), "--adapter", "caddyfile"],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             env=env,
         )
         deadline = time.monotonic() + 8
@@ -4010,8 +4018,9 @@ def test_workspace_uri_and_pending_operation_identity(tmp_path):
     ws, reg = _new_ws(tmp_path, "路径 #1%20")
     try:
         assert classify_workspace(ws.root) == "current"
-        with pytest.raises(VisibilityBlockedError, match="不在 registry"):
+        with pytest.raises(VisibilityBlockedError, match="不存在") as missing:
             preview_instance_policy(reg, "missing", {"private": []})
+        assert getattr(missing.value, "code", None) == "not_found"
         _seed__visibility_bugfixes_w1_w5(reg, ws, "demo")
         old = get_instance_state(reg, "demo")["identity"]
         create_operation(reg, operation_id="stale", kind="change", payload={},
@@ -4642,17 +4651,15 @@ def test_round3_bug10_rollback_probes_use_rollback_plan_not_withdrawn_port(
 
 
 def test_round3_bug10_withdrawn_listener_verification_detects_open_socket(tmp_path: Path) -> None:
-    plan = compile_route_plan("ws", [_route_entry("new", "new", 28083, 21002)])
     empty = RoutePlan(workspace_id="ws", routes=())
-    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try:
-        server.bind(("127.0.0.1", 28083))
+    # 全量门禁和 W12 证据子进程可能同时核验撤回，监听端口须由各自的套接字持有。
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+        server.bind(("127.0.0.1", 0))
+        port = server.getsockname()[1]
+        plan = compile_route_plan("ws", [_route_entry("new", "new", port, 21002)])
         server.listen(1)
         open_ports = _withdrawn_listeners_still_open(None, plan, empty, timeout=0.2)
-        assert "127.0.0.1:28083" in open_ports
-    finally:
-        server.close()
+        assert f"127.0.0.1:{port}" in open_ports
     assert _withdrawn_listeners_still_open(None, plan, empty, timeout=0.2) == []
 
 
@@ -4686,9 +4693,12 @@ def test_round3_bug10_adapter_rollback_never_claims_unknown_success(tmp_path: Pa
         adapter.rollback_visibility({"operation_id": "op2"})
 
 
-def test_round3_bug11_runtime_verification_rejects_swapped_alias_upstreams(tmp_path: Path) -> None:
-    if shutil.which("caddy") is None:
-        pytest.skip("caddy not installed")
+@requires_caddy
+def test_round3_bug11_runtime_verification_rejects_swapped_alias_upstreams(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary = caddy_binary()
+    assert binary is not None
     plan = compile_route_plan(
         "ws",
         [
@@ -4699,7 +4709,7 @@ def test_round3_bug11_runtime_verification_rejects_swapped_alias_upstreams(tmp_p
     caddyfile = tmp_path / "Caddyfile"
     caddyfile.write_text(render_plan_config(plan, admin_port=2019), encoding="utf-8")
     adapted = subprocess.run(
-        ["caddy", "adapt", "--config", str(caddyfile), "--adapter", "caddyfile"],
+        [binary, "adapt", "--config", str(caddyfile), "--adapter", "caddyfile"],
         capture_output=True,
         text=True,
         check=True,
@@ -4757,15 +4767,13 @@ def _start_http(handler: type[BaseHTTPRequestHandler]) -> tuple[ThreadingHTTPSer
 
 @pytest.fixture()
 def isolated_management_caddy(tmp_path, monkeypatch):
-    if shutil.which("caddy") is None:
-        pytest.skip("caddy not installed")
+    if caddy_binary() is None:
+        pytest.skip("需要 caddy 可执行文件（PATH 或 LWA_TEST_CADDY）做真实隔离网关")
+    binary = isolated_adapter_binary(monkeypatch)
     ws = Workspace(tmp_path / "ws")
     ws.ensure_workspace_dirs()
     ws.config_path.write_text(new_workspace_config_text(), encoding="utf-8")
-    chosen: set[int] = set()
-    while len(chosen) < 3:
-        chosen.add(_free_port__visibility_round3_bugfixes())
-    mgmt_port, upstream_port, admin_port = sorted(chosen)
+    mgmt_port, upstream_port, admin_port = free_loopback_ports(3)
     route_plan = compile_route_plan(
         "ws-real",
         [
@@ -4810,7 +4818,7 @@ def isolated_management_caddy(tmp_path, monkeypatch):
     proc: subprocess.Popen[bytes] | None = None
     try:
         proc = subprocess.Popen(
-            ["caddy", "run", "--config", str(main), "--adapter", "caddyfile"],
+            [binary, "run", "--config", str(main), "--adapter", "caddyfile"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             env=env,
@@ -5430,17 +5438,20 @@ def test_rollback_probes_retain_management_health_probe() -> None:
 # ---- 2. 路由渲染：local 无 Host、管理未授权 Host 403、私网 HTTPS 证书 subjects -
 
 
-@pytest.mark.skipif(shutil.which("caddy") is None, reason="caddy not installed")
+@requires_caddy
 def test_round4_rendered_routes_adapt_for_local_management_and_private_https(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    binary = caddy_binary()
+    assert binary is not None
+
     def _adapt(entries: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
         plan = compile_route_plan("ws", entries)
         text = render_plan_config(plan)
         caddyfile = tmp_path / f"Caddyfile-{len(text)}"
         caddyfile.write_text(text, encoding="utf-8")
         adapted = subprocess.run(
-            ["caddy", "adapt", "--config", str(caddyfile), "--adapter", "caddyfile"],
+            [binary, "adapt", "--config", str(caddyfile), "--adapter", "caddyfile"],
             capture_output=True,
             text=True,
             check=True,
@@ -5529,17 +5540,17 @@ def test_round4_rendered_routes_adapt_for_local_management_and_private_https(
     assert any("192.168.1.10" in (policy.get("subjects") or []) for policy in management_policies)
 
 
-@pytest.mark.skipif(shutil.which("caddy") is None, reason="caddy not installed")
-def test_round4_real_isolated_caddy_rendering_behaviors(tmp_path: Path) -> None:
+@requires_caddy
+def test_round4_real_isolated_caddy_rendering_behaviors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     if os.environ.get("LWA_PYTEST_ALLOW_CADDY_ADMIN") == "1":
         pytest.skip("隔离测试自行控制随机 admin 端口")
+    binary = isolated_adapter_binary(monkeypatch)
     upstream, upstream_port = _start_upstream__visibility_round4_bugfixes()
     proc: subprocess.Popen[bytes] | None = None
     try:
-        ports: set[int] = set()
-        while len(ports) < 4:
-            ports.add(_free_port__visibility_round4_bugfixes())
-        admin_port, local_port, private_port, management_port = sorted(ports)
+        admin_port, local_port, private_port, management_port = free_loopback_ports(4)
         root = tmp_path / "site"
         root.mkdir()
         (root / "index.html").write_text("STATIC_FILE_OK", encoding="utf-8")
@@ -5605,7 +5616,7 @@ def test_round4_real_isolated_caddy_rendering_behaviors(tmp_path: Path) -> None:
             }
         )
         proc = subprocess.Popen(
-            ["caddy", "run", "--config", str(main), "--adapter", "caddyfile"],
+            [binary, "run", "--config", str(main), "--adapter", "caddyfile"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             env=env,
@@ -5897,6 +5908,7 @@ def test_rollback_builtin_new_model_skips_caddy_route_sync(
     ws = Workspace(root)
     cfg = Config(
         staticGateway="builtin",
+        instanceBindHost="127.0.0.1",
         portPool=PortPool(start=21000, end=21050),
         visibility=default_workspace_visibility(),
     )
@@ -5918,14 +5930,18 @@ def test_rollback_builtin_new_model_skips_caddy_route_sync(
 
         docker_dir = ws.app_docker("demo")
         docker_dir.mkdir(parents=True, exist_ok=True)
-        (docker_dir / "compose.yaml").write_text("services:\n  app:\n    image: current\n")
+        (docker_dir / "compose.yaml").write_text(
+            "services:\n  app:\n    image: current\n    ports:\n      - \"127.0.0.1:21001:80\"\n"
+        )
         (docker_dir / "Dockerfile").write_text("FROM x\n")
         (docker_dir / ".env").write_text("A=1\n")
         b1 = reg.add_build("demo", status="running")
         reg.finish_build(b1, status="success")
         snap = docker_dir / "builds" / str(b1)
         snap.mkdir(parents=True)
-        (snap / "compose.yaml").write_text("services:\n  app:\n    image: old\n")
+        (snap / "compose.yaml").write_text(
+            "services:\n  app:\n    image: old\n    ports:\n      - \"127.0.0.1:21001:80\"\n"
+        )
         (snap / "Dockerfile").write_text("FROM x\n")
         (snap / ".env").write_text("A=1\n")
         reg.record_build_artifacts(

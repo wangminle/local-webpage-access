@@ -1,4 +1,4 @@
-# 常见问题与排障（WBS-30.09）
+# 常见问题与排障
 
 ## 快速排障入口
 
@@ -19,10 +19,10 @@ lwa setup --full --resume          # 重登后继续验收（exit 2 时）
 
 | 档位 | 命令 | 行为 |
 | --- | --- | --- |
-| default（缺省） | `lwa setup` / `lwa init` | 检测+指引；缺 Docker 时 TTY 可询问是否跑内置脚本；`setup` 无需工作区 |
+| default（缺省） | `lwa setup` / `lwa init` | 检测+指引；缺 Caddy 时交互询问（默认回车安装；`--install-caddy` / `--no-install-caddy` 显式选择，只装 Caddy 不触发 Full）；缺 Docker 时 TTY 可询问是否跑内置脚本（默认否）；`setup` 无需工作区 |
 | full | `lwa setup --full` / `lwa init --full` | 安装 Caddy/Docker/Compose，并验收 Full 能力闭环（见下）；**需已初始化工作区**；非 TTY 必须 `--yes` |
 
-`--default` 与 `--full` 互斥。内置脚本覆盖 macOS / Ubuntu LTS（22.04/24.04/26.04）/ Debian Stable（12/13）/ Fedora（43/44）（含 WSL2）。**Windows 原生不受支持**——请在 WSL2 内安装运行。详见 [运维手册 · 宿主机装配](operations-playbook.md#零宿主机装配imp-031032033) 与 [已知限制](known-limitations.md)。
+`--default` 与 `--full` 互斥。默认推荐流程安装 Caddy 采用保留模式：已有 active/enabled 的系统 `caddy.service` 时停止安装，不会擅自停用/接管；Full Profile 才会停用冲突系统服务。default 链中跳过后可执行 `lwa setup --install-caddy` 补装，或在已有工作区用 `lwa gateway switch caddy` 切换。内置脚本覆盖 macOS / Ubuntu LTS（22.04/24.04/26.04）/ Debian Stable（12/13）/ Fedora（43/44）（含 WSL2）。**Windows 原生不受支持**——请在 WSL2 内安装运行。详见 [运维手册 · 宿主机装配](operations-playbook.md#零宿主机装配imp-031032033) 与 [已知限制](known-limitations.md)。
 
 遇到问题时，第一步永远是：
 
@@ -845,10 +845,10 @@ token 存在工作区 `run/manager-token.json`。删除该文件后 `lwa manager
 ### 管理页打不开 / 401
 
 * 确认端口未被占用：`lwa doctor` 的 port_pool 检查**排除** lwa 自用端口（`managerPort`、`staticGatewayPort`、registry 已分配 hostPort），只报外部冲突；管理页端口请单独用 `ss`/`lsof` 或 `lwa manager status` 核对。
-* **本机** `http://127.0.0.1:17800/` 免 token；**局域网**访问须带有效 Bearer token。
+* **本机** `http://127.0.0.1:17800/` 读请求（GET/HEAD/OPTIONS）免 token，任何写请求仍须带管理 token；**局域网/Tailscale** 访问须先授权管理面范围并启用内部 HTTPS，同时携带有效 Bearer token。
 * **V0.7.0 / IMP-046**：token 默认每 168h 自动轮换，旧 token 立即失效。本机执行 `lwa manager token`（或 `--json`）取新 token；也可用 `managerTokenRotateHours` 调整周期。详见 [管理页 · Token 自动轮换](manager-page.md#token-自动轮换imp-046)。
 * 确认 token 正确（复制时勿带前后空格）。
-* 若绑定到 `0.0.0.0` 但无 token，启动会被 `validate_manager_binding` 拒绝。
+* 新工作区模板固定 `managerHost: 127.0.0.1`，不会默认绑定 `0.0.0.0`；旧模型若显式绑定 `0.0.0.0` 且无 token，启动会被 `validate_manager_binding` 拒绝。
 
 ### 管理页状态与 CLI 不一致
 
@@ -919,7 +919,7 @@ curl -X POST http://127.0.0.1:17800/api/instances/<id>/update-from-dir \
 * 看 `lwa status` 是否标明「仅 Windows 宿主可达」，以及 `lwa doctor` 的 `wsl_lan_exposure` / `--json` 里的 `wslNetwork`。
 * `lanAddressStale=false` 只表示地址没漂，**不能**证明局域网已通。
 * LWA **不会**自动改 portproxy 或防火墙。缺少转发时 doctor 会给出供管理员审阅的命令；有转发也只标「候选」，最终须用另一台设备打开 Windows 局域网 IP。独立设备验证后用 `lwa access record-observation <ID> --vantage lan-client --protocol <http或https> --evidence <content-match或page> --status <状态码> --url <实际访问的完整地址>` 记录；`lwa access review` 的本机探活不能升格为外部已验证。网络变了，或后来改了 HTTPS/端口/路径，旧记录会失效，但不会在重启或重建时被删掉。
-* 管理页经 Windows 转发访问时仍须带 token；本机 `127.0.0.1` 才免 token。详见 [已知限制 · LAN 访问与防火墙](known-limitations.md#lan-访问与防火墙)。
+* 管理页经 Windows 转发访问时仍须带 token；本机 `127.0.0.1` 仅读请求免 token，写请求仍须携带管理 token（WSL NAT 模式下回环读亦不免 token）。详见 [已知限制 · LAN 访问与防火墙](known-limitations.md#lan-访问与防火墙)。
 
 记录外部验证时，请用 `--url` 填写实际访问的完整 HTTP(S) 地址。只有协议、主机、端口、
 路径与当前候选入口一致、网络指纹未变且独立设备返回成功时，才能标为外部已验证。
@@ -928,7 +928,7 @@ curl -X POST http://127.0.0.1:17800/api/instances/<id>/update-from-dir \
 
 ### 别名入口白屏（页面空白 / 资源空 200 或 404）
 
-经路径别名访问白屏，但端口直连 `http://<LAN-IP>:<hostPort>/` 正常。明文入口默认 `http://<LAN-IP>:8080/<alias>/`；`gatewayTls: internal` 时改为 `https://<LAN-IP>:8443/<alias>/`（见下「如何开启 HTTPS」）。
+经路径别名访问白屏（新模型须先为该实例授权私网范围；本机可用 `http://127.0.0.1:8080/<alias>/` 或 `https://127.0.0.1:8443/<alias>/` 自查）。旧模型端口直连 `http://<LAN-IP>:<hostPort>/` 正常而别名白屏时，明文入口 `http://<LAN-IP>:8080/<alias>/`；`gatewayTls: internal` 时改为 `https://<LAN-IP>:8443/<alias>/`（见下「如何开启 HTTPS」）。
 
 * **根因 A — SPA 绝对路径（IMP-023 / IMP-055）**：Vite/Vue/React 等构建产物若用默认 `base: '/'`，HTML 里是 `/assets/app.js`（绝对）。别名 `/<alias>/` 是子路径，绝对路径会绕过别名打到入口根，常见结果是**空 200**、**404**，或被 SPA/回落页吃成 **200 + text/html** -> JS 无法执行 -> 白屏。同样地，前端 API 客户端若用绝对 `/api/v1`，也会打到入口根而非后端。
   * **设别名时拦截**：`lwa alias set` / 管理页设别名时，对 **shared-static 与 docker-compose** 实例均跑守卫；若检出绝对 `src`/`href`，会直接失败并提示改造步骤（探不到入口时不拦但提示「未验证入口 HTML」）。
@@ -944,7 +944,7 @@ curl -X POST http://127.0.0.1:17800/api/instances/<id>/update-from-dir \
     - Vue Router：`createWebHistory(import.meta.env.BASE_URL)`
     - 前端 API 客户端：从 `import.meta.env.BASE_URL` 派生请求路径（如 `/<alias>/api/v1`）
     - `base: './'` 可消除绝对资源路径但**不推荐作为最终方案**（Router/API 仍需跟 `BASE_URL`）
-    - 若无源码或无法重建（C 类），请继续用 hostPort 端口直达
+    - 若无源码或无法重建（C 类），旧模型可继续用 hostPort 端口直达；新模型可改用受限网关为其分配的专用入口端口（仍受私网范围授权），不要将实例后端 hostPort 暴露到 LAN
   * `lwa access review --rebuild-if-needed` 可自动检出静态资源错位并重建命中实例（但 API 路径错位需应用侧改造，rebuild 无法自动修复）。
 
 * **根因 B — 浏览器缓存了旧 HTML**：产物已重建为相对路径，但浏览器仍用重建前的旧 HTML（绝对路径 + 旧 hash）→ 同样白屏。重启 lwa / 网关无效（服务端已正确，问题在客户端缓存）。
@@ -958,8 +958,8 @@ curl -X POST http://127.0.0.1:17800/api/instances/<id>/update-from-dir \
 
 应用经 lwa 暴露后，**能否看到真实客户端 IP 取决于访问路径**，写应用时请按以下约定处理：
 
-* **经 :8080 别名入口（Caddy 反代，`http://<LAN-IP>:8080/<alias>/`）**：Caddy `reverse_proxy` 默认注入 `X-Forwarded-For` / `X-Forwarded-Proto` / `X-Forwarded-Host`；lwa 别名片段额外显式注入 `X-Real-IP`（issue #9）。应用应优先读 `X-Forwarded-For`（取第一个值）或 `X-Real-IP` 判断来源（本机 / 局域网），不要直接用 socket 对端地址——那永远是 Caddy 回环 `127.0.0.1`。
-* **直连 hostPort 端口（`http://<LAN-IP>:<hostPort>/`）**：该路径不经过任何 lwa 代理，流量经 Docker NAT 进容器，应用看到的对端 IP 是 **Docker 网桥地址**（默认 `172.17.0.0/16` 段内；compose 项目网络由 Docker 另行分配），且**没有任何代理头**。这是 Docker NAT 的固有限制，lwa 无法修改。应用不应假设直连路径能看到真实客户端 IP。
+* **经网关入口（Caddy 反代，例如 `http://<LAN-IP>:8080/<alias>/`、`https://<LAN-IP>:8443/<alias>/` 或授权的专用入口端口）**：Caddy `reverse_proxy` 默认注入 `X-Forwarded-For` / `X-Forwarded-Proto` / `X-Forwarded-Host`；lwa 别名片段额外显式注入 `X-Real-IP`（issue #9）。应用应优先读 `X-Forwarded-For`（取第一个值）或 `X-Real-IP` 判断来源（本机 / 局域网），不要直接用 socket 对端地址——那永远是 Caddy 回环 `127.0.0.1`。
+* **直连 hostPort 端口（`http://<LAN-IP>:<hostPort>/`）**：仅旧模型/旧工作区可能出现该 LAN 直连路径，不经过 lwa 代理，流量经 Docker NAT 进容器，应用看到的对端 IP 是 **Docker 网桥地址**（默认 `172.17.0.0/16` 段内），且**没有任何代理头**。新模型实例后端固定只监听回环，LAN/Tailscale/公网访问均须经授权网关入口或专用入口，不要计划直连后端 hostPort。
 * **builtin 网关**：是纯静态服务（`python -m http.server`），不做反代，不涉及转发头。
 
 自查示例：`curl -s -H 'X-Debug: 1' http://127.0.0.1:8080/<alias>/` 并在应用侧打印请求头，确认 `X-Real-IP` 为调用方真实地址。
@@ -1016,7 +1016,8 @@ V0.9.0 起在 **Caddy** 网关下设置 `gatewayTls: internal`，别名走 `http
 
 * 关键数据：每个实例的 `apps/<id>/data/`（SQLite 等）。
 * 元数据：`apps/<id>/local-web.json` 与 `registry/local-web.db`。
-* 冷备份：`stop` 所有实例后直接打包整个工作区目录。
+* 冷备份：`stop` 所有实例后直接打包整个工作区目录（确认无活动 SQLite WAL/写事务）。
+* 升级与降级限制：升级到可见范围新模型（SQLite schema v8 → v9）前务必先备份；已迁移工作区不可直接回退给旧版本程序读取，如需降级须按快照整套恢复，详见本文末「[升级后还能降级到旧版吗？](#升级后还能降级到旧版吗)」与 [已知限制 · 升级路径](known-limitations.md#升级路径)。
 
 ### 如何做 LWA 工作区迁移（改名 / 搬目录）
 
@@ -1099,4 +1100,10 @@ Python 容器若源码含 `frontend/`（或 `web/`、`client/`）的 `package.js
 
 **我改了配置，为什么外部还打不开？** LWA 只报告自身配置、路由与监听能确认的状态，不探测上层代理/外部网络，也不宣告公网必达；请按 `lwa doctor` 的提示排查自身网关，再由运维核对代理/DNS/防火墙/隧道。
 
-**如何回滚旧工作区迁移？** 先用 `lwa workspace visibility-migrate-preview --json` 查看状态；恢复用 `visibility-migrate-restore --confirm-old-ports-reopen`，它按一致快照恢复且不自动启动旧服务。
+**如何回滚旧工作区迁移？** 先用 `lwa workspace visibility-migrate-preview --json` 查看状态；恢复用 `lwa workspace visibility-migrate-restore --confirm-old-ports-reopen`，它按一致快照恢复且不自动启动旧服务，并会重新打开旧端口，须确认外部访问策略。
+
+**升级后还能降级到旧版吗？** 不能直接降级。新模型把 registry 从 schema v8 升到 v9，旧版程序读不了新库；必须先停服务并整套恢复升级前备份（`local-web.yml`、`registry/`、`apps/<id>/data/`、`run/`），只回退代码会损坏工作区。迁移工具也不会托管或自动清理外部代理配置。
+
+**撤回后为什么还显示「已撤回，待释放保留」？** 这是 `retracted_reserved`：公网路由已撤，但旧端口/别名仍在保留记录中，防止被其他实例复用。确认旧监听关闭、无活跃连接、后端不再暴露且外部映射已解除后，用 `lwa access release-reservation`（别名用 `--alias`，可配 `--family ipv4|ipv6`）显式释放；证据不全时保持保留。
+
+**本机管理页为什么写操作要 token？** 本机读（GET/HEAD/OPTIONS）仍免 token，但回环写请求若只凭可伪造的 `Origin`/`Sec-Fetch-Site` 就能放行，本机进程可绕过 Agent 凭据隔离调用管理写接口。现在所有管理写请求都必须带当前 token（`lwa manager token`），管理页首次写入会提示输入。

@@ -61,7 +61,7 @@ fi
 
 echo "gate: python = ${PY[*]} ($("${PY[@]}" -c 'import sys; print(sys.version.split()[0])'))"
 if [[ -n "${LWA_TEST_CADDY:-}" ]]; then
-    echo "gate: caddy  = $LWA_TEST_CADDY（LWA_TEST_CADDY）"
+    echo "gate: caddy  = ${LWA_TEST_CADDY}（LWA_TEST_CADDY）"
 elif command -v caddy >/dev/null 2>&1; then
     echo "gate: caddy  = $(command -v caddy)"
 else
@@ -69,6 +69,26 @@ else
 fi
 if "${PY[@]}" -c 'import playwright.sync_api' >/dev/null 2>&1; then
     echo "gate: playwright = 可用（将执行真实浏览器回归）"
+    if [[ "${LWA_GATE_REQUIRE_PLAYWRIGHT:-0}" == "1" ]]; then
+        if ! "${PY[@]}" - <<'PY'
+import sys
+
+try:
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(channel="chrome", headless=True)
+        browser.close()
+except Exception as exc:  # noqa: BLE001
+    print(f"playwright chrome preflight failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+    sys.exit(1)
+PY
+        then
+            echo "gate: LWA_GATE_REQUIRE_PLAYWRIGHT=1 且无法启动 Chrome（channel=chrome），阻断门禁" >&2
+            exit 1
+        fi
+        echo "gate: LWA_GATE_REQUIRE_PLAYWRIGHT=1 已确认 Chrome 可启动"
+    fi
 else
     echo "gate: playwright = 未找到 —— 真实浏览器回归将跳过（可用 LWA_GATE_PYTHON=python3 或设 LWA_GATE_REQUIRE_PLAYWRIGHT=1 强制检查）"
     if [[ "${LWA_GATE_REQUIRE_PLAYWRIGHT:-0}" == "1" ]]; then
@@ -97,20 +117,41 @@ run_step() {
 
 # ---- pytest 并行参数 -----------------------------------------------------------
 PYTEST_PAR=()
+PYTEST_SERIAL_EVIDENCE=()
 JOBS="${LWA_GATE_JOBS:-5}"
 if [[ "$JOBS" != "0" && "$JOBS" != "1" ]]; then
     if "${PY[@]}" -c 'import xdist' >/dev/null 2>&1; then
         PYTEST_PAR=(-n "$JOBS" --dist loadgroup)
         echo "gate: pytest 并行 = -n $JOBS --dist loadgroup（LWA_GATE_JOBS=1 可强制串行）"
+        # 这两条用例会在子进程重跑全部 W12 证据节点（含真实浏览器/固定端口），
+        # 并行阶段统一排除（避免与外层 worker 重叠）；无过滤参数时并行结束后自动串行补跑。
+        _SERIAL_NODES=(
+            "tests/scripts/test_visibility_acceptance.py::test_acceptance_scenario_evidence_actually_passes_this_run"
+            "tests/scripts/test_visibility_acceptance.py::test_acceptance_checkpoint_is_current_and_traceable"
+        )
+        for _node in "${_SERIAL_NODES[@]}"; do
+            PYTEST_PAR+=(--deselect "$_node")
+        done
+        if [[ $# -eq 0 ]]; then
+            PYTEST_SERIAL_EVIDENCE=("${_SERIAL_NODES[@]}")
+        fi
     else
         echo "gate: 未安装 pytest-xdist —— pytest 串行执行（uv sync --extra dev 可启用并行）"
     fi
 else
-    echo "gate: pytest 串行（LWA_GATE_JOBS=$JOBS）"
+    echo "gate: pytest 串行（LWA_GATE_JOBS=${JOBS}）"
 fi
 
 run_step "ruff" "${PY[@]}" -m ruff check src tests
-run_step "pytest" env LC_ALL=C LANG=C "${PY[@]}" -m pytest "${PYTEST_PAR[@]}" "$@"
+# Bash 3.2 在 set -u + LC_ALL=C 下展开空数组会报 unbound variable；按是否有参数分支调用。
+if [[ ${#PYTEST_PAR[@]} -gt 0 ]]; then
+    run_step "pytest" env LC_ALL=C LANG=C "${PY[@]}" -m pytest "${PYTEST_PAR[@]}" "$@"
+    if [[ ${#PYTEST_SERIAL_EVIDENCE[@]} -gt 0 ]]; then
+        run_step "pytest-acceptance-serial" env LC_ALL=C LANG=C "${PY[@]}" -m pytest -p no:xdist "${PYTEST_SERIAL_EVIDENCE[@]}"
+    fi
+else
+    run_step "pytest" env LC_ALL=C LANG=C "${PY[@]}" -m pytest "$@"
+fi
 run_step "diff-check(工作区)" git diff --check
 run_step "diff-check(暂存区)" git diff --cached --check
 

@@ -85,6 +85,8 @@ def visibility_error_status(exc: Exception) -> int:
         return status.HTTP_500_INTERNAL_SERVER_ERROR
     if _is_old_workspace_exception(exc):
         return status.HTTP_409_CONFLICT
+    if str(getattr(exc, "code", "") or "") == "not_found":
+        return status.HTTP_404_NOT_FOUND
     if isinstance(exc, sqlite3.OperationalError) and "no such table" in str(exc).lower():
         return status.HTTP_409_CONFLICT
     code = str(getattr(exc, "code", "") or "")
@@ -496,6 +498,7 @@ _REVOKE_ALLOWED_FIELDS = frozenset(
         "expected_revision",
         "operationId",
         "operation_id",
+        "alias",
     }
 )
 
@@ -1085,6 +1088,7 @@ def register_visibility_routes(app: Any, api: Any) -> None:
             expected_revision = _optional_revision(body)
             operation_id = _optional_operation_id(body)
             digest = _digest_from_body(body)
+            alias = _optional_alias(body)
             _require_new_workspace(config)
             gateway = _api_gateway(ws, config)
             if body.get("preview") or body.get("previewOnly") or body.get("preview_only"):
@@ -1095,6 +1099,7 @@ def register_visibility_routes(app: Any, api: Any) -> None:
                     config=config,
                     gateway=gateway,
                     expected_revision=expected_revision,
+                    alias=alias,
                 )
                 return {"ok": True, "preview": preview}
             result = await run_in_threadpool(
@@ -1108,6 +1113,7 @@ def register_visibility_routes(app: Any, api: Any) -> None:
                 config=config,
                 expected_revision=expected_revision,
                 operation_id=operation_id,
+                alias=alias,
             )
             try:
                 from local_webpage_access.manager_api import refresh_visibility_runtime_state
@@ -1265,6 +1271,8 @@ def register_visibility_routes(app: Any, api: Any) -> None:
             body = await _body(request)
             ws, config, _ = _state(strict=True)
             private = _parse_defaults_body(body)
+            if body.get("private") is None:
+                private = list(config.visibility.applicationDefault.private)
             _optional_operation_id(body)
             _digest_from_body(body)
             expected_revision = _optional_revision(body)
@@ -1295,6 +1303,8 @@ def register_visibility_routes(app: Any, api: Any) -> None:
             body = await _body(request)
             ws, config, registry = _state(strict=True)
             private = _parse_defaults_body(body)
+            if body.get("private") is None:
+                private = list(config.visibility.applicationDefault.private)
             operation_id = _optional_operation_id(body)
             digest = _digest_from_body(body)
             expected_revision = _optional_revision(body)

@@ -226,7 +226,7 @@ def save_workspace_visibility(
     现有摘要不匹配则抛 ``VisibilityConflictError``，不覆盖其他设置。
     """
     from local_webpage_access.atomic_io import atomic_write_text
-    from local_webpage_access.config import Config, example_config_text
+    from local_webpage_access.config import Config, new_workspace_config_text
     from local_webpage_access.visibility_policy import (
         VisibilityConflictError,
         digest_payload,
@@ -240,7 +240,7 @@ def save_workspace_visibility(
         try:
             text = path.read_text(encoding="utf-8") if path.exists() else ""
             if not text.strip():
-                text = example_config_text()
+                text = new_workspace_config_text()
             data = yaml.safe_load(text) or {}
             if not isinstance(data, dict):
                 raise ConfigError("可见范围保存失败：配置顶层须为 YAML 映射")

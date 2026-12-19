@@ -1066,23 +1066,68 @@ def _refresh_backend_capability_once(
 
 
 def _persist_full_config(workspace_root: Path, service_user: str, *, ready: bool) -> None:
-    """把 profile/serviceUser 写回 local-web.yml（平滑，不破坏其它字段）。"""
+    """把 profile/serviceUser 写回 local-web.yml（锁内保格式，不丢注释）。"""
     try:
-        from local_webpage_access.config import load_config
+        import json
+
+        import yaml
+
+        from local_webpage_access.atomic_io import atomic_write_text
+        from local_webpage_access.config import Config
+        from local_webpage_access.config_edit import (
+            compose_mapping,
+            config_save_lock,
+            mapping_pair,
+        )
         from local_webpage_access.paths import Workspace
 
         ws = Workspace(workspace_root)
-        cfg = load_config(ws)
-        # BUG-305：只有完整能力验收通过后才把运行配置提升为 full。
-        # 安装失败/待刷新仍由 full-setup-state.json 记录恢复信息，不能让日常
-        # builtin 路径提前进入严格模式而失去自愈入口。
+        updates: dict[str, object] = {"serviceUser": service_user}
         if ready:
-            cfg.profile = "full"
-        cfg.serviceUser = service_user
-        if ready and cfg.staticGateway == "builtin":
-            # Full ready 仍尊重用户显式 builtin；能力验收已在上层处理
-            pass
-        cfg.save(ws.config_path)
+            # BUG-305：只有完整能力验收通过后才把运行配置提升为 full。
+            updates["profile"] = "full"
+        path = ws.config_path
+        with config_save_lock(path):
+            text = path.read_text(encoding="utf-8") if path.exists() else ""
+            raw = yaml.safe_load(text) or {}
+            if not isinstance(raw, dict):
+                raise ValueError("local-web.yml 顶层须为映射")
+            data = dict(raw)
+            data.update(updates)
+            cfg = Config.from_dict(data)
+            if not isinstance(cfg, Config):
+                raise ValueError("配置校验失败")
+            root_node = compose_mapping(text) if text.strip() else None
+            if root_node is None or root_node.flow_style:
+                updated = yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
+            else:
+                updated = text
+                # 所有区间都取原始 root_node 的偏移；必须从后往前替换，
+                # 否则前一个键改写长度后会令后续偏移漂移并切错 YAML。
+                replacements: list[tuple[int, int, str]] = []
+                appends: list[tuple[str, str]] = []
+                for key, value in updates.items():
+                    pair = mapping_pair(root_node, key)
+                    rendered = json.dumps(value, ensure_ascii=False)
+                    if pair is None:
+                        appends.append((key, rendered))
+                    else:
+                        _key_node, value_node = pair
+                        replacements.append(
+                            (value_node.start_mark.index, value_node.end_mark.index, rendered)
+                        )
+                for start, end, rendered in sorted(replacements, reverse=True):
+                    updated = updated[:start] + rendered + updated[end:]
+                if appends:
+                    if not updated.endswith("\n"):
+                        updated += "\n"
+                    for key, rendered in appends:
+                        updated += f"{key}: {rendered}\n"
+            # 写前复核最终 YAML 可加载且字段生效。
+            check = Config.from_dict(yaml.safe_load(updated) or {})
+            if ready and check.profile != data.get("profile"):
+                raise ValueError("profile 写回校验不一致")
+            atomic_write_text(path, updated)
     except Exception as exc:  # noqa: BLE001
         import logging
 

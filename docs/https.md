@@ -1,7 +1,7 @@
 # HTTPS 传输加密（gatewayTls）
 
-> 适用版本：V0.10.11（HTTPS 自 V0.9.0 起；V0.9.1 起 LAN IP 漂移会重载在线 Caddy 的 TLS 站点绑定）。
-> 目标：保护 LAN 管理凭据与应用登录的传输安全——明文只存在于回环。
+> 适用版本：V0.10.12（HTTPS 自 V0.9.0 起；V0.9.1 起 LAN IP 漂移会重载在线 Caddy 的 TLS 站点绑定）。
+> 目标：为已授权的私网入口提供 HTTPS。公网专用入口的协议和加密方式见文末。
 
 ## 1. 支持矩阵
 
@@ -13,6 +13,8 @@
 
 TLS 失败（证书损坏、端口被占、验证不通过）时 `lwa gateway on` **显式报错，绝不静默回退明文**。
 
+> **新模型边界**：新工作区模板（`lwa init` / `new_workspace_config_text()`）默认 `managerHost: 127.0.0.1` 与 `instanceBindHost: 127.0.0.1`，要求实例后端始终只监听回环。旧配置中的 `instanceBindHost: 0.0.0.0`（以及 manager 通配监听）仅适用于旧模型/旧工作区；新模型管理面与实例均不开放全网直连，不要为 LAN 访问改回 `0.0.0.0`，应使用可见范围私网授权、管理面范围与受限网关路由（见 §5 与[安全边界](security-boundary.md)）。
+
 ## 2. 开启步骤
 
 `local-web.yml`：
@@ -23,27 +25,24 @@ gatewayTls: internal      # off（现状，明文）| internal
 gatewayTlsPort: 8443      # HTTPS 别名入口
 managerTlsPort: 9443      # 管理面独立 HTTPS origin（不是同源 /manager/ 路径）
 # gatewayPlainPort: 8080  # 可选保留明文入口——非安全边界，默认不设（关闭）
-instanceBindHost: 0.0.0.0 # 建议收敛为 127.0.0.1（见 §5）
+# 新工作区模板固定为 127.0.0.1；仅旧模型在确需实例直连时才使用 0.0.0.0
+instanceBindHost: 127.0.0.1
 ```
 
 然后：
 
 ```bash
 lwa gateway on            # 首次启动会初始化 internal CA 并签发证书
-lwa manager on            # manager 自动收敛为仅回环监听（LAN 经 :9443 反代）
+lwa manager on            # 启动本机管理服务，远程管理还需单独授权
 lwa ca export             # 导出根证书 + SHA-256 指纹 + 各平台安装指引
 lwa doctor                # gateway_tls 检查项：根证书/https 验证/明文收敛
 ```
 
-访问地址变为：
+**启用 HTTPS 不会自动授予 LAN 或 Tailscale 访问权限。** 新工作区的管理页和每个应用分别授权。按[命令参考](cli-reference.md)预览、确认后，核对网关实际生效的入口。
 
-- 实例别名：`https://<LAN-IP>:8443/<alias>/`
-- 管理页：`https://<LAN-IP>:9443/`（独立端口 = 独立 origin；本机仍可 `http://127.0.0.1:17800/` 直连）
-
-本机 Tailscale 在线时，网关也覆盖该节点的 Tailscale IPv4/IPv6：可使用
-`https://<Tailscale-IP>:8443/<alias>/`，IPv6 地址需放在方括号内。管理面使用
-9443 端口，沿用同一工作区 CA 和远程鉴权规则。客户端仍需信任工作区根证书；
-Tailscale 网络加密不会代替浏览器对 HTTPS 证书的校验。
+- 执行 `lwa access show <ID> --json` 查看应用地址。别名示例为 `https://<LAN-IP>:8443/<alias>/`，无别名的根路径应用使用独立的私网网关端口。
+- 执行 `lwa manager visibility show --json` 查看管理范围。授权 LAN 并通过来源与证书检查后，默认管理入口为 `https://<LAN-IP>:9443/`。本机仍可访问 `http://127.0.0.1:17800/`。
+- Tailscale 入口还需核实组网路径。使用该入口显示的完整地址，IPv6 字面量需放在方括号内。客户端同样需要信任工作区根证书。
 
 ## 3. 客户端信任（必做）
 
@@ -61,28 +60,33 @@ curl / Agent 客户端：`curl --cacert lwa-root-ca.crt https://…`；Python：
 | 通道 | TLS 开启后 |
 | --- | --- |
 | 别名入口 :8080 | 默认关闭（除非显式设 `gatewayPlainPort`；保留时**不是安全边界**——IP 访问无 HSTS，重定向可被在径剥离） |
-| manager :17800 | 绑定强制收敛 `127.0.0.1`（LAN 经 `https://<ip>:9443/` 反代；显式 `--host` 为调试放行——仅 WARNING 提示且不收敛绑定，明文管理面会直接暴露，生产勿用） |
-| 实例直连 :18000+ | 由 `instanceBindHost` 决定（见 §5） |
+| manager :17800 | 新模型绑定强制收敛 `127.0.0.1`（显式 `--host` 除 `127.0.0.1` 外直接拒绝启动；LAN 经 `https://<ip>:9443/` 反代）；旧模型才可能使用 `0.0.0.0` 明文管理监听，仅作排障保留，生产勿用 |
+| 实例直连 :18000+ | 新模型固定 `127.0.0.1`（见 §5）；仅旧模型可由 `instanceBindHost` 决定 |
 
-回环内的明文（别名反代上游 `127.0.0.1:<hostPort>`、探活、M1 Agent stdio 桥）**保持明文**——收敛目标是"明文只存在于回环"，回环无在径攻击者。
+网关到实例后端的回环连接仍可使用 HTTP。额外开启的明文入口和公网直开端口不会因为启用内部 HTTPS 而自动加密。
 
 ## 5. 实例直连收敛（instanceBindHost）
 
 设 `127.0.0.1` 后三处同步绑定：builtin 网关 `--bind`、Caddy 站点块 `bind`、Docker 端口发布 `127.0.0.1:<host>:<container>`（IPv6 需 `::1`）。收敛后：
 
-- LAN 只剩网关入口（8443/9443）——"单入口 + 加密"；
-- `lanUrl` 的直连语义退化（直连口仅本机可达），路径别名成为唯一 LAN 入口；无别名的实例在 LAN 不可直连。`lwa access review` 在 `lanUrl` 探活失败时只报「lanUrl … 探活失败」（WARN），`lwa doctor` 的 `gateway_tls` 只说明「实例直连已收敛绑定 127.0.0.1」——两者都不会给出「设别名还是放宽绑定」的处置建议；需要 LAN 可达时请手动设别名（`lwa alias set <ID> <别名>`）或把 `instanceBindHost` 改回 `0.0.0.0`。
+- LAN 设备只能通过各自获准的网关入口访问，可能同时存在别名、管理和根路径应用端口。
+- `lanUrl` 的直连语义退化（直连口仅本机可达）。**新模型工作区保持 `instanceBindHost: 127.0.0.1`，不得改回 `0.0.0.0`**：LAN/Tailscale 访问通过可见范围私网授权与工作区 Caddy 的受限网关路由提供。有别名时设置持久别名（`lwa alias set <ID> <别名>`）并走 `/<别名>/`；无别名的根路径实例由 LWA 为其分配受限网关专用端口，不能暴露实例后端端口。授权并查看实际生效入口可用 `lwa access set <ID> --private lan --lan-network <本机子网> --preview --json`（确认后）与 `lwa access show <ID> --json`，必要时先 `lwa gateway on`。旧模型工作区才可能在 `instanceBindHost=0.0.0.0` 与别名之间取舍；已有旧工作区建议按迁移手册升级到新模型。
+- `lwa access review` 在 `lanUrl` 探活失败时只报「lanUrl … 探活失败」（WARN），`lwa doctor` 的 `gateway_tls` 只说明「实例直连已收敛绑定 127.0.0.1」——两者不会给出放宽绑定的建议；新模型请按上面的私网授权、别名或受限根路径入口排查。
 
 **Docker/防火墙注意**（官方 Docker 文档 Packet filtering and firewalls）：Docker 发布端口的流量在 iptables FORWARD 链处理，可能绕过普通 ufw 规则——收敛与否都以**实际端口扫描**为准做验收；显式 host-ip 发布（`instanceBindHost=127.0.0.1`）只绑该地址，是比防火墙规则更可靠的收敛方式。IPv6 同理：Caddy 端口通配监听双栈，Docker 显式 `127.0.0.1` 发布不会开放 v6。
 
 ## 6. 反代与鉴权语义
 
-- manager 经 `https://<ip>:9443/` 反代访问时，**远程管理强制凭据**：回环免鉴权判定会解析 X-Forwarded-For 链——LAN 客户端伪造 `Host: 127.0.0.1` 不能获得本机免 token 待遇；仅当 XFF 链全回环（本机客户端经反代）或无 XFF（直连本机）才按本机对待。
-- M1 Agent stdio 桥继续走严格回环明文 HTTP（`127.0.0.1:17800`），不受影响。
-- XFF 口径：TLS 模式下**无** X-Forwarded-For 头的回环请求视为直连本机；**带** XFF 的请求要求整链全回环才算本机——本机脚本若被中间层注入了垃圾 XFF，会失去回环 GET 免 token 豁免（按远程对待，属有意的保守方向）。
+- 新模型按管理范围、来源和入口核实访问条件。携带转发头的请求即使来自回环，也不能获得本机直连待遇。
+- 获准来源可在没有令牌时加载管理页外壳、静态资源及基础健康信息。远程业务 API 读写和本机管理写入均需有效管理令牌。详见[安全边界](security-boundary.md)。
+- Agent 的本机通道仍需独立凭据，管理面授权不会开放远程 Agent。
 - Cookie 语义：管理页凭据是 Bearer token（无 Cookie 会话），端口构成的 origin 区分用于避免与实例入口同源；如未来引入 Cookie 需重新评审（Cookie 不按端口隔离）。
 
 ## 7. LAN IP 变化与运维
+
+新模型下先执行 `lwa access refresh`，再用 `lwa access show <ID> --json` 和 `lwa manager visibility show --json` 分别核对入口。地址变化时以实际生效的路由和监听为准。证书中保留的名称不代表对应入口仍然可用。
+
+### 旧模型的地址同步与 WSL 兼容行为
 
 Tailscale HTTPS 主机同步覆盖别名和管理面两个端口。已有配置首次补齐时执行
 `lwa access refresh`，无需重建业务实例。网关使用 30 秒进程内探测缓存并串行合并
@@ -100,12 +104,14 @@ Tailscale 探测超时、权限或命令错误、控制面暂时离线时，重�
 
 **WSL NAT 的单张多 SAN 证书**：浏览器 / curl / Python 按 IP 字面量访问时不发送 SNI，Caddy 对无 SNI 连接按**连接的本地地址**选证书；经 Windows portproxy 到达 guest 的连接本地地址只会是 guest 或回环，若回环、guest、Windows IP 各签一张证书，客户端按 Windows IP 校验时永远拿到的是另一张（BUG-944）。因此只要入口地址里含有不属于 guest 的地址，LWA 就用工作区 CA 根（`run/caddy-data/caddy/pki/authorities/local/root.{crt,key}`，与 `lwa ca export` 同一根；全新工作区由 LWA 先行生成，Caddy 之后沿用）直签一张覆盖全部入口地址的叶证书，写到 `run/tls/entry/`（私钥 0600），Caddyfile 用 `tls <cert> <key>` 引用。guest IP 漂移、根证书变化或剩余有效期不足 400 天时在下一次渲染重签，并以 `caddy reload --force` 让 Caddy 重新读文件。签发依赖 guest 内的 `openssl`（Debian/Ubuntu 默认带有）；缺失或签发失败时退回逐地址 `tls internal` 并在网关日志以 `BUG-944` 字样告警——此时本机与 guest 地址仍正常，只有按 Windows IP 访问的 HTTPS 会报证书名称不匹配。非 WSL 主机（回环与 LAN IP 都是本机地址）不受影响，仍按地址逐张签发。
 
-验收清单（至少两台设备）：
+### 从至少两台设备验收
+
+以下示例假设已授权 LAN 管理和一个带别名的应用，并使用默认端口。
 
 1. 安装根证书后 `https://<ip>:8443/<alias>/` 与 `https://<ip>:9443/` 无告警；
 2. 未装证书的设备得到硬告警；
 3. 明文拒绝：`http://<ip>:8080`（默认关）、`http://<ip>:17800`（回环化）不可达；
-4. 无旁路：`instanceBindHost=127.0.0.1` 时 LAN 扫描仅剩 SSH 与 8443/9443（以实际扫描为准）；
+4. 无旁路：`instanceBindHost=127.0.0.1` 时 LAN 无法直连实例后端，实际网关监听与已授权路由逐项对应；
 5. `lwa services restart` 后 TLS 入口恢复；证书目录损坏时 gateway 启动显式报错不降级。
 
 证书更新中断后，下一次证书渲染、Caddy 启动或 reload 会先恢复完整的旧证书组，再判断是否重签；恢复后 reload 会强制重新读取证书。若恢复失败，将保留恢复记录并取消本次启动或 reload，避免加载不配对的证书和私钥。请检查工作区磁盘空间、读写权限及网关日志后重试；不要手动删除 `run/tls/entry/` 中的恢复记录。

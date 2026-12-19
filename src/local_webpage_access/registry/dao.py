@@ -115,10 +115,20 @@ class Registry:
         if not db_path.is_file():
             return False
         try:
-            uri = f"{db_path.resolve().as_uri()}?mode=ro"
             wal = db_path.with_name(db_path.name + "-wal")
-            shm = db_path.with_name(db_path.name + "-shm")
-            if wal.is_file() and wal.stat().st_size > 0 and shm.is_file() and shm.stat().st_size > 0:
+            journal = db_path.with_name(db_path.name + "-journal")
+            # 与 W09 分类一致：只要 WAL 或 journal 旁路非空（即使缺 -shm），就必须用
+            # mode=ro 读取最新提交，避免 immutable 读到旧页漏判恢复/旧库状态；
+            # 探测异常时保守取消 immutable。
+            try:
+                has_pending = (
+                    wal.is_file() and wal.stat().st_size > 0
+                ) or (
+                    journal.is_file() and journal.stat().st_size > 0
+                )
+            except OSError:
+                has_pending = True
+            if has_pending:
                 uri = f"{db_path.resolve().as_uri()}?mode=ro"
             else:
                 uri = f"{db_path.resolve().as_uri()}?mode=ro&immutable=1"
@@ -129,7 +139,8 @@ class Registry:
             finally:
                 conn.close()
         except (OSError, sqlite3.Error, TypeError, ValueError):
-            return False
+            # fail-closed：无法核实库版本时不得自动迁移/切换 WAL。
+            return True
         return 1 <= version < CURRENT_SCHEMA_VERSION
 
     def open(self, *, migrate_schema: bool | None = None) -> Registry:

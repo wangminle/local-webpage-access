@@ -18,7 +18,6 @@ from __future__ import annotations
 import contextlib
 import re
 import socket
-from pathlib import Path
 from typing import Any, Callable
 
 from local_webpage_access.config import load_config
@@ -263,49 +262,9 @@ def _route_matches_grant(route: RouteEntry, grant: dict[str, Any], identity: str
 
 
 def _redact_text(value: Any, workspace_root: str | None = None) -> Any:
-    if not isinstance(value, str):
-        return value
-    out = _PEM_BLOCK_RE.sub("[redacted-private-key]", value)
-    out = _URL_USERINFO_RE.sub(lambda m: f"{m.group(1)}***:***@", out)
-    out = _SENSITIVE_VALUE_RE.sub(
-        lambda m: (next((g for g in m.groups() if g), "") + "***"),
-        out,
-    )
-    roots: list[str] = []
-    if workspace_root:
-        raw_root = str(workspace_root)
-        if raw_root:
-            roots.append(raw_root)
-            roots.append(raw_root.replace("\\", "/"))
-            try:
-                resolved = str(Path(raw_root).resolve())
-                if resolved:
-                    roots.append(resolved)
-                alt = (
-                    resolved.replace("/private/", "/")
-                    if resolved.startswith("/private/")
-                    else f"/private{resolved}"
-                    if resolved.startswith("/")
-                    else ""
-                )
-                if alt:
-                    roots.append(alt)
-            except OSError:
-                pass
-    for root in sorted({item for item in roots if item}, key=len, reverse=True):
-        out = out.replace(root, "<workspace>")
-    urls: list[str] = []
+    from local_webpage_access.redaction import redact_text
 
-    def preserve_url(match: re.Match[str]) -> str:
-        urls.append(match.group(0))
-        return f"\x00LWA_URL_{len(urls) - 1}\x00"
-
-    out = _URL_RE.sub(preserve_url, out)
-    out = _WINDOWS_ABS_PATH_RE.sub("<path>", out)
-    out = _POSIX_ABS_PATH_RE.sub("<path>", out)
-    for index, url in enumerate(urls):
-        out = out.replace(f"\x00LWA_URL_{index}\x00", url)
-    return out
+    return redact_text(value, workspace_root)
 
 
 _SENSITIVE_PAYLOAD_KEYS = (
@@ -3466,10 +3425,26 @@ def format_visibility_snapshot_text(snapshot: dict[str, Any]) -> str:
 # ---- doctor checks -----------------------------------------------------------
 
 
-def _doctor_instance_status(status: str) -> str:
+def _doctor_instance_status(
+    status: str,
+    *,
+    possibly_public: bool = False,
+    block_reuse: bool = False,
+    identity_state: str = "active",
+) -> str:
+    if identity_state == "recovery_required" or block_reuse:
+        return "fail"
     if status in ("effective", "not_published", "retracted"):
         return "ok"
-    if status in ("saved_not_effective", "residual_public", "retract_failed"):
+    if status in (
+        "saved_not_effective",
+        "residual_public",
+        "retract_failed",
+        "retracted_pending",
+        "gateway_not_running",
+    ):
+        return "fail"
+    if possibly_public and status != "effective":
         return "fail"
     return "unknown"
 
@@ -3489,11 +3464,25 @@ def visibility_doctor_checks(
     cfg = config or load_config(workspace)
     new_model = uses_visibility_model(cfg)
     checks: list[dict[str, Any]] = []
+    workspace_root = str(getattr(workspace, "root", workspace) or "") or None
 
-    def add(name: str, status: str, detail: str, hint: str | None = None) -> None:
-        item = {"name": name, "status": status, "detail": detail}
+    def add(
+        name: str,
+        status: str,
+        detail: Any,
+        hint: str | None = None,
+        *,
+        advisory: bool = False,
+    ) -> None:
+        item: dict[str, Any] = {
+            "name": name,
+            "status": status,
+            "detail": _redact_text(detail, workspace_root),
+        }
         if hint:
-            item["hint"] = hint
+            item["hint"] = _redact_text(hint, workspace_root)
+        if advisory:
+            item["advisory"] = True
         checks.append(item)
 
     explicit_all_none = (
@@ -3520,29 +3509,62 @@ def visibility_doctor_checks(
     else:
         add("visibility_model", "ok", "新模型 visibility v1")
         guard_reason: str | None = None
+        classification: str | None = None
+        classify_error: str | None = None
         try:
-            from local_webpage_access.visibility_store import workspace_compile_guard
+            from local_webpage_access.visibility_store import (
+                classify_workspace,
+                workspace_compile_guard,
+            )
 
+            try:
+                classification = classify_workspace(workspace.root)
+            except Exception as exc:  # noqa: BLE001
+                classify_error = f"无法识别工作区模型状态：{exc}"
             if registry is not None:
                 guard_reason = workspace_compile_guard(registry, workspace)
         except Exception as exc:  # noqa: BLE001
             guard_reason = f"无法核实工作区恢复/主机绑定状态：{exc}"
-        if guard_reason:
-            recovery_diag = migration_journal_diagnostics(workspace) if workspace is not None else None
-            recovery_hint = (
-                recovery_diag.get("hint")
-                if isinstance(recovery_diag, dict)
-                else None
-            ) or (
-                "检查 local-web.yml、run/ 与 registry 迁移标记；先运行 "
-                "`lwa workspace visibility-migrate-preview --json`，再按提示执行 "
-                "`visibility-migrate-apply --confirm-recovery` 或 "
-                "`visibility-migrate-restore --confirm-old-ports-reopen`"
+        recovery_diag = migration_journal_diagnostics(workspace) if workspace is not None else None
+        recovery_hint = (
+            recovery_diag.get("hint")
+            if isinstance(recovery_diag, dict)
+            else None
+        ) or (
+            "检查 local-web.yml、run/ 与 registry 迁移标记；先运行 "
+            "`lwa workspace visibility-migrate-preview --json`，再按提示执行 "
+            "`visibility-migrate-apply --confirm-recovery` 或 "
+            "`visibility-migrate-restore --confirm-old-ports-reopen`"
+        )
+        if registry is None:
+            add(
+                "workspace_recovery",
+                "unknown",
+                classify_error
+                or "registry 不可用，无法核实迁移状态与主机身份"
+                + (f"（分类={classification}）" if classification else ""),
+                recovery_hint,
             )
+        elif guard_reason:
             add(
                 "workspace_recovery",
                 "fail",
                 guard_reason,
+                recovery_hint,
+            )
+        elif classify_error or classification == "recovery_required":
+            add(
+                "workspace_recovery",
+                "fail",
+                classify_error
+                or "工作区处于 recovery_required 冲突态（配置/旧实例/迁移标记互相冲突），需先恢复",
+                recovery_hint,
+            )
+        elif classification not in ("current", "migrated", "new"):
+            add(
+                "workspace_recovery",
+                "fail",
+                f"新模型工作区分类异常：{classification}，需先核对迁移状态",
                 recovery_hint,
             )
         else:
@@ -3588,24 +3610,38 @@ def visibility_doctor_checks(
         if guide["present"]:
             add("ca_root", "ok", f"指纹 {guide['fingerprint']}")
         else:
-            add("ca_root", "unknown", "内部 CA 根证书尚未生成", guide["exportCommand"])
+            # 未启用内部 HTTPS 时 CA 尚未生成是正常初始状态，不应把整体锁死为 unknown。
+            add(
+                "ca_root",
+                "unknown",
+                "内部 CA 根证书尚未生成",
+                guide["exportCommand"],
+                advisory=not tls_req["requiresHttps"],
+            )
     apply_state = read_apply_state(workspace)
     if apply_state:
         status = apply_state.get("status")
-        check_status = {
-            "verified": "ok",
-            "rolled_back": "warn",
-            "unknown": "fail",
-        }.get(str(status), "warn")
-        workspace_root = str(getattr(workspace, "root", workspace) or "") or None
-        add(
-            "route_apply",
-            check_status,
-            f"status={status} stage={apply_state.get('stage')} "
-            f"error={_redact_text(apply_state.get('error'), workspace_root)}",
+        block_reuse = bool(apply_state.get("block_reuse"))
+        check_status = (
+            "fail"
+            if block_reuse
+            else {
+                "verified": "ok",
+                "rolled_back": "warn",
+                "failed": "fail",
+                "unknown": "fail",
+                "restart_unverified": "warn",
+            }.get(str(status), "warn")
         )
+        err_text = apply_state.get("error")
+        detail = f"status={status} stage={apply_state.get('stage')}"
+        if block_reuse:
+            detail += " blockReuse=true"
+        if err_text:
+            detail += f" error={_redact_text(err_text, workspace_root)}"
+        add("route_apply", check_status, detail)
     else:
-        add("route_apply", "unknown", "尚无路由应用记录")
+        add("route_apply", "unknown", "尚无路由应用记录", advisory=new_model)
     plan = load_route_manifest(workspace)
     if plan is not None:
         runtime_info = snapshot.get("runtime") or {}
@@ -3644,7 +3680,7 @@ def visibility_doctor_checks(
             detail = str(listener_info.get("error") or "监听核实状态未知")
             add("listeners", "unknown", detail)
     else:
-        add("route_plan", "unknown", "尚未生成路由清单")
+        add("route_plan", "unknown", "尚未生成路由清单", advisory=new_model)
     if registry is not None:
         ops_status = snapshot.get("recentOperationsStatus") or {}
         if ops_status.get("status") == "unavailable":
@@ -3753,12 +3789,14 @@ def visibility_doctor_checks(
     for iid, entry in (snapshot.get("instances") or {}).items():
         status_value = str(entry.get("status") or "unknown")
         identity_state = str(entry.get("identityState") or "active")
-        if identity_state == "recovery_required":
-            doctor_status = "fail"
-        else:
-            doctor_status = _doctor_instance_status(status_value)
+        doctor_status = _doctor_instance_status(
+            status_value,
+            possibly_public=bool(entry.get("possiblyPublic")),
+            block_reuse=bool(apply_state.get("block_reuse")) if apply_state else False,
+            identity_state=identity_state,
+        )
         add(
-            f"instance:{iid}",
+            f"visibility_instance:{iid}",
             doctor_status,
             f"{status_value}：{entry.get('reason') or ''}"
             + ("（可能仍公开）" if entry.get("possiblyPublic") and status_value != "effective" else ""),
@@ -3768,21 +3806,25 @@ def visibility_doctor_checks(
         "unknown",
         "LWA 不探测上层代理/外部网络，不能从本机 200 推断公网可达或撤回成功",
         "外部不可达时请按网络路径排查 NAT/防火墙/路由/代理回源；本诊断不修改系统网络",
+        advisory=True,
     )
-    if any(item["status"] == "fail" for item in checks):
+    active_checks = [item for item in checks if not item.get("advisory")]
+    if any(item["status"] == "fail" for item in active_checks):
         overall = "fail"
-    elif any(item["status"] == "warn" for item in checks):
-        overall = "warn"
-    elif all(item["status"] in ("ok", "info") for item in checks):
-        overall = "ok"
-    else:
+    elif any(item["status"] == "unknown" for item in active_checks):
         overall = "unknown"
+    elif any(item["status"] == "warn" for item in active_checks):
+        overall = "warn"
+    else:
+        overall = "ok"
     return {
         "readOnly": True,
         "overall": overall,
         "checks": checks,
         "notes": ["按需诊断只检查 LWA 自身网关/监听/证书/路由；不扫描上层代理，不改系统网络"],
-        "recentOperationsStatus": snapshot.get("recentOperationsStatus"),
+        "recentOperationsStatus": _redact_payload(
+            snapshot.get("recentOperationsStatus"), workspace_root
+        ),
     }
 
 

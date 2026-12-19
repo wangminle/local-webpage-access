@@ -29,6 +29,7 @@ def init_workspace(
     force: bool = False,
     static_gateway: str | None = None,
     start_manager: bool = True,
+    defer_manager_start: bool = False,
     management_scope: str | None = None,
     management_networks: list[str] | None = None,
     application_default_private: list[str] | None = None,
@@ -66,7 +67,6 @@ def init_workspace(
             f"{management_target.scope} 同时初始化；请改用 --management-scope local，"
             "或安装 Caddy 并使用 staticGateway=caddy"
         )
-
     if root.exists():
         from local_webpage_access.visibility_store import classify_workspace
 
@@ -93,6 +93,30 @@ def init_workspace(
             raise ValueError(
                 f"工作区状态为 {state}，禁止使用 {action} 覆盖配置并绕过迁移；"
                 "旧工作区请使用迁移预览/切换流程，恢复状态请先完成恢复诊断"
+            )
+
+    if management_target is not None and management_target.scope in ("lan", "tailscale"):
+        import yaml
+
+        from local_webpage_access.config import Config
+        from local_webpage_access.visibility_manager import management_tls_requirements
+
+        candidate = Config.from_dict(
+            yaml.safe_load(new_workspace_config_text(static_gateway=static_gateway))
+        )
+        candidate = candidate.model_copy(
+            update={
+                "visibility": candidate.visibility.model_copy(
+                    update={"management": management_target}
+                )
+            }
+        )
+        requirements = management_tls_requirements(Workspace(root), candidate)
+        if not requirements["ready"]:
+            raise ValueError(
+                "远程管理初始化前置条件未满足，未创建工作区："
+                + "；".join(requirements["reasons"])
+                + "；请先以 --management-scope local 初始化，再配置 TLS/CA 后通过 manager visibility set 切换"
             )
 
     root.mkdir(parents=True, exist_ok=True)
@@ -174,6 +198,7 @@ def init_workspace(
         skills_written=skills_written,
         db_version=db_version,
         manager_pid=manager_pid,
+        manager_deferred=bool(defer_manager_start and start_manager is False),
     )
 
 
@@ -296,6 +321,7 @@ def _format_summary(
     skills_written: list[str],
     db_version: int,
     manager_pid: int | None = None,
+    manager_deferred: bool = False,
 ) -> str:
     lines: list[str] = []
     lines.append("── 工作区目录 ──")
@@ -326,6 +352,10 @@ def _format_summary(
                 f"  http://127.0.0.1:{config.managerPort}/"
             )
             lines.append("               token 见 run/manager-token.json 或 lwa manager status")
+        elif manager_deferred:
+            lines.append(
+                f"  管理页       将在本次安装步骤完成后自动启动（端口 {config.managerPort}）"
+            )
         else:
             lines.append(
                 f"  管理页       已启用但未启动；执行 lwa manager on（端口 {config.managerPort}）"

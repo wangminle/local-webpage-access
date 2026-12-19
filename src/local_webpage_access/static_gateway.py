@@ -810,6 +810,7 @@ class StaticGateway:
         # W04 新模型：enable 过程中 manifest 尚未落盘时，把当前生成的静态站点
         # 覆盖项并入统一清单渲染，确保文件服务不会因时序丢失。
         self._visibility_site_overrides: dict[str, dict[str, Any]] = {}
+        self._last_start_visibility_plan: Any = None
 
     # ---- 后端探测 -----------------------------------------------------------
 
@@ -1642,36 +1643,30 @@ class StaticGateway:
                 stderr.strip(),
             )
 
-    def _assemble_visibility_config(self) -> str:
-        """W04：新模型从当前配置/身份/授权/证据重新编译确定性清单并渲染。
-
-        冷启动与自愈不得直接信任旧 ``visibility-routes.json`` 或残留 ``sites/*.conf``；
-        静态文件服务纳入同一清单（local 作用域），不依赖公网发布适配器。
-        """
+    def _compile_visibility_plan(self):
+        """按当前配置/身份/授权/证据编译确定性路由清单；失败必须显式报错。"""
+        from local_webpage_access.errors import GatewayError
         from local_webpage_access.visibility_routes import (
-            RoutePlan,
             compile_workspace_routes_from_state,
-            render_plan_config,
         )
 
-        plan = RoutePlan(workspace_id=str(self.ws.root), routes=())
         if self.ws.db_path.is_file():
             from local_webpage_access.registry import Registry
 
             reg = Registry(self.ws.db_path)
             try:
                 reg.open()
-                plan = compile_workspace_routes_from_state(
+                return compile_workspace_routes_from_state(
                     self.ws,
                     self.config,
                     reg,
                     local_static_overrides=self._visibility_site_overrides,
                 )
-            except Exception as exc:  # noqa: BLE001 — 无法编译时保持最小安全配置
-                log.warning("编译可见范围路由清单失败，使用空清单：%s", exc)
+            except Exception as exc:  # noqa: BLE001 — 编译失败必须阻断，不能静默降级为空清单
+                raise GatewayError(f"编译可见范围路由清单失败：{exc}") from exc
             finally:
                 reg.close()
-        elif self._visibility_site_overrides:
+        if self._visibility_site_overrides:
             # 极少数首次启用尚未建库场景：至少保留当前内存中的静态站点。
             from local_webpage_access.visibility_routes import compile_workspace_plan
 
@@ -1684,9 +1679,16 @@ class StaticGateway:
                 for iid, info in sorted(self._visibility_site_overrides.items())
             ]
             try:
-                plan = compile_workspace_plan(str(self.ws.root), apps=apps)
+                return compile_workspace_plan(str(self.ws.root), apps=apps)
             except Exception as exc:  # noqa: BLE001
-                log.warning("编译静态站点清单失败：%s", exc)
+                raise GatewayError(f"编译静态站点清单失败：{exc}") from exc
+        from local_webpage_access.visibility_routes import RoutePlan
+
+        return RoutePlan(workspace_id=str(self.ws.root), routes=())
+
+    def _render_visibility_config(self, plan: Any) -> str:
+        from local_webpage_access.visibility_routes import render_plan_config
+
         options: list[str] = []
         if tls_enabled(self.config):
             options.extend(["auto_https disable_redirects", "skip_install_trust"])
@@ -1711,6 +1713,15 @@ class StaticGateway:
             config=self.config,
             rate_limit_supported=rate_limit_supported,
         )
+
+    def _assemble_visibility_config(self) -> str:
+        """W04：新模型从当前配置/身份/授权/证据重新编译确定性清单并渲染。
+
+        冷启动与自愈不得直接信任旧 ``visibility-routes.json`` 或残留 ``sites/*.conf``；
+        静态文件服务纳入同一清单（local 作用域），不依赖公网发布适配器。
+        编译失败向上抛出 :class:`GatewayError`，绝不静默渲染空清单掩盖错误。
+        """
+        return self._render_visibility_config(self._compile_visibility_plan())
 
     def _assemble_main_config(self) -> str:
         """汇总所有已生成的站点配置为 Caddyfile。
@@ -2016,7 +2027,17 @@ class StaticGateway:
             with _entry_tls_lock(self.ws):
                 if _recover_entry_certificate_files(entry_tls_dir(self.ws)):
                     self._entry_cert_renewed = True
-                return self._caddy_start_with_entry_tls_locked()
+                self._last_start_visibility_plan = None
+                ok = self._caddy_start_with_entry_tls_locked()
+                plan = self._last_start_visibility_plan
+                if ok and plan is not None:
+                    from local_webpage_access.visibility_apply import record_restart_sync
+
+                    try:
+                        record_restart_sync(self.ws, plan)
+                    except Exception as exc:  # noqa: BLE001 — 启动已成功，但同步失败必须可见
+                        log.warning("冷启动同步可见范围路由清单/apply state 失败：%s", exc)
+                return ok
         except (_OpensslError, OSError) as exc:
             log.error("入口证书恢复失败，取消 Caddy start：%s", exc)
             return False
@@ -2039,7 +2060,9 @@ class StaticGateway:
 
         if uses_visibility_model(self.config):
             # W04.06：新模型启动前按当前授权重新渲染主配置，绝不复用旧版本生成物。
-            _atomic_write_text(main, self._assemble_main_config())
+            plan = self._compile_visibility_plan()
+            self._last_start_visibility_plan = plan
+            _atomic_write_text(main, self._render_visibility_config(plan))
         if main.is_file() and main.read_text(encoding="utf-8").strip():
             config_path = main
         else:

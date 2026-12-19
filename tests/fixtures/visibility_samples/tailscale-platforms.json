@@ -1,0 +1,28 @@
+{
+  "run_id": "2026-12-16-w00-tailscale",
+  "date": "2026-12-16",
+  "scope": "W00.06 Tailscale inbound path pre-implementation evidence for D05",
+  "environments": {
+    "macOS": {"version": "27.3 Build 26C60 arm64", "caddy": "v2.11.4", "tailscale": "Running, utun interface IPv4/IPv6"},
+    "Ubuntu": {"version": "24.04.5 LTS kernel 7.0.0-44-generic", "caddy": "v2.11.9", "tailscale": "Running, tailscale0 IPv4/IPv6", "rp_filter": 2}
+  },
+  "results": {
+    "verified_usable": ["macOS loopback-only bind"],
+    "conditional": [
+      "macOS Tailscale IPv4 bind+remote_ip",
+      "macOS Tailscale IPv6 bind (remote peer)",
+      "Ubuntu 24.04 Tailscale IPv4 remote_ip/peers",
+      "Ubuntu 24.04 Tailscale IPv4 interface address bind",
+      "stale bind rejected"
+    ],
+    "unsupported_in_first_version": ["public management", "userspace networking without verifiable dedicated ingress"],
+    "unverified": [
+      "WSL2 NAT/mirrored",
+      "real offline/reconnect/address drift",
+      "host firewall rules (diagnostic permission denied)",
+      "other supported distributions"
+    ]
+  },
+  "evidence": "design/5-checkpoints/2026-12-16-w00-tailscale/REPORT.md",
+  "cleanup": "all isolated local and remote temp processes/dirs terminated and removed"
+}

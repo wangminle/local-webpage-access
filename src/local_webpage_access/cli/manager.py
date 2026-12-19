@@ -11,7 +11,7 @@ import typer
 from local_webpage_access.cli._common import (
     coordinated_autostart_disable,
     log,
-    open_workspace_registry,
+    open_workspace_registry_readonly,
 )
 from local_webpage_access.errors import LwaError
 
@@ -125,7 +125,7 @@ def manager_on() -> None:
     from local_webpage_access.manager_service import start_manager
 
     try:
-        ws, config, _reg = open_workspace_registry()
+        ws, config, _reg = open_workspace_registry_readonly()
         _reg.close()
         # BUG-446：打印前同步到期轮换，再 read_token，避免打印已失效 token。
         rotate_hours = (
@@ -154,7 +154,7 @@ def manager_off() -> None:
     from local_webpage_access.manager_service import foreign_manager_hint, stop_manager
 
     try:
-        ws, config, _reg = open_workspace_registry()
+        ws, config, _reg = open_workspace_registry_readonly()
         _reg.close()
         # IMP-030/030.b：若 manager 自启动单元已加载/启用，先停用，避免 KeepAlive 立刻拉回。
         note, ok = coordinated_autostart_disable(ws, "manager")
@@ -189,7 +189,7 @@ def manager_status_cmd() -> None:
     from local_webpage_access.manager_service import manager_status
 
     try:
-        ws, config, _reg = open_workspace_registry()
+        ws, config, _reg = open_workspace_registry_readonly()
         _reg.close()
         st = manager_status(ws, config)
         running = "运行中" if st["running"] else "未运行"
@@ -218,12 +218,12 @@ def manager_token(
     """IMP-046：查看当前管理页 API token 及轮换信息。
 
     显示 token 明文、颁发时间（createdAt）、下次轮换时间。
-    本机 loopback 访问免 token，但 token 仍用于局域网访问。
+    本机 loopback 读请求免 token，写请求与局域网访问必须携带此 token。
     """
     from local_webpage_access.manager_api import read_token_metadata, TOKEN_ROTATE_HOURS_DEFAULT
 
     try:
-        ws, config, _reg = open_workspace_registry()
+        ws, config, _reg = open_workspace_registry_readonly()
         _reg.close()
         meta = read_token_metadata(ws)
         token = meta["token"]
@@ -274,7 +274,7 @@ def manager_token(
             typer.echo(f"  轮换周期：{rotate_hours} 小时")
             if next_rotate_at:
                 typer.echo(f"  下次轮换：{next_rotate_at}")
-            typer.echo("  本机访问免 token（loopback）；局域网访问须携带此 token。")
+            typer.echo("  本机读请求免 token（loopback）；本机写请求与局域网访问须携带此 token。")
             typer.echo("  轮换后旧 token 立即失效，局域网客户端需更新。")
     except LwaError as exc:
         log.error(str(exc), extra=exc.context)
@@ -287,7 +287,7 @@ def manager_start(
     host: str = typer.Option(
         None,
         "--host",
-        help="监听地址（默认用配置 managerHost，通常是 0.0.0.0 即局域网可达）",
+        help="监听地址（默认用配置 managerHost；新模型只接受 127.0.0.1，远程管理须经内部 HTTPS 网关）",
     ),
     port: int = typer.Option(
         None,
@@ -308,7 +308,7 @@ def manager_start(
     from local_webpage_access.security import assert_no_critical, validate_manager_binding
 
     try:
-        ws, config, _reg = open_workspace_registry()
+        ws, config, _reg = open_workspace_registry_readonly()
         _reg.close()  # manager 会自行打开 registry
         # BUG-446：打印前同步到期轮换，避免冷启动打印已失效 token。
         rotate_hours = (
@@ -358,7 +358,7 @@ def manager_logs(
     from local_webpage_access.manager_service import log_file_path, read_manager_log
 
     try:
-        ws, _config, _reg = open_workspace_registry()
+        ws, _config, _reg = open_workspace_registry_readonly()
         _reg.close()
         text = read_manager_log(ws, tail=tail)
         if not text:
@@ -520,6 +520,7 @@ def manager_visibility_set(
             local_recovery_url=recovery,
             local_recovery_available=recovery_available,
             workspace=ws,
+            config=config,
         )
         if preview:
             payload = {"ok": True, "preview": result_preview}
@@ -537,6 +538,8 @@ def manager_visibility_set(
                     + f"\n移除入口：{', '.join(result_preview.get('removedEntries') or []) or '无'}"
                     + f"\n当前会话失联风险：{'是' if result_preview['losesSessionAccess'] else '否'}"
                     + f"\n需要确认：{'是' if result_preview['requiresConfirmation'] else '否'}"
+                    + f"\n阻断：{'是' if result_preview.get('blocked') else '否'}"
+                    + f"\n阻断理由：{'；'.join(result_preview.get('blockedReasons') or []) or '无'}"
                     + f"\n确认摘要：{result_preview['confirmationDigest']}"
                     + f"\n本机恢复：{result_preview['localRecoveryUrl']}"
                     + f"（{'可用' if result_preview.get('localRecoveryAvailable') else '不可用'}）"
@@ -640,7 +643,11 @@ def manager_visibility_default(
                 "`lwa workspace visibility-migrate-apply` 切换"
             )
         target_private = (
-            [] if reset else _application_default_values(values, private)
+            []
+            if reset
+            else list(config.visibility.applicationDefault.private)
+            if preview and not values and private is None
+            else _application_default_values(values, private)
         )
         result_preview = preview_application_default_change(
             ws, target_private, config=config

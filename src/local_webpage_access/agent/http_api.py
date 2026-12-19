@@ -87,7 +87,24 @@ def agent_error_payload(code: AgentErrorCode, message: str, **extra: Any) -> dic
 
 
 def agent_error_response(exc: AgentServiceError | AgentAuthError) -> JSONResponse:
-    """契约错误映射：ERROR_SPECS 查状态码；操作级 code（http_status=None）兜底 500。"""
+    """契约错误映射：ERROR_SPECS 查状态码；可见范围资源缺失统一 404。"""
+    if str(exc.code) == "not_found":
+        from local_webpage_access.visibility_status import _redact_payload, _redact_text
+
+        message = _redact_text(agent_exc_message(exc))
+        return JSONResponse(
+            status_code=404,
+            content=_redact_payload(
+                {
+                    "error": {
+                        "code": "not_found",
+                        "message": message,
+                        "retryable": False,
+                        "detail": dict(exc.context) if exc.context else None,
+                    }
+                }
+            ),
+        )
     try:
         code = AgentErrorCode(str(exc.code))
     except ValueError:

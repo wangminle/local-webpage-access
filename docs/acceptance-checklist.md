@@ -1,6 +1,6 @@
-# V1 验收清单（WBS-29）
+# V1 验收清单
 
-本清单覆盖 `lwa` V1 端到端验收的核心子任务（WBS-29.01~18），并增补浏览量 / 冗余清理抽查项（29.19~20）。
+本清单覆盖 `lwa` V1 端到端验收的核心场景，并增补浏览量 / 冗余清理抽查项。
 其中**不依赖 Docker 守护进程**的部分已由自动化测试
 `tests/scripts/test_e2e_acceptance.py` 覆盖（见下表「自动化」列）；
 **依赖真实 Docker** 的容器构建/启动部分需按本清单手工验收。
@@ -32,7 +32,7 @@ python3 -c "from tests.fixtures import build_all, SAMPLES; build_all('acceptance
 
 ## 验收项
 
-| WBS | 项 | 自动化 | 手工步骤 | 通过标准 |
+| 编号 | 项 | 自动化 | 手工步骤 | 通过标准 |
 | --- | --- | --- | --- | --- |
 | 29.01 | 干净工作区 init | ✓ `test_e2e_init_creates_clean_workspace` | `lwa init --workspace ./ws` | 生成 `local-web.yml`、`registry/local-web.db`、`apps/`、`inbox/`、`skills/`（**20** 个 SKILL.md） |
 | 29.02 | 导入静态 HTML | ✓ `test_e2e_static_html_import_and_structure` | `lwa import inbox/static_html.zip` | `apps/static-html/` 出现，`local-web.json` 的 `kind=static` |
@@ -54,8 +54,9 @@ python3 -c "from tests.fixtures import build_all, SAMPLES; build_all('acceptance
 | 29.18 | 记录结果与问题 | — | 填写下表 | 完成本清单 |
 | 29.19 | 浏览量 API/UI（IMP-024～028） | ✓ `test_pageviews.py` / `test_manager_api.py` | 管理页列表见浏览量列；`GET /api/pageviews` 有汇总；详情含 `uniqueIpList` | page 级 hits/source；Caddy 无别名静态直连端口可计入；有别名容器走 Caddy 源 |
 | 29.20 | 冗余清理（IMP-019） | ✓ `test_lifecycle.py` / `test_manager_api.py` | 重复导入同 zip 后 `lwa remove --redundant` 或管理页批量删除 | 每组仅保留最早者 |
+| 29.21 | 安装保留模式（已有系统 Caddy 服务） | ✓ `test_host_bootstrap.py` / `test_autostart.py` | 在已有 active/enabled 系统 `caddy.service` 的主机执行 `lwa setup --full`（或 `lwa init --default`）安装 Caddy | 默认/保留模式检测到已有系统 `caddy.service` 时停止安装并提示由运维处理，不停止或接管既有服务；仅 Full Profile 显式确认后才停用冲突系统服务，否则能力验收不得假绿 |
 
-## 验收标准（来自 WBS-29）
+## 验收标准
 
 1. 四个核心样例（static_html、vite_react、node_express、fastapi_sqlite）能完整完成 **导入 → 运行 → 展示**。
 2. `stop` / `restart` 不会丢失数据。
@@ -125,7 +126,7 @@ python3 -c "from tests.fixtures import build_all, SAMPLES; build_all('acceptance
 | D | 设别名 → reload → 写 log → 重启三服务 | 别名可达、容器/管理页状态一致 |
 | E | system unit `SupplementaryGroups=docker` | **user unit 无法直接设 SupplementaryGroups**；以用户进 `docker` 组 + 重新登录/`newgrp` 验证 `daemonDockerAccess=ready`。system unit 路径仅在改用 system scope 时验收 |
 
-> **macOS 不替代本项权限验收**（见 plan §13.1.3）。
+> **macOS 不替代本项权限验收**（桌面 Docker Desktop 权限模型与 Linux systemd user/docker 组不同，见[运维手册](operations-playbook.md)）。
 
 ### 035.06 — 管理页安全删除浏览器实机
 
@@ -218,11 +219,11 @@ python3 -m pytest tests/scripts/test_docker_integration.py -v
 
 ## 可见范围验收清单（本地可复核项与未验项）
 
-- [ ] 新工作区默认仅本机回环管理；`lwa manager visibility set` 支持 local/lan/tailscale，预览→确认→回滚，本机恢复通道保留。
-- [ ] 管理页五处配置（管理面、应用默认、公网出口、实例私网、实例公网）可预览/确认；无 public 选项；旧预览/缺确认不写入。
-- [ ] 实例公网必须显式 direct/loopback；每实例独立端口与路由；撤回仅撤公网并保留私网与其他实例；回环地址标注非互联网链接。
-- [ ] 导入拒绝 public；包内声明被忽略；新应用默认不追溯。
-- [ ] 网关适配器/隔离 Caddy 测试通过；失败/重载异常/回滚/资源保留路径有自动化覆盖。
-- [ ] 旧工作区迁移预览只读指纹不变；整体切换、失败恢复、快照恢复测试通过。
+- [ ] 新工作区默认仅本机回环管理（管理面 `local`、应用默认私有 `[]`、公网出口关闭）；`lwa manager visibility set/default` 支持 local/lan/tailscale（禁止 public），预览→确认→回滚，本机恢复通道保留；`/api/visibility/*` 响应携带 `X-LWA-API-Version: 1`，管理页与后端协商版本，不兼容时显式提示。
+- [ ] 管理页六处可见范围区域（1 管理面、2 应用默认、3 公网出口、4 实例私网、5 实例公网、6 只读风险与复核/受保护恢复/保留释放）可预览/确认或只读展示；管理面与默认无 public 选项；旧预览/缺确认不写入；第 4 节实例 `lanNetworks` 留空会显式清空该实例覆盖（与“不提供该字段保持现状”区分），管理面 `scope=lan` 的 `networks` 必须非空 CIDR。
+- [ ] 实例公网必须显式 direct/loopback；每实例独立端口与路由；撤回仅撤公网并保留私网与其他实例；回环地址标注非互联网链接；已撤回仍保留端口/别名的实例显示 `retracted_reserved`（已撤回，待释放保留），确认旧监听关闭且无外部映射后才可释放。
+- [ ] 导入拒绝 public；包内声明被忽略；新应用默认不追溯；管理 API 写请求全部需要有效 token（回环写同样不信任可伪造的 Origin/Sec-Fetch-Site，Agent 凭据不能调用管理写接口）；`lwa access complete-review --reviewed-by` 可解除 `review_required`；公开实例换源时 CLI 导入需显式 `--confirm-continue-public`。
+- [ ] 网关适配器/隔离 Caddy 测试通过；编译失败不静默空路由上线；失败/重载异常/回滚/资源保留/冷启动同步清单与 apply state 路径有自动化覆盖。
+- [ ] 旧工作区迁移预览只读指纹不变；整体切换、失败恢复、快照恢复测试通过；版本迁移/LAN+Tailscale 逐条撤回/无别名根路径应用（X12 双层 Caddy 隔离、X13 旧映射残留与端口保留）见可见范围专项报告与真实隔离 Caddy 用例。
 - [ ] 自动化门禁（Ruff + pytest + gate）与真实浏览器/管理页静态+状态机测试通过。
-- [ ] 需环境矩阵另行留证（未自动签收）：独立 LAN 设备、Tailscale 设备、Windows/WSL、真实 Docker 映射、真实外部 Caddy/隧道/公网观察点、跨机迁移恢复。
+- [ ] 需环境矩阵另行留证（未自动签收）：独立 LAN 设备、Tailscale 设备、Windows/WSL、真实 Docker 映射、真实外部 Caddy/隧道/X12/X13 公网观察点、跨机迁移恢复。

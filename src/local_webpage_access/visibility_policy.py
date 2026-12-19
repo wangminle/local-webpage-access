@@ -52,6 +52,12 @@ class VisibilityBlockedError(VisibilityPolicyError):
     """前置条件未满足，操作被拒绝。"""
 
 
+class VisibilityNotFoundError(VisibilityBlockedError):
+    """目标实例不存在；CLI、管理 API 与 Agent 共用 ``not_found`` 分类。"""
+
+    code = "not_found"
+
+
 def canonical_json(payload: Any) -> str:
     """确定性 JSON（供操作请求哈希/摘要使用）。"""
     return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -267,6 +273,12 @@ class InstanceVisibilityPolicy(BaseModel):
             raise ValueError("private 必须是列表")
         return validate_private_set(value)
 
+    @model_validator(mode="after")
+    def _check_lan_network_scope(self) -> InstanceVisibilityPolicy:
+        if self.lanNetworks is not None and "lan" not in self.private:
+            raise ValueError("lanNetworks 仅在 private 包含 lan 时可用；private=tailscale/local 不得携带 LAN 网段")
+        return self
+
     @property
     def preset(self) -> str:
         if self.public is not None:
@@ -309,7 +321,9 @@ class ManagementPolicy(BaseModel):
         if value == "public":
             raise ValueError("管理面禁止 public 范围")
         if value not in MANAGEMENT_SCOPES:
-            raise ValueError(f"未知管理范围：{value!r}")
+            raise ValueError(
+                f"未知管理范围：{value!r}（仅支持 local / lan / tailscale，区分大小写）"
+            )
         return value
 
     @field_validator("networks", mode="before")

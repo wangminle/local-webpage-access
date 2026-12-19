@@ -13,10 +13,24 @@ from __future__ import annotations
 import typer
 
 from local_webpage_access.autostart import AutostartError, EXIT_UNSUPPORTED
-from local_webpage_access.cli._common import log, open_workspace_registry
+from local_webpage_access.cli._common import log
 from local_webpage_access.errors import LwaError
 
 app = typer.Typer(help="配置开机自启动（macOS launchd / Linux·WSL systemd user）并做完备性检查")
+
+
+def _load_workspace(*, require_startable: bool = False):
+    """只读加载工作区与配置，不打开（也不创建/迁移）SQLite registry。"""
+    from local_webpage_access.config import load_config
+    from local_webpage_access.paths import require_workspace
+
+    ws = require_workspace()
+    config = load_config(ws)
+    if require_startable:
+        from local_webpage_access.visibility_runtime import assert_workspace_startable
+
+        assert_workspace_startable(ws, config)
+    return ws, config
 
 
 def _unsupported_exit(exc: AutostartError) -> None:
@@ -45,8 +59,7 @@ def autostart_install(
     from local_webpage_access import autostart as asm
 
     try:
-        ws, config, _reg = open_workspace_registry()
-        _reg.close()
+        ws, config = _load_workspace(require_startable=True)
         result = asm.install(ws, config, with_caddy=with_caddy, enable=not no_enable, linger=linger)
     except AutostartError as exc:
         _unsupported_exit(exc)
@@ -100,8 +113,7 @@ def autostart_enable(
     from local_webpage_access import autostart as asm
 
     try:
-        ws, config, _reg = open_workspace_registry()
-        _reg.close()
+        ws, config = _load_workspace(require_startable=True)
         op = asm.enable(ws, config, services=[service] if service else None)
     except AutostartError as exc:
         _unsupported_exit(exc)
@@ -124,8 +136,7 @@ def autostart_disable(
     from local_webpage_access import autostart as asm
 
     try:
-        ws, config, _reg = open_workspace_registry()
-        _reg.close()
+        ws, config = _load_workspace()
         op = asm.disable(ws, config, services=[service] if service else None)
     except AutostartError as exc:
         _unsupported_exit(exc)
@@ -153,8 +164,7 @@ def autostart_uninstall(
     from local_webpage_access import autostart as asm
 
     try:
-        ws, config, _reg = open_workspace_registry()
-        _reg.close()
+        ws, config = _load_workspace()
         op = asm.uninstall(ws, config, purge_linger=purge_linger)
     except AutostartError as exc:
         _unsupported_exit(exc)
@@ -182,8 +192,7 @@ def autostart_status(
     from local_webpage_access import autostart as asm
 
     try:
-        ws, config, _reg = open_workspace_registry()
-        _reg.close()
+        ws, config = _load_workspace()
     except LwaError as exc:
         log.error(str(exc), extra=exc.context)
         typer.secho(str(exc), fg=typer.colors.RED, err=True)
@@ -241,8 +250,7 @@ def autostart_check(
     from local_webpage_access import autostart as asm
 
     try:
-        ws, config, _reg = open_workspace_registry()
-        _reg.close()
+        ws, config = _load_workspace()
         report = asm.run_check(ws, config)
     except AutostartError as exc:
         _unsupported_exit(exc)
@@ -282,8 +290,7 @@ def autostart_repair(
     from local_webpage_access import autostart as asm
 
     try:
-        ws, config, _reg = open_workspace_registry()
-        _reg.close()
+        ws, config = _load_workspace(require_startable=True)
         result, actions = asm.repair(ws, config, with_caddy=with_caddy)
     except AutostartError as exc:
         _unsupported_exit(exc)
@@ -311,8 +318,7 @@ def autostart_doctor_hints() -> None:
     from local_webpage_access import autostart as asm
 
     try:
-        ws, config, _reg = open_workspace_registry()
-        _reg.close()
+        ws, config = _load_workspace()
     except LwaError as exc:
         log.error(str(exc), extra=exc.context)
         typer.secho(str(exc), fg=typer.colors.RED, err=True)

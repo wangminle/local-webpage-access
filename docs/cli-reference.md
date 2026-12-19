@@ -8,9 +8,9 @@
 
 | 命令 | 用途 |
 | --- | --- |
-| `lwa setup` | 检测宿主工具，无需已有工作区；缺失依赖时给出安装指引（Python 低于 3.13 时按发行版给出）。缺 Docker 时交互环境会询问是否执行内置安装脚本；非交互环境用 `--install-docker` 强制执行、`--no-install-docker` 跳过询问 |
+| `lwa setup` | 检测宿主工具，无需已有工作区；缺失依赖时给出安装指引（Python 低于 3.13 时按发行版给出）。缺 Caddy 时交互环境询问是否安装（默认推荐安装、回车即安装）；非交互默认跳过，可用 `--install-caddy` 强制执行、`--no-install-caddy` 跳过（只装 Caddy，不触发 Docker 安装或 Full）。缺 Docker 时交互环境询问是否执行内置安装脚本（默认否）；非交互用 `--install-docker` / `--no-install-docker` 显式选择。默认推荐流程遇到已有 active/enabled 的系统 `caddy.service` 会停止安装，不会停用或接管已有服务 |
 | `lwa setup --script [--full]` | 打印内置安装脚本路径（默认只列 Docker Engine + Compose，加 `--full` 另列 Caddy），并附当前平台的参考安装脚本（注释为主，Linux 的 Python 段按发行版分流）；只输出不执行，需人工审阅 |
-| `lwa init --workspace <目录>` | 创建工作区、配置与 registry；默认目录为当前目录 |
+| `lwa init --workspace <目录>` | 创建工作区、配置与 registry；默认目录为当前目录。default 档的 Caddy/Docker 询问与 `--install-caddy` / `--no-install-caddy`、`--install-docker` / `--no-install-docker` 语义同 `lwa setup` |
 | `lwa init --workspace <目录> --full --yes` | 初始化后安装 Docker/Caddy，并验收运行能力 |
 | `lwa setup --full --yes` | 在已有工作区执行完整装配与能力验收 |
 | `lwa setup --full --resume` | 权限或会话刷新后继续验收 |
@@ -36,8 +36,8 @@
 | `lwa import <zip> --update <ID>` | 原地更新 zip 源，保留实例 ID、端口、别名及数据目录 |
 | `lwa import --from-dir <目录> --update <ID>` | 从文件夹更新；也可把 zip/GitHub 源实例切换为文件夹源 |
 | `lwa import --from-git <URL> --update <ID>` | 从 GitHub 更新；也可切换既有实例的源类型。按完整 commit SHA 钉版的实例不探测远端、始终报无变更 |
-| `lwa import --from-git <URL> --update <ID> --ref <新ref> --allow-source-change` | 更换已有 git 实例的分支 / 标签 / commit 或 `--subdir`，保留原实例 |
-| `lwa import --from-dir <新目录> --update <ID> --allow-source-change` | 更换已关联的文件夹路径，保留原实例 |
+| `lwa import --from-git <URL> --update <ID> --ref <新ref> --allow-source-change [--confirm-continue-public]` | 更换已有 git 实例的分支 / 标签 / commit 或 `--subdir`，保留原实例；公开实例换源须追加 `--confirm-continue-public` 显式确认继续公开 |
+| `lwa import --from-dir <新目录> --update <ID> --allow-source-change [--confirm-continue-public]` | 更换已关联的文件夹路径，保留原实例；公开实例换源同样需确认继续公开 |
 | `lwa import <zip> --update <ID> --dry-run` | 预览更新；全新导入不支持 `--dry-run` |
 | `lwa import <zip> --name <名称> --path-alias <别名>` | 导入时登记路径别名（需 Caddy；不能与 `--update` 同用） |
 | `lwa import … --update <ID> --no-restart` | 更新后不自动 restart（维护窗口用；默认原实例在运行则 restart）；新包的 kind 或 runtime 与原实例不同时须加 `--force-kind-change` |
@@ -94,7 +94,8 @@
 | `lwa access refresh` | 换网或 IP 变化后刷新访问地址。没有可信地址时保留现有入口并报告原因 |
 | `lwa access review [--json] [--rebuild-if-needed]` | 复核实际访问入口、资源与 API 路径；API 路径对照只对 container 实例执行，不确定项与默认兜底只给 ℹ 提示、不升 WARN |
 | `lwa access record-observation <ID> --vantage <lan-client/windows-host/guest> --protocol <http/https> --evidence <证据> [--status N] [--url URL]` | 记录一次来自独立设备的外部观测（LWA 不自行跨设备探测）；成功观测仅在协议/端口/路径与当前入口一致且网络指纹未变时升格为已验证 |
-| `lwa access release-reservation --port <PORT> --listen-host <HOST> --confirm --confirmed-by <人> --reason <原因> --active-connections 0 --backend-clear --external-mapping confirmed_removed` | 释放旧监听/路由已核实清除的端口/别名保留；缺少确认或任一核实证据时拒绝执行 |
+| `lwa access release-reservation --port <PORT> --listen-host <HOST> [--family ipv4\|ipv6] [--alias <别名>] --confirm --confirmed-by <人> --reason <原因> --active-connections 0 --backend-clear --external-mapping confirmed_removed` | 释放旧监听/路由已核实清除的端口/别名保留（别名保留用 `--alias`，端口可传 0 或省略）；缺少确认或任一核实证据时拒绝执行 |
+| `lwa access complete-review <ID> --reviewed-by <人> [--note <说明>] [--source-identity <摘要>]` | 对 `review_required` 实例完成人工复核并解除公网发布阻断（写入审计操作，直接生效，无预览摘要） |
 | `lwa access recover-blocked --confirm --confirmed-by <人> --reason <原因>` | 当路由网关状态为 `block_reuse` 时执行受保护恢复：核对当前运行配置后，只重放“当前仍授权且上次已应用”的路由交集 |
 | `lwa gateway on [--rebuild-if-needed]` / `lwa gateway off` / `lwa gateway status` | 管理工作区的 Caddy 网关；`on` 交接后默认跑一次 access review，加 `--rebuild-if-needed` 对检出 IMP-023 资源错位的实例自动 rebuild |
 | `lwa gateway switch <caddy或builtin> [--dry-run] [--json] [--no-review]` | 预检或切换静态网关后端，失败回滚；切换成功后默认做一次 access refresh 与 review（`--no-review` 跳过）。切换失败、回滚未完全成功或访问复核出错/有 FAIL 时退出码 1 |
@@ -109,8 +110,8 @@
 
 | 命令 | 用途 |
 | --- | --- |
-| `lwa manager on` / `off` / `status` / `logs` | 启停、查看管理页服务与日志；`start` 为前台运行 |
-| `lwa manager token [--json]` | 查看当前 token 及轮换时间 |
+| `lwa manager on` / `off` / `status` / `logs` | 启停、查看管理页服务与日志；`start` 为前台运行，`--host` 省略时用配置（新模型固定 `127.0.0.1`，显式非回环地址在绑定前拒绝），`--port` 可覆盖监听端口 |
+| `lwa manager token [--json]` | 查看当前 token 及轮换时间；本机读免 token，本机写请求与管理 API 必须携带此 token |
 | `lwa daemon on` / `off` / `status` | 控制 inbox 监听与实例自愈 |
 | `lwa services restart [--no-reconcile]` | 协调重启后台服务加载当前代码，保留自启配置，不拉取源码或重装包 |
 | `lwa autostart install [--with-caddy] [--no-enable] [--linger]` | 安装 systemd / launchd 单元 |
@@ -144,7 +145,13 @@
 
 ## 网络可见范围命令（正式契约）
 
-所有写命令支持 `--preview` 查看影响与确认摘要；实际写入需携带预览返回的 `--preview-digest <digest>`，缩减/切换/发布/停用等高风险操作还需 `--confirm`。非交互缺少摘要或确认时返回非零退出码且不写入。`--json` 输出 `{"ok": true, ...}` 或 `{"ok": false, "error": {"code": "...", "message": "..."}}`。
+读写方式按命令区分，**并非所有写命令都有统一 `--preview`/`--preview-digest` 保护**：
+
+- **只读**：`access show` / `access status` / `access outlet`（无 `--enable/--disable`）、`access lan show`、`manager visibility show`、`workspace visibility-migrate-preview`、`gateway status` 等不写授权或配置。
+- **预览 + 摘要（+ 必要时 `--confirm`）**：`access outlet --enable|--disable`、`access set`、`access revoke`、`manager visibility set`、`manager visibility default` 先带 `--preview` 获取摘要，再用同一组目标参数加 `--preview-digest <digest>`（缩减/切换/发布/停用等高风险操作还需 `--confirm`）。缺少摘要、摘要与当前目标不一致或缺少所需确认时返回非零且不写入。
+- **按各自确认条件直接生效**：`access release-reservation`、`access recover-blocked` 没有 `--preview`/统一预览摘要，分别要求 `--confirm --confirmed-by ... --reason ...` 及对应的清理核实参数/运行配置核对；旧工作区 `workspace visibility-migrate-apply` 由独立预览命令提供摘要，并要求 `--backup-confirmed` 及按提示追加的条件确认参数，`workspace visibility-migrate-restore` 要求 `--confirm-old-ports-reopen`（详见迁移小节）。
+
+`--json` 输出 `{"ok": true, ...}` 或 `{"ok": false, "error": {"code": "...", "message": "..."}}`。管理 API（含 `/api/visibility/*`）响应头携带 `X-LWA-API-Version: 1`。
 
 ### 初始化与导入
 
@@ -154,7 +161,7 @@ lwa init -w <dir> --application-default lan --application-default tailscale
 lwa import app.zip --visibility local|lan|tailscale|lan+tailscale
 ```
 
-- 管理面禁止 `public`；`--management-network` 可重复且仅 `scope=lan` 可用；非法参数在创建目录/配置前以退出码 2 拒绝。
+- 管理面禁止 `public`；`--management-network` 可重复且仅 `scope=lan` 可用；非法参数在创建目录/配置前以退出码 2 拒绝。远程 `lan`/`tailscale` 初始化还会复用管理变更的 TLS/CA 前置校验，`gatewayTls=internal` 或工作区内部 CA 未就绪时不创建工作区；通常先以 `local` 初始化，再配置 TLS/CA 并通过 `manager visibility set` 预览切换。
 - `--application-default` 仅接受 `lan`/`tailscale`，不追溯已有实例。
 - `lwa import --visibility public` 在导入开始前以退出码 2 拒绝；导入后需逐实例发布。`--visibility` 不可与 `--update` 同用。
 
@@ -169,7 +176,8 @@ lwa manager visibility set lan --network 192.168.1.0/24 --preview-digest <digest
 - `set` 接受 `local` / `lan` / `tailscale`（拒绝 `public`）；`--session-source` / `--session-kind` 可声明当前会话来源以评估失联风险。
 - 输出包含 `localRecoveryUrl` 与本机恢复提示；变更不会关闭回环管理。
 - 新模型 `scope=local` 时 `lwa manager on/status` 只显示本机地址与切换提示，不再伪造 LAN 入口；`builtin` 后端不能与应用远程管理范围同时启用。
-- `lwa manager visibility default [lan|tailscale|local] --preview [--json]` / `--preview-digest <digest>` 管理新应用默认私有范围（禁止 public，不追溯已有实例）。
+- 远程管理预览会显示 `managementTransport`、`blocked` 与 `blockedReasons`；TLS/CA 未就绪时在预览阶段即阻断，前置条件变化后旧摘要失效。
+- `lwa manager visibility default [lan|tailscale|local] --preview [--json]` / `--preview-digest <digest>` 管理新应用默认私有范围（禁止 public，不追溯已有实例）；子命令别名 `defaults` / `application-default`，`--private lan --private tailscale` 可多选，`--reset` 改回空集合（仅本机），支持 `--operation-id` 幂等重放，`--confirm` 为兼容选项。无参数 `--preview` 保留并显示当前默认值，不代表清空；清空须显式使用 `local` 或 `--reset`。
 
 ### 实例、出口与状态
 
@@ -183,18 +191,21 @@ lwa access outlet --disable --preview --json
 lwa access outlet --disable --preview-digest <digest> --confirm --json
 lwa access set demo local|lan|tailscale|lan+tailscale --preview --json
 lwa access set demo --private lan --private tailscale --preview --json
-lwa access set demo --private lan --lan-network 192.168.1.0/24 --preview --json
-lwa access set demo --private lan --preview-digest <digest> --json
-lwa access set demo public --mode loopback --listen-host 127.0.0.1 --listen-port 41000 --preview --json
-lwa access set demo --mode loopback --listen-host 127.0.0.1 --listen-port 41000 --private lan   --preview-digest <digest> --confirm --json
+lwa access set demo --private lan --lan-network 192.168.1.0/24 --expected-revision 1 --preview --json
+lwa access set demo --private lan --lan-network 192.168.1.0/24 --expected-revision 1 --preview-digest <digest> --confirm --json
+lwa access set demo public --mode loopback --listen-host 127.0.0.1 --listen-port 41000 --private lan --preview --json
+lwa access set demo public --mode loopback --listen-host 127.0.0.1 --listen-port 41000 --private lan --preview-digest <digest> --confirm --json
 lwa access revoke demo --preview --json
 lwa access revoke demo --preview-digest <digest> --confirm --json
 lwa access release-reservation --port 41000 --listen-host 127.0.0.1 --confirm --confirmed-by ops --reason "已核实清理" --active-connections 0 --backend-clear --external-mapping confirmed_removed --json
 lwa access recover-blocked --confirm --confirmed-by ops --reason "人工核对运行配置后恢复" --json
 ```
 
+- 目标参数在预览与确认两次调用中必须完全一致（包括 `--private`、`--lan-network`、`--mode`、`--listen-host`、`--listen-port`、`--family`、`--expected-revision`、`--alias`）；仅去掉 `--preview`、加上 `--preview-digest <digest>`（以及需要的 `--confirm`）。参数不同会返回 `stale_preview`。
+- `set <preset>`（`local` / `lan` / `tailscale` / `lan+tailscale`）是**整组替换**：选择 `local` 会撤销全部远程入口（预览列出并需要确认）。不带 preset 的 `--private ...` 是**局部私网编辑**：保留实例既有公网绑定，与管理 API 对缺省 public 的处理一致；仅修改私网集合，撤回公网请用 `access revoke`，改变公网方式请用 `public --mode ...`。
 - 公网发布必须显式 `--mode direct|loopback` 并提供 `--listen-host` / `--listen-port`（可选 `--family ipv4|ipv6`）；缺少方式或方式改变/扩大范围需重新预览并确认，旧预览摘要不可复用。
-- `--lan-network <CIDR>` 可重复，用于设置当前实例的 LAN 授权网段覆盖；省略时保留已有覆盖，公网撤回与普通私网变更不会误删该配置。网段变更同样纳入预览摘要。
+- `--lan-network <CIDR>` 可重复，用于设置当前实例的 LAN 授权网段覆盖；可不带 preset/`--private` 单独更新，未提供的私网范围保持不变。省略时保留已有覆盖，公网撤回与普通私网变更不会误删该配置。网段变更同样纳入预览摘要；`private` 不含 `lan` 时不得携带该参数。
+- `--expected-revision <N>` 将预览与确认绑定到预期实例策略修订，修订已变化时返回 `stale_preview`，防止覆盖其他标签页/进程的更新；`--alias <别名>` 只能引用已持久化的实例路径别名，不能在请求中临时新增。
 - `loopback` 只在明确回环地址监听供自有代理/隧道回源，不是互联网链接；`direct` 按明确非回环地址监听，实际协议为 `http`，不宣称公网必达或可信证书。
 - `revoke` 仅撤回公网授权并保留 LAN/Tailscale 私网与其他实例；切换 `local` 会撤销全部远程入口但保留本机回环。
 - 操作可带 `--operation-id` 幂等重放；同一 ID 参数不同返回冲突，不重复发布。
@@ -204,9 +215,15 @@ lwa access recover-blocked --confirm --confirmed-by ops --reason "人工核对�
 
 ```bash
 lwa workspace visibility-migrate-preview --json
-lwa workspace visibility-migrate-apply --preview-digest <digest> --backup-confirmed --json
+# 按预览提示与人工核实结果追加条件确认参数（不要无条件全部加上）：
+#   --confirm-external-dependencies: 已核实旧别名/外部代理依赖的去向
+#   --confirm-source-review: 已人工核对来源身份未知
+#   --confirm-recovery: 修复中断原因后确认重入上一次未完成迁移
+lwa workspace visibility-migrate-apply --preview-digest <digest> --backup-confirmed \
+  [--confirm-external-dependencies] [--confirm-source-review] [--confirm-recovery] --json
 lwa workspace visibility-migrate-restore --confirm-old-ports-reopen --json
 ```
 
-- 预览严格只读，核对配置、registry、manifest 与生成文件指纹；存在活动 WAL 或未完成恢复标记时给出阻断项。
-- 整体切换不会自动创建公网授权；新应用默认仅私有。失败后进入恢复流程，恢复需确认重开旧端口且不自动启动旧服务。
+- 预览严格只读，核对配置、registry、manifest 与生成文件指纹；存在活动 WAL 或含旧别名/外部代理依赖未知、来源身份未知等阻断项时给出说明，只有在人工核实后分别使用对应条件确认参数；未确认时返回 `blocked`，不写入。
+- 迁移执行不使用统一 `--preview`；摘要来自独立的 `visibility-migrate-preview`，且 `--backup-confirmed` 必填。
+- 整体切换不会自动创建公网授权；新应用默认仅私有。制作快照/升级前失败（如停旧失败）可恢复取消该次迁移，不改写新旧配置且不重开旧端口；进入切换后的失败需用 `visibility-migrate-restore --confirm-old-ports-reopen` 按快照整套恢复，恢复前须确认新版服务已停止，恢复后不自动启动旧服务。

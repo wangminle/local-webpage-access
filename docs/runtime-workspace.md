@@ -24,7 +24,7 @@ lwa list
 
 按优先级从高到低：`lwa --workspace <dir> <命令>`（或 `-w`，一次性的显式指定）→ 当前目录向上找到 `local-web.yml`（cd 进工作区的传统方式）→ `LWA_WORKSPACE` 环境变量 → `lwa workspace use <dir>` 保存的默认工作区（`~/.config/lwa/default-workspace`，`lwa workspace use --clear` 清除）。都未命中时提示以上四种方式，不会在项目目录里误建第二套工作区。多工作区主机或从任意目录操作时优先用 `--workspace`。
 
-管理页：本机 http://127.0.0.1:17800/（本机读免 token，写需同源或 token）；局域网 http://\<LAN-IP\>:17800/（需 token；`/api/health` 带 token 才返回完整 capabilities）。
+管理页：新工作区默认仅回环监听 http://127.0.0.1:17800/（`managerHost: 127.0.0.1`、`instanceBindHost: 127.0.0.1`，应用默认私有范围为 `[]`）；本机读免 token，任何本机写请求与管理 API 均须携带当前管理 token（不信任可伪造的 Origin/Sec-Fetch-Site）。旧模型/旧工作区才可能默认 `0.0.0.0:17800` 明文。新模型远程管理需显式授权 `lan` / `tailscale` 管理范围并启用内部 HTTPS，经受限来源访问且携带 token；`/api/health` 带 token 才返回完整 capabilities。
 
 ---
 
@@ -36,9 +36,9 @@ runtime/                      ← 工作区根（Runtime 根目录）
 ├── inbox/                    ← 待导入 zip 投放区（daemon 监听；成功→processed/，连续失败→failed/）
 ├── apps/                     ← 已导入实例（每个子目录一个实例）
 ├── registry/                 ← SQLite 全局索引（local-web.db）与构建闸门（build-locks.db）
-├── static-gateway/           ← 静态网关配置（Caddy 站点/别名片段等）
+├── static-gateway/           ← 静态网关配置（Caddyfile、sites/aliases 片段、visibility-routes.json 等）
 ├── logs/                     ← 工作区级日志：lwa.log / manager.log / daemon.log / gateway.log / static-access.log
-├── run/                      ← token、daemon/manager/gateway 状态、pageviews.db、capability-*.json、full-setup-state.json
+├── run/                      ← token、服务状态、可见范围 apply state/迁移日志、端口与 admin 登记、pageviews.db、capability-*.json
 ├── templates/                ← 网关/配置模板副本（如 static/caddy_site.conf.tpl、local-web.yml.example）
 └── skills/                   ← 从包内复制的大模型 Skill 文档
 ```
@@ -73,7 +73,7 @@ runtime/                      ← 工作区根（Runtime 根目录）
 ### `static-gateway/`
 
 - **用途**：共享静态网关配置。
-- **Caddy 模式**：`sites/<id>.conf` 按实例生成；`aliases/<id>.conf` 为路径别名路由片段（IMP-006 / IMP-014），由主 Caddyfile 在 `staticGatewayPort` 统一入口 import；站点块开启 JSON access log（`logs/static-access.log`：别名按路径前缀归属，无别名静态按 host 端口归属，IMP-024/028）。
+- **Caddy 模式**：旧模型使用 `sites/<id>.conf` 与 `aliases/<id>.conf` 片段；新模型（`visibility`）由当前授权重新编译并原子写成主 `Caddyfile`，同时落盘取证清单 `static-gateway/visibility-routes.json`（不要手工编辑，勿作为运行真源）。站点块开启 JSON access log（`logs/static-access.log`：别名按路径前缀归属，无别名静态按 host 端口归属，IMP-024/028）。
 - **builtin 模式**：每个静态实例仍占独立 hostPort，由内置 `http.server` 子进程服务；**不支持**路径别名统一入口。设置别名会被 **IMP-022 拦截报错**（仅清除别名允许）；访问请用 hostPort。
 
 ### `logs/`
@@ -87,7 +87,11 @@ runtime/                      ← 工作区根（Runtime 根目录）
 ### `run/`
 
 - **用途**：运行态元数据，例如：
-  - `manager-token.json` — 管理页 API token
+  - `manager-token.json` — 管理页 API token（0600；本机写请求/管理 API 也须携带）
+  - `agent-token.json` — 受限 Agent/MCP 凭据（0600；仅 `/api/agent/v1/*` 可用，不能调用管理写 API）
+  - `admin-port` — 本工作区 Caddy 独立 admin 端口登记
+  - `visibility-gateway-state.json` — 可见范围路由 apply state（`status`/`stage`/`applied_digest`/`applied_plan`/`block_reuse`；冷启动重建后同步）
+  - `visibility-migration-journal.json` — 整套迁移/恢复日志；存在未完成状态时诊断给出下一步
   - `manager.json` — 管理页后台进程状态；`manager-start.lock` 串行化 `manager on`，
     `manager.instance.lock` 为管理页运行态单实例锁（内核文件锁；两把锁的文件创建后
     长期保留、不会删除，崩溃残留无需人工清理，BUG-193/641/642）
@@ -101,9 +105,10 @@ runtime/                      ← 工作区根（Runtime 根目录）
 
 ## 网关与开机自启
 
-- **Caddy 网关生命周期（IMP-010）**：`lwa gateway on/off/status` 管理 Caddy master
-  （admin :2019 探活为存活信据）；`lwa manager on` 成功后会联动 `maybe_start_gateway`
-  拉起网关。**default** 档失败可降级 builtin 不阻断业务；**Full** 档要求 Caddy 严格可用，不静默降级。
+- **Caddy 网关生命周期（IMP-010）**：`lwa gateway on/off/status` 管理工作区 Caddy master
+  （以 `run/admin-port` 登记的工作区独立 admin 端口探活为存活信据，旧工作区兼容 `:2019`）；
+  `lwa manager on` 在满足启动前提时按配置按需联动 `maybe_start_gateway` 拉起网关（不绕过可见范围与恢复守卫）。
+  **default** 档在无 Caddy 时可回退 `builtin`（新模型下仅限本机回环预览）；**Full** 档要求 Caddy 严格可用，不静默降级。
 - **daemon 自愈（DEV-042 / IMP-033）**：watcher 启动时与每 `DEFAULT_SUPERVISE_INTERVAL`（60s）
   执行一次 `reconcile()`，恢复 `desired=running` 但状态偏离（stopped/failed/gateway_down
   等）的实例——builtin 静态进程死了重新 spawn、容器走轻量 start。观测失败
@@ -193,17 +198,21 @@ v2 及更早的基线没有记录 `.env.local`，即使升级时没有修改该�
 
 ## 与端口、访问地址的关系
 
-| 服务 | 默认端口 | 说明 |
+| 服务 | 默认端口 | 新模型（含 `visibility` 段）说明 |
 | --- | --- | --- |
-| 管理页 | 17800 | `local-web.yml` → `managerPort` |
-| 路径别名统一入口 | 8080 | `staticGatewayPort`（Caddy 模式；与 managerPort 错开） |
-| 实例 | 18000–19999 | `portPool` 内分配，每实例一个 hostPort |
-| 实例端口访问 | `http://<LAN-IP>:<hostPort>/` | `lwa start` 后输出的 `lanUrl` |
-| 实例路径访问 | `http://<LAN-IP>:<staticGatewayPort>/<alias>/` | 显式启用路径别名时（IMP-006，Caddy 模式） |
+| 管理页（本机后端） | 17800 | `local-web.yml` → `managerPort`；新模板固定仅监听 `127.0.0.1` |
+| 管理页（远程内部 HTTPS） | 9443 | `local-web.yml` → `managerTlsPort`；授权管理面 `lan`/`tailscale` 且启用内部 HTTPS 后对外提供 |
+| Caddy Admin 接口 | `run/admin-port`（旧工作区 2019） | 仅监听 `127.0.0.1`，供工作区独立重载与探活，禁止对外暴露 |
+| 受限网关入口 | 8080 / 8443 | 路径别名入口/私网网关入口（Caddy 模式；`gatewayTls: internal` 时为 8443） |
+| 实例后端 | 18000–19999 | `portPool` 内分配，每实例一个 hostPort；新模型固定仅本机回环（`instanceBindHost: 127.0.0.1`） |
+| 私网访问入口 | 别名 `/<alias>/` 或受限网关专用端口 | 按实例私网范围（LAN/Tailscale）授权后生效；无别名实例由网关分配专用端口，不暴露后端 hostPort |
+| 公网专用入口 | 按发布预览确认的专用端口 | 每实例显式选择 `direct` 或 `loopback` 方式后生成；回环方式只提供本机 `127.0.0.1` 入口 |
 
-WSL2 NAT 模式下表中的 `<LAN-IP>` 是仅 Windows 宿主可达的 guest 地址，局域网入口需 Windows 侧转发，见[已知限制 · LAN 访问与防火墙](known-limitations.md#lan-访问与防火墙)。
+WSL2 NAT 模式下表中远程客户端使用的 `<LAN-IP>` 是仅 Windows 宿主可达的 guest 地址，局域网入口需 Windows 侧转发，见[已知限制 · LAN 访问与防火墙](known-limitations.md#lan-访问与防火墙)。新模型下应转发实际获授权的网关/专用入口端口，而不是实例后端 hostPort。
 
-每个实例 hostPort **独立**，可同时 running（见 IMP-004）。路径别名（IMP-006 / IMP-014）为**可选**：未设置时行为与 V1 一致，仍只用 hostPort；设置后可通过统一入口 `/<slug>/` 访问，与 hostPort **并存**。**设置别名需要 Caddy**（IMP-022）；容器实例须先 `lwa start` 拿到 hostPort 再 `lwa alias set`。
+每个实例 hostPort **独立**，可同时 running（见 IMP-004）。路径别名（IMP-006 / IMP-014）为**可选**：未设置别名时，私网授权会由受限网关分配专用入口端口。**设置别名需要 Caddy**（IMP-022）；容器实例须先 `lwa start` 拿到 hostPort 再 `lwa alias set`。
+
+> **旧模型/旧工作区**（没有 `visibility` 段的未迁移工作区）才可能出现 `instanceBindHost: 0.0.0.0`，并沿用旧语义：`http://<LAN-IP>:<hostPort>/` 直连实例后端，以及 `http://<LAN-IP>:<staticGatewayPort>/<alias>/` 路径别名并存。旧模型仅作只读/迁移输入，建议先 `lwa workspace visibility-migrate-preview` 预览并执行 `lwa workspace visibility-migrate-apply` 切换；新工作区不要设置 `0.0.0.0`。
 
 设置方式：
 
@@ -293,8 +302,11 @@ visibility:
     private: []          # lan / tailscale 子集；仅新实例采用，不追溯
   outlet:
     enabled: false       # 逻辑公网出口默认关闭；空出口不代表任何应用已公开
+  lanNetworks: []        # 工作区级应用 LAN 授权网段（CIDR）；独立于管理面 scope
 ```
 
+- 兼容别名：旧配置顶层 `applicationNetworks` / `appNetworks` / `applicationLanNetworks` / `appLanNetworks` 或 `applicationDefault.networks` 会提升为 `lanNetworks`；同一字段重复出现拒绝。`management.scope=lan` 的旧配置网段仍兼容作为应用 LAN 网段。
+- 实例级策略包含 `private`、`public` 及可选 `lanNetworks`（逐实例覆盖 LAN 网段）；显式传空列表 `lanNetworks: []` 表示清空该实例覆盖，省略字段（如 API/Agent 局部编辑）保持现有覆盖。
 - 新工作区默认 `managerHost: 127.0.0.1`、`instanceBindHost: 127.0.0.1`，管理面仅从本机回环直连可用；本机恢复地址始终为 `http://127.0.0.1:<managerPort>/`。
 - 未包含 `visibility` 段的旧工作区继续按旧模型运行，不会被自动迁移；需要先执行只读预览 `lwa workspace visibility-migrate-preview`，再按清单备份确认切换。
 - 实例身份、私网授权、公网授权、端口保留与操作审计保存在 SQLite registry；路由清单位于 `static-gateway/visibility-routes.json`，不要手工编辑。

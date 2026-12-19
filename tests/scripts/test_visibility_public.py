@@ -1743,7 +1743,10 @@ def test_w07_5_api_malformed_body_nested_public_private_string_and_partial(
             app,
             client=("127.0.0.1", 45678),
             base_url="http://127.0.0.1:17800",
-            headers={"Origin": "http://127.0.0.1:17800"},
+            headers={
+                "Origin": "http://127.0.0.1:17800",
+                "Authorization": f"Bearer {token}",
+            },
         ) as client:
             post_paths = [
                 "/api/visibility/instances/demo/preview",
@@ -2707,7 +2710,10 @@ def test_api_type_errors_are_400_and_service_publish_rechecks_capability(
             app,
             client=("127.0.0.1", 45678),
             base_url="http://127.0.0.1:17800",
-            headers={"Origin": "http://127.0.0.1:17800"},
+            headers={
+                "Origin": "http://127.0.0.1:17800",
+                "Authorization": f"Bearer {token}",
+            },
         ) as client:
             preview = client.post(
                 "/api/visibility/instances/demo/preview", json={"private": ["lan"]}

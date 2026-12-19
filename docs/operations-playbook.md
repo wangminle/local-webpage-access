@@ -55,7 +55,7 @@ uv venv --seed --python 3.13 .venv
 
 | 档位 | 命令 | 行为 |
 | --- | --- | --- |
-| default（缺省） | `lwa setup` / `lwa init` | 检测 Python / Docker / Compose / Caddy / Node 并打印指引；缺 Docker Engine 时 TTY 询问是否执行内置安装脚本。**`lwa setup`（default）无需先有工作区** |
+| default（缺省） | `lwa setup` / `lwa init` | 检测 Python / Docker / Compose / Caddy / Node 并打印指引；缺 Caddy 时交互询问“强烈推荐安装 Caddy…”（默认回车安装；非交互默认跳过；`--install-caddy` 强制安装、`--no-install-caddy` 跳过，只装 Caddy，不触发 Docker 安装或 Full）；缺 Docker Engine 时 TTY 询问是否执行内置安装脚本（默认否）。**`lwa setup`（default）无需先有工作区** |
 | full | `lwa setup --full` / `lwa init --full` | 按 `MIN_*` 检查并安装 Caddy + Docker Engine + Compose；固化 `serviceUser`；验收 **CapabilityReport.overall=ready**（CLI + manager/daemon/gateway 真实上下文、Caddy owner/工作区访问）后才把 `local-web.yml` 的 `profile` 写成 `full`（未闭环可写 `full-setup-state.json`，**不**提前抬成 full）；未闭环 **不得** exit 0。**`--full` 需要已初始化工作区**（推荐 `lwa init --full --yes`，或先 `lwa init` 再 `lwa setup --full`） |
 
 常用开关：
@@ -64,6 +64,8 @@ uv venv --seed --python 3.13 .venv
 lwa setup --script                 # 打印内置脚本路径与按发行版生成的参考脚本（不自动执行）
 lwa setup --install-docker         # default 档强制跑 Docker 安装脚本
 lwa setup --no-install-docker      # default 档跳过询问
+lwa setup --install-caddy          # default 档强制安装/升级 Caddy（不触发 Docker/Full）
+lwa setup --no-install-caddy       # default 档跳过 Caddy 安装询问
 lwa init --full --yes              # 初始化工作区并走 Full；倾向 staticGateway: caddy
 lwa setup --full --yes             # 已有工作区时：安装 + 能力闭环（CI / 无人值守）
 lwa setup --full --resume          # 重登 / newgrp 后继续验收（exit 2 时）
@@ -83,10 +85,12 @@ Full 不仅「装上二进制」，还要求：
 Linux 上 `usermod -aG docker` 后若当前进程仍无 docker 组：按提示重登或 `newgrp docker`，再 `--resume`。  
 若使用 **system-level** systemd 单元监管 LWA，推荐 `User=<serviceUser>` + `SupplementaryGroups=docker`，可绕过「重登才刷新组」；当前 `lwa autostart` 默认仍是 **user unit**，依赖登录会话组（见 [autostart.md](autostart.md)）。
 
+**默认推荐流程与 Full 的服务处理不同**：default 档安装 Caddy 使用保留模式（`LWA_CADDY_PRESERVE_SYSTEM_SERVICE=1`）——若安装前已存在 active/enabled 的系统 `caddy.service`，会停止安装并交由运维处理，不会停用或接管已有服务；只会停用本次安装新启用的系统单元。Full Profile 要求由工作区 LWA 独占托管 Caddy，脚本会停用冲突的系统 `caddy.service`（需要管理员权限并已确认），否则能力验收不通过。default 跳过后可随时执行 `lwa setup --install-caddy` 补装；已有工作区在 `builtin` 与 `caddy` 之间切换用 `lwa gateway switch caddy|builtin`（或 `lwa gateway on`），继续保留 `builtin` 时仅支持本机回环受限预览。
+
 内置脚本（包内 `scripts/`，默认国内源）：
 
 - **Docker**：`install-docker-linux.sh`（Debian 系走官方 apt 流程、Fedora 走 dnf 仓库 + 默认阿里云 docker-ce；`--official` 切官方源；默认写入 `registry-mirrors`）、`install-docker-macos.sh`（brew cask Docker Desktop）。
-- **Caddy**：`install-caddy-linux.sh` / `install-caddy-macos.sh`（Linux 脚本会停用冲突的系统 caddy.service；Debian 系用 Cloudsmith apt 源，Fedora 用官方仓库 dnf 包，均回退 GitHub Release 二进制）。
+- **Caddy**：`install-caddy-linux.sh` / `install-caddy-macos.sh`（Linux 脚本默认保留模式，不修改安装前已有的系统 `caddy.service`，遇已有服务停止安装；仅 Full Profile 显式接管时才停用冲突系统服务。Debian 系用 Cloudsmith apt 源，Fedora 用官方仓库 dnf 包，均回退 GitHub Release 二进制）。
 
 Windows **原生进程不受支持**，无内置安装脚本。请在 **WSL2**（Ubuntu LTS 22.04/24.04/26.04、Debian Stable 12/13 或 Fedora 43/44）内执行 `lwa setup` / `lwa init`。装完后建议 `lwa setup` 复核，再 `lwa doctor`（需已 `init`；未初始化时 `lwa doctor --json` 仍可输出平台诊断）；Full 环境用 `lwa doctor --profile full`。WSL 下请勿把工作区放在 `/mnt/<drive>` 再跑 `--full` / `autostart`（写入前 fail-closed）。
 
@@ -732,5 +736,8 @@ cd /abs/NEW && lwa workspace relocate --verify
 - **管理页远程失联**：本机访问 `http://127.0.0.1:<managerPort>/`，或在有权限终端执行 `lwa manager visibility set local --preview --json` 再携带摘要确认（若本机凭证可用）；不要修改外部代理来绕过鉴权。
 - **重载/网关失败**：保存成功但网关重载失败时，页面/CLI 会显示目标与实际不一致，端口/别名保持占用；排查工作区 Caddy 归属与配置后重试。撤回失败显示“可能仍公开”，需重试或停机排查，不会自动恢复已撤销路由。
 - **单实例撤回**：`lwa access revoke <id> --preview --json` 后确认，仅撤销公网，LAN/Tailscale 私网与其他实例不受影响；如需整体关闭，`lwa access outlet --disable --preview` 预览依赖并确认，重新启用不会复活旧授权。
-- **迁移与恢复**：旧工作区先 `lwa workspace visibility-migrate-preview --json` 核对项目清单、阻断项与替代入口；备份后 `visibility-migrate-apply --preview-digest <digest> --backup-confirmed`。失败进入恢复流程，使用 `visibility-migrate-restore --confirm-old-ports-reopen` 按快照整套恢复，恢复前确认新版服务已停止且不混跑两代服务。
+- **迁移与恢复**：旧工作区先 `lwa workspace visibility-migrate-preview --json` 核对项目清单、阻断项与替代入口；备份后执行 `lwa workspace visibility-migrate-apply --preview-digest <digest> --backup-confirmed --json`。预览提示旧别名/外部代理依赖去向未知时，人工核实外部代理和旧映射后追加 `--confirm-external-dependencies`；提示来源身份未知时，人工核对来源后追加 `--confirm-source-review`；中断后修复前一次迁移重入时需 `--confirm-recovery`。若在制作快照/升级前失败（例如停旧失败），工作区尚未改写，可用恢复命令取消该次迁移且不会重开旧端口；若已改写配置/库后失败，则使用 `lwa workspace visibility-migrate-restore --confirm-old-ports-reopen` 按快照整套恢复，恢复前确认新版服务已停止且不混跑两代服务，恢复后不自动启动旧服务。
+- **撤回与保留释放（`retracted_reserved`）**：公网撤回后若旧端口/别名仍在保留中，实例显示「已撤回，待释放保留」。先在 `lwa access status --json` / 支持区核对旧监听已关闭、无活跃连接、后端不再暴露且外部映射已确认解除，再执行 `lwa access release-reservation --port <PORT> --listen-host <HOST> --family <ipv4|ipv6> --active-connections 0 --backend-clear --external-mapping confirmed_removed --confirm --confirmed-by <人> --reason <原因>`（别名保留用 `--alias <别名> --port 0`）；证据不全时保持保留，不手工删库。
+- **备份与降级限制**：升级前备份 `local-web.yml`、`apps/<id>/data/`、`registry/local-web.db` 与 `run/`。新模型把 SQLite schema 从 v8 升到 v9，旧版程序不能读取新库；降级必须停止服务并整套恢复升级前备份，不能只回退代码。迁移工具不托管外部代理配置、不验证外部映射，也不自动开启/停止旧服务；恢复快照会重新打开旧端口，须在维护窗口确认外部访问策略。
+- **旧工作区迁移的主要风险与验证**：旧别名/外部代理依赖未知、来源身份未知、活动 WAL 或中断迁移都会阻断 `visibility-migrate-apply`；先逐项人工核实再追加 `--confirm-external-dependencies` / `--confirm-source-review` / `--confirm-recovery`，或先处理绑定/旧服务/备份。迁移完成后逐实例核对新入口、旧链接替代地址、私网/公网授权与保留记录；不要在生产工作区反复演练，使用隔离工作区与专用端口。
 - **清理**：试验结束撤回测试发布、停止临时网关/浏览器进程，并核对端口、别名与资源保留记录；真实代理/防火墙/DNS 变更不在本项目自动执行范围内。

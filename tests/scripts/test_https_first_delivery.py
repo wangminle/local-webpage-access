@@ -35,6 +35,7 @@ from local_webpage_access.static_gateway import caddy_spawn_env
 from local_webpage_access.static_gateway import entry_tls_cert_paths
 from local_webpage_access.static_gateway import entry_tls_meta_path
 from tests.scripts._caddy import caddy_binary
+from tests.scripts._helpers import free_loopback_ports
 from tests.scripts._caddy import requires_caddy
 import ipaddress
 from local_webpage_access.access import sync_caddy_tls_bind
@@ -43,7 +44,11 @@ from tests.scripts._caddy import simulate_request
 import stat
 import sys
 from local_webpage_access import static_gateway as gateway
+from local_webpage_access import wsl_network as _wsl_network_module
 from local_webpage_access.file_lock import try_acquire_exclusive
+
+# 在模块导入时保存真实采集函数：autouse 替身会在测试期间替换模块属性。
+_REAL_COLLECT_WSL_NETWORK_SNAPSHOT = _wsl_network_module.collect_wsl_network_snapshot
 
 # 一个最小可用 PEM 根证书（内容随意，指纹按 DER 摘要——仅验证计算路径）
 _FAKE_CERT_B64 = b"MA0GC2CGSAGG+hMBBAMCAQI="  # 无效 DER，仅用于指纹测试
@@ -184,9 +189,15 @@ def test_wsl_tls_san_includes_windows_host_lan_ip_without_binding_it(
     workspace: Workspace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """草案 §3.3：HTTPS 对外地址须覆盖 Windows 入口 IP；guest 不能绑定该地址。"""
-    from tests.scripts.test_wsl_network import _yi14_snapshot
+    from tests.scripts.test_wsl_network import YI14_OUTPUTS
 
-    snap = _yi14_snapshot()
+    snap = _REAL_COLLECT_WSL_NETWORK_SNAPSHOT(
+        platform="wsl",
+        guest_ip="172.22.148.94",
+        outputs=YI14_OUTPUTS,
+        use_cache=False,
+    )
+    assert snap is not None
     monkeypatch.setattr(
         "local_webpage_access.wsl_network.collect_wsl_network_snapshot",
         lambda **_k: snap,
@@ -740,9 +751,15 @@ def _with_alias(ws: Workspace) -> None:
 
 def _wsl_nat(monkeypatch: pytest.MonkeyPatch, *, lan_ip: str | None = GUEST_IP) -> None:
     """N10-3 实机快照：guest 172.22.148.94，Windows 局域网 IP 10.180.105.74。"""
-    from tests.scripts.test_wsl_network import _yi14_snapshot
+    from tests.scripts.test_wsl_network import YI14_OUTPUTS
 
-    snap = _yi14_snapshot()
+    # 用模块导入时保存的真实函数构造快照，绕过 autouse 替身且不依赖收集顺序。
+    snap = _REAL_COLLECT_WSL_NETWORK_SNAPSHOT(
+        platform="wsl",
+        guest_ip=GUEST_IP,
+        outputs=YI14_OUTPUTS,
+        use_cache=False,
+    )
     assert snap is not None and snap.host_lan_ip == WINDOWS_IP
     monkeypatch.setattr(
         "local_webpage_access.wsl_network.collect_wsl_network_snapshot", lambda **_k: snap
@@ -1140,7 +1157,7 @@ def _e2e_setup(ws: Workspace, monkeypatch: pytest.MonkeyPatch) -> tuple[Config, 
     from local_webpage_access.admin_port import ensure_admin_port
 
     ensure_admin_port(ws)
-    tls_port, manager_tls = _free_port(), _free_port()
+    tls_port, manager_tls = free_loopback_ports(2)
     config = _tls_config__bug944_tls_multi_san(gatewayTlsPort=tls_port, managerTlsPort=manager_tls)
     _wsl_nat(monkeypatch)
     return config, tls_port, manager_tls
@@ -1221,8 +1238,19 @@ TS4 = "100.101.102.103"
 TS6 = "fd7a:115c:a1e0::1234"
 
 
+_TLS_WSL_TESTS = {
+    "test_real_caddy_existing_ca_then_multi_san",
+    "test_real_caddy_adopts_bootstrapped_root",
+}
+
+
 @pytest.fixture(autouse=True)
-def isolated_network(monkeypatch):
+def isolated_network(monkeypatch, request):
+    # 两条真实 Caddy TLS 用例使用自己的 WSL NAT 快照与 LAN 地址，不套用本组替身。
+    if request.node.name in _TLS_WSL_TESTS:
+        # 仅保留真实 WSL/LAN 拓扑；Tailscale 探测仍须隔离，避免访问宿主真实节点状态。
+        _tailscale(monkeypatch)
+        return
     monkeypatch.setattr("local_webpage_access.ports.resolve_lan_ip", lambda _cfg: LAN)
     monkeypatch.setattr(
         "local_webpage_access.wsl_network.collect_wsl_network_snapshot", lambda **_kw: None

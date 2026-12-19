@@ -65,19 +65,62 @@ PROTECTED_DIR_NAMES: frozenset[str] = frozenset(
     }
 )
 
-_USERINFO_URL_RE = re.compile(r"(https?://)([^/\s:@]+):([^/\s@]+)@", re.IGNORECASE)
+_USERINFO_URL_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@")
 _AUTH_HEADER_RE = re.compile(
     r"(?im)^(\s*(?:authorization|x-lwa-token|x-api-key)\s*:\s*)(.+)$"
 )
 _BEARER_RE = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
+_BASIC_RE = re.compile(r"(?i)\b(Basic\s+)[A-Za-z0-9+/=]{8,}")
+_SECRET_TOKEN_RE = re.compile(
+    r"(?i)\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|"
+    r"tskey-[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b"
+)
+_SENSITIVE_VALUE_RE = re.compile(
+    r"(?i)((?:(?:access[_-]?token|refresh[_-]?token|id[_-]?token|token|secret|passphrase|password|passwd|pwd|api[_-]?key|apikey|access[_-]?key|private[_-]?key|signing[_-]?key|key|credential|cookie|signature|sig)\s*[=:]\s*))(?:(?:bearer|basic|token)\s+)?[^\s&,;\"']+"
+)
+_PEM_PRIVATE_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)",
+    re.DOTALL,
+)
+_POSIX_ABS_PATH_RE = re.compile(
+    r"(?<![\w:])/(?:Users|home|private|tmp|var|etc|opt|root|srv|mnt|media|Volumes|data|workspace|workspaces)"
+    r"(?:/[^\s\"'<>|?#&,;]+)+"
+)
+_WINDOWS_ABS_PATH_RE = re.compile(r"(?i)(?<![\w])(?:[a-z]:[\\/]|\\\\ )[^\s\"'<>|?#&,;]+".replace("\\\\ ", "\\\\"))
+_SAFE_READ_LIMIT = 256 * 1024
 
 
 def redact_text(text: str) -> str:
-    """对 URL 凭据与常见鉴权头/Bearer token 做脱敏。"""
-    text = _USERINFO_URL_RE.sub(r"\1***:***@", text)
-    text = _AUTH_HEADER_RE.sub(r"\1<REDACTED>", text)
-    text = _BEARER_RE.sub(r"\1<REDACTED>", text)
-    return text
+    """对 URL 凭据、鉴权头、常见令牌、PEM 私钥与绝对路径做脱敏。"""
+    if not text:
+        return ""
+    value = _PEM_PRIVATE_RE.sub("<PRIVATE_KEY>", str(text))
+    value = _USERINFO_URL_RE.sub(r"\1***:***@", value)
+    value = _AUTH_HEADER_RE.sub(r"\1<REDACTED>", value)
+    value = _BEARER_RE.sub(r"\1<REDACTED>", value)
+    value = _BASIC_RE.sub(r"\1<REDACTED>", value)
+    value = _SENSITIVE_VALUE_RE.sub(r"\1<REDACTED>", value)
+    value = _SECRET_TOKEN_RE.sub("<REDACTED>", value)
+    value = _POSIX_ABS_PATH_RE.sub("<PATH>", value)
+    value = _WINDOWS_ABS_PATH_RE.sub("<PATH>", value)
+    return value
+
+
+def _safe_read_text(path: Path, *, limit: int = _SAFE_READ_LIMIT) -> str | None:
+    """读取普通文件文本：拒绝符号链接、设备/管道与超限文件，避免跟随链接或 OOM。"""
+    try:
+        if path.is_symlink():
+            return None
+        st = path.lstat()
+        if not path.is_file() or st.st_size > limit:
+            return None
+        with path.open("rb") as fh:
+            data = fh.read(limit + 1)
+        if len(data) > limit:
+            return None
+        return data.decode("utf-8", errors="replace")
+    except OSError:
+        return None
 
 
 def format_bytes(size: int) -> str:
@@ -150,10 +193,12 @@ def find_active_pids(root: Path) -> list[tuple[Path, int]]:
             if not fn.endswith(".pid"):
                 continue
             p = Path(dirpath) / fn
+            raw = _safe_read_text(p, limit=4096)
+            if raw is None:
+                continue
             try:
-                raw = p.read_text(encoding="utf-8", errors="ignore").strip()
-                pid = int(raw.splitlines()[0].strip())
-            except (OSError, ValueError, IndexError):
+                pid = int(raw.strip().splitlines()[0].strip())
+            except (ValueError, IndexError):
                 continue
             if _is_pid_alive(pid):
                 active.append((p, pid))
@@ -173,11 +218,62 @@ def validate_safe_source(source: Path, repo_root: Path | None = None) -> None:
         raise ValueError(f"安全护栏拒绝操作受保护路径：{resolved}")
     if resolved.is_relative_to(runtime_dir):
         raise ValueError(f"安全护栏禁止触碰生产 runtime 目录：{resolved}")
-    if resolved == (root / "design" / "5-checkpoints").resolve():
-        raise ValueError("安全护栏拒绝直接操作整个 design/5-checkpoints 根目录，请指定单个子目录")
+    for protected in (
+        root / "design" / "5-checkpoints",
+        root / "local-eval",
+        root / "src",
+        root / "tests",
+        root / "docs",
+        root / ".git",
+    ):
+        if resolved == protected.resolve():
+            raise ValueError(f"安全护栏拒绝直接操作受保护目录：{resolved}")
+    if resolved.is_relative_to((root / ".git").resolve()):
+        raise ValueError(f"安全护栏禁止触碰 .git：{resolved}")
+    if resolved.is_relative_to((root / "src").resolve()) or resolved.is_relative_to(
+        (root / "tests").resolve()
+    ) or resolved.is_relative_to((root / "docs").resolve()):
+        raise ValueError(f"安全护栏禁止操作源码/测试/文档目录：{resolved}")
 
 
-def validate_archive_path(archive_path: Path, repo_root: Path | None = None) -> None:
+def validate_safe_output(
+    output_dir: Path, repo_root: Path | None = None, *, source: Path | None = None
+) -> None:
+    """安全护栏：拒绝把精简报告写到仓根、源码、.git、生产 runtime 或符号链接目标。"""
+    root = (repo_root or _repo_root()).resolve()
+    raw = output_dir.expanduser()
+    resolved = raw.resolve()
+    if raw.is_symlink() or (raw.exists() and resolved.is_symlink()):
+        raise ValueError(f"安全护栏拒绝符号链接输出目录：{raw}")
+    home = Path.home().resolve()
+    forbidden = {
+        root,
+        home,
+        Path("/").resolve(),
+        (root / "runtime").resolve(),
+        (root / "design" / "5-checkpoints").resolve(),
+        (root / "local-eval").resolve(),
+    }
+    if resolved in forbidden:
+        raise ValueError(f"安全护栏拒绝写入受保护路径：{resolved}")
+    if resolved.is_relative_to((root / "runtime").resolve()):
+        raise ValueError(f"安全护栏禁止写入生产 runtime 目录：{resolved}")
+    for protected in (
+        root / ".git",
+        root / "src",
+        root / "tests",
+        root / "docs",
+        root / "scripts",
+    ):
+        if resolved == protected.resolve() or resolved.is_relative_to(protected.resolve()):
+            raise ValueError(f"安全护栏禁止写入受保护目录：{resolved}")
+    if source is not None and resolved != source.resolve() and resolved.is_file():
+        raise ValueError(f"输出路径不是目录：{resolved}")
+
+
+def validate_archive_path(
+    archive_path: Path, repo_root: Path | None = None, *, source: Path | None = None
+) -> None:
     """确保冷存归档包不会反向落入 Syncthing 同步目录 design/5-checkpoints/。"""
     root = (repo_root or _repo_root()).resolve()
     resolved = archive_path.resolve()
@@ -186,6 +282,10 @@ def validate_archive_path(archive_path: Path, repo_root: Path | None = None) -> 
         raise ValueError(
             f"归档包不应放进 design/5-checkpoints/（会被 Syncthing 同步到 NAS）：{resolved}"
         )
+    if resolved.is_relative_to(root):
+        raise ValueError(f"归档包不应放进仓库目录内，请使用仓外冷存路径：{resolved}")
+    if source is not None and resolved.is_relative_to(source.resolve()):
+        raise ValueError(f"归档包不应放进待清理源目录内：{resolved}")
 
 
 @dataclass
@@ -216,18 +316,55 @@ def _parse_results_tsv(path: Path, rel: str) -> dict[str, Any]:
     samples: dict[str, Counter[str]] = defaultdict(Counter)
     failures: list[dict[str, str]] = []
     total_rows = 0
-    try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return {"path": rel, "rows": 0, "statusCounts": {}, "failures": []}
+    text = _safe_read_text(path)
+    if text is None:
+        return {
+            "path": rel,
+            "rows": 0,
+            "statusCounts": {},
+            "sampleCounts": {},
+            "failures": [],
+        }
+    lines = text.splitlines()
+    header: list[str] | None = None
+    if lines:
+        first = [cell.strip().lower() for cell in lines[0].split("\t")]
+        header_names = {
+            "scenario", "sample", "task_id", "step", "status", "result",
+            "local_status", "evidence", "detail", "notes",
+        }
+        if len(set(first) & header_names) >= 2 and not any(
+            item in {"pass", "fail", "error", "timeout"} for item in first
+        ):
+            header = first
+            lines = lines[1:]
+
+    def _col(*names: str, default: int) -> int:
+        if header is None:
+            return default
+        for name in names:
+            if name in header:
+                return header.index(name)
+        return default
+
+    sample_idx = _col("scenario", "sample", "task_id", default=0)
+    step_idx = _col("step", "entry_policy", "local_status", default=1)
+    status_idx = _col("status", "result", default=2)
+    detail_idx = _col("detail", "actual", "notes", "remaining", default=3)
     for line in lines:
-        if not line.strip():
+        if not line.strip() or line.lstrip().startswith("#"):
             continue
         parts = line.split("\t")
-        if len(parts) < 3:
+        if len(parts) <= status_idx:
             continue
-        sample, step, status = parts[0].strip(), parts[1].strip(), parts[2].strip()
-        detail = redact_text(parts[3].strip()) if len(parts) >= 4 else ""
+        def _cell(idx: int) -> str:
+            return parts[idx].strip() if idx < len(parts) else ""
+        sample = redact_text(_cell(sample_idx))
+        step = redact_text(_cell(step_idx))
+        status = _cell(status_idx)
+        detail = redact_text(_cell(detail_idx)) if len(parts) > detail_idx else ""
+        if not status:
+            continue
         total_rows += 1
         counts[status] += 1
         samples[sample][status] += 1
@@ -245,58 +382,88 @@ def _parse_results_tsv(path: Path, rel: str) -> dict[str, Any]:
 
 
 def _extract_attempt_failure(meta_path: Path, source: Path) -> dict[str, Any] | None:
-    try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(meta, dict):
-        return None
-    rc = meta.get("exitCode", meta.get("exit_code", meta.get("returncode", 0)))
-    if rc == 0:
-        return None
     attempt_dir = meta_path.parent
     rel = attempt_dir.relative_to(source).as_posix()
+    raw = _safe_read_text(meta_path)
+    meta: Any = None
+    meta_error = None
+    if raw is None:
+        meta_error = "meta.json 缺失、符号链接或超出大小上限"
+    else:
+        try:
+            meta = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            meta_error = f"meta.json 解析失败：{exc}"
+    if not isinstance(meta, dict):
+        return {
+            "path": rel,
+            "exitCode": None,
+            "elapsedSeconds": None,
+            "command": "",
+            "stderrTail": "",
+            "metaError": redact_text(meta_error or "meta.json 顶层不是对象"),
+        }
+    raw_rc = meta.get("exitCode", meta.get("exit_code", meta.get("returncode")))
+    meta_error = None
+    if isinstance(raw_rc, bool) or raw_rc is None:
+        rc: int | None = None
+        meta_error = "meta.json 缺少有效 exitCode"
+    elif isinstance(raw_rc, int):
+        rc = raw_rc
+    elif isinstance(raw_rc, str) and re.fullmatch(r"-?\d+", raw_rc.strip()):
+        rc = int(raw_rc.strip())
+    else:
+        rc = None
+        meta_error = f"meta.json exitCode 非法：{raw_rc!r}"
+    if meta_error is None and rc == 0:
+        return None
     cmd_text = ""
     cmd_path = attempt_dir / "command.json"
-    if cmd_path.is_file():
+    cmd_raw = _safe_read_text(cmd_path, limit=64 * 1024)
+    if cmd_raw is not None:
         try:
-            cmd_obj = json.loads(cmd_path.read_text(encoding="utf-8", errors="replace"))
+            cmd_obj = json.loads(cmd_raw)
             if isinstance(cmd_obj, dict) and isinstance(cmd_obj.get("argv"), list):
                 cmd_text = " ".join(str(x) for x in cmd_obj["argv"])
             else:
                 cmd_text = str(cmd_obj)
-        except (OSError, json.JSONDecodeError):
+        except json.JSONDecodeError:
             cmd_text = ""
     err_tail = ""
     for err_name in ("stderr.log", "stderr.txt"):
         ep = attempt_dir / err_name
-        if ep.is_file():
-            try:
-                lines = ep.read_text(encoding="utf-8", errors="replace").strip().splitlines()
-                err_tail = "\n".join(lines[-12:])
-            except OSError:
-                pass
+        ep_text = _safe_read_text(ep, limit=64 * 1024)
+        if ep_text is not None:
+            lines = ep_text.strip().splitlines()
+            err_tail = "\n".join(lines[-12:])
             break
-    return {
+    record: dict[str, Any] = {
         "path": rel,
-        "exitCode": rc,
+        "exitCode": rc if rc is not None else "unknown",
         "elapsedSeconds": meta.get("elapsedSeconds", meta.get("duration_sec")),
         "command": redact_text(cmd_text)[:300],
         "stderrTail": redact_text(err_tail)[-1000:],
     }
+    if meta_error:
+        record["metaError"] = redact_text(str(meta_error))
+    return record
 
 
 def _summarize_status_json(path: Path, rel: str) -> dict[str, Any] | None:
+    raw = _safe_read_text(path)
+    if raw is None:
+        return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(raw)
+    except json.JSONDecodeError:
         return None
     if not isinstance(data, dict):
         return None
     summary: dict[str, Any] = {"path": rel}
     for key in ("ok", "status", "result", "phase", "frozen_oid", "target_oid", "generated_at"):
         if key in data and isinstance(data[key], (bool, str, int, float)):
-            summary[key] = data[key]
+            value = data[key]
+            summary[key] = redact_text(value) if isinstance(value, str) else value
     if "summary" in data and isinstance(data["summary"], str):
         summary["summary"] = redact_text(data["summary"])[:240]
     if "error" in data and data["error"]:
@@ -306,11 +473,11 @@ def _summarize_status_json(path: Path, rel: str) -> dict[str, Any] | None:
 
 def _summarize_sha_manifest(path: Path, rel: str) -> dict[str, Any]:
     entries = 0
+    text = _safe_read_text(path)
+    if text is not None:
+        entries = sum(1 for line in text.splitlines() if line.strip())
     try:
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            if line.strip():
-                entries += 1
-        digest = _sha256_file(path)
+        digest = "" if path.is_symlink() else _sha256_file(path)
     except OSError:
         digest = ""
     return {"path": rel, "entries": entries, "sha256": digest}
@@ -329,19 +496,27 @@ def scan_source(
     report.active_pids = find_active_pids(source)
 
     prune_seen: set[Path] = set()
+    raw_evidence_dirs: set[Path] = set()
 
     for dirpath, dirnames, filenames in os.walk(source, followlinks=False):
         cur = Path(dirpath)
         dirnames.sort()
+        under_raw_evidence = any(
+            cur == root_dir or cur.is_relative_to(root_dir) for root_dir in raw_evidence_dirs
+        )
 
-        # 识别可再生的重型中间目录，命中后不再继续深入递归其内部
+        # 识别可再生的重型中间目录，命中后不再继续深入递归其内部。
+        # evidence/ 仍需继续遍历以提取 results.tsv / meta.json / SHA256SUMS 后再允许清理。
         kept_dirs: list[str] = []
         for d in dirnames:
             child = cur / d
             if child.is_symlink():
                 kept_dirs.append(d)
                 continue
-            if d in PRUNABLE_DIR_NAMES:
+            if under_raw_evidence:
+                kept_dirs.append(d)
+                continue
+            if d in PRUNABLE_DIR_NAMES and child != source:
                 files, size = _dir_stats(child)
                 report.prune_candidates.append(
                     PruneCandidate(
@@ -366,6 +541,8 @@ def scan_source(
                     )
                 )
                 prune_seen.add(child)
+                raw_evidence_dirs.add(child)
+                kept_dirs.append(d)
                 continue
             kept_dirs.append(d)
         dirnames[:] = kept_dirs
@@ -406,7 +583,18 @@ def scan_source(
             )
             prune_seen.add(attempt_dir)
 
-    report.prune_candidates.sort(key=lambda item: item.bytes, reverse=True)
+    # 父子候选去重：父目录已覆盖时只保留父目录，避免清理统计与归档重复计数。
+    kept_candidates: list[PruneCandidate] = []
+    for item in sorted(report.prune_candidates, key=lambda c: (len(c.path.parts), str(c.path))):
+        if any(
+            item.path == parent.path or item.path.is_relative_to(parent.path)
+            for parent in kept_candidates
+        ):
+            continue
+        kept_candidates.append(item)
+    report.prune_candidates = sorted(
+        kept_candidates, key=lambda item: item.bytes, reverse=True
+    )
     return report
 
 
@@ -415,8 +603,9 @@ def build_summary_dict(report: ScanReport, *, output_dir: Path) -> dict[str, Any
     prune_bytes = sum(c.bytes for c in report.prune_candidates)
     return {
         "generatedAt": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z"),
-        "sourceDir": str(report.source),
-        "outputDir": str(output_dir.resolve()),
+        "sourceName": report.source.name,
+        "sourceDir": redact_text(str(report.source)),
+        "outputDir": redact_text(str(output_dir.resolve())),
         "totals": {
             "files": report.total_files,
             "bytes": report.total_bytes,
@@ -452,9 +641,125 @@ def build_summary_dict(report: ScanReport, *, output_dir: Path) -> dict[str, Any
     }
 
 
+def render_results_tsv(summary: dict[str, Any]) -> str:
+    """生成轻量机器可读 results.tsv（汇总扫描到的核心结果，不复制原始大文件）。"""
+    lines = ["category\tpath\tname\tstatus\tdetail"]
+    for tsv in summary.get("resultsTsv") or []:
+        counts = " / ".join(f"{k}={v}" for k, v in sorted((tsv.get("statusCounts") or {}).items()))
+        lines.append(
+            f"results_tsv\t{tsv.get('path', '-')}\t-\t-\trows={tsv.get('rows', 0)}; {counts or '空'}"
+        )
+        for row in tsv.get("failures") or []:
+            detail = redact_text(str(row.get("detail") or "")).replace("\t", " ")[:240]
+            lines.append(
+                f"result_failure\t{tsv.get('path', '-')}\t{row.get('sample', '-')}:{row.get('step', '-')}\t"
+                f"{row.get('status', '-')}\t{detail}"
+            )
+    for attempt in summary.get("failedAttempts") or []:
+        detail = redact_text(
+            " ".join(
+                part
+                for part in (
+                    str(attempt.get("metaError") or ""),
+                    str(attempt.get("command") or ""),
+                    str(attempt.get("stderrTail") or "").replace("\n", " ")[:200],
+                )
+                if part
+            )
+        ).replace("\t", " ")
+        lines.append(
+            f"failed_attempt\t{attempt.get('path', '-')}\t-\tFAIL\texit={attempt.get('exitCode')} {detail[:400]}"
+        )
+    for status_file in summary.get("statusFiles") or []:
+        detail = redact_text(
+            str(status_file.get("summary") or status_file.get("error") or "-")
+        ).replace("\t", " ")
+        lines.append(
+            f"status_file\t{status_file.get('path', '-')}\t-\t"
+            f"{status_file.get('status') or status_file.get('result') or '-'}\t{detail[:300]}"
+        )
+    for manifest in summary.get("shaManifests") or []:
+        lines.append(
+            f"sha_manifest\t{manifest.get('path', '-')}\t-\tOK\tentries={manifest.get('entries', 0)}"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _backup_existing(path: Path) -> Path | None:
+    """就地覆写前备份已有文件（仅当内容不同），返回备份路径。"""
+    if not path.is_file() or path.is_symlink():
+        return None
+    backup = path.with_name(path.name + ".bak")
+    counter = 1
+    while backup.exists():
+        backup = path.with_name(f"{path.name}.bak{counter}")
+        counter += 1
+    shutil.copy2(path, backup)
+    return backup
+
+
+def _write_four_piece(
+    output_dir: Path,
+    *,
+    md_text: str,
+    summary: dict[str, Any],
+    results_text: str,
+    in_place: bool,
+) -> list[Path]:
+    del in_place
+    if output_dir.is_symlink():
+        raise ValueError(f"拒绝写入符号链接输出目录：{output_dir}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    backups: list[Path] = []
+    files = {
+        "REPORT.md": md_text,
+        "summary.json": json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
+        "results.tsv": results_text,
+    }
+    targets = [output_dir / name for name in (*files, "SHA256SUMS")]
+    for target in targets:
+        if target.is_symlink():
+            raise ValueError(f"拒绝写入符号链接目标：{target}")
+    for name, content in files.items():
+        target = output_dir / name
+        if target.is_file():
+            try:
+                if target.read_text(encoding="utf-8", errors="replace") == content:
+                    continue
+            except OSError:
+                pass
+            # 无论就地还是从 local-eval 汇总到检查点，覆盖既有文件前都必须留备份。
+            backup = _backup_existing(target)
+            if backup is not None:
+                backups.append(backup)
+        target.write_text(content, encoding="utf-8")
+    sums = []
+    for name in ("REPORT.md", "summary.json", "results.tsv"):
+        target = output_dir / name
+        if target.is_file():
+            sums.append(f"{_sha256_file(target)}  {name}")
+    sha_content = "\n".join(sums) + "\n"
+    sha_target = output_dir / "SHA256SUMS"
+    if sha_target.is_symlink():
+        raise ValueError(f"安全护栏拒绝写入符号链接文件：{sha_target}")
+    if sha_target.is_file():
+        try:
+            changed = sha_target.read_text(encoding="utf-8", errors="replace") != sha_content
+        except OSError:
+            changed = True
+        if changed:
+            backup = _backup_existing(sha_target)
+            if backup is not None:
+                backups.append(backup)
+            sha_target.write_text(sha_content, encoding="utf-8")
+    else:
+        sha_target.write_text(sha_content, encoding="utf-8")
+    return backups
+
+
 def render_markdown_report(summary: dict[str, Any]) -> str:
     lines: list[str] = [
-        f"# 检查点汇总报告：{Path(summary['sourceDir']).name}",
+        f"# 检查点汇总报告：{summary.get('sourceName') or Path(summary['sourceDir']).name}",
         "",
         f"- 生成时间：`{summary['generatedAt']}`",
         f"- 源目录：`{summary['sourceDir']}`",
@@ -648,16 +953,28 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     checkpoints_root = (repo_root / "design" / "5-checkpoints").resolve()
-    if args.output is not None:
-        output_dir = args.output.expanduser().resolve()
-    elif source.is_relative_to(checkpoints_root):
-        output_dir = source
-    else:
-        output_dir = checkpoints_root / source.name
+    output_dir = (
+        args.output.expanduser()
+        if args.output is not None
+        else (
+            source
+            if source.is_relative_to(checkpoints_root)
+            else checkpoints_root / source.name
+        )
+    )
+
+    try:
+        validate_safe_output(output_dir, repo_root=repo_root, source=source)
+    except ValueError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 2
+    output_dir = output_dir.resolve()
 
     if args.archive_to is not None:
         try:
-            validate_archive_path(args.archive_to.expanduser(), repo_root=repo_root)
+            validate_archive_path(
+                args.archive_to.expanduser(), repo_root=repo_root, source=source
+            )
         except ValueError as exc:
             print(f"[ERROR] {exc}", file=sys.stderr)
             return 2
@@ -670,12 +987,14 @@ def main(argv: list[str] | None = None) -> int:
     summary = build_summary_dict(report, output_dir=output_dir)
     md_text = render_markdown_report(summary)
 
+    report_backups: list[Path] = []
     if args.write_report:
-        output_dir.mkdir(parents=True, exist_ok=True)
-        (output_dir / "REPORT.md").write_text(md_text, encoding="utf-8")
-        (output_dir / "summary.json").write_text(
-            json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
+        report_backups = _write_four_piece(
+            output_dir,
+            md_text=md_text,
+            summary=summary,
+            results_text=render_results_tsv(summary),
+            in_place=(output_dir == source),
         )
 
     if args.prune:
@@ -727,7 +1046,12 @@ def main(argv: list[str] | None = None) -> int:
             for c in report.prune_candidates[:10]:
                 print(f"  - {c.rel_path}: {format_bytes(c.bytes)} ({c.files} files) [{c.reason}]")
         if args.write_report:
-            print(f"已写出：{output_dir / 'REPORT.md'} 与 {output_dir / 'summary.json'}")
+            print(
+                f"已写出：{output_dir / 'REPORT.md'}、{output_dir / 'summary.json'}、"
+                f"{output_dir / 'results.tsv'} 与 {output_dir / 'SHA256SUMS'}"
+            )
+            for backup in report_backups:
+                print(f"[BACKUP] 覆盖前已备份：{backup}")
     return 0
 
 

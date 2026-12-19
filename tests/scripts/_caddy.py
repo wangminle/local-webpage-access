@@ -50,6 +50,20 @@ def caddy_binary() -> str | None:
     return shutil.which("caddy")
 
 
+def isolated_adapter_binary(monkeypatch: pytest.MonkeyPatch) -> str:
+    """隔离网关的启动、配置校验与重载必须使用同一测试二进制。"""
+    from functools import partial
+
+    from local_webpage_access import visibility_gateway_adapter as adapter
+
+    binary = caddy_binary()
+    assert binary is not None
+    monkeypatch.setattr(
+        adapter, "apply_route_plan", partial(adapter.apply_route_plan, caddy_bin=binary)
+    )
+    return binary
+
+
 requires_caddy = pytest.mark.skipif(
     caddy_binary() is None,
     reason=f"需要 caddy 可执行文件（PATH 或 {CADDY_ENV}）做 Caddyfile 语义校验",

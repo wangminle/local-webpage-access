@@ -1909,17 +1909,13 @@ def test_cli_autostart_enable_passes_service_scope(monkeypatch, capsys) -> None:
 
     captured: dict = {}
 
-    class _Reg:
-        def close(self) -> None:
-            pass
-
     def fake_enable(ws, config, *, services=None, runner=None):  # noqa: ANN001
         captured["services"] = services
         return asm.OpResult([], True)
 
     monkeypatch.setattr(
-        "local_webpage_access.cli.autostart.open_workspace_registry",
-        lambda: (None, None, _Reg()),
+        "local_webpage_access.cli.autostart._load_workspace",
+        lambda **_kwargs: (None, None),
     )
     monkeypatch.setattr("local_webpage_access.autostart.enable", fake_enable)
     cli_asm.autostart_enable(service="manager")

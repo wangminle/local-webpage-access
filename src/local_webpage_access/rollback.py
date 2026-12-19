@@ -22,6 +22,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from local_webpage_access import rebuild_txn, versions
 from local_webpage_access.docker_runtime import DockerRuntime
 from local_webpage_access.errors import DockerError, HostingError
@@ -229,6 +231,194 @@ def _write_generated(docker_dir: Path, data: dict[str, bytes | None]) -> None:
             path.write_bytes(content)
 
 
+_ROLLBACK_RESERVATION_REASON = "version rollback in progress"
+
+
+def _validate_restored_compose_loopback(
+    workspace: Workspace,
+    config: Any,
+    instance_id: str,
+    *,
+    files: dict[str, bytes | None] | None = None,
+) -> None:
+    """新模型回滚前校验恢复的 compose 端口发布只绑定回环地址。
+
+    历史快照可能含 ``0.0.0.0`` 或通配 ``${HOST_PORT}:${INTERNAL_PORT}`` 发布；
+    直接 ``up`` 会让应用后端重新暴露到局域网/公网，必须 fail-closed。
+    """
+    from local_webpage_access.visibility_runtime import (
+        compose_publish_bind,
+        uses_visibility_model,
+    )
+
+    if not uses_visibility_model(config):
+        return
+    required = compose_publish_bind(config)
+    if required != "127.0.0.1":
+        raise HostingError(
+            f"新模型容器发布只允许绑定 127.0.0.1，当前解析为 {required!r}",
+            instance_id=instance_id,
+        )
+    if files is not None and "compose.yaml" in files:
+        raw = files.get("compose.yaml")
+    else:
+        path = workspace.app_compose_path(instance_id)
+        raw = path.read_bytes() if path.is_file() else None
+    if raw is None:
+        raise HostingError("恢复后的 compose.yaml 缺失，无法确认回环发布约束", instance_id=instance_id)
+    try:
+        doc = yaml.safe_load(raw.decode("utf-8"))
+    except (UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise HostingError(
+            f"恢复后的 compose.yaml 无法解析：{exc}", instance_id=instance_id
+        ) from exc
+    services = doc.get("services") if isinstance(doc, dict) else None
+    if not isinstance(services, dict) or not services:
+        raise HostingError("恢复后的 compose.yaml 缺少 services", instance_id=instance_id)
+    checked = 0
+    for svc_name, svc in services.items():
+        if not isinstance(svc, dict) or "ports" not in svc:
+            continue
+        ports = svc.get("ports") or []
+        if not isinstance(ports, list):
+            raise HostingError(
+                f"恢复后的 compose.yaml 服务 {svc_name} ports 格式异常",
+                instance_id=instance_id,
+            )
+        for item in ports:
+            checked += 1
+            text = str(item).strip().strip('"').strip("'")
+            if text.startswith("[") and "]" in text:
+                host_part = text[1 : text.index("]")]
+                ok = host_part == required
+            else:
+                host_part = text.split(":", 1)[0] if text.count(":") >= 2 else ""
+                ok = host_part == required
+            if not ok:
+                raise HostingError(
+                    f"恢复后的 compose.yaml 服务 {svc_name} 端口发布 {text!r} "
+                    f"未绑定 {required}，拒绝拉起旧版本",
+                    instance_id=instance_id,
+                )
+    if checked == 0:
+        raise HostingError(
+            "恢复后的 compose.yaml 未声明端口发布，无法确认新模型回环约束",
+            instance_id=instance_id,
+        )
+
+
+def _sync_visibility_routes_after_rollback(
+    workspace: Workspace, config: Any, registry: Registry, instance_id: str
+) -> None:
+    from local_webpage_access.visibility_runtime import uses_visibility_model
+
+    if not uses_visibility_model(config):
+        return
+    from local_webpage_access.static_gateway import StaticGateway
+
+    static = StaticGateway(workspace, config)
+    if static.detect_backend() == "caddy":
+        from local_webpage_access.visibility_gateway_adapter import StaticVisibilityGateway
+
+        route_result = StaticVisibilityGateway(workspace, config).sync_workspace_routes()
+        if not route_result.get("ok") or route_result.get("status") != "verified":
+            raise HostingError(
+                f"回滚后的可见范围路由未通过核实：{route_result}",
+                instance_id=instance_id,
+            )
+    else:
+        # builtin 后端无 Caddy 路由可同步，只按新状态刷新清单文件；
+        # 不能调用仅支持 Caddy 的 sync_workspace_routes 导致回滚必败。
+        from local_webpage_access.visibility_routes import refresh_workspace_route_manifest
+
+        refresh_workspace_route_manifest(workspace, config, registry)
+
+
+def _cleanup_rollback_reservations(
+    registry: Registry,
+    instance_id: str,
+    previous_rows: list[dict[str, Any]],
+    *,
+    outcome: str,
+    restored: bool = True,
+    previous_complete: bool = True,
+    workspace: Any | None = None,
+    config: Any | None = None,
+) -> None:
+    """清理回滚期间写入的临时保留，并恢复此前已有保留的原因/用途。
+
+    fail-closed：补偿未恢复原版本，或此前保留快照读取失败时，不得释放任何
+    临时保留；释放无前序记录的临时保留时也必须带工作区上下文，由存储层重新
+    核对有效授权、生效路由与实际监听，不能伪造 ``verified_clear``。
+    """
+    if not restored or not previous_complete:
+        return
+    from local_webpage_access.visibility_store import (
+        active_reservations,
+        release_reservation,
+        reserve_resource,
+    )
+
+    try:
+        rows = active_reservations(registry)
+    except Exception:  # noqa: BLE001 — 清理失败不遮蔽回滚主结果
+        return
+    previous = {
+        (
+            int(r.get("port") or 0),
+            str(r.get("address_family") or "ipv4"),
+            str(r.get("listen_host") or ""),
+            str(r.get("alias") or ""),
+        ): r
+        for r in previous_rows
+    }
+    for row in rows:
+        if row.get("instance_id") != instance_id:
+            continue
+        if row.get("reason") != _ROLLBACK_RESERVATION_REASON:
+            continue
+        key = (
+            int(row.get("port") or 0),
+            str(row.get("address_family") or "ipv4"),
+            str(row.get("listen_host") or ""),
+            str(row.get("alias") or ""),
+        )
+        prev = previous.get(key)
+        if prev is not None:
+            with contextlib.suppress(Exception):
+                reserve_resource(
+                    registry,
+                    port=key[0],
+                    address_family=key[1],
+                    listen_host=key[2],
+                    alias=(prev.get("alias") or None),
+                    instance_id=instance_id,
+                    instance_identity=row.get("instance_identity"),
+                    purpose=str(prev.get("purpose") or "public"),
+                    reason=str(prev.get("reason") or "active reservation"),
+                    workspace_id=row.get("workspace_id"),
+                )
+        else:
+            with contextlib.suppress(Exception):
+                release_reservation(
+                    registry,
+                    port=key[0],
+                    address_family=key[1],
+                    listen_host=key[2],
+                    alias=(row.get("alias") or None),
+                    verified_clear=True,
+                    confirmed_by="rollback",
+                    release_reason=f"version rollback {outcome} cleanup",
+                    release_evidence={
+                        "active_connections": 0,
+                        "backend_clear": True,
+                        "external_mapping": "confirmed_removed",
+                    },
+                    workspace=workspace,
+                    config=config,
+                )
+
+
 def _validate_target(
     workspace: Workspace,
     registry: Registry,
@@ -370,6 +560,7 @@ def rollback_instance(
             verify_workspace_host,
         )
         from local_webpage_access.visibility_store import (
+            active_reservations,
             current_host_identity,
             get_instance_state,
             get_workspace_host_identity,
@@ -378,7 +569,17 @@ def rollback_instance(
             reserve_public_retraction,
         )
 
+        previous_reservations: list[dict[str, Any]] = []
+        previous_reservations_ok = True
         if uses_visibility_model(config):
+            try:
+                previous_reservations = [
+                    dict(row)
+                    for row in active_reservations(registry)
+                    if row.get("instance_id") == instance_id
+                ]
+            except Exception:  # noqa: BLE001 — 无法留存前序保留时不得在清理阶段误删
+                previous_reservations_ok = False
             host_check = verify_workspace_host(registry, workspace=workspace, config=config)
             state_vis = get_instance_state(registry, instance_id)
             if host_check.get("restored") and state_vis:
@@ -436,34 +637,11 @@ def rollback_instance(
                     instance_id=instance_id,
                 )
             _align_restored_host_port(workspace.app_env_path(instance_id), host_port)
+            _validate_restored_compose_loopback(workspace, config, instance_id)
             # 目标镜像打回 :latest，compose up 直接使用留档镜像，不再构建
             rebuild_txn.tag_image(target_ref, f"{repo}:{rebuild_txn.LATEST_TAG}")
             runtime.up(instance_id)
-            if uses_visibility_model(config):
-                from local_webpage_access.static_gateway import StaticGateway
-
-                static = StaticGateway(workspace, config)
-                if static.detect_backend() == "caddy":
-                    from local_webpage_access.visibility_gateway_adapter import (
-                        StaticVisibilityGateway,
-                    )
-
-                    route_result = StaticVisibilityGateway(
-                        workspace, config
-                    ).sync_workspace_routes()
-                    if not route_result.get("ok") or route_result.get("status") != "verified":
-                        raise HostingError(
-                            f"回滚后的可见范围路由未通过核实：{route_result}",
-                            instance_id=instance_id,
-                        )
-                else:
-                    # builtin 后端无 Caddy 路由可同步，只按新状态刷新清单文件；
-                    # 不能调用仅支持 Caddy 的 sync_workspace_routes 导致回滚必败。
-                    from local_webpage_access.visibility_routes import (
-                        refresh_workspace_route_manifest,
-                    )
-
-                    refresh_workspace_route_manifest(workspace, config, registry)
+            _sync_visibility_routes_after_rollback(workspace, config, registry, instance_id)
             verification = hosting_mod._evaluate_container_verification(
                 host_port, manifest, workspace, registry, instance_id
             )
@@ -499,11 +677,24 @@ def rollback_instance(
                         residual.append(f"原镜像打回 latest 失败：{texc}")
                 else:
                     residual.append("缺少原镜像 ID，无法确认镜像已恢复")
+                route_synced = True
                 try:
+                    if uses_visibility_model(config):
+                        _validate_restored_compose_loopback(
+                            workspace, config, instance_id, files=current_files
+                        )
                     runtime.up(instance_id)
                     compensated_up = True
                 except Exception as upexc:  # noqa: BLE001
                     residual.append(f"原版本重新拉起失败：{upexc}")
+                if compensated_up:
+                    try:
+                        _sync_visibility_routes_after_rollback(
+                            workspace, config, registry, instance_id
+                        )
+                    except Exception as rexc:  # noqa: BLE001
+                        route_synced = False
+                        residual.append(f"原版本恢复后的可见范围路由同步失败：{rexc}")
                 restored = False
                 observed_cid = None
                 observed_image = None
@@ -544,6 +735,7 @@ def rollback_instance(
                         and files_restored
                         and image_retagged
                         and image_id_matches
+                        and route_synced
                     ):
                         if observed_cid:
                             manifest.container.containerId = observed_cid
@@ -578,6 +770,16 @@ def rollback_instance(
                         manifest.status.value,
                         desired_state=DesiredState.RUNNING.value,
                     )
+                _cleanup_rollback_reservations(
+                    registry,
+                    instance_id,
+                    previous_reservations,
+                    outcome="failed",
+                    restored=restored,
+                    previous_complete=previous_reservations_ok,
+                    workspace=workspace,
+                    config=config,
+                )
                 outcome = "已恢复原版本" if restored else "未能恢复原版本"
                 raise HostingError(
                     f"实例 {instance_id} 回滚到构建 #{target_id} 失败：{exc}，{outcome}{suffix}",
@@ -585,6 +787,16 @@ def rollback_instance(
                 ) from exc
             # 停机失败：现场未被改写，旧容器仍在服务，当前版本未受影响
             _record("failed", error=str(exc))
+            _cleanup_rollback_reservations(
+                registry,
+                instance_id,
+                previous_reservations,
+                outcome="failed",
+                restored=True,
+                previous_complete=previous_reservations_ok,
+                workspace=workspace,
+                config=config,
+            )
             raise
 
         # 成功落盘必须在锁内：锁外 save 会覆盖并发 stop 写下的 STOPPED。
@@ -619,6 +831,16 @@ def rollback_instance(
         )
         registry.record_started(instance_id)
         _record("succeeded")
+        _cleanup_rollback_reservations(
+            registry,
+            instance_id,
+            previous_reservations,
+            outcome="succeeded",
+            restored=True,
+            previous_complete=previous_reservations_ok,
+            workspace=workspace,
+            config=config,
+        )
         registry.add_event(
             instance_id,
             "rollback",

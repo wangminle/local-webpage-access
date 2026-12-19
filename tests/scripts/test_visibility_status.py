@@ -322,6 +322,10 @@ def test_legacy_snapshot_does_not_auto_migrate_and_doctor_is_unknown(tmp_path: P
 
 def test_doctor_reports_unknown_without_tooling_and_never_modifies_network(env) -> None:
     ws, reg, config = env
+    # 新工作区需写模型标记；未标记且含旧实例属于 recovery_required 冲突态（另有测试）。
+    from local_webpage_access.visibility_store import mark_workspace_model_ready
+
+    mark_workspace_model_ready(reg)
     before = ws.config_path.read_bytes()
     report = visibility_doctor_checks(ws, config=config, registry=reg)
     assert report["readOnly"] is True
@@ -330,9 +334,14 @@ def test_doctor_reports_unknown_without_tooling_and_never_modifies_network(env) 
     assert "不探测上层代理" in by_name["external_reachability"]["detail"]
     assert "不修改系统网络" in by_name["external_reachability"]["hint"]
     assert by_name["route_apply"]["status"] == "unknown"
+    assert by_name["route_apply"].get("advisory") is True
     assert by_name["route_plan"]["status"] == "unknown"
+    assert by_name["route_plan"].get("advisory") is True
+    assert by_name["ca_root"]["status"] == "unknown"
+    assert by_name["ca_root"].get("advisory") is True
     assert ws.config_path.read_bytes() == before
-    assert report["overall"] in ("unknown", "warn")
+    # 新工作区尚未生成 CA/路由记录属于正常初始态，均作为 advisory unknown，不阻断 overall。
+    assert report["overall"] == "ok"
 
     # 运行配置不匹配报告为 fail，并提示网络排障；不宣称外部可达
     state = reg._fetchone("SELECT identity FROM visibility_identities WHERE instance_id='demo'")
@@ -432,7 +441,7 @@ def test_unrelated_listener_failure_stays_out_of_other_instance(
     report = visibility_doctor_checks(ws, cfg, reg)
     checks = {c["name"]: c["status"] for c in report["checks"]}
     assert checks["listeners"] == ("unknown" if failure == "unknown" else "fail")
-    assert checks["instance:other"] == "ok"
+    assert checks["visibility_instance:other"] == "ok"
     direct = instance_visibility_snapshot(
         reg,
         "other",
@@ -1335,7 +1344,7 @@ def test_w08_1_doctor_runs_visibility_checks(env__visibility_w08_round2_fixes) -
     assert "visibility_model" in names
     assert "management_tls" in names
     assert "reservations" in names
-    assert "instance:demo" in names
+    assert "visibility_instance:demo" in names
 
 
 # ---- W08-2 ------------------------------------------------------------------
@@ -2912,7 +2921,7 @@ def test_round4_b07_residual_closed_port_does_not_pollute_required_listeners(
     report = visibility_doctor_checks(ws, config=config, registry=reg)
     checks = {c["name"]: c for c in report["checks"]}
     assert checks["listeners"]["status"] == "ok"
-    assert checks["instance:other"]["status"] == "ok"
+    assert checks["visibility_instance:other"]["status"] == "ok"
 
 
 # ---- P2 12: W08-B07.2 -------------------------------------------------------
@@ -4555,7 +4564,7 @@ def _foreground_manager_start(
             captured["registry_closed"] = True
 
     monkeypatch.setattr(
-        manager_cli, "open_workspace_registry", lambda: (workspace, config, FakeRegistry())
+        manager_cli, "open_workspace_registry_readonly", lambda: (workspace, config, FakeRegistry())
     )
     monkeypatch.setattr(manager_api, "maybe_rotate_token", lambda *a, **k: None)
     monkeypatch.setattr(manager_api, "read_token", lambda workspace: "test-token")
@@ -4629,7 +4638,7 @@ def test_manager_on_background_passes_config_without_host_override(
 
     monkeypatch.setattr(
         manager_cli,
-        "open_workspace_registry",
+        "open_workspace_registry_readonly",
         lambda: (fresh_workspace, config, FakeRegistry()),
     )
     monkeypatch.setattr(manager_api, "maybe_rotate_token", lambda *a, **k: None)
@@ -5698,8 +5707,10 @@ def test_real_browser_visibility_panel_preview_confirm_refresh(tmp_path, monkeyp
 
     import pytest
 
-    sync_api = pytest.importorskip("playwright.sync_api")
-    uvicorn = pytest.importorskip("uvicorn")
+    from tests.scripts._browser import launch_chrome, require_playwright_sync
+
+    sync_api = require_playwright_sync()
+    import uvicorn
 
     from local_webpage_access.config import load_config
     from local_webpage_access.init_workspace import init_workspace
@@ -5778,17 +5789,21 @@ def test_real_browser_visibility_panel_preview_confirm_refresh(tmp_path, monkeyp
         server.should_exit = True
         pytest.fail("uvicorn test server did not start")
 
+    browser = None
     try:
-        try:
             with sync_api.sync_playwright() as pw:
-                browser = pw.chromium.launch(channel="chrome", headless=True)
+                browser = launch_chrome(pw)
                 page = browser.new_page(viewport={"width": 1280, "height": 900})
                 requests: list[tuple[str, str]] = []
                 page.on(
                     "request",
                     lambda req: requests.append((req.method, req.url)),
                 )
-                page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                # 本机写请求必须携带 token（BUG-1363）；用一次性 ?token= 打开页面并保存。
+                page.goto(
+                    f"http://127.0.0.1:{port}/?token={token}",
+                    wait_until="domcontentloaded",
+                )
                 page.wait_for_selector('[data-visibility-panel]', timeout=15000)
                 panel = page.locator('[data-visibility-panel]')
                 assert "网络可见范围" in panel.inner_text()
@@ -5841,12 +5856,12 @@ def test_real_browser_visibility_panel_preview_confirm_refresh(tmp_path, monkeyp
                 assert not any(
                     method == "POST" and "/api/visibility" in url for method, url in requests
                 )
-                browser.close()
-        except Exception as exc:  # noqa: BLE001
-            if "Executable doesn't exist" in str(exc) or "channel" in str(exc).lower():
-                pytest.skip(f"chrome channel unavailable: {exc}")
-            raise
     finally:
+        if browser is not None:
+            try:
+                browser.close()
+            except Exception:  # noqa: BLE001
+                pass
         server.should_exit = True
         thread.join(timeout=5)
         reg.close()
@@ -5861,8 +5876,10 @@ def test_real_browser_visibility_non_restricted_preview_confirm_refresh(tmp_path
 
     import pytest
 
-    sync_api = pytest.importorskip("playwright.sync_api")
-    uvicorn = pytest.importorskip("uvicorn")
+    from tests.scripts._browser import launch_chrome, require_playwright_sync
+
+    sync_api = require_playwright_sync()
+    import uvicorn
 
     import local_webpage_access.manager_visibility_routes as routes_mod
     import local_webpage_access.visibility_publish as publish_mod
@@ -5966,17 +5983,21 @@ def test_real_browser_visibility_non_restricted_preview_confirm_refresh(tmp_path
         server.should_exit = True
         pytest.fail("uvicorn test server did not start")
 
+    browser = None
     try:
-        try:
             with sync_api.sync_playwright() as pw:
-                browser = pw.chromium.launch(channel="chrome", headless=True)
+                browser = launch_chrome(pw)
                 page = browser.new_page(viewport={"width": 1280, "height": 900})
                 requests: list[tuple[str, str, str | None]] = []
                 page.on(
                     "request",
                     lambda req: requests.append((req.method, req.url, req.post_data)),
                 )
-                page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                # 本机写请求必须携带 token（BUG-1363）；用一次性 ?token= 打开页面并保存。
+                page.goto(
+                    f"http://127.0.0.1:{port}/?token={token}",
+                    wait_until="domcontentloaded",
+                )
                 page.wait_for_selector('[data-visibility-panel]', timeout=15000)
                 page.wait_for_selector('[data-gateway-status]', timeout=10000)
                 assert page.locator('[data-gateway-banner]').count() == 0
@@ -6010,7 +6031,7 @@ def test_real_browser_visibility_non_restricted_preview_confirm_refresh(tmp_path
                 # 出口：激活预览可用且不自动应用
                 outlet = page.locator('[data-section="outlet"]')
                 outlet.get_by_role("button", name="预览激活出口").click()
-                outlet.locator(".visibility-preview").wait_for(timeout=10000)
+                outlet.locator(".visibility-preview .visibility-digest").wait_for(timeout=10000)
                 assert not any(url.endswith("/api/visibility/outlet/apply") for _m, url, _ in requests)
                 outlet.get_by_role("button", name="取消预览").click()
 
@@ -6036,7 +6057,7 @@ def test_real_browser_visibility_non_restricted_preview_confirm_refresh(tmp_path
                 public.locator("select").nth(1).select_option("ipv4")
                 requests.clear()
                 public.get_by_role("button", name="预览公网发布/切换").click()
-                public.locator(".visibility-preview").wait_for(timeout=10000)
+                public.locator(".visibility-preview .visibility-digest").wait_for(timeout=10000)
                 preview_posts = [
                     json.loads(data)
                     for method, url, data in requests
@@ -6093,7 +6114,7 @@ def test_real_browser_visibility_non_restricted_preview_confirm_refresh(tmp_path
                 # 公网发布/切换：激活出口 → 发布 demo loopback → 切换 direct → 发布 other
                 outlet = page.locator('[data-section="outlet"]')
                 outlet.get_by_role("button", name="预览激活出口").click()
-                outlet.locator(".visibility-preview").wait_for(timeout=10000)
+                outlet.locator(".visibility-preview .visibility-digest").wait_for(timeout=10000)
                 outlet.get_by_role("button", name="确认激活出口").click()
                 deadline = time.time() + 10
                 while time.time() < deadline:
@@ -6115,7 +6136,7 @@ def test_real_browser_visibility_non_restricted_preview_confirm_refresh(tmp_path
                 public.locator('input[type="number"]').fill("42010")
                 public.locator("select").nth(1).select_option("ipv4")
                 public.get_by_role("button", name="预览公网发布/切换").click()
-                public.locator(".visibility-preview").wait_for(timeout=10000)
+                public.locator(".visibility-preview .visibility-digest").wait_for(timeout=10000)
                 public.get_by_role("button", name="确认应用公网发布").click()
                 _wait_public_mode("demo", "loopback")
                 page.wait_for_function(
@@ -6128,7 +6149,7 @@ def test_real_browser_visibility_non_restricted_preview_confirm_refresh(tmp_path
                 public.locator('input[type="text"]').fill("203.0.113.10")
                 public.locator('input[type="number"]').fill("42011")
                 public.get_by_role("button", name="预览公网发布/切换").click()
-                public.locator(".visibility-preview").wait_for(timeout=10000)
+                public.locator(".visibility-preview .visibility-digest").wait_for(timeout=10000)
                 public.get_by_role("button", name="确认应用公网发布").click()
                 _wait_public_mode("demo", "direct")
                 page.wait_for_function(
@@ -6144,7 +6165,7 @@ def test_real_browser_visibility_non_restricted_preview_confirm_refresh(tmp_path
                 other_public.locator('input[type="number"]').fill("42012")
                 other_public.locator("select").nth(1).select_option("ipv4")
                 other_public.get_by_role("button", name="预览公网发布/切换").click()
-                other_public.locator(".visibility-preview").wait_for(timeout=10000)
+                other_public.locator(".visibility-preview .visibility-digest").wait_for(timeout=10000)
                 other_public.get_by_role("button", name="确认应用公网发布").click()
                 _wait_public_mode("other", "loopback")
                 page.wait_for_function(
@@ -6170,7 +6191,10 @@ def test_real_browser_visibility_non_restricted_preview_confirm_refresh(tmp_path
 
                 # W11.06 双标签并发冲突：两标签基于同一修订预览 other 私网，标签 1 提交后标签 2 报 409 并刷新
                 page2 = browser.new_page(viewport={"width": 1280, "height": 900})
-                page2.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                page2.goto(
+                    f"http://127.0.0.1:{port}/?token={token}",
+                    wait_until="domcontentloaded",
+                )
                 page2.wait_for_selector('[data-visibility-panel]', timeout=15000)
                 priv_other_1 = page.locator(
                     '[data-section="instance-private"] [data-instance-id="other"]'
@@ -6280,12 +6304,12 @@ def test_real_browser_visibility_non_restricted_preview_confirm_refresh(tmp_path
                     }"""
                 )
                 assert overflow is False
-                browser.close()
-        except Exception as exc:  # noqa: BLE001
-            if "Executable doesn't exist" in str(exc) or "channel" in str(exc).lower():
-                pytest.skip(f"chrome channel unavailable: {exc}")
-            raise
     finally:
+        if browser is not None:
+            try:
+                browser.close()
+            except Exception:  # noqa: BLE001
+                pass
         server.should_exit = True
         thread.join(timeout=5)
         reg.close()

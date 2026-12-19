@@ -187,14 +187,16 @@ class AgentService:
         )
         if instance_id is not None:
             instances = snapshot.get("instances")
+            if isinstance(instances, dict) and instance_id not in instances:
+                raise AgentServiceError(
+                    f"实例 {instance_id} 不存在",
+                    code="not_found",
+                    instanceId=instance_id,
+                )
             if isinstance(instances, dict):
                 snapshot = {
                     **snapshot,
-                    "instances": (
-                        {instance_id: instances[instance_id]}
-                        if instance_id in instances
-                        else {}
-                    ),
+                    "instances": {instance_id: instances[instance_id]},
                 }
             snapshot["instanceId"] = instance_id
         return snapshot
@@ -276,6 +278,8 @@ class AgentService:
                 workspace_root=str(self.workspace.root),
             )
         except ValueError as exc:
+            if getattr(exc, "code", None) == "not_found":
+                raise AgentServiceError(str(exc), code="not_found") from exc
             raise AgentServiceError(
                 str(exc), code=AgentErrorCode.needs_input.value
             ) from exc

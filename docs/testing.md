@@ -1,6 +1,6 @@
 # 测试运行指南
 
-本文档说明 `lwa`（Local Webpage Access）的测试体系、运行方式与跳过条件（WBS-28）。
+本文档说明 `lwa`（Local Webpage Access）的测试体系、运行方式与跳过条件。
 
 ## 快速开始
 
@@ -37,7 +37,7 @@ GitHub Actions（`.github/workflows/ci.yml`）在 `ubuntu-latest` 上复现同�
 | 样例夹具 | 验证 6 个样例识别正确 | 否 | `test_fixtures.py`、`tests/fixtures/` |
 | 真实 Docker | 端到端容器构建与运行（含 issue #20 非 root 验证：`id -u` 非 0、`/app/data` 与 RUNTIME_ROOT 布局非 root 写 SQLite） | **是** | `test_docker_integration.py` |
 
-## Docker 测试跳过条件（WBS-28.15）
+## Docker 测试跳过条件
 
 `tests/scripts/test_docker_integration.py` 使用双重守卫，默认跳过：
 
@@ -57,7 +57,7 @@ python3 -m pytest tests/scripts/test_docker_integration.py
 `docker` 命令（见 `test_docker_runtime.py`、`test_lifecycle.py`），
 不依赖真实 Docker，可在任何环境稳定执行。
 
-## 模块覆盖对照（WBS-28.01~15）
+## 模块覆盖对照
 
 | WBS | 测试文件 | 覆盖点 |
 | --- | --- | --- |
@@ -149,6 +149,6 @@ kill <PID>
 
 ### 验收标准
 
-* 非 Docker 单测在本机稳定执行（WBS-28 验收 1）。✓
-* Docker 集成测试在具备 Docker 环境时可执行（WBS-28 验收 2）。✓
-* 核心路径有覆盖，失败路径有基本覆盖（WBS-28 验收 3）。✓
+* 非 Docker 单测在本机稳定执行。✓
+* Docker 集成测试在具备 Docker 环境时可执行。✓
+* 核心路径有覆盖，失败路径有基本覆盖。✓

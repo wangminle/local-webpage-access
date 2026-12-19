@@ -349,7 +349,11 @@ def doctor_cmd(
         typer.secho("--profile 仅支持 default 或 full", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=2)
 
-    def _emit_platform_only_json(*, error: str | None = None) -> None:
+    def _emit_platform_only_json(
+        *, error: str | None = None, migration_diag: dict[str, Any] | None = None
+    ) -> None:
+        from local_webpage_access.redaction import redact_text
+
         payload: dict[str, Any] = {
             "overall": "fail",
             "instance_id": instance_id,
@@ -358,7 +362,9 @@ def doctor_cmd(
             "platformSupport": collect_platform_support_report().to_dict(),
         }
         if error:
-            payload["error"] = error
+            payload["error"] = redact_text(error)
+        if migration_diag:
+            payload["visibilityMigration"] = migration_diag
         typer.echo(json_mod.dumps(payload, ensure_ascii=False, indent=2))
 
     try:
@@ -430,12 +436,23 @@ def doctor_cmd(
                         )
                     else:
                         typer.echo(f"  建议：{cap.action}")
+        fail = report.has_failures
+        if report.access_review is not None and report.access_review.has_failures:
+            fail = True
+        if cap_payload and (profile == "full" or getattr(config, "profile", None) == "full"):
+            if cap_payload.get("overall") in ("unready", "degraded"):
+                fail = True
+        # 平台 unsupported 时 JSON 仍已输出；用非零退出提示调用方
+        if not _platform_report().supported:
+            fail = True
+        effective_overall = "fail" if fail else report.overall
         if json_output:
             payload: dict[str, Any] = {
-                "overall": report.overall,
+                "overall": effective_overall,
                 "instance_id": report.instance_id,
                 "checks": [c.to_dict() for c in report.checks],
                 "instance_checks": [c.to_dict() for c in report.instance_checks],
+                "visibility": report.visibility,
                 "currentLanIp": report.current_lan_ip,
                 "driftedInstanceIds": report.drifted_instance_ids,
                 "platformSupport": _platform_report().to_dict(),
@@ -467,23 +484,39 @@ def doctor_cmd(
                 typer.echo("  （正式支持矩阵已满足）")
             if ps.action:
                 typer.echo(f"  建议：{ps.action}")
-        fail = report.has_failures
-        if report.access_review is not None and report.access_review.has_failures:
-            fail = True
-        if cap_payload and (profile == "full" or getattr(config, "profile", None) == "full"):
-            if cap_payload.get("overall") in ("unready", "degraded"):
-                fail = True
-        # 平台 unsupported 时 JSON 仍已输出；用非零退出提示调用方
-        if not _platform_report().supported:
-            fail = True
         if fail:
             raise typer.Exit(code=1)
     except LwaError as exc:
+        from local_webpage_access.redaction import redact_text
+
+        migration_diag: dict[str, Any] | None = None
+        try:
+            from local_webpage_access.paths import require_workspace
+            from local_webpage_access.visibility_status import (
+                migration_journal_diagnostics,
+            )
+
+            migration_diag = migration_journal_diagnostics(require_workspace())
+        except Exception:  # noqa: BLE001 — 工作区不可定位时不阻断平台诊断
+            migration_diag = None
+        safe_error = redact_text(str(exc))
         if json_output:
-            _emit_platform_only_json(error=str(exc))
+            _emit_platform_only_json(error=safe_error, migration_diag=migration_diag)
             raise typer.Exit(code=1)
-        log.error(str(exc), extra=exc.context)
-        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        log.error(safe_error, extra=exc.context)
+        typer.secho(safe_error, fg=typer.colors.RED, err=True)
+        if isinstance(migration_diag, dict) and migration_diag.get("message"):
+            typer.secho(
+                f"迁移诊断：{migration_diag.get('message')}",
+                fg=typer.colors.YELLOW,
+                err=True,
+            )
+            if migration_diag.get("hint"):
+                typer.secho(
+                    f"下一步：{migration_diag.get('hint')}",
+                    fg=typer.colors.YELLOW,
+                    err=True,
+                )
         raise typer.Exit(code=1)
 
 

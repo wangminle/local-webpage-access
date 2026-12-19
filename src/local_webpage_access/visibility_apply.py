@@ -134,6 +134,50 @@ def rebase_apply_state_after_move(
     return {}
 
 
+def record_restart_sync(workspace: Any, plan: Any) -> dict[str, Any]:
+    """冷启动按当前授权重建路由后同步路由清单与 apply state。
+
+    - 仍处于 ``block_reuse`` 时只更新取证清单，绝不清除阻塞标记；
+    - 旧状态已验证且摘要一致时保持 ``verified``；
+    - 其它情况标记为 ``restart_unverified``，等待后续显式 apply/探活核实，
+      避免继续展示与当前配置不一致的旧 applied_digest。
+    """
+    from local_webpage_access.visibility_routes import write_route_manifest
+
+    existing = read_apply_state(workspace)
+    if isinstance(existing, dict) and existing.get("block_reuse"):
+        write_route_manifest(workspace, plan)
+        return {"manifestWritten": True, "statePreserved": True}
+    state: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
+    digest = plan.digest()
+    still_verified = (
+        state.get("status") == "verified"
+        and state.get("applied_digest") == digest
+        and not state.get("block_reuse")
+    )
+    timestamp = now_iso()
+    root = getattr(workspace, "root", workspace)
+    state.update(
+        {
+            "root": str(Path(root).resolve()),
+            "status": "verified" if still_verified else "restart_unverified",
+            "stage": state.get("stage") if still_verified else "restart",
+            "applied_digest": digest,
+            "applied_plan": plan.to_dict(),
+            "block_reuse": False,
+            "error": (
+                state.get("error")
+                if still_verified
+                else "网关冷启动已按当前授权重建路由，尚未完成目标探活核实"
+            ),
+            "updated_at": timestamp,
+        }
+    )
+    _write_state(workspace, state)
+    write_route_manifest(workspace, plan)
+    return {"manifestWritten": True, "status": state["status"], "digest": digest}
+
+
 def _write_state(workspace: Any, payload: dict[str, Any]) -> None:
     path = state_path(workspace)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -2404,6 +2448,7 @@ __all__ = [
     "assert_workspace_gateway_owned",
     "conflict_report",
     "read_apply_state",
+    "record_restart_sync",
     "rebase_apply_state_after_move",
     "recover_blocked_plan",
     "rollback_intersection",

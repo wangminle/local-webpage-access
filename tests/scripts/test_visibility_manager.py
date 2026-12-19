@@ -941,7 +941,10 @@ def api_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         app,
         client=("127.0.0.1", 45678),
         base_url="http://127.0.0.1:17800",
-        headers={"Origin": "http://127.0.0.1:17800"},
+        headers={
+            "Origin": "http://127.0.0.1:17800",
+            "Authorization": f"Bearer {token}",
+        },
     ) as client:
         yield client, ws, token, gateway, app
     reg.close()
@@ -970,9 +973,11 @@ def test_snapshot_doctor_outlet_and_401_403_boundaries(api_env) -> None:
     assert res.status_code == 200
     doctor = res.json()
     assert doctor["readOnly"] is True
-    assert doctor["overall"] == "unknown"
+    # 新工作区尚未生成 CA/路由记录属于 advisory unknown，不应把整体判为未知。
+    assert doctor["overall"] == "ok"
     assert any(
-        item["status"] == "unknown" for item in doctor["checks"]
+        item["status"] == "unknown" and item.get("advisory") is True
+        for item in doctor["checks"]
     )
 
     res = client.get("/api/visibility/outlet")
@@ -1077,6 +1082,11 @@ def test_management_api_preview_confirm_stale_and_recovery(api_env) -> None:
     root_cert.parent.mkdir(parents=True, exist_ok=True)
     root_cert.write_text("test CA presence marker", encoding="utf-8")
 
+    # TLS/CA 就绪状态进入确认摘要；前置条件变化后必须重新预览。
+    refreshed = client.post("/api/visibility/management/preview", json={"target": target})
+    assert refreshed.status_code == 200, refreshed.text
+    assert refreshed.json()["preview"]["blocked"] is False
+    digest = refreshed.json()["preview"]["confirmationDigest"]
     res = client.post(
         "/api/visibility/management/apply",
         json={"target": target, "previewDigest": digest, "confirmed": True},
@@ -1303,17 +1313,25 @@ def test_cli_init_rejects_public_and_invalid_before_creating_workspace(tmp_path:
         init_workspace(bad, start_manager=False, application_default_private=["public"])
     assert not bad.exists()
 
+    with pytest.raises(ValueError, match="前置条件"):
+        init_workspace(
+            bad,
+            start_manager=False,
+            management_scope="lan",
+            management_networks=["192.168.1.0/24"],
+        )
+    assert not bad.exists()
+
     ok = tmp_path / "ok-ws"
     init_workspace(
         ok,
         start_manager=False,
-        management_scope="lan",
-        management_networks=["192.168.1.0/24", "10.0.0.5/32"],
+        management_scope="local",
         application_default_private=["lan", "tailscale"],
     )
     cfg = load_config(Workspace(ok))
-    assert cfg.visibility.management.scope == "lan"
-    assert cfg.visibility.management.networks == ["192.168.1.0/24", "10.0.0.5/32"]
+    assert cfg.visibility.management.scope == "local"
+    assert cfg.visibility.management.networks == []
     assert cfg.visibility.applicationDefault.private == ["lan", "tailscale"]
     assert cfg.visibility.outlet.enabled is False
 
@@ -1457,6 +1475,13 @@ def test_cli_manager_visibility_preview_confirm_and_reject_public(
     root_cert.parent.mkdir(parents=True, exist_ok=True)
     root_cert.write_text("test CA presence marker", encoding="utf-8")
 
+    refreshed = runner.invoke(
+        app,
+        [*base, "set", "lan", "--network", "192.168.1.0/24", "--network", "10.0.0.5/32", "--preview", "--json"],
+    )
+    assert refreshed.exit_code == 0, refreshed.output
+    assert json.loads(refreshed.stdout)["preview"]["blocked"] is False
+    digest = json.loads(refreshed.stdout)["preview"]["confirmationDigest"]
     res = runner.invoke(
         app,
         [
@@ -1745,7 +1770,10 @@ def api_env__visibility_w10_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         app,
         client=("127.0.0.1", 45678),
         base_url="http://127.0.0.1:17800",
-        headers={"Origin": "http://127.0.0.1:17800"},
+        headers={
+            "Origin": "http://127.0.0.1:17800",
+            "Authorization": f"Bearer {token}",
+        },
     )
     client.__enter__()
     try:
@@ -2725,6 +2753,11 @@ def test_bug1309_cli_application_default_preview_apply_and_reset(tmp_path: Path)
     )
     assert res.exit_code == 0, res.output
     assert load_config(ws).visibility.applicationDefault.private == ["lan", "tailscale"]
+    res = runner.invoke(app, [*base, "default", "--preview", "--json"])
+    assert res.exit_code == 0, res.output
+    no_arg_preview = json.loads(res.stdout)["preview"]
+    assert no_arg_preview["target"]["private"] == ["lan", "tailscale"]
+    assert no_arg_preview["changed"] is False
     reg = Registry(ws.db_path)
     reg.open()
     try:
@@ -2860,7 +2893,10 @@ def api_env__visibility_w10_round2_fixes(tmp_path: Path, monkeypatch: pytest.Mon
         app,
         client=("127.0.0.1", 45678),
         base_url="http://127.0.0.1:17800",
-        headers={"Origin": "http://127.0.0.1:17800"},
+        headers={
+            "Origin": "http://127.0.0.1:17800",
+            "Authorization": f"Bearer {token}",
+        },
     )
     client.__enter__()
     try:
@@ -3631,7 +3667,10 @@ def test_old_workspace_release_and_recover_return_old_workspace_not_500(
                 app,
                 client=("127.0.0.1", 47000),
                 base_url="http://127.0.0.1:17800",
-                headers={"Origin": "http://127.0.0.1:17800"},
+                headers={
+            "Origin": "http://127.0.0.1:17800",
+            "Authorization": f"Bearer {token}",
+        },
             ) as client:
                 r = client.post(
                     "/api/visibility/reservations/release",
@@ -3995,6 +4034,121 @@ def test_w11_private_update_preserves_existing_public_grant(api_env) -> None:
     assert not any(item.get("kind") == "public" for item in preview["removed"])
 
 
+def test_w12_cli_private_edit_preserves_public_same_instance_as_api(
+    api_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BUG-1421：同一实例上 CLI 局部 --private 与管理 API 都保留既有公网绑定；
+    整组私网预设才是整组替换。"""
+    client, ws, _token, gateway, fastapi_app = api_env
+    monkeypatch.setattr(access_cli, "_visibility_gateway", lambda _ws, _cfg: gateway)
+    runner = CliRunner()
+    base = ["--workspace", str(ws.root), "access"]
+    _enable_outlet(client)
+    publish = {
+        "private": ["lan"],
+        "mode": "loopback",
+        "listenHost": "127.0.0.1",
+        "listenPort": 43121,
+    }
+    pv = client.post("/api/visibility/instances/demo/preview", json=publish)
+    assert pv.status_code == 200, pv.text
+    ap = client.post(
+        "/api/visibility/instances/demo/apply",
+        json={
+            **publish,
+            "previewDigest": pv.json()["preview"]["confirmation_digest"],
+            "confirmed": True,
+        },
+    )
+    assert ap.status_code == 200, ap.text
+    assert _api_state(ws)["public_mode"] == "loopback"
+
+    # CLI 局部私网编辑（不传 preset/public）：保留公开绑定。
+    res = runner.invoke(
+        app,
+        [*base, "set", "demo", "--private", "tailscale", "--preview", "--json"],
+    )
+    assert res.exit_code == 0, res.output
+    cli_preview = json.loads(res.stdout)["preview"]
+    assert cli_preview["target_policy"]["public"]["mode"] == "loopback"
+    assert not any(item.get("kind") == "public" for item in cli_preview["removed"])
+    res = runner.invoke(
+        app,
+        [
+            *base,
+            "set",
+            "demo",
+            "--private",
+            "tailscale",
+            "--preview-digest",
+            cli_preview["confirmation_digest"],
+            "--confirm",
+            "--json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    state = _api_state(ws)
+    assert state["private_scope"] == ["tailscale"]
+    assert state["public_mode"] == "loopback"
+    grants = [
+        g
+        for g in list_grants(fastapi_app.state.registry, instance_id="demo")
+        if g.get("scope") == "public" and g.get("status") == "active"
+    ]
+    assert grants and int(grants[0]["listen_port"]) == 43121
+
+    # 管理 API 在同一实例上做同类私网编辑，公网绑定与端口一致保留。
+    pv = client.post(
+        "/api/visibility/instances/demo/preview",
+        json={"private": ["lan"]},
+    )
+    assert pv.status_code == 200, pv.text
+    preview = pv.json()["preview"]
+    assert preview["target_policy"]["public"]["mode"] == "loopback"
+    ap = client.post(
+        "/api/visibility/instances/demo/apply",
+        json={
+            "private": ["lan"],
+            "previewDigest": preview["confirmation_digest"],
+            "confirmed": True,
+        },
+    )
+    assert ap.status_code == 200, ap.text
+    state = _api_state(ws)
+    assert state["private_scope"] == ["lan"]
+    assert state["public_mode"] == "loopback"
+    grants = [
+        g
+        for g in list_grants(fastapi_app.state.registry, instance_id="demo")
+        if g.get("scope") == "public" and g.get("status") == "active"
+    ]
+    assert grants and int(grants[0]["listen_port"]) == 43121
+
+    # 整组预设 local：明确整组替换，预览列出撤回公网并要求确认。
+    res = runner.invoke(app, [*base, "set", "demo", "local", "--preview", "--json"])
+    assert res.exit_code == 0, res.output
+    local_preview = json.loads(res.stdout)["preview"]
+    assert local_preview["requires_confirmation"] is True
+    assert any(item.get("kind") == "public" for item in local_preview["removed"])
+    res = runner.invoke(
+        app,
+        [
+            *base,
+            "set",
+            "demo",
+            "local",
+            "--preview-digest",
+            local_preview["confirmation_digest"],
+            "--confirm",
+            "--json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    state = _api_state(ws)
+    assert state["private_scope"] == []
+    assert state["public_mode"] is None
+
+
 def test_bug1347_management_preview_checks_target_tls(api_env) -> None:
     client, ws, *_ = api_env
     before = ws.config_path.read_bytes()
@@ -4148,7 +4302,10 @@ def test_w11_legacy_readonly_gets_and_unified_old_workspace_errors(tmp_path: Pat
             app,
             client=("127.0.0.1", 45678),
             base_url="http://127.0.0.1:17800",
-            headers={"Origin": "http://127.0.0.1:17800"},
+            headers={
+            "Origin": "http://127.0.0.1:17800",
+            "Authorization": f"Bearer {token}",
+        },
         ) as client:
             snap = client.get("/api/visibility")
             assert snap.status_code == 200, snap.text
@@ -4216,7 +4373,10 @@ def test_w11_readonly_get_catches_operational_error(api_env, monkeypatch) -> Non
         broken,
         client=("127.0.0.1", 45678),
         base_url="http://127.0.0.1:17800",
-        headers={"Origin": "http://127.0.0.1:17800"},
+        headers={
+            "Origin": "http://127.0.0.1:17800",
+            "Authorization": f"Bearer {token}",
+        },
     ) as c:
         for path in ("/api/visibility", "/api/visibility/doctor", "/api/visibility/outlet"):
             r = c.get(path)
@@ -4267,3 +4427,255 @@ def test_management_change_rollback_failure_does_not_claim_rolled_back(
     assert getattr(exc_info.value, "code", "") == "management_rollback_unconfirmed"
     # 回滚写盘失败：配置停留在已写入的目标范围，错误文案必须如实提示。
     assert load_config(ws).visibility.management.scope == "lan"
+
+
+# ---- W10-C03～C07：初始化、接口参数、错误分类与边界语义 --------------------
+
+
+def test_w10_management_init_and_preview_share_tls_prechecks(tmp_path: Path) -> None:
+    root = tmp_path / "remote-without-tls"
+    with pytest.raises(ValueError, match="远程管理初始化前置条件"):
+        init_workspace(
+            root,
+            start_manager=False,
+            management_scope="lan",
+            management_networks=["192.168.1.0/24"],
+        )
+    assert not root.exists()
+
+    local_root = tmp_path / "local"
+    init_workspace(local_root, start_manager=False)
+    ws = Workspace(local_root)
+    cfg = load_config(ws)
+    preview = preview_management_change(
+        cfg.visibility.management,
+        {"scope": "lan", "networks": ["192.168.1.0/24"]},
+        workspace=ws,
+        config=cfg,
+    )
+    assert preview["blocked"] is True
+    assert any("gatewayTls=internal" in reason for reason in preview["blockedReasons"])
+    assert any("CA" in reason for reason in preview["blockedReasons"])
+    assert preview["managementTransport"]["ready"] is False
+    # local 是始终保留的回环恢复通道，不应被列成已撤回的远程入口。
+    assert preview["removedEntries"] == []
+    assert preview["addedEntries"] == ["lan"]
+    assert preview["localRecoveryRetained"] is True
+
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        ["--workspace", str(local_root), "manager", "visibility", "set", "lan", "--network", "192.168.1.0/24", "--preview", "--json"],
+    )
+    assert res.exit_code == 0, res.output
+    cli_preview = json.loads(res.stdout)["preview"]
+    assert cli_preview["blocked"] is True
+    assert cli_preview["confirmationDigest"] == preview["confirmationDigest"]
+
+    res = runner.invoke(
+        app,
+        ["init", "-w", str(tmp_path / "bad-case"), "--management-scope", "LAN", "--no-install-caddy", "--no-install-docker"],
+    )
+    assert res.exit_code == 2
+    assert "仅支持 local / lan / tailscale" in res.output
+    assert not (tmp_path / "bad-case").exists()
+
+
+def test_w10_cli_revision_alias_and_lan_network_only(cli_env) -> None:
+    runner, base, ws, _gateway = cli_env
+    manifest = InstanceManifest(
+        id="demo",
+        name="Demo",
+        version="1",
+        kind=Kind.STATIC,
+        runtime=Runtime.SHARED_STATIC,
+        servingMode=ServingMode.SHARED_STATIC,
+        resourceProfile=ResourceProfile.TINY,
+        static=StaticConfig(hostPort=21001, routeMode="name", routeHost="demo"),
+        desiredState=DesiredState.STOPPED,
+        status=Status.STOPPED,
+    )
+    manifest.save(ws.app_manifest_path("demo"))
+    reg = Registry(ws.db_path)
+    reg.open()
+    try:
+        reg.upsert_from_manifest(manifest)
+    finally:
+        reg.close()
+
+    revision = int(_state(ws)["policy_revision"])
+    target = [
+        *base,
+        "set",
+        "demo",
+        "--lan-network",
+        "192.168.1.0/24",
+        "--expected-revision",
+        str(revision),
+        "--alias",
+        "demo",
+    ]
+    res, payload = _run_json(runner, [*target, "--preview", "--json"])
+    assert res.exit_code == 0, res.output
+    preview = payload["preview"]
+    assert preview["target_policy"]["private"] == ["lan"]
+    assert preview["target_lan_networks"] == ["192.168.1.0/24"]
+    assert any(item["kind"] == "lan_network" for item in preview["added"])
+
+    res, payload = _run_json(
+        runner,
+        [*base, "set", "demo", "--lan-network", "10.0.0.0/24", "--expected-revision", str(revision + 1), "--preview", "--json"],
+    )
+    assert res.exit_code == 1
+    assert payload["error"]["code"] == "stale_preview"
+
+    res, payload = _run_json(
+        runner,
+        [*target, "--preview-digest", preview["confirmation_digest"], "--json"],
+    )
+    assert res.exit_code == 0, res.output
+    updated = _state(ws)
+    assert updated["lan_networks"] == ["192.168.1.0/24"]
+    assert updated["private_scope"] == ["lan"]
+
+    res, payload = _run_json(
+        runner,
+        [*base, "revoke", "demo", "--expected-revision", str(updated["policy_revision"] + 1), "--alias", "demo", "--preview", "--json"],
+    )
+    assert res.exit_code == 1
+    assert payload["error"]["code"] == "stale_preview"
+    res, payload = _run_json(
+        runner,
+        [*base, "revoke", "demo", "--expected-revision", str(updated["policy_revision"]), "--alias", "demo", "--preview", "--json"],
+    )
+    assert res.exit_code == 0, res.output
+    revoke_preview = payload["preview"]
+    res, payload = _run_json(
+        runner,
+        [*base, "revoke", "demo", "--expected-revision", str(updated["policy_revision"]), "--alias", "demo", "--preview-digest", revoke_preview["confirmation_digest"], "--json"],
+    )
+    assert res.exit_code == 0, res.output
+    assert payload["changed"] is False
+
+
+def test_w10_missing_instance_has_consistent_not_found(cli_env) -> None:
+    runner, base, _ws, _gateway = cli_env
+    res, payload = _run_json(runner, [*base, "show", "missing", "--json"])
+    assert res.exit_code == 1
+    assert payload["error"]["code"] == "not_found"
+    res, payload = _run_json(runner, [*base, "set", "missing", "local", "--preview", "--json"])
+    assert res.exit_code == 1
+    assert payload["error"]["code"] == "not_found"
+
+
+def test_w10_missing_instance_api_has_consistent_not_found(api_env) -> None:
+    client, _ws, _token, _gateway, _app = api_env
+    for path, body in (
+        ("/api/visibility/instances/missing/preview", {"private": []}),
+        ("/api/visibility/instances/missing/revoke", {"preview": True}),
+    ):
+        response = client.post(path, json=body)
+        assert response.status_code == 404, (path, response.text)
+        assert response.json()["error"]["code"] == "not_found"
+
+
+def test_w10_policy_default_redaction_and_shrinking_boundaries(api_env, tmp_path: Path) -> None:
+    from local_webpage_access.redaction import redact_text
+    from local_webpage_access.visibility_service import preview_instance_policy
+
+    with pytest.raises(ValueError, match="private=tailscale/local"):
+        InstanceVisibilityPolicy(private=["tailscale"], lanNetworks=["192.168.1.0/24"])
+    with pytest.raises(ValueError, match="区分大小写"):
+        ManagementPolicy(scope="LAN")  # type: ignore[arg-type]
+
+    secrets = (
+        "sk-abcdef0123456789",
+        "ghp_abcdef0123456789",
+        "AKIAABCDEFGHIJKLMNOP",
+        "eyJabcdefgh.eyJabcdefgh.abcdefghijk",
+        "tskey-abcdef0123456789",
+    )
+    redacted = redact_text(" ".join(secrets))
+    assert all(secret not in redacted for secret in secrets)
+
+    client, ws, _token, _gateway, _app = api_env
+    top = client.post("/api/visibility/instances/demo/preview", json={"public": False})
+    nested = client.post(
+        "/api/visibility/instances/demo/preview",
+        json={"requested": {"public": False}},
+    )
+    assert top.status_code == nested.status_code == 200
+    assert top.json()["preview"]["target_policy"] == nested.json()["preview"]["target_policy"]
+    assert top.json()["preview"]["removed"] == nested.json()["preview"]["removed"]
+
+    # 无参数 defaults 预览表示保持现状，只有显式 private: [] 才请求清空。
+    set_default = client.post("/api/visibility/defaults/preview", json={"private": ["lan"]})
+    assert set_default.status_code == 200
+    digest = set_default.json()["preview"]["confirmationDigest"]
+    applied = client.post(
+        "/api/visibility/defaults/apply",
+        json={"private": ["lan"], "previewDigest": digest},
+    )
+    assert applied.status_code == 200, applied.text
+    unchanged = client.post("/api/visibility/defaults/preview", json={})
+    assert unchanged.status_code == 200
+    assert unchanged.json()["preview"]["target"]["private"] == ["lan"]
+    assert unchanged.json()["preview"]["changed"] is False
+
+    # 停止实例的后端不可用时仍允许安全缩小范围；新增入口才要求可用目标。
+    ws2, reg = _workspace_reg(tmp_path)
+    try:
+        path = ws2.app_manifest_path("demo")
+        broken = InstanceManifest(
+            id="demo",
+            name="Demo",
+            version="1",
+            kind=Kind.STATIC,
+            runtime=Runtime.SHARED_STATIC,
+            servingMode=ServingMode.SHARED_STATIC,
+            resourceProfile=ResourceProfile.TINY,
+            static=StaticConfig(hostPort=None),
+            desiredState=DesiredState.STOPPED,
+            status=Status.STOPPED,
+        )
+        broken.save(path)
+        cfg = load_config(ws2)
+        gateway = FakeVisibilityGateway()
+        shrink = preview_instance_policy(
+            reg,
+            "demo",
+            InstanceVisibilityPolicy(private=[]),
+            config=cfg,
+            gateway=gateway,
+        )
+        assert shrink["blocked"] is False
+        assert any(item["kind"] == "private" for item in shrink["removed"])
+        expand = preview_instance_policy(
+            reg,
+            "demo",
+            InstanceVisibilityPolicy(private=["lan", "tailscale"]),
+            config=cfg,
+            gateway=gateway,
+        )
+        assert expand["blocked"] is True
+        assert any("hostPort" in reason for reason in expand["blocked_reasons"])
+    finally:
+        reg.close()
+
+
+def test_w10_agent_validation_issues_are_redacted() -> None:
+    from local_webpage_access.agent.contracts import json_safe_issues
+
+    secret = "sk-abcdef0123456789"
+    issues = json_safe_issues(
+        [
+            {
+                "msg": f"invalid token {secret} at /Users/alice/project",
+                "input": {"password": secret},
+                "ctx": {"error": ValueError(f"bad {secret}")},
+            }
+        ]
+    )
+    serialized = json.dumps(issues)
+    assert secret not in serialized
+    assert "/Users/alice" not in serialized

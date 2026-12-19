@@ -130,7 +130,7 @@ def main_callback(
 
 @app.command()
 def version() -> None:
-    """显示版本号（与 Git commit 主题 ``V0.10.11-Build...`` 对齐）。"""
+    """显示版本号（与 Git commit 主题 ``V0.10.12-Build...`` 对齐）。"""
     from local_webpage_access.version_info import display_version
 
     typer.echo(display_version())
@@ -294,6 +294,7 @@ def init(
                 force=force,
                 static_gateway=gateway,
                 start_manager=False,
+                defer_manager_start=True,
                 management_scope=init_management_scope,
                 management_networks=init_management_networks,
                 application_default_private=init_application_default or None,
@@ -354,7 +355,19 @@ def init(
 
             _init_cfg = _load_config(_WsInit(ws))
             if _init_cfg.managerEnabled:
-                maybe_start_manager(_WsInit(ws), _init_cfg)
+                _manager_pid = maybe_start_manager(_WsInit(ws), _init_cfg)
+                if _manager_pid:
+                    typer.secho(
+                        f"管理页已后台启动（pid={_manager_pid}）："
+                        f"http://127.0.0.1:{_init_cfg.managerPort}/",
+                        fg=typer.colors.GREEN,
+                    )
+                else:
+                    typer.secho(
+                        "管理页自动启动未成功；请检查端口/日志后执行 `lwa manager on`",
+                        fg=typer.colors.YELLOW,
+                        err=True,
+                    )
 
         # IMP-061.02：Linux systemd 环境收尾引导安装自启（TTY 询问；非 TTY 仅提示）
         from local_webpage_access import autostart as asm

@@ -1017,6 +1017,9 @@ def install(
     是否**新增** gateway，不表示“是否保留”。``enable=True`` 时仅启用
     ``select_services`` 目标集合；保留但不在目标内的单元会 disable（BUG-389）。
     """
+    from local_webpage_access.visibility_runtime import assert_workspace_startable
+
+    assert_workspace_startable(ws, config)
     # IMP-036 / BUG-260：仅 WSL + /mnt/<drive> 时 autostart 写路径 fail-closed
     from local_webpage_access.platform_support import (
         PlatformSupportReport,
@@ -1259,6 +1262,9 @@ def enable(
     原启用状态——用于单服务恢复（如 ``manager off/on`` 之后只恢复 manager），
     避免全局 enable 顺带启用原本停用的其他单元。
     """
+    from local_webpage_access.visibility_runtime import assert_workspace_startable
+
+    assert_workspace_startable(ws, config)
     backend = select_backend()
     installed = owned_services(ws, backend)
     selected, scope_error = _resolve_scope(installed, services, action="enable")
@@ -2524,12 +2530,14 @@ def _check_wsl(ws: Workspace) -> CheckItem:
 
 
 def _check_docker(ws: Workspace) -> CheckItem:
-    """有容器实例时检查 Docker 引擎可达性（warn 级）。"""
+    """有容器实例时检查 Docker 引擎可达性（warn 级，只读不建库）。"""
+    if not ws.db_path.is_file():
+        return CheckItem("docker", "docker", STATUS_OK, "无 registry，跳过")
     try:
         from local_webpage_access.registry import Registry
 
         reg = Registry(ws.db_path)
-        reg.open()
+        reg.open_readonly()
         try:
             # 容器实例标识在 runtime 字段（"docker-compose"），非 kind（BUG-143）。
             has_container = any(
@@ -2540,15 +2548,13 @@ def _check_docker(ws: Workspace) -> CheckItem:
         finally:
             reg.close()
     except Exception as exc:  # noqa: BLE001
-        # 评审-组5：库不存在=正常跳过；存在但读取失败（损坏/被锁）不得装作通过
-        if ws.db_path.is_file():
-            return CheckItem(
-                "docker",
-                "docker",
-                STATUS_WARN,
-                f"registry 读取失败，Docker 检查未完成：{exc}",
-            )
-        return CheckItem("docker", "docker", STATUS_OK, "无 registry，跳过")
+        # 评审-组5：库存在但读取失败（损坏/被锁）不得装作通过
+        return CheckItem(
+            "docker",
+            "docker",
+            STATUS_WARN,
+            f"registry 读取失败，Docker 检查未完成：{exc}",
+        )
     if not has_container:
         return CheckItem("docker", "docker", STATUS_OK, "无容器实例，跳过")
     if not shutil.which("docker"):

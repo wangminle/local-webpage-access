@@ -140,6 +140,9 @@
               err.status = resp.status;
               // 保留完整错误体供 409 部分失败等场景读取 possiblyPublic/failed 等字段。
               err.body = body || null;
+              if (err.code === "csrf_forbidden" && isLocalhostAccess() && !getToken()) {
+                self.needToken = true;
+              }
               throw err;
             },
             function () {
@@ -3072,11 +3075,12 @@
 
         // ---- token ----
         requireToken: function () {
-          if (isLocalhostAccess()) {
+          var token = getToken();
+          if (isLocalhostAccess() && !token) {
+            // 本机读免 token 可直接进入；本机写请求首次收到 403 时再弹出 token 输入框。
             this.bootstrap();
             return;
           }
-          var token = getToken();
           if (token) {
             this.bootstrap();
             return;

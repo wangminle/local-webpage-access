@@ -352,7 +352,8 @@ def test_agent_http_api_error_helpers_and_routes(
         r_snap = client.get("/api/agent/v1/visibility/snapshot", headers=headers)
         assert r_snap.status_code == 200 and r_snap.json()["ok"] is True
         r_inst_vis = client.get("/api/agent/v1/instances/missing-id/visibility", headers=headers)
-        assert r_inst_vis.status_code == 200 and r_inst_vis.json()["ok"] is True
+        assert r_inst_vis.status_code == 404
+        assert r_inst_vis.json()["error"]["code"] == "not_found"
 
         # POST /visibility/preview 非法 JSON 体 -> 422
         r_bad_json = client.post(
