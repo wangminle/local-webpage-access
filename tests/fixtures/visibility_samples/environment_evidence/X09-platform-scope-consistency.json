@@ -1,0 +1,54 @@
+{
+  "scenario": "X09",
+  "result": "confirmed_deferred",
+  "environment": "平台支持范围与未验限制一致性复核（真实 macOS 主机 + W00 Ubuntu 24.04 平台证据 + 确认延期清单）",
+  "observer": "macOS 27.4 arm64 本机临时 LWA 实测 + tests/fixtures/visibility_samples/tailscale-platforms.json（W00.06）+ 新增 first-release-scope.json 与 docs/tests 一致性校验节点 test_x09_first_release_scope_deferrals_match_docs_and_matrix",
+  "expected": "首版可见范围支持平台与路径有证据；WSL2/user-space/容器/其他发行版/真实离线漂移/IPv6 等未验限制明确为确认延期；fixture、技术决定、用户文档、验收矩阵与测试节点一致，不同平台不互相代签",
+  "actual": "核对清单与矩阵，19 项整体通过、10 项本地通过、18 项确认延期。X09 仍缺独立跨平台实测报告，仅记录本地一致性复核，不能用作实机通过证据。",
+  "version": "V0.10.12",
+  "executedAt": "2026-12-20T15:53:20.852816+00:00",
+  "details": {
+    "platform_evidence_fixture": "tests/fixtures/visibility_samples/tailscale-platforms.json",
+    "scope_fixture": "tests/fixtures/visibility_samples/first-release-scope.json",
+    "decision_doc": "design/3-plans/2026-12-20-LWA可见范围首版支持范围与确认延期.md",
+    "user_doc_section": "docs/known-limitations.md#可见范围首版支持范围与确认延期2026-12-20",
+    "test_nodes": [
+      "tests/scripts/test_visibility_w12_evidence.py::test_x09_tailscale_platform_matrix_matches_w00_report_and_rejects_unverified",
+      "tests/scripts/test_visibility_w12_evidence.py::test_x09_first_release_scope_deferrals_match_docs_and_matrix"
+    ],
+    "deferred_scenarios": [
+      "A02",
+      "A12",
+      "A13",
+      "A15",
+      "A17",
+      "A23",
+      "A25",
+      "A26",
+      "A27",
+      "A29",
+      "A31",
+      "A33",
+      "X04",
+      "X06",
+      "X08",
+      "X09",
+      "X11",
+      "X15"
+    ],
+    "supported_platforms": [
+      "macOS 14+（实测 macOS 27.4 arm64）",
+      "Ubuntu 24.04 LTS（Tailscale 平台证据）"
+    ],
+    "deferred_platforms": [
+      "Windows 原生",
+      "WSL2 NAT/mirrored",
+      "Tailscale user-space/容器",
+      "其他 Linux 发行版",
+      "真实 Tailscale 离线/地址漂移",
+      "双栈/IPv6 远端组合",
+      "真实公网 direct 直连",
+      "第三方隧道"
+    ]
+  }
+}

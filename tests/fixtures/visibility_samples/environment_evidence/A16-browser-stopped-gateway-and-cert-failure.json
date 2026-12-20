@@ -1,0 +1,39 @@
+{
+  "scenario": "A16",
+  "result": "passed",
+  "environment": "真实浏览器 + 停止隔离网关实机复核",
+  "observer": "系统 Chrome 打开临时 LWA 管理页 + 临时 LWA 网关（gatewayTls=internal）+ client-lan 无根 CA 客户端",
+  "expected": "隔离网关停止时管理页明确标记状态未知/无法确认公网未公开，不显示已生效；网关恢复后状态恢复；HTTPS 证书不受信任时客户端校验失败且不降级明文",
+  "actual": "管理页正常态显示网关 caddy、各实例可用入口；执行 `lwa gateway off`（网关已停止）后点击刷新状态，实例行显示“状态未知 · 实际监听核实失败，不能确认公网未公开；后端主机端口 … 未监听（服务可能已停止），不推荐访问地址”，私有入口提示尚未核实生效；随后 `lwa gateway on` 成功并刷新，状态恢复为“未公开/仅本机或私网 · 未授权公网入口”，loopback 地址重新出现。client-lan 不信任根 CA 访问内部 HTTPS 入口返回 curl rc=60 SSL certificate problem，未接受明文回退；本机回环管理仍可用。",
+  "version": "V0.10.12",
+  "executedAt": "2026-12-20T08:13:00+08:00",
+  "details": {
+    "checks": [
+      {
+        "name": "gateway_off_command",
+        "rc": 0
+      },
+      {
+        "name": "browser_after_off",
+        "status_contains": "状态未知",
+        "reason_contains": "不能确认公网未公开"
+      },
+      {
+        "name": "gateway_on_command",
+        "rc": 0
+      },
+      {
+        "name": "browser_after_on",
+        "status_contains": "未公开/仅本机或私网"
+      },
+      {
+        "name": "client_without_ca",
+        "curl_rc": 60
+      },
+      {
+        "name": "local_recovery",
+        "http": 200
+      }
+    ]
+  }
+}

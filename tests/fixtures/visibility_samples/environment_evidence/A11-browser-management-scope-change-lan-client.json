@@ -1,0 +1,57 @@
+{
+  "scenario": "A11",
+  "result": "passed",
+  "environment": "真实浏览器 + 独立 LAN 客户端操作复核",
+  "observer": "系统 Chrome 打开临时 LWA 管理页（127.0.0.1:27900，gatewayTls=internal）+ 独立 LAN 客户端 client-lan（带临时工作区根 CA）+ client-ts-a Tailscale 节点",
+  "expected": "管理页可预览并确认管理面 local→LAN，保留本机回环恢复通道；独立 LAN 客户端经内部 HTTPS 凭 token 进入管理鉴权，无 token/无 CA 被拒绝；恢复 local 后 LAN 入口关闭而本机恢复可用",
+  "actual": "Chrome 预览 local→lan(192.0.2.1/16) 显示确认摘要 aa3e922d…、需要确认=是、新增入口 lan、本机恢复通道可用；确认后范围变为 lan，toast 显示“管理范围已更新；本机回环恢复通道始终保留”。client-lan 带根 CA 与 token 访问 https://192.0.2.2:29440/api/visibility 返回 200 且 management.scope=lan；同请求无 token 返回 401；不带 CA curl rc=60；client-ts-a 访问该 LAN 地址超时。Chrome 经 LAN HTTPS 入口（测试上下文忽略自签证书验证）返回 200 且范围显示 lan。随后本机回环页面预览并确认 lan→local，client-lan 再次访问 29440 连接拒绝 rc=7，本机 http://127.0.0.1:27900/api/health 仍 200（恢复通道保留）。",
+  "version": "V0.10.12",
+  "executedAt": "2026-12-20T08:16:30+08:00",
+  "details": {
+    "checks": [
+      {
+        "name": "browser_preview_digest",
+        "value": "aa3e922de429bedfbaf8ccc8ebdd2b8ead3ce37f4b5ef74278e713c87594c17b",
+        "requires_confirmation": true
+      },
+      {
+        "name": "browser_apply_scope",
+        "after": "lan"
+      },
+      {
+        "name": "client-lan_with_ca_token",
+        "http": 200,
+        "scope": "lan"
+      },
+      {
+        "name": "client-lan_without_token",
+        "http": 401
+      },
+      {
+        "name": "client-lan_without_ca",
+        "curl_rc": 60
+      },
+      {
+        "name": "client-ts-a_to_lan_mgmt",
+        "result": "timeout"
+      },
+      {
+        "name": "browser_lan_https_entry",
+        "http": 200,
+        "scope": "lan"
+      },
+      {
+        "name": "browser_restore_scope",
+        "after": "local"
+      },
+      {
+        "name": "client-lan_after_restore",
+        "curl_rc": 7
+      },
+      {
+        "name": "local_recovery_health",
+        "http": 200
+      }
+    ]
+  }
+}

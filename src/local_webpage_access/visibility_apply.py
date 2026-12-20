@@ -1588,8 +1588,12 @@ def _default_probe(
     if not _probe_status_ok(probe, status):
         return False
     for name, expected in expected_headers.items():
-        actual_value = response_headers.get(name)
-        if actual_value is None or str(actual_value).strip() != expected.strip():
+        if hasattr(response_headers, "get_all"):
+            actual_values = [str(v).strip() for v in (response_headers.get_all(name) or [])]
+        else:
+            raw_val = response_headers.get(name)
+            actual_values = [] if raw_val is None else [str(raw_val).strip()]
+        if len(actual_values) != 1 or actual_values[0] != expected.strip():
             return False
     marker = probe.get("marker")
     if marker and str(marker) not in body:
@@ -1719,18 +1723,27 @@ def _withdrawn_listeners_still_open(
         (_canonical_host(str(route.listen_host)), int(route.listen_port))
         for route in rollback_plan.routes
     }
-    candidates: dict[tuple[str, int], None] = {}
+    candidates: dict[tuple[str, int], tuple[str, bool]] = {}
     for source in (previous_plan, attempted_plan):
         if source is None:
             continue
         for route in source.routes:
             host = str(route.listen_host).strip("[]")
             port = int(route.listen_port)
-            if (_canonical_host(host), port) not in keep:
-                candidates[(host, port)] = None
+            canon = _canonical_host(host)
+            if (canon, port) not in keep:
+                key = (canon, port)
+                is_ts6 = _is_tailscale_ipv6_route(route)
+                if key not in candidates:
+                    candidates[key] = (host, is_ts6)
+                else:
+                    prev_host, prev_ts6 = candidates[key]
+                    # 仅当该 (host, port) 上所有待撤回路由均为 Tailscale IPv6 时才可豁免 unknown；
+                    # 若混有公网或其他路由，必须保持严格 fail-closed。
+                    candidates[key] = (prev_host, prev_ts6 and is_ts6)
     still_open: list[str] = []
     lsof_cache: dict[int, list[dict[str, Any]] | None] = {}
-    for host, port in candidates:
+    for (_canon, port), (host, is_tailscale_ipv6) in candidates.items():
         label = _norm_addr(host, port)
         runtime_present: bool | None = None
         if runtime_config is not None:
@@ -1786,6 +1799,15 @@ def _withdrawn_listeners_still_open(
         if socket_state == "open":
             if label not in still_open:
                 still_open.append(label)
+            continue
+        if (
+            socket_state == "unknown"
+            and is_tailscale_ipv6
+            and runtime_present is False
+            and entries is not None
+        ):
+            # 仅自连结果为 unknown 时才允许结合权威运行配置与 lsof 证据放行；
+            # 明确 open 已在上方阻断。
             continue
         # unknown：即使运行配置不含旧监听，也无法排除不可见的 root/docker-proxy
         # 进程，继续 fail-closed 保留风险（W08 P1）。

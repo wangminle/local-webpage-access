@@ -34,17 +34,17 @@ description: >-
 
 ## 禁止事项
 
-- **不修改**网关主配置文件（`Caddyfile`）—— 由 `lwa` 汇总各片段后 reload；手写易引入悬空 `import`（BUG-069）。
+- **不修改**网关主配置文件（`Caddyfile`）—— 由 `lwa` 汇总各片段（新模型由可见范围路由编译器整体生成并伴随 `run/visibility-routes.json`）后 reload；手写易引入悬空 `import`（BUG-069）。
 - **不手写**统一入口的 JSON access log；`logs/static-access.log` 由 `_assemble_main_config` 自动注入。
-- 不暴露管理端口到公网；不启用 TLS 自动签发（V1 局域网，`http://` 即可）。
+- 不暴露管理端口到公网；新模型下远程管理必须启用内部 HTTPS（`gatewayTls: internal`，见 `docs/https.md`），不自行启用公网 ACME 自动签发。
 
 ## 处理流程
 
-1. 确认后端：切换优先用 `lwa gateway switch caddy`（或 `builtin`），**勿手改 YAML 再猜顺序**（IMP-037）。目标为 caddy 时再 `lwa gateway on`（若尚未运行）；builtin 下每实例独立 hostPort，无统一入口。
+1. 确认后端：切换优先用 `lwa gateway switch caddy`（或 `builtin`），**勿手改 YAML 再猜顺序**（IMP-037）。目标为 caddy 时再 `lwa gateway on`（若尚未运行）；builtin 下仅本机回环受限静态预览，无别名/HTTPS/公网入口。
 2. 确认静态根存在且有 `index.html`（通常 `apps/<id>/public/`）。
-3. **优先**：`lwa start <id>`（或 rebuild）让 `StaticGateway` 生成片段并 reload，不要手写。
-4. 排障时对照模板 `templates/static/caddy_site.conf.tpl`：站点片段为 `:<hostPort> { root * <abs> ; file_server ; encode gzip }`（**无** `try_files`）。
-5. SPA history fallback：当前内置模板不做 `try_files`；若应用依赖客户端路由，需在应用侧配置或扩展模板——不要在主 Caddyfile 里散改。
+3. **优先**：`lwa start <id>`（或 rebuild）让 `StaticGateway` 生成片段/主配置并 reload，不要手写。
+4. 排障时对照模板 `templates/static/caddy_site.conf.tpl`：站点片段由模板渲染，静态 SPA 入口会按需注入 `{spa_fallback_block}`（`try_files`）；新模型下主 `Caddyfile` 按可见范围策略生成受限/专用监听（并写入覆盖式 `header >X-LWA-Route-Marker`），不应手写绕过策略的站点块。
+5. SPA history fallback：Caddy 静态模板与 `builtin`（`--spa-fallback`）均已支持受控 SPA 回退；不要在主 Caddyfile 里散改。
 6. 路径别名：见 `lwa-import-zip`（IMP-022/023）；别名片段由 `generate_alias_config` 生成，勿手写。
 
 ## 示例（与内置模板对齐，仅供对照）

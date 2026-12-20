@@ -1597,6 +1597,49 @@ def _build_instance_materials(
 
     residual_bindings: list[dict[str, Any]] = []
     seen_bindings: set[tuple[str, int, str]] = set()
+    # 当前清单中由其他实例身份合法占用的公网端点仅豁免本实例历史撤回记录：
+    # 必须同时满足（1）其他实例身份在 registry 中持有该端点的 active public grant，
+    # （2）本实例在该端点上不存在未释放的 reserved 公网保留；
+    # 严禁豁免 public_reservation / active / pending / revoking / route_manifest / applied_plan。
+    _FOREIGN_REUSE_EXEMPT_SOURCES = frozenset(
+        {"revoked_grant", "operation_binding", "operation_previous_binding"}
+    )
+    active_foreign_public_grants: set[tuple[str, int, str]] = {
+        (
+            _normalize_host(str(g.get("listen_host") or "")),
+            int(g.get("listen_port") or 0),
+            str(g.get("instance_identity") or ""),
+        )
+        for g in grants_history
+        if g.get("scope") == "public"
+        and g.get("status") == "active"
+        and g.get("instance_identity")
+        and g.get("instance_identity") != identity
+        and int(g.get("listen_port") or 0) > 0
+    }
+    own_reserved_public_endpoints: set[tuple[str, int]] = {
+        (
+            _normalize_host(str(r.get("listen_host") or "")),
+            int(r.get("port") or 0),
+        )
+        for r in instance_reservations
+        if str(r.get("purpose") or "") == "public"
+        and str(r.get("state") or "reserved") == "reserved"
+        and int(r.get("port") or 0) > 0
+    }
+    foreign_public_endpoints: set[tuple[str, int]] = set()
+    reused_endpoints: set[tuple[str, int]] = set()
+    if manifest_plan is not None:
+        for route in manifest_plan.routes:
+            if route.scope != "public":
+                continue
+            if route.instance_identity and route.instance_identity != identity:
+                ep = (_normalize_host(route.listen_host), int(route.listen_port))
+                if (
+                    (ep[0], ep[1], str(route.instance_identity)) in active_foreign_public_grants
+                    and ep not in own_reserved_public_endpoints
+                ):
+                    foreign_public_endpoints.add(ep)
 
     def add_binding(
         host: Any,
@@ -1614,7 +1657,11 @@ def _build_instance_materials(
             port_int = 0
         if not raw_host or port_int <= 0:
             return
-        key = (_normalize_host(raw_host), port_int, source)
+        endpoint_key = (_normalize_host(raw_host), port_int)
+        if source in _FOREIGN_REUSE_EXEMPT_SOURCES and endpoint_key in foreign_public_endpoints:
+            reused_endpoints.add(endpoint_key)
+            return
+        key = (endpoint_key[0], port_int, source)
         if key in seen_bindings:
             return
         seen_bindings.add(key)
@@ -1773,6 +1820,7 @@ def _build_instance_materials(
         "matchingRoute": matching_route,
         "unauthorizedRoutes": unauthorized_routes,
         "residualBindings": residual_bindings,
+        "reusedEndpoints": sorted(reused_endpoints),
         "hasPublicHistory": has_public_history,
         "reservations": instance_reservations,
         "unfinished": unfinished,
@@ -1946,6 +1994,13 @@ def _instance_snapshot_from_materials(
     public_grant = materials["publicGrant"]
     private_scopes = materials["privateScopes"]
     owner_routes = materials["ownerRoutes"]
+    # 旧身份没有新持有者的路由。收窄诊断之前先独立核对每个复用端点。
+    unverified_reuse = [
+        _endpoint_text(host, port)
+        for host, port in materials["reusedEndpoints"]
+        if _runtime_status_for_endpoint(runtime_evidence, host, port)[0] != "matched"
+        or _listener_status_for_endpoint(listener_evidence, host, port) != "ok"
+    ]
     runtime_evidence = _scope_runtime_evidence_to_routes(runtime_evidence, owner_routes)
     unauthorized_routes = materials["unauthorizedRoutes"]
     matching_route = materials["matchingRoute"]
@@ -2081,7 +2136,7 @@ def _instance_snapshot_from_materials(
             revoke_failed, revoke_detail = _public_revoke_failed(materials, apply_state)
             # 判定残留监听：监听证据 + 运行配置证据。
             open_endpoints: list[str] = []
-            unknown_endpoints: list[str] = []
+            unknown_endpoints = list(unverified_reuse)
             for binding in residual_bindings:
                 listener_state = _binding_listener_state(listener_evidence, binding)
                 runtime_state = _runtime_residual_state(
@@ -2135,9 +2190,24 @@ def _instance_snapshot_from_materials(
                 status = "unknown"
                 reason = "上次网关应用/回滚/撤回结果未知，旧公网入口未确认清理"
                 possibly_public = True
-            elif identity_state in ("deleted", "retracted_pending"):
+            elif identity_state == "deleted" and (
+                not unknown_endpoints
+                and not unfinished
+                and not operations_unavailable
+                and listener_evidence.get("available")
+                and runtime_evidence.get("status") not in ("unknown", "not_configured")
+                and not any(
+                    str(r.get("purpose") or "") == "public"
+                    and str(r.get("state") or "reserved") == "reserved"
+                    for r in materials["reservations"]
+                )
+            ):
+                status = "retracted"
+                reason = "实例已删除，旧公网入口已确认清理且相关保留已释放"
+                possibly_public = False
+            elif identity_state == "retracted_pending":
                 status = "retracted_pending"
-                reason = "实例可见范围身份已删除或处于撤回待确认态，旧公网入口未确认清理"
+                reason = "实例可见范围身份处于撤回待确认态，旧公网入口未确认清理"
                 possibly_public = True
             elif unfinished or operations_unavailable:
                 status = "retracted_pending"
@@ -2149,7 +2219,7 @@ def _instance_snapshot_from_materials(
                 possibly_public = True
             elif (
                 unknown_endpoints
-                or not residual_bindings
+                or (not residual_bindings and identity_state != "deleted")
                 or not listener_evidence.get("available")
                 or runtime_evidence.get("status") in ("unknown", "not_configured")
             ):

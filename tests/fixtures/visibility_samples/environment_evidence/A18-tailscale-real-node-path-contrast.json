@@ -1,0 +1,39 @@
+{
+  "scenario": "A18",
+  "result": "passed",
+  "environment": "真实 Tailscale 节点路径对照",
+  "observer": "host-a 临时 LWA（album 仅授权 tailscale，HTTPS 专用入口 100.64.0.1:38410）+ client-ts-a 真实 Tailscale 节点（100.64.0.2，tailscale status 显示 active direct）+ client-lan LAN 节点",
+  "expected": "Tailscale 地址归属可查且经真实 Tailscale 远端节点验证入站路径；普通 LAN 节点不能借 Tailscale 地址进入；地址归属本身不被当作入站路径证据",
+  "actual": "`tailscale status` 显示本机 100.64.0.1 与 client-ts-a 100.64.0.2 active direct；album access show 授权 private=[tailscale]，推荐 URL https://100.64.0.3:38410/。client-ts-a 带工作区根 CA 访问该入口返回 200 W12_SUPP_ALBUM；同请求不带 CA 返回 curl rc=60；本机自连带 CA 也返回 200（仅作为对照，不作为远端路径依据）；client-lan 普通 LAN 访问 100.64.0.4:38410 超时 rc=28；client-lan 访问已撤回的 LAN 入口 38370 连接拒绝 rc=7。代码对无真实链路证据的平台/路径继续拒绝（见本地证据节点）。",
+  "version": "V0.10.12",
+  "executedAt": "2026-12-20T08:23:15+08:00",
+  "details": {
+    "checks": [
+      {
+        "name": "tailscale_peer_status",
+        "client-ts-a": "active direct"
+      },
+      {
+        "name": "client-ts-a_tailscale_with_ca",
+        "http": 200
+      },
+      {
+        "name": "client-ts-a_tailscale_without_ca",
+        "curl_rc": 60
+      },
+      {
+        "name": "local_self_with_ca",
+        "http": 200,
+        "note": "control only"
+      },
+      {
+        "name": "client-lan_to_tailscale_ip",
+        "curl_rc": 28
+      },
+      {
+        "name": "client-lan_to_revoked_lan_listener",
+        "curl_rc": 7
+      }
+    ]
+  }
+}

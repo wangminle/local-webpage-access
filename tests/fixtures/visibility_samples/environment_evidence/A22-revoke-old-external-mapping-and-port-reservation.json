@@ -1,0 +1,44 @@
+{
+  "scenario": "A22",
+  "result": "passed",
+  "environment": "真实外部代理旧映射复核",
+  "observer": "独立外部 Caddy（127.0.0.1:38280）+ 临时 LWA demo 公网 loopback(127.0.0.1:39010)/blog(127.0.0.1:39011) + lsof + access status/reservations",
+  "expected": "撤回发布后旧专用监听关闭，仍指向上游旧端口的外部映射不能取得旧内容；其他公开应用继续服务；旧端口进入保留，不能被其他实例复用串站",
+  "actual": "撤回前外部 Caddy demo.w12.test 经 39010 返回 demo 内容；执行 `lwa access revoke demo` 后 apply verified、gateway pureRetraction=true，39010 监听消失，外部 Caddy demo.w12.test 返回 502（无旧内容），同机 blog 映射 39011 与外部 blog.w12.test 仍 200；demo 状态 retracted_reserved、possiblyPublic=false，reservations 含 39010/127.0.0.1/reserved；尝试预览 blog loopback 复用 39010 被阻止，blocked_reasons=[“端口 39010 仍在资源保留记录中”]。删除实例与别名复用规则由本地证据节点覆盖。",
+  "version": "V0.10.12",
+  "executedAt": "2026-12-20T08:20:25+08:00",
+  "details": {
+    "checks": [
+      {
+        "name": "before_revoke_external_demo",
+        "http": 200
+      },
+      {
+        "name": "after_revoke_direct_port",
+        "listener": "closed"
+      },
+      {
+        "name": "after_revoke_external_demo",
+        "http": 502
+      },
+      {
+        "name": "other_public_app_external_blog",
+        "http": 200
+      },
+      {
+        "name": "demo_status",
+        "status": "retracted_reserved",
+        "possiblyPublic": false
+      },
+      {
+        "name": "reservation_port",
+        "port": 39010,
+        "state": "reserved"
+      },
+      {
+        "name": "reuse_by_blog_blocked",
+        "reason": "端口 39010 仍在资源保留记录中"
+      }
+    ]
+  }
+}

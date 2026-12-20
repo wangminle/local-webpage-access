@@ -1,0 +1,215 @@
+{
+  "run_id": "2026-12-20-w12-scope",
+  "date": "2026-12-20",
+  "scope": "W12 G5 首版可见范围支持边界与确认延期",
+  "decision_ref": "design/3-plans/2026-12-20-LWA可见范围首版支持范围与确认延期.md",
+  "user_doc_ref": "docs/known-limitations.md#可见范围首版支持范围与确认延期2026-12-20",
+  "supported": {
+    "host_platforms": [
+      {
+        "id": "macos-14-plus",
+        "name": "macOS 14+",
+        "verified": "macOS 27.4 arm64（本机临时 LWA 全矩阵：管理 local/lan/tailscale、私网 LAN/Tailscale、公网 loopback+外部 Caddy、Docker 残留检查）",
+        "paths": [
+          "management_local",
+          "management_lan",
+          "management_tailscale",
+          "private_lan",
+          "private_tailscale",
+          "public_loopback",
+          "docker_residual_check"
+        ]
+      },
+      {
+        "id": "ubuntu-2404",
+        "name": "Ubuntu 24.04 LTS",
+        "verified": "W00 平台证据 Ubuntu 24.04.5 LTS（Tailscale IPv4 路径）+ 真实 Tailscale 节点观察（client-ts-a）",
+        "paths": [
+          "private_tailscale",
+          "management_tailscale",
+          "public_loopback",
+          "private_lan"
+        ]
+      }
+    ],
+    "management_scopes": [
+      "local",
+      "lan",
+      "tailscale"
+    ],
+    "private_scopes": [
+      "lan",
+      "tailscale"
+    ],
+    "public_outlet": {
+      "mode": "loopback",
+      "note": "经运维外部代理回源（A04/A21/A24 实测）；direct 模式代码与本地隔离测试通过，但真实公网直连外部正向观察延期（DEFER-PUBLIC-DIRECT），首版不宣称已实机验收公网直连"
+    },
+    "platform_evidence_fixture": "tests/fixtures/visibility_samples/tailscale-platforms.json"
+  },
+  "confirmed_deferred": [
+    {
+      "id": "DEFER-PUBLIC-DIRECT",
+      "scenarios": [
+        "A31",
+        "A33"
+      ],
+      "area": "public_direct_external",
+      "status": "confirmed_deferred",
+      "reason": "家庭宽带与现有云主机均无可用的公网入站端口（云厂商入站端口过滤、家庭路由未做端口映射），无法取得真实外部客户端对 direct 入口的正向响应；A04/A21/A24 已实测 loopback+外部代理路径",
+      "reverify": "具备真实公网直连端口与独立外部客户端时补测 A31/A33 与 A04 direct 分支"
+    },
+    {
+      "id": "DEFER-WSL2",
+      "scenarios": [
+        "A15"
+      ],
+      "area": "platform_wsl",
+      "status": "confirmed_deferred",
+      "reason": "本轮无 Windows/WSL2 实机；WSL2 NAT/mirrored 的 Tailscale 入站路径未验证，代码按 fail-closed 拒绝",
+      "reverify": "按 WBS §7.2 在 Windows 11 + WSL2 NAT/mirrored 实机并覆盖来源不可确认场景"
+    },
+    {
+      "id": "DEFER-TS-UNVERIFIED",
+      "scenarios": [
+        "A13"
+      ],
+      "area": "tailscale_platform_path",
+      "status": "confirmed_deferred",
+      "reason": "Tailscale user-space、容器网络与其他 Linux 发行版未验证且由 tailscale_path_evidence 拒绝；本轮未制造真实 Tailscale 离线/恢复/地址漂移，避免影响共享 Tailscale 网络",
+      "reverify": "在隔离 Tailscale 测试网执行真实断网、地址变化、恢复三态并补其他发行版/VPS 平台报告"
+    },
+    {
+      "id": "DEFER-REBOOT",
+      "scenarios": [
+        "A02"
+      ],
+      "area": "host_lifecycle",
+      "status": "confirmed_deferred",
+      "reason": "真实宿主机重启/自启跨重启复核需要维护窗口重启测试主机，本轮不可用；本机前后台监听省略/非法值校验已由自动化覆盖",
+      "reverify": "在可重启测试主机安装 launchd/systemd 后执行真实重启并核对监听与管理恢复"
+    },
+    {
+      "id": "DEFER-COLD-START-UPDATE",
+      "scenarios": [
+        "X06"
+      ],
+      "area": "host_lifecycle",
+      "status": "confirmed_deferred",
+      "reason": "真实主机冷启动、断网恢复与自动更新后管理边界清理需重启/升级测试主机与离线链路，本轮临时会话不可用",
+      "reverify": "准备可断网并允许真实重启/更新的隔离主机，执行冷启动、断网恢复与自动更新后清理核对"
+    },
+    {
+      "id": "DEFER-GATEWAY-RELOAD-FAILURE",
+      "scenarios": [
+        "A26"
+      ],
+      "area": "gateway_reload_failure",
+      "status": "confirmed_deferred",
+      "reason": "真实策略保存成功但网关重载失败的状态提示需要受控失败注入与真实浏览器观察；本地已覆盖回滚、block_reuse 与 possibly_public 状态机，但本轮未在临时部署中制造真实 Caddy 重载失败并让浏览器确认提示",
+      "reverify": "在隔离临时部署中注入网关重载失败（不触碰生产），用真实浏览器确认“可能仍公开”、重试/停用提示与端口/别名阻断复用"
+    },
+    {
+      "id": "DEFER-CONTROLLED-HTTP",
+      "scenarios": [
+        "X08"
+      ],
+      "area": "application_sample",
+      "status": "confirmed_deferred",
+      "reason": "静态样本已验证安全响应头、外部代理鉴权不被假定与公开前自检未知项不通过；受控上传超限 413、限速计数/突发额度需专门测试应用与按实际外部代理核对，且 staticRateLimit 默认关闭，不能宣称已限速",
+      "reverify": "部署带上传接口的受控 HTTP 样本与真实外部代理，逐项核对合法上传、超限 413、限速启用状态、响应头与代理鉴权假设"
+    },
+    {
+      "id": "DEFER-CLEAN-INSTALL",
+      "scenarios": [
+        "X11"
+      ],
+      "area": "installer",
+      "status": "confirmed_deferred",
+      "reason": "本轮无一次性干净操作系统主机执行真实安装器；安装器脚本与 Caddy 选择由本地受控测试覆盖",
+      "reverify": "在干净 macOS/Ubuntu 一次性环境运行真实安装器并核对退出码、JSON 与 Caddy 安装选择"
+    },
+    {
+      "id": "DEFER-DUALSTACK-IPV6",
+      "scenarios": [
+        "A17",
+        "X15"
+      ],
+      "area": "dual_stack_ipv6",
+      "status": "confirmed_deferred",
+      "reason": "现有 LAN 为 IPv4（无真实双栈 LAN 客户端），仅有 Tailscale IPv6 本机地址；未完成 IPv4 LAN 授权下的双栈主机/Docker 双栈实机与失败注入观察",
+      "reverify": "在具备 IPv4/IPv6 双栈 LAN 与 Docker 映射的隔离主机执行 A17/X15 并核对未授权 IPv6 路径不返回内容"
+    },
+    {
+      "id": "DEFER-SECOND-LAN-SUBNET",
+      "scenarios": [
+        "A12"
+      ],
+      "area": "lan_subnet_denial",
+      "status": "confirmed_deferred",
+      "reason": "本轮只有一台独立 LAN 真实设备 client-lan；跨子网拒绝由本地 source/CIDR 测试覆盖，缺少第二个独立子网设备的真实拒绝样本",
+      "reverify": "接入第二台位于未授权子网的独立 LAN 设备，验证获准设备进入鉴权流程、未授权子网不可达"
+    },
+    {
+      "id": "DEFER-CROSS-MACHINE",
+      "scenarios": [
+        "A23",
+        "X04"
+      ],
+      "area": "cross_machine_migration",
+      "status": "confirmed_deferred",
+      "reason": "跨盘/跨机迁移按 docs/release-checklist.md IMP-042.b 已明确延期；本轮无第二台真实恢复主机做公开实例换源/克隆/跨机恢复演练",
+      "reverify": "按 IMP-042.b 具备跨机恢复流程后，在独立目标主机验证旧链接不自动指向新内容、克隆/迁移不自动公开"
+    },
+    {
+      "id": "DEFER-TUNNEL",
+      "scenarios": [
+        "A25"
+      ],
+      "area": "third_party_tunnel",
+      "status": "confirmed_deferred",
+      "reason": "WBS §1 明确限时公开与专有隧道激活另立候选，不计首版完成度；本轮未接入真实第三方隧道平台",
+      "reverify": "按隧道工具单独建立受控隧道映射到演示专用回源目标，验证私有/管理不可达与撤回后旧隧道链接失效"
+    },
+    {
+      "id": "DEFER-RETENTION-OBSERVER",
+      "scenarios": [
+        "A27"
+      ],
+      "area": "retract_long_connection_cache",
+      "status": "confirmed_deferred",
+      "reason": "本轮已实测撤回后网关重启不复活旧授权、旧端口关闭、外部旧映射 502（见 A22 及补充记录）；但真实容器回滚、在途长连接与外部缓存观察点缺失，LWA 不保证终止既有长连接或清理外部缓存",
+      "reverify": "增加流式长连接样本与外部缓存/CDN 观察点，完成真实 rollback 与撤回后长连接/缓存单独报告演练"
+    },
+    {
+      "id": "DEFER-OLD-WORKSPACE-DRILL",
+      "scenarios": [
+        "A29"
+      ],
+      "area": "legacy_upgrade_drill",
+      "status": "confirmed_deferred",
+      "reason": "旧工作区迁移预览/恢复逻辑已有本地自动化覆盖，但缺少包含真实 Docker 与外部代理项目的旧工作区整体演练环境",
+      "reverify": "准备含真实 Docker 实例与外部代理映射的旧工作区快照，执行只读预览、整体切换与失败恢复演练"
+    },
+    {
+      "id": "DEFER-PLATFORM-REPORTS",
+      "scenarios": [
+        "X09"
+      ],
+      "area": "platform_matrix",
+      "status": "confirmed_deferred",
+      "reason": "D05 实测平台限定 macOS 与 Ubuntu 24.04 LTS；Windows 原生/WSL2、Tailscale user-space/容器、Debian/Fedora/Ubuntu 其他版本等其他发行版、真实 IPv6 远端入口组合均未取得实机平台报告，明确延期且不作为首版已支持范围",
+      "reverify": "逐平台取得独立平台报告后再更新 first-release-scope.json 与 docs/known-limitations.md，不同平台不可互相代签"
+    }
+  ],
+  "unverified_platforms": [
+    "Windows 原生",
+    "WSL2 NAT/mirrored",
+    "Tailscale user-space/容器网络",
+    "Debian/Fedora/Ubuntu 非 24.04 等其他 Linux 发行版",
+    "真实 Tailscale 离线/地址漂移",
+    "IPv4 LAN 授权下的双栈主机与 Docker 映射",
+    "IPv6 远端入口组合",
+    "真实公网 direct 直连"
+  ]
+}

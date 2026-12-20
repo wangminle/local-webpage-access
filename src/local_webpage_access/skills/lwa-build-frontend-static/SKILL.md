@@ -84,7 +84,7 @@ Vite + React 项目：
 
 ## IMP-023 / IMP-055：路径别名下的 SPA 资源 base
 
-若该前端实例会配置**路径别名**（`http://<LAN-IP>:<gatewayPort>/<alias>/`），
+若该前端实例会配置**路径别名**（经网关别名入口访问，如已授权私网后的 `https://<LAN-IP>:8443/<alias>/` 或本机回环入口；新工作区默认仅本机回环），
 **必须在构建时设置显式、可配置的 base path**（方案 B），否则子路径下绝对资源路径会白屏：
 
 - 别名 `reverse_proxy` 会去掉 `/<alias>/` 前缀转发到 upstream，因此

@@ -1521,6 +1521,11 @@
 | BUG-1505 | 修复 | W12-P3-25 security-boundary 文档错字 | 2026-12-19 21:20 | 2026-12-19 21:56 | 已修复 | 绑定额为改为绑定为。 |
 | BUG-1506 | 修复 | W12-P3-26 发布清单残留内部计划编号与源码注释引用不存在 docs/plan 路径 | 2026-12-19 21:20 | 2026-12-19 21:56 | 已修复 | 移除 AGC/W 编号与旧 plan 引用，改写 security.py/updater.py 注释。 |
 | BUG-1507 | 修复 | W12-P3-27 W12 证据测试残留死代码/无效 helper | 2026-12-19 21:20 | 2026-12-19 21:56 | 已修复 | 移除 if False 死代码，清理重复/未用导入，ruff 全绿。 |
+| BUG-1508 | 修复 | W12/W06 实机验收 [P1] 静态私网反代响应头与探针路由标记不一致导致安全回滚 | 2026-12-20 00:09 | 2026-12-20 00:37 | 已修复 | 临时 LWA + 真实 Caddy/LAN/Tailscale 实测：静态上游经本机静态路由响应 X-LWA-Route-Marker=local，私网反代探针期待 private 标记；HTTP 200 但目标核实失败并回滚。visibility_routes.py 代理 header 默认不覆盖上游标记，需强制替换或剥离后写入路由级标记。证据 design/5-checkpoints/2026-12-20-local-real-acceptance。；2026-12-20 修复：所有路由标记渲染改为 Caddy 覆盖操作 header >X-LWA-Route-Marker（代理/静态/别名/管理/自检入口），且 _default_probe 用 get_all 校验响应头严格仅 1 个匹配值；新增回归测试，临时工作区实机仅剩单个标记且独立 LAN 测试机 200。 |
+| BUG-1509 | 修复 | W12/W06 实机验收 [P1] 不可达 Tailscale IPv6 探针阻断 gateway on 整体恢复 | 2026-12-20 00:09 | 2026-12-20 00:37 | 已修复 | 临时 LWA 真实 Tailscale IPv4/IPv6 实测：IPv4 私网访问通过，IPv6 本机超时；gateway on 在 verify_tls_entries 阶段因 IPv6 不可达报错并中断，其他健康入口恢复被阻断。证据 design/5-checkpoints/2026-12-20-local-real-acceptance。；2026-12-20 修复：verify_tls_entries_report 仅在同组存在健康 HTTPS 入口且 Tailscale IPv6 遭遇超时/网络不可达时降级为非阻断 advisory 告警（唯一入口失败、连接拒绝、TLS 协议与证书错误仍严格阻断，修复 HTTPS 成功态 ok 标记），doctor 仅将 ok=True URL 展示为验证通过；新增正反向回归测试，并以回环 IPv6+IPv4 TLS 对照复验超时告警与阻断分支（远端 Tailscale IPv6 仍未代验）。 |
+| BUG-1510 | 修复 | W12 实机验收 [P2] 撤回 Tailscale IPv6 路由后自连 unknown 导致恢复/复用永久阻断 | 2026-12-20 00:05 | 2026-12-20 00:37 | 已修复 | 临时 LWA 真实 LAN/Tailscale 实测：gateway 重启剪枝 IPv6 后，再应用/恢复时 _withdrawn_listeners_still_open 对 Tailscale IPv6 自连超时返回 unknown 并永久 fail-closed。修复为始终执行连接探测（明确 open 必阻断），且候选路由按 and 聚合（混有公网路由仍 fail-closed），仅当纯 Tailscale IPv6 撤回路由在运行配置无监听、lsof 可用无残留且探测为 unknown 时放行；新增正反向回归测试。实机 access recover-blocked 成功并恢复 LAN/Tailscale 访问。证据 design/5-checkpoints/2026-12-19-w12-real。 |
+| BUG-1511 | 修复 | W12 实机验收 [P1] 公网发布/撤回时已持久化 LAN 网段被静默收窄导致真实 LAN 403 | 2026-12-20 00:25 | 2026-12-20 00:37 | 已修复 | 临时 LWA + 真实 LAN/Tailscale 实测：目标策略 lanNetworks=None 时适配器仍传 override_lan_networks=None，编译器视为清空并回退自动探测 /25，原 /16 授权入口对独立 LAN 测试机返回 403。修复为省略 None override 以沿用持久化网段；新增回归测试。实机撤回 root-b 后 Caddyfile 保持持久化 RFC1918 /16 网段，独立 LAN 测试机访问 root-a/root-b 均 200。证据 design/5-checkpoints/2026-12-19-w12-real。 |
+| BUG-1512 | 修复 | W12 实机验收 [P2] 已删除实例释放端口后由新实例复用时状态误报旧实例 residual_public | 2026-12-20 00:34 | 2026-12-20 00:37 | 已修复 | 临时 LWA X13 复用测试：w12-demo 删除并释放 38290 后由 w12-root-a 发布复用，旧身份历史撤回记录仍把新监听误报为 residual_public 并令 gateway on 地址复核失败。修复为仅对历史撤回来源（revoked_grant/operation_binding/operation_previous_binding）且同时满足本实例保留已释放、另一实例在 registry 持有该端点 active public grant 时豁免；未释放保留或无 registry 授权支撑的篡改清单仍 fail-closed，deleted 状态亦校验保留与未完成操作；新增正反向回归测试。证据 design/5-checkpoints/2026-12-19-w12-real。 |
 
 ## 调整事项
 
@@ -2209,10 +2214,14 @@
 | CHK-618 | 检查 | W11 管理页五处配置与发布向导第二路独立复核：在册 29 条全部属实，新增 W11-F1～F8 | 2026-12-18 16:50 | 2026-12-18 16:50 | 已完成 | 更正：在册 29 条中真实浏览器复现 25 条（其中 BUG-1341、BUG-1373 仅核对到请求体），读码确认、未独立复现 4 条（BUG-1342、BUG-1352、BUG-1357、BUG-1372）；原记 26／3 有误。逐条结论见检查点 design/5-checkpoints/2026-12-18-visibility-w11-independent-review/results.tsv。 |
 | CHK-619 | 检查 | W11 BUG-1338～BUG-1362 逐项补修及本地验收通过 | 2026-12-19 00:55 | 2026-12-19 00:55 | 已完成 | 接续 CHK-615。复核原有未提交修复，补齐分入口地址、目标 TLS 前提、写入中断主动核实及读取并发隔离。真实 Chrome 和隔离 Caddy 验证两实例、跨标签、响应丢失、残留清理、复制和窄屏。专项 658 条通过，门禁 5840 条通过、27 跳过，Ruff 和 diff-check 通过。跳过项中 6 条补跑通过，21 条需真实 Docker。见 design/5-checkpoints/2026-12-19-w11-accept/REPORT.md。未签收真实公网与跨机环境。 |
 | CHK-620 | 检查 | W12.01～W12.05 独立审查完成，G5 尚未通过 | 2026-12-19 03:00 | 2026-12-19 03:00 | 已完成 | b026d29。W12-B01～B28 共 28 项，含 1 项 P1、26 项 P2 和 1 项 P3。专项 597 条通过，矩阵涉及 82 个独立测试函数。全仓并行门禁 5846 条通过、25 跳过。复现串行门禁、证据误判、确认摘要及迁移说明问题。见 design/5-checkpoints/2026-12-19-w12-audit/REPORT.md。只审查，未改实现。 |
-| CHK-621 | 检查 | W12.02 跨设备与公网实机验收矩阵（无代理直开、仅回环、双向切换、双层 Caddy、旧映射残留、真实 LAN/Tailscale/VPS/隧道/Windows-WSL/Docker）待补证 | 2026-12-19 11:35 | - | 待办 | 本地自动证据见 design/5-checkpoints/2026-12-19-w12-unified（47 场景 / 103 节点 / 37 项真实环境缺口保留）；本地通过不替代实机签收。 |
-| CHK-622 | 检查 | W12.05/G5 汇总签收：W12.02 实机矩阵完成后复核版本、场景与证据并决定发布；当前本地完成/交付/真实部署三态分离 | 2026-12-19 11:35 | - | 待办 | 本地已完成 47/47 节点与最终回归（design/5-checkpoints/2026-12-19-w12-unified）；未 commit/push、未变更生产 runtime，G5 尚未签收。 |
+| CHK-621 | 检查 | W12.02 跨设备与公网实机验收矩阵（无代理直开、仅回环、双向切换、双层 Caddy、旧映射残留、真实 LAN/Tailscale/VPS/隧道/Windows-WSL/Docker）待补证 | 2026-12-19 11:35 | - | 待办 | 最新严格检查点见 design/5-checkpoints/2026-12-20-w12-final（同步 2026-12-19-w12-unified）；2026-12-20 补充真实临时 LWA 矩阵见 CHK-626/628：当前 47 项（104 节点）= 19 项实机/隔离补验 passed + 10 项纯本地 local_passed + 18 项按维护者首版支持范围明确为 confirmed_deferred（理由/复验条件已登记），支持范围内实机矩阵已闭合；实际签收仍待维护者确认。 |
+| CHK-622 | 检查 | W12.05/G5 汇总签收：W12.02 实机矩阵完成后复核版本、场景与证据并决定发布；当前本地完成/交付/真实部署三态分离 | 2026-12-19 11:35 | - | 待办 | 本地已完成 47/47 场景（104 节点）与最终回归（design/5-checkpoints/2026-12-20-w12-final）；未 commit/push、未变更生产 runtime，G5 尚未签收。；2026-12-20 首版支持范围与确认延期已写入决策文档/fixture/用户文档（CHK-627/628），支持范围内 G5 条件已满足；未 commit/push，最终签收由维护者执行。 |
 | CHK-623 | 检查 | W12 补充审计 6 项复核：证据状态、开放缺陷、证据追溯、统一检查点、验收测试语义与 README 公网表述 | 2026-12-19 21:24 | 2026-12-19 21:24 | 已完成 | 逐项核对并修复；新增测试与检查点指纹校验。真实 LAN/Tailscale/公网/Windows-WSL/Docker/跨机恢复环境缺口仍保留，G5 未签收。 |
 | CHK-624 | 检查 | W12 BUG-1420～BUG-1447 逐项补修与本地复验 | 2026-12-19 21:42 | 2026-12-19 21:42 | 已完成 | 28 项本地复验通过。专项 48 通过，串行和 5 路并行各 5901 通过、21 条真实 Docker 用例跳过。独立验证 Docker 双回环映射与清理。47 项场景关联 103 个实跑节点，37 项仍有外部环境缺口。见 design/5-checkpoints/2026-12-19-w12-recheck/REPORT.md。CHK-621、CHK-622 待实机与 G5 签收。 |
+| CHK-625 | 检查 | W12.02 真实资源补验（临时 LWA）：Tailscale 管理 TLS、真实 LAN 双根应用、VPS 诊断/回环重启、外部 Caddy 隔离与旧映射缓存观察、无代理网关 | 2026-12-20 00:00 | 2026-12-20 00:37 | 已完成 | 全程临时 LWA 部署，未改生产 runtime/服务。提升 A14、A20、A30、A32、X12、X13、X14 共 7 项（环境证据 JSON 已指纹登记）；当轮 47 场景中 7 项实机 passed + 10 项纯本地 local_passed + 30 项保留真实环境缺口；VPS 外部动态端口被云厂商过滤，A31/A33 不提升；G5 未签收。修复 BUG-1508、1509、1510、1511、1512。见 design/5-checkpoints/2026-12-19-w12-real/REPORT.md。；后续 2026-12-20 补充验证见 CHK-626：首版支持范围与 18 项确认延期已明确。 |
+| CHK-626 | 检查 | W12.02 补充真实环境矩阵与首版支持范围/确认延期边界（临时 LWA：管理 LAN/Tailscale、私网双路径与逐条撤回、外部 Caddy 双域名/路径与旧映射、真实 Docker 映射、真实浏览器状态与空出口、支持范围一致性） | 2026-12-20 08:34 | 2026-12-20 08:35 | 已完成 | 全程临时 LWA 部署与独立外部 Caddy/Chrome，未改生产 runtime/服务/Caddy/网络策略；新增 A01/A03/A04/A08/A10/A11/A16/A18/A19/A21/A22/A24 共 12 项实机/隔离提升（另 X09 按跨平台矩阵归入 confirmed_deferred）；47 项 = 19 项实机/隔离 passed + 10 项纯本地 local_passed + 18 项 confirmed_deferred；公网 direct 真实外部正向、Windows/WSL2、其他发行版、真实离线漂移、双栈/IPv6、隧道、跨机恢复等按支持范围决定延期。证据 design/5-checkpoints/2026-12-20-w12-supp/。 |
+| CHK-627 | 检查 | W12.05/G5 汇总与首版支持范围边界确认 | 2026-12-20 08:34 | 2026-12-20 08:35 | 已完成 | 按维护者指示明确首版可见范围支持范围（macOS 14+、Ubuntu 24.04 LTS Tailscale 路径、管理 local/lan/tailscale、私网 lan/tailscale、公网 loopback+外部代理）；18 项明确 confirmed_deferred 并写理由/复验条件，见 design/3-plans/2026-12-20-LWA可见范围首版支持范围与确认延期.md 与 tests/fixtures/visibility_samples/first-release-scope.json；支持范围内 G5 具备签收条件；实际发布/提交/线上变更由维护者另行记录，未 commit/push。 |
+| CHK-628 | 检查 | W12 十项修复后全量串并行、干净检出和临时部署复验，核对生产监听与 G5 边界 | 2026-12-21 00:05 | 2026-12-21 00:05 | 已完成 | 串行和五进程各 5934 通过、21 项真实 Docker 集成跳过。干净检出叠加当前改动、无历史检查点 139 通过。47 场景 104 节点，实测只扩大证据深度，G5 限已确认首版范围。检查点 design/5-checkpoints/2026-12-20-w12-final/REPORT.md。 |
 
 ## 测试数据
 
@@ -2236,6 +2245,7 @@
 | TST-016 | 优化 | W10 验收恢复合并后误跳过的 187 条回滚测试并校准验收矩阵 | 2026-12-18 15:08 | 2026-12-18 15:08 | 已完成 | 将合并文件的真实 Docker 条件缩小至 4 条需要 Docker 的用例。补齐合并后的测试路径与 LAN 地址模拟，两个进程并发各跑两条静态托管用例通过。 |
 | TST-017 | 优化 | W11 增补分入口地址、管理目标 TLS、轮询和迟到响应回归 | 2026-12-19 00:55 | 2026-12-19 00:55 | 已完成 | 修正双授权测试将 LAN 端口拼入 Tailscale 的错误预期，覆盖无组网入口时不显示链接、工作区快照缺字段、自检与取消后迟到响应、版本冲突、策略未变时保留编辑。 |
 | TST-018 | 优化 | W12 补强环境证据、并发撤回与自愈、隔离网关和浏览器回归 | 2026-12-19 21:42 | 2026-12-19 21:42 | 已完成 | 同一二进制贯穿 Caddy 启动、校验与应用。X01 核对两进程最终配置，X02 核对撤回与重建交错、清单与记账中断。Chrome 等待确认摘要。撤回监听测试改用系统分配端口，6 进程并发复验。常规测试生成本轮临时证据，指定归档独立复核。同步 HTTPS、管理页和 WBS。 |
+| TST-019 | 优化 | W12 十项复核回归与临时 LWA 验证，补齐 BUG-1509、BUG-1510、BUG-1512 的失败分支 | 2026-12-21 00:05 | 2026-12-21 00:05 | 已完成 | IPv6 自连超时不能覆盖拒绝或证书失败，真实回环监听仍在时阻止端口复用。核对旧实例已删除、保留已释放、新身份接管及运行配置与监听证据。临时双 Caddy、独立 Tailscale 客户端、Chrome 与 CLI 审计复验 A14、X12、X14。收紧环境证据与显式归档校验，隔离健康检查后台刷新和日志捕获。 |
 
 ## 文档维护
 
@@ -2515,6 +2525,9 @@
 | DOC-273 | 文档 | 版本号提升到 0.10.10：pyproject、uv.lock 本项目包、version_info fallback/docstring、CLI version docstring、版本回退测试、lwa-update-runtime SKILL、Agent 指南与 https/agent-guide 版本行 | 2026-12-18 14:59 | 2026-12-18 14:59 | 已完成 | 仅升级本项目版本号，未改动第三方依赖版本及历史功能/基线版本标注。uv lock --check --offline 通过；test_version_info 9 passed；全量门禁 5607 passed, 211 skipped。未执行 git add/commit。 |
 | DOC-274 | 文档 | 版本号提升到 0.10.11：pyproject、uv.lock 本项目包、version_info fallback/docstring、CLI version docstring、版本回退测试、lwa-update-runtime SKILL、Agent 指南与 https/agent-guide 版本行 | 2026-12-18 15:17 | 2026-12-18 15:17 | 已完成 | 仅升级本项目版本号，未改动第三方依赖版本及历史功能/基线版本标注。uv lock --check --offline 通过；test_version_info/test_update_source 94 passed；ruff 与 git diff --check 通过。未执行 git add/commit。 |
 | DOC-275 | 文档 | 版本号提升到 0.10.12：pyproject、uv.lock 本项目包、version_info fallback/docstring、CLI version docstring、版本回退测试、lwa-update-runtime SKILL、Agent 指南与 https/agent-guide 版本行 | 2026-12-19 22:09 | 2026-12-19 22:09 | 已完成 | 仅升级本项目版本号，未改动第三方依赖版本及历史功能/基线版本标注。uv lock --check --offline 通过；test_version_info/test_update_source 通过；ruff 与 git diff --check 通过。未执行 git add/commit。 |
+| DOC-276 | 文档 | 同步可见范围首版支持范围与确认延期到技术契约/WBS/README/用户限制/验收与发布检查清单 | 2026-12-20 08:34 | 2026-12-20 08:35 | 已完成 | 新增 design/3-plans/2026-12-20-LWA可见范围首版支持范围与确认延期.md 与 tests/fixtures/visibility_samples/first-release-scope.json；更新契约 §6 场景表与 D05、WBS W12 状态/§2.2 记录、docs/known-limitations.md、docs/acceptance-checklist.md、docs/release-checklist.md；历史检查点保留。 |
+| DOC-277 | 文档 | 更正 W12 首版确认延期口径和验证入口，同步 WBS、技术契约、计划索引与发布及验收清单 | 2026-12-21 00:05 | 2026-12-21 00:05 | 已完成 | X09 仅清单核对通过，跨平台报告仍延期。47 项分为 19 项整体通过、10 项纯本地通过、18 项确认延期。登记可随仓库检出的脱敏环境证据及严格检查点路径。 |
+| DOC-278 | 文档 | 版本号提升到 0.10.13：pyproject、uv.lock 本项目包、version_info fallback/docstring、CLI version docstring、lwa-update-runtime SKILL、Agent 指南与 https/agent-guide 版本行 | 2026-12-21 01:38 | 2026-12-21 01:38 | 已完成 | 仅升级本项目版本号，未改动第三方依赖版本及历史功能/基线版本标注。uv lock --check --offline 通过；test_version_info/test_update_source 通过。未执行 git add/commit；在用户提交 V0.10.13 主题前 lwa version 仍按 Git 主题优先显示 V0.10.12。 |
 
 ## 功能开发
 
@@ -2700,6 +2713,7 @@
 | DEV-178 | 开发 | IMP-068：发行版感知的 Python 引导（setup 建议、参考脚本、bootstrap 文档与回归） | 2026-11-17 17:54 | 2026-11-17 18:05 | 已完成 | 按 26Q4 功能表 §8.4 完成 068.01–068.05。新增 platform_support.detect_distro_identity() 只读 /etc/os-release 取 (ID, VERSION_ID)；setup.py 的 _python_install_hint / run_setup / render_setup_script 全部接受 distro，按仓库是否真带 python3.13 分流：Ubuntu 24.04+ / Debian 13+ / Fedora 41+ 保留包管理器建议，Ubuntu 22.04（自带 3.10）、Debian 12（3.11）、Fedora 40（3.12）与未知发行版改给 uv 路径，并显式说明「不要用 apt/dnf 装 python3.13」；Ubuntu 派生的 linuxmint/pop/elementary/zorin 沿用 Ubuntu 门槛。_SCRIPT_LINUX 常量重构为 _linux_script(distro)，22.04 输出可审阅的 uv 步骤（installer 保持注释行、不自动执行），2404 仍可 apt。068.01 先写失败测试：新增 tests/scripts/test_imp068_ubuntu2204_bootstrap.py 33 项，覆盖 22.04/24.04、Debian 12/13、Fedora 40/43、未知发行版、渲染路径、WSL 复用 Linux 指引，以及 068.05 的静态断言（文档含 --seed 与 .venv/bin/python -m pip、updater.py 用当前解释器 -m pip）。实现前全红，实现后全绿。全量门禁 5024 passed / 23 skipped，ruff 与双 diff-check 通过。未提交。；更正：本轮新增用例为 18 项（参数化展开覆盖 6 个发行版组合），前文误写 33 项。另：全量门禁 5024 passed 跑在共享工作树上，同一 checkout 内并发着 IMP-070 改动（test_imp070_openapi.py 等约 +32 用例），5024 不是 IMP-068 单独增量。；补充（复审后）：发行版分流逻辑整体抽到 src/local_webpage_access/python_bootstrap.py（PY313_DISTRO_MIN / BUILTIN_PY_BEFORE_313 / UV_INSTALL_HINT / UV_PY313_STEPS + 解析函数），由 setup 与 doctor 共用，Ubuntu 门槛修正为 24.10；_linux_script 重写为两个分支都先建 venv；专项用例 18 → 31 项。；再补（BUG-1041 后）：python_bootstrap 改为 DISTRO_DEFAULT_PY 版本表 + 与版本无关的包名，_linux_script 三个分支（系统解释器 / uv / 未知）都先建 venv；专项用例 31 → 39 项，全量门禁 5045 passed / 23 skipped。 |
 | DEV-179 | 开发 | 补齐 IMP-066 管理页开发服务器 fallback 显著告警 | 2026-12-14 19:47 | 2026-12-14 19:47 | 已完成 | 详情API按容器manifest entry.start调用scanner.dev_server_fallback_warning，与doctor/扫描同源；返回devServerWarning，详情抽屉顶部以role=alert展示并转义。新增API、XSS转义与正反向测试；真实双Flask入口样本经CLI导入/更新触发fallback，内置浏览器确认可见警告。文档与26Q4计划同步。 |
 | DEV-180 | 开发 | 网络可见范围 v1：实现 W01–W11（策略/schema v9、路由编译与隔离 Caddy 应用、管理面守卫、LAN/Tailscale 证据、公网出口 direct/loopback、状态诊断、旧工作区迁移、CLI/API/Agent/管理页五处配置） | 2026-12-16 23:00 | 2026-12-16 23:30 | 已完成 | 新增 visibility_policy/store/service/routes/apply/gateway_adapter/manager/sources/publish/status/migration/agent/manager_visibility_routes 与管理页五处配置面板；CLI 新增 manager visibility、access show/status/outlet/set/revoke、workspace visibility-migrate-*、init/import 可见范围参数。默认回环、管理面/默认拒绝 public、公网显式 direct\|loopback+预览确认、撤回保留私网与端口保留。W12 真实多设备/公网矩阵尚未执行，仅本地实现与测试完成。 |
+| DEV-181 | 开发 | 验收矩阵支持 confirmed_deferred 与首版支持范围一致性校验（support_scope/deferral fixture/TSV/summary；X09 文档与矩阵一致性测试） | 2026-12-20 08:34 | 2026-12-20 08:35 | 已完成 | test_visibility_acceptance.py 新增 support_scope 校验、延期理由/复验条件必填、ENV 证据与 summary/TSV 字段；test_visibility_w12_evidence.py 新增 test_x09_first_release_scope_deferrals_match_docs_and_matrix；未提交。；校验延期理由/复验条件改为逐字段比较并输出差异；严格 Playwright 现场重跑通过。 |
 
 ## 配置运维
 
@@ -3021,12 +3035,12 @@
 
 | 分类 | 总数 | 已完成 | 待开发/待修复 | 完成率 |
 | --- | --- | --- | --- | --- |
-| 代码 Bug | 1506 | 1506 | 0 | 100% |
+| 代码 Bug | 1511 | 1511 | 0 | 100% |
 | 调整事项 | 59 | 59 | 0 | 100% |
-| 检查事项 | 623 | 619 | 4 | 99.4% |
-| 测试数据 | 18 | 18 | 0 | 100% |
-| 文档维护 | 274 | 274 | 0 | 100% |
-| 功能开发 | 180 | 180 | 0 | 100% |
+| 检查事项 | 627 | 623 | 4 | 99.4% |
+| 测试数据 | 19 | 19 | 0 | 100% |
+| 文档维护 | 277 | 277 | 0 | 100% |
+| 功能开发 | 181 | 181 | 0 | 100% |
 | 配置运维 | 243 | 243 | 0 | 100% |
 | 规划事项 | 63 | 58 | 5 | 92.1% |
-| **总计** | 2966 | 2957 | 9 | 99.7% |
+| **总计** | 2980 | 2971 | 9 | 99.7% |

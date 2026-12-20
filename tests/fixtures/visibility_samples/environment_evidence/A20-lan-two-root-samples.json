@@ -1,0 +1,25 @@
+{
+  "scenario": "A20",
+  "result": "passed",
+  "environment": "真实 LAN 双样本访问",
+  "observer": "临时工作区 ws-mac（host-a 192.0.2.1）+ 真实 LAN 客户端 client-lan 192.0.2.2 + 本机回环与 Tailscale 节点 client-ts-a",
+  "expected": "纯 IP 私网两个根路径应用分别经不同受限网关端口正确落点；错误路径 404；后端直连仅回环；Tailscale/LAN 隔离；收窄 CIDR 时未授权客户端 403、恢复 /16 后 200",
+  "actual": "w12-root-a 与 w12-root-b 分别在 LAN 端口 38013/38046 从 client-lan 访问均 200 且内容标记分别为 W12_REAL_ROOT_A/W12_REAL_ROOT_B；错误路径 404；本机回环后端 38002/38003 200，但 client-lan 访问后端端口失败；client-ts-a 访问 LAN 端口无入口；授权收窄至 192.0.2.1/25 时 client-lan 返回 403、本机允许来源 200，恢复 192.0.2.2/16 后 client-lan 200。BUG-1511 修复后再次从 client-lan 复测 root-a/root-b 均 200，Caddyfile 两端口均为 remote_ip 192.0.2.3/16。",
+  "version": "V0.10.12",
+  "executedAt": "2026-12-20T00:30:16+08:00",
+  "details": {
+    "raw_record_count": 12,
+    "all_passed": true,
+    "post_fix_check": "raw post-fix verification log cleaned after summary archival",
+    "ports": {
+      "rootA": 38013,
+      "rootB": 38046,
+      "backendA": 38002,
+      "backendB": 38003
+    },
+    "markers": {
+      "rootA": "W12_REAL_ROOT_A",
+      "rootB": "W12_REAL_ROOT_B"
+    }
+  }
+}

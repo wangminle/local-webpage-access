@@ -1,6 +1,6 @@
 # HTTPS 传输加密（gatewayTls）
 
-> 适用版本：V0.10.12（HTTPS 自 V0.9.0 起；V0.9.1 起 LAN IP 漂移会重载在线 Caddy 的 TLS 站点绑定）。
+> 适用版本：V0.10.13（HTTPS 自 V0.9.0 起；V0.9.1 起 LAN IP 漂移会重载在线 Caddy 的 TLS 站点绑定）。
 > 目标：为已授权的私网入口提供 HTTPS。公网专用入口的协议和加密方式见文末。
 
 ## 1. 支持矩阵
@@ -11,7 +11,7 @@
 | builtin | ❌ | `http.server` 无 TLS 能力；配置校验直接拒绝 `builtin + gatewayTls=internal` |
 | nginx | — | 已收敛（IMP-067）：不再是合法新值；旧配置加载时按 builtin 兼容，`lwa update` 自动迁移 |
 
-TLS 失败（证书损坏、端口被占、验证不通过）时 `lwa gateway on` **显式报错，绝不静默回退明文**。
+TLS 失败（证书损坏、TLS 协议错误、端口连接被拒、唯一入口不可达）时 `lwa gateway on` **显式报错，绝不静默回退明文**。仅当同一入口组（如同一实例或管理面）已存在至少一个验证通过的健康 HTTPS 入口（例如 Tailscale IPv4 正常），且仅 Tailscale IPv6 自连探针遭遇超时或网络不可达时，`gateway on` 才将其降级为非阻断告警并在 `lwa doctor` 的 `gateway_tls` 中标为 `WARN`（未验证通过的 IPv6 地址不列入“验证通过”清单）。
 
 > **新模型边界**：新工作区模板（`lwa init` / `new_workspace_config_text()`）默认 `managerHost: 127.0.0.1` 与 `instanceBindHost: 127.0.0.1`，要求实例后端始终只监听回环。旧配置中的 `instanceBindHost: 0.0.0.0`（以及 manager 通配监听）仅适用于旧模型/旧工作区；新模型管理面与实例均不开放全网直连，不要为 LAN 访问改回 `0.0.0.0`，应使用可见范围私网授权、管理面范围与受限网关路由（见 §5 与[安全边界](security-boundary.md)）。
 

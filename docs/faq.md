@@ -1090,20 +1090,38 @@ Python 容器若源码含 `frontend/`（或 `web/`、`client/`）的 `package.js
 
 ## 网络可见范围常见问题
 
-**为什么新工作区从 LAN 打不开管理页？** 新版默认仅本机回环（`management.scope=local`、`managerHost=127.0.0.1`）。先在本机使用 `lwa manager visibility set lan --network <cidr> --preview --json` 预览，再确认；远程管理需要可信内部 HTTPS 与证书。本机恢复始终使用 `http://127.0.0.1:<managerPort>/`。
+### 为什么新工作区从 LAN 打不开管理页？
 
-**为什么没有 public 选项？** 管理面与应用默认值都只允许私有范围；公网必须激活工作区出口后逐实例显式选择 `direct` 或 `loopback`，先预览再确认，且不检测上层代理。
+新版默认仅本机回环（`management.scope=local`、`managerHost=127.0.0.1`）。先在本机使用 `lwa manager visibility set lan --network <cidr> --preview --json` 预览，再确认；远程管理需要可信内部 HTTPS 与证书。本机恢复始终使用 `http://127.0.0.1:<managerPort>/`。
 
-**为什么 builtin 下没有公网/别名/HTTPS？** `builtin` 只是受限的本机回环静态预览后端；安装并启用 Caddy 后可使用工作区专用路由与内部 HTTPS。
+### 为什么没有 public 选项？
 
-**回环模式的地址能发给别人吗？** 不能。`loopback` 只在明确回环地址监听，供自有代理/隧道回源，页面会标注“不是互联网链接”；代理离线不会自动转为直接对外。
+管理面与应用默认值都只允许私有范围；公网必须激活工作区出口后逐实例显式选择 `direct` 或 `loopback`，先预览再确认，且不检测上层代理。
 
-**我改了配置，为什么外部还打不开？** LWA 只报告自身配置、路由与监听能确认的状态，不探测上层代理/外部网络，也不宣告公网必达；请按 `lwa doctor` 的提示排查自身网关，再由运维核对代理/DNS/防火墙/隧道。
+### 为什么 builtin 下没有公网/别名/HTTPS？
 
-**如何回滚旧工作区迁移？** 先用 `lwa workspace visibility-migrate-preview --json` 查看状态；恢复用 `lwa workspace visibility-migrate-restore --confirm-old-ports-reopen`，它按一致快照恢复且不自动启动旧服务，并会重新打开旧端口，须确认外部访问策略。
+`builtin` 只是受限的本机回环静态预览后端；安装并启用 Caddy 后可使用工作区专用路由与内部 HTTPS。
 
-**升级后还能降级到旧版吗？** 不能直接降级。新模型把 registry 从 schema v8 升到 v9，旧版程序读不了新库；必须先停服务并整套恢复升级前备份（`local-web.yml`、`registry/`、`apps/<id>/data/`、`run/`），只回退代码会损坏工作区。迁移工具也不会托管或自动清理外部代理配置。
+### 回环模式的地址能发给别人吗？
 
-**撤回后为什么还显示「已撤回，待释放保留」？** 这是 `retracted_reserved`：公网路由已撤，但旧端口/别名仍在保留记录中，防止被其他实例复用。确认旧监听关闭、无活跃连接、后端不再暴露且外部映射已解除后，用 `lwa access release-reservation`（别名用 `--alias`，可配 `--family ipv4|ipv6`）显式释放；证据不全时保持保留。
+不能。`loopback` 只在明确回环地址监听，供自有代理/隧道回源，页面会标注“不是互联网链接”；代理离线不会自动转为直接对外。
 
-**本机管理页为什么写操作要 token？** 本机读（GET/HEAD/OPTIONS）仍免 token，但回环写请求若只凭可伪造的 `Origin`/`Sec-Fetch-Site` 就能放行，本机进程可绕过 Agent 凭据隔离调用管理写接口。现在所有管理写请求都必须带当前 token（`lwa manager token`），管理页首次写入会提示输入。
+### 我改了配置，为什么外部还打不开？
+
+LWA 只报告自身配置、路由与监听能确认的状态，不探测上层代理/外部网络，也不宣告公网必达；请按 `lwa doctor` 的提示排查自身网关，再由运维核对代理/DNS/防火墙/隧道。
+
+### 如何回滚旧工作区迁移？
+
+先用 `lwa workspace visibility-migrate-preview --json` 查看状态；恢复用 `lwa workspace visibility-migrate-restore --confirm-old-ports-reopen`，它按一致快照恢复且不自动启动旧服务，并会重新打开旧端口，须确认外部访问策略。
+
+### 升级后还能降级到旧版吗？
+
+不能直接降级。新模型把 registry 从 schema v8 升到 v9，旧版程序读不了新库；必须先停服务并整套恢复升级前备份（`local-web.yml`、`registry/`、`apps/<id>/data/`、`run/`），只回退代码会损坏工作区。迁移工具也不会托管或自动清理外部代理配置。
+
+### 撤回后为什么还显示「已撤回，待释放保留」？
+
+这是 `retracted_reserved`：公网路由已撤，但旧端口/别名仍在保留记录中，防止被其他实例复用。确认旧监听关闭、无活跃连接、后端不再暴露且外部映射已解除后，用 `lwa access release-reservation`（别名用 `--alias`，可配 `--family ipv4|ipv6`）显式释放；证据不全时保持保留。
+
+### 本机管理页为什么写操作要 token？
+
+本机读（GET/HEAD/OPTIONS）仍免 token，但回环写请求若只凭可伪造的 `Origin`/`Sec-Fetch-Site` 就能放行，本机进程可绕过 Agent 凭据隔离调用管理写接口。现在所有管理写请求都必须带当前 token（`lwa manager token`），管理页首次写入会提示输入。

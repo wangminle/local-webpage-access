@@ -1,0 +1,59 @@
+{
+  "scenario": "A03",
+  "result": "passed",
+  "environment": "真实浏览器跨源/键盘操作复核",
+  "observer": "临时 LWA 管理页 http://127.0.0.1:27900 + 系统 Chrome（Playwright channel=chrome）；专辑静态页 http://127.0.0.1:38302 作为跨源页面；host-resolver 将 evil.example 解析到 127.0.0.1",
+  "expected": "拒绝不匹配 Host 与跨源无令牌写请求；合法令牌客户端可管理；Agent 通道只读且回环不免 token；管理页关键控件可键盘聚焦操作",
+  "actual": "Chrome 打开带 token 管理页成功（标题 Local Webpage Access，网络可见范围面板可见，网关状态=实际网关 caddy）；Tab 依次聚焦构建代理、立即刷新、刷新状态、管理范围下拉、预览影响、令牌输入等原生控件。evil.example:27900 导航返回 HTTP 403 scope_denied；专辑源 fetch POST 管理写接口被浏览器跨源阻止（TypeError: Failed to fetch），curl 无 token 同请求 403 origin_mismatch，带合法管理 token 则进入参数校验 400（非 403）；Host: evil.example curl 403 scope_denied；Agent 端点无 token 401，带 agent token GET 200 readOnly=true，agent token POST 管理写接口 403 csrf_forbidden。",
+  "version": "V0.10.12",
+  "executedAt": "2026-12-20T08:13:00+08:00",
+  "details": {
+    "browser_keyboard_focus": [
+      "构建代理",
+      "立即刷新",
+      "刷新状态",
+      "管理范围",
+      "预览影响",
+      "令牌输入"
+    ],
+    "checks": [
+      {
+        "name": "browser_page",
+        "title": "Local Webpage Access",
+        "panel_visible": true
+      },
+      {
+        "name": "browser_bad_host",
+        "http": 403,
+        "code": "scope_denied"
+      },
+      {
+        "name": "browser_cross_origin_write_no_token",
+        "result": "blocked_by_browser_cors"
+      },
+      {
+        "name": "curl_cross_origin_write_no_token",
+        "http": 403,
+        "code": "origin_mismatch"
+      },
+      {
+        "name": "curl_cross_origin_write_with_manager_token",
+        "http": 400,
+        "code": "invalid_request"
+      },
+      {
+        "name": "agent_no_token",
+        "http": 401
+      },
+      {
+        "name": "agent_readonly_with_token",
+        "http": 200
+      },
+      {
+        "name": "agent_token_to_manager_write",
+        "http": 403,
+        "code": "csrf_forbidden"
+      }
+    ]
+  }
+}

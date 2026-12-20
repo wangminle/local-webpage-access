@@ -1,0 +1,30 @@
+{
+  "scenario": "A30",
+  "result": "passed",
+  "environment": "真实 VPS 公网观察点",
+  "observer": "client-ts-b (Debian 13 x86_64, 公网 IP 203.0.113.1) 临时 LWA + Caddy v2.11.4；外部观察点 host-a/client-lan/client-ts-a",
+  "expected": "VPS 本机路由与专用入口本机可访问；外部真实观察点不可达时诊断给出网络路径提示，明确不探测上层代理/外部网络、不从本机 200 推断公网可达",
+  "actual": "出口启用后 vps-demo direct 监听 203.0.113.1:38081、vps-blog loopback 监听 127.0.0.1:38082；VPS 本机 curl 两个入口均 200 且内容标记正确。host-a/client-lan/client-ts-a 从外部访问 203.0.113.2:38081 及后续 38082/38083/38084 全部连接超时（云厂商入站端口过滤）；VPS 本机 curl 公网 IP 对应入口仍 200。doctor 显示 route_apply=ok、runtime_config=ok、listeners=unknown（VPS 无 lsof），external_reachability=unknown 并给出 'LWA 不探测上层代理/外部网络，不能从本机 200 推断公网可达或撤回成功' 以及按 NAT/防火墙/路由/代理回源排查、本诊断不修改系统网络的提示。",
+  "version": "V0.10.12",
+  "executedAt": "2026-12-20T00:19:41+08:00",
+  "details": {
+    "vps_host": "client-ts-b",
+    "workspace": "<path>",
+    "local_curl": [
+      "203.0.113.1:38081 -> 200 W12_VPS_DEMO",
+      "127.0.0.1:38082 -> 200 W12_VPS_BLOG"
+    ],
+    "external_observers": {
+      "host-a": "timeout",
+      "client-lan": "timeout",
+      "client-ts-a": "timeout"
+    },
+    "provider_firewall_note": "host UFW disabled/nftables empty; only pre-existing SSH and service ports externally reachable, dynamic ports filtered upstream",
+    "doctor_checks": {
+      "route_apply": "ok",
+      "runtime_config": "ok",
+      "listeners": "unknown",
+      "external_reachability": "unknown (advisory, explicit network-path hint)"
+    }
+  }
+}

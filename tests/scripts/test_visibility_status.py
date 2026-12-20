@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import ssl
+
 import pytest
 
 from local_webpage_access.config import load_config, new_workspace_config_text
@@ -891,6 +893,88 @@ def test_b06_local_management_checks_local_backend_not_9443(tmp_path, monkeypatc
     assert any("127.0.0.1:17800" in url for url in calls)
     assert any("https://10.0.0.5:8443/demo/" in url for url in calls)
     assert report["errors"] == []
+
+
+def test_bug1509_tailscale_ipv6_tls_probe_unreachable_is_non_blocking_warning(
+    tmp_path, monkeypatch
+) -> None:
+    import urllib.error
+
+    import local_webpage_access.probe as probe_mod
+    from local_webpage_access.gateway_service import (
+        verify_tls_entries,
+        verify_tls_entries_report,
+    )
+
+    ws = _tls_workspace(tmp_path, management_scope="local")
+    config = load_config(ws)
+    plan = _route_plan_from_raw(
+        [
+            {
+                "entry_id": "private:demo:ts-v6",
+                "workspace_id": "ws",
+                "scope": "private",
+                "access_mode": "tailscale",
+                "address_family": "ipv6",
+                "listen_host": "fd7a:115c:a1e0::8",
+                "listen_port": 8443,
+                "protocol": "https",
+                "tls": "internal",
+                "tls_names": ("fd7a:115c:a1e0::8",),
+                "allowed_sources": ("fd7a:115c:a1e0::/48",),
+                "upstream_port": 21001,
+                "instance_id": "demo",
+                "instance_identity": "id-demo",
+            },
+            {
+                "entry_id": "private:demo:lan",
+                "workspace_id": "ws",
+                "scope": "private",
+                "access_mode": "lan",
+                "address_family": "ipv4",
+                "listen_host": "192.168.1.10",
+                "listen_port": 8443,
+                "protocol": "https",
+                "tls": "internal",
+                "tls_names": ("192.168.1.10",),
+                "allowed_sources": ("192.168.1.0/24",),
+                "upstream_port": 21001,
+                "instance_id": "demo",
+                "instance_identity": "id-demo",
+            },
+        ]
+    )
+    write_route_manifest(ws, plan)
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    calls: list[str] = []
+
+    def fake_urlopen(url, *args, **kwargs):
+        calls.append(url)
+        if "fd7a:115c:a1e0::8" in url:
+            raise urllib.error.URLError(TimeoutError("timed out"))
+        return _Resp()
+
+    monkeypatch.setattr(probe_mod, "urlopen_direct", fake_urlopen)
+    assert verify_tls_entries(ws, config, attempts=1, timeout=0.1, retry_delay=0) is None
+    report = verify_tls_entries_report(
+        ws, config, attempts=1, timeout=0.1, retry_delay=0
+    )
+    assert report["application"]["status"] == "warning"
+    assert report["application"]["errors"] == []
+    assert report["gateErrors"] == []
+    assert any("Tailscale IPv6" in warning for warning in report["warnings"])
+    v6_targets = [t for t in report["application"]["targets"] if "fd7a" in t["url"]]
+    assert len(v6_targets) == 1
+    assert v6_targets[0]["ok"] is False
+    assert v6_targets[0].get("advisory") == "tailscale_ipv6_self_connect_unverified"
+    assert any("192.168.1.10:8443" in url for url in calls)
 
 
 def test_b06_management_and_app_https_separate_and_cert_name_checked(tmp_path, monkeypatch) -> None:
@@ -3903,6 +3987,47 @@ def test_empty_required_listeners_preserve_unattributable_failures() -> None:
         assert scoped["status"] == expected, (raw, scoped)
 
 
+def test_deleted_retracted_instance_does_not_report_reused_port_as_residual(
+    env__visibility_w08_round2_fixes,
+) -> None:
+    ws, reg, config = env__visibility_w08_round2_fixes
+    identity = _identity__visibility_w08_round2_fixes(reg)
+    _publish__visibility_w08_round2_fixes(reg, "demo", identity, 42000)
+    set_instance_policy(reg, "demo", InstanceVisibilityPolicy(private=[], public=None))
+    release_reservation(
+        reg,
+        port=42000,
+        address_family="ipv4",
+        listen_host="127.0.0.1",
+        verified_clear=True,
+        confirmed_by="test",
+        release_reason="port reused by another instance",
+        release_evidence={
+            "active_connections": 0,
+            "backend_clear": True,
+            "external_mapping": "confirmed_removed",
+        },
+    )
+    retire_instance_identity(reg, "demo", state="deleted")
+    # 另一实例身份在 registry 持有 active public grant 并在当前清单中正式拥有同一公网端口。
+    other_identity = str(ensure_instance_identity(reg, "other", default_private=[])["identity"])
+    _publish__visibility_w08_round2_fixes(reg, "other", other_identity, 42000)
+    plan = _plan([_public_route("other", other_identity, 42000)])
+    write_route_manifest(ws, plan)
+    snap = collect_visibility_snapshot(
+        ws,
+        config=config,
+        registry=reg,
+        runtime_loader=lambda: {"digest": plan.digest()},
+        listener_checker=lambda _p: True,
+        gateway_running=True,
+    )
+    entry = snap["instances"]["demo"]
+    assert entry["status"] != "residual_public"
+    assert "38290" not in entry["reason"] and "42000" not in entry["reason"]
+    assert "旧公网监听仍然存在" not in entry["reason"]
+
+
 def test_deleted_local_only_instance_has_no_public_risk(env__visibility_w08_round7_fixes) -> None:
     ws, reg, config = env__visibility_w08_round7_fixes
     retire_instance_identity(reg, "demo", state="deleted")
@@ -4359,6 +4484,87 @@ def test_withdrawn_listeners_ipv6_brackets_and_dual_stack_docker_proxy(monkeypat
     still_open = visibility_apply._withdrawn_listeners_still_open(prev, empty, empty)
     assert "[fd7a:115c:a1e0::8]:8443" in still_open
     assert "[::]:18080 (docker-proxy)" in still_open
+
+
+def test_withdrawn_tailscale_ipv6_unknown_tolerated_only_with_runtime_proof(monkeypatch) -> None:
+    from local_webpage_access import visibility_apply
+    from local_webpage_access.visibility_routes import RoutePlan
+
+    v6_route = RouteEntry(
+        entry_id="private:demo:ts6",
+        workspace_id="ws",
+        scope="private",
+        access_mode="tailscale",
+        address_family="ipv6",
+        listen_host="fd7a:115c:a1e0::8",
+        listen_port=28080,
+        protocol="http",
+        instance_id="demo",
+        instance_identity="id-demo",
+        upstream_port=21000,
+    )
+    v4_route = RouteEntry(
+        entry_id="private:demo:ts4",
+        workspace_id="ws",
+        scope="private",
+        access_mode="tailscale",
+        address_family="ipv4",
+        listen_host="100.64.0.8",
+        listen_port=28080,
+        protocol="http",
+        instance_id="demo",
+        instance_identity="id-demo",
+        upstream_port=21000,
+    )
+    previous = RoutePlan(workspace_id="ws", routes=(v6_route, v4_route), policy_revision=1)
+    pruned = RoutePlan(workspace_id="ws", routes=(v4_route,), policy_revision=2)
+    runtime_without_v6 = {
+        "apps": {"http": {"servers": {"srv0": {"listen": ["100.64.0.8:28080"]}}}}
+    }
+    monkeypatch.setattr(
+        visibility_apply,
+        "_lsof_listeners_for_port",
+        lambda _port: [
+            {
+                "pid": "99",
+                "command": "caddy",
+                "host": "100.64.0.8",
+                "port": 28080,
+                "addressType": "IPv4",
+                "family": 4,
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        visibility_apply,
+        "listener_socket_state",
+        lambda host, port, timeout=0.4: "unknown",
+    )
+    # 运行配置明确不含 IPv6 监听 + lsof 未发现覆盖监听：剪枝后按已关闭处理。
+    assert (
+        visibility_apply._withdrawn_listeners_still_open(
+            previous, pruned, pruned, runtime_config=runtime_without_v6
+        )
+        == []
+    )
+    # 无运行配置佐证时必须继续 fail-closed。
+    assert visibility_apply._withdrawn_listeners_still_open(previous, pruned, pruned) == [
+        "[fd7a:115c:a1e0::8]:28080"
+    ]
+    # 运行配置仍含旧监听时必须报告。
+    runtime_with_v6 = {
+        "apps": {
+            "http": {
+                "servers": {
+                    "srv0": {"listen": ["100.64.0.8:28080"]},
+                    "srv1": {"listen": ["[fd7a:115c:a1e0::8]:28080"]},
+                }
+            }
+        }
+    }
+    assert visibility_apply._withdrawn_listeners_still_open(
+        previous, pruned, pruned, runtime_config=runtime_with_v6
+    ) == ["[fd7a:115c:a1e0::8]:28080"]
 
 
 def test_public_revoke_failed_sorts_out_of_order_operations() -> None:
@@ -7118,3 +7324,341 @@ run().catch(e => { console.error(e); process.exitCode = 1; });
     ).read_text(encoding="utf-8")
     assert '.visibility-instance-row input:not([type="checkbox"])' in style_css
     assert '.visibility-support-row input:not([type="checkbox"])' in style_css
+
+
+@pytest.mark.parametrize(
+    ("failure", "with_ipv4_sibling", "expected_status"),
+    [
+        (TimeoutError("timed out"), True, "warning"),
+        (TimeoutError("timed out"), False, "fail"),
+        (ConnectionRefusedError("refused"), True, "fail"),
+        ((ConnectionRefusedError("refused"), TimeoutError("timeout")), True, "fail"),
+        ((ssl.SSLCertVerificationError("bad CA"), TimeoutError("timeout")), True, "fail"),
+        (ssl.SSLError("wrong version number"), True, "fail"),
+        (ssl.SSLCertVerificationError("certificate verify failed"), True, "fail"),
+    ],
+)
+def test_bug1509_tls_error_classification_stays_fail_closed(
+    tmp_path, monkeypatch, failure, with_ipv4_sibling, expected_status
+) -> None:
+    import contextlib
+    import urllib.error
+
+    import local_webpage_access.probe as probe_mod
+    from local_webpage_access.doctor import check_gateway_tls
+    from local_webpage_access.gateway_service import verify_tls_entries_report
+
+    ws = _tls_workspace(tmp_path, management_scope="local")
+    config = load_config(ws)
+    raw_routes = [
+        {
+            "entry_id": "private:demo:ts-v6",
+            "workspace_id": "ws",
+            "scope": "private",
+            "access_mode": "tailscale",
+            "address_family": "ipv6",
+            "listen_host": "fd7a:115c:a1e0::8",
+            "listen_port": 8443,
+            "protocol": "https",
+            "tls": "internal",
+            "tls_names": ("fd7a:115c:a1e0::8",),
+            "upstream_port": 21001,
+            "instance_id": "demo",
+            "instance_identity": "id-demo",
+        }
+    ]
+    if with_ipv4_sibling:
+        raw_routes.append(
+            {
+                "entry_id": "private:demo:ts-v4",
+                "workspace_id": "ws",
+                "scope": "private",
+                "access_mode": "tailscale",
+                "address_family": "ipv4",
+                "listen_host": "100.64.0.10",
+                "listen_port": 8443,
+                "protocol": "https",
+                "tls": "internal",
+                "tls_names": ("100.64.0.10",),
+                "upstream_port": 21001,
+                "instance_id": "demo",
+                "instance_identity": "id-demo",
+            }
+        )
+    write_route_manifest(ws, _route_plan_from_raw(raw_routes))
+
+    failures = failure if isinstance(failure, tuple) else (failure,)
+    sequence = iter(failures)
+
+    def fake_urlopen(url, *_args, **_kwargs):
+        if "fd7a:115c:a1e0::8" not in str(url):
+            return contextlib.nullcontext(object())
+        raise urllib.error.URLError(next(sequence, failures[-1]))
+
+    monkeypatch.setattr(probe_mod, "urlopen_direct", fake_urlopen)
+    report = verify_tls_entries_report(ws, config, attempts=len(failures), timeout=0.1, retry_delay=0)
+    assert report["application"]["status"] == expected_status
+    if with_ipv4_sibling:
+        v4_targets = [
+            item for item in report["application"]["targets"] if item.get("host") == "100.64.0.10"
+        ]
+        assert len(v4_targets) == 1 and v4_targets[0]["ok"] is True
+    if expected_status == "warning":
+        assert report["gateErrors"] == []
+        assert report["application"]["errors"] == []
+        doctor = check_gateway_tls(ws, config)
+        assert "应用 HTTPS 入口验证通过" not in doctor.message
+        assert "不记为验证通过" in doctor.message
+        assert "100.64.0.10" in doctor.message
+    else:
+        assert report["gateErrors"]
+        assert report["application"]["errors"]
+        assert not any(item.get("advisory") for item in report["application"]["targets"])
+
+
+def test_bug1510_tailscale_ipv6_open_socket_and_mixed_public_never_tolerated(monkeypatch) -> None:
+    from local_webpage_access import visibility_apply
+    from local_webpage_access.visibility_routes import RoutePlan
+
+    ts_route = RouteEntry(
+        entry_id="private:demo:ts6",
+        workspace_id="ws",
+        scope="private",
+        access_mode="tailscale",
+        address_family="ipv6",
+        listen_host="fd7a:115c:a1e0::8",
+        listen_port=28080,
+        protocol="http",
+        instance_id="demo",
+        instance_identity="id-demo",
+        upstream_port=21000,
+    )
+    previous = RoutePlan(workspace_id="ws", routes=(ts_route,), policy_revision=1)
+    empty = RoutePlan(workspace_id="ws", routes=(), policy_revision=2)
+    runtime_without_v6 = {"apps": {"http": {"servers": {}}}}
+    calls: list[tuple[str, int]] = []
+
+    def fake_open_state(host, port, timeout=0.4):
+        calls.append((host, port))
+        return "open"
+
+    monkeypatch.setattr(visibility_apply, "_lsof_listeners_for_port", lambda _port: [])
+    monkeypatch.setattr(visibility_apply, "listener_socket_state", fake_open_state)
+    assert visibility_apply._withdrawn_listeners_still_open(
+        previous, empty, empty, runtime_config=runtime_without_v6
+    ) == ["[fd7a:115c:a1e0::8]:28080"]
+    assert calls == [("fd7a:115c:a1e0::8", 28080)]
+
+    # 同一 (host, port) 混有 public 路由时，必须按 and 聚合保持 fail-closed，不得因 tailscale 路由放行 unknown。
+    pub_route = RouteEntry(
+        entry_id="public:demo:v6",
+        workspace_id="ws",
+        scope="public",
+        access_mode="direct",
+        address_family="ipv6",
+        listen_host="fd7a:115c:a1e0::8",
+        listen_port=28080,
+        protocol="http",
+        instance_id="demo",
+        instance_identity="id-demo",
+        upstream_port=21000,
+    )
+    mixed_prev = RoutePlan(workspace_id="ws", routes=(ts_route, pub_route), policy_revision=1)
+    monkeypatch.setattr(visibility_apply, "listener_socket_state", lambda *_a, **_k: "unknown")
+    assert visibility_apply._withdrawn_listeners_still_open(
+        mixed_prev, empty, empty, runtime_config=runtime_without_v6
+    ) == ["[fd7a:115c:a1e0::8]:28080"]
+
+
+def test_bug1508_default_probe_rejects_duplicate_route_marker_headers(monkeypatch) -> None:
+    import email.message
+    import http.client
+
+    from local_webpage_access import visibility_apply
+
+    class _FakeResp:
+        status = 200
+
+        def __init__(self, values: list[str]) -> None:
+            msg = email.message.Message()
+            for v in values:
+                msg.add_header("X-LWA-Route-Marker", v)
+            self.headers = msg
+
+        def read(self, _n: int = -1) -> bytes:
+            return b"ok"
+
+    class _FakeConn:
+        def __init__(self, values: list[str]) -> None:
+            self._values = values
+
+        def request(self, *_a, **_k) -> None:
+            return None
+
+        def getresponse(self):
+            return _FakeResp(self._values)
+
+        def close(self) -> None:
+            return None
+
+    probe = {
+        "url": "http://127.0.0.1:28080/",
+        "expected_headers": {"X-LWA-Route-Marker": "m-private"},
+    }
+    monkeypatch.setattr(
+        http.client,
+        "HTTPConnection",
+        lambda *_a, **_k: _FakeConn(["m-private", "m-local"]),
+    )
+    assert visibility_apply._default_probe(probe, timeout=0.5) is False
+
+    monkeypatch.setattr(
+        http.client,
+        "HTTPConnection",
+        lambda *_a, **_k: _FakeConn(["m-private"]),
+    )
+    assert visibility_apply._default_probe(probe, timeout=0.5) is True
+
+
+def test_deleted_retracted_instance_final_state_is_terminal_not_risk(
+    env__visibility_w08_round2_fixes,
+) -> None:
+    ws, reg, config = env__visibility_w08_round2_fixes
+    identity = _identity__visibility_w08_round2_fixes(reg)
+    _publish__visibility_w08_round2_fixes(reg, "demo", identity, 42000)
+    set_instance_policy(reg, "demo", InstanceVisibilityPolicy(private=[], public=None))
+    release_reservation(
+        reg,
+        port=42000,
+        address_family="ipv4",
+        listen_host="127.0.0.1",
+        verified_clear=True,
+        confirmed_by="test",
+        release_reason="port reused by another instance",
+        release_evidence={
+            "active_connections": 0,
+            "backend_clear": True,
+            "external_mapping": "confirmed_removed",
+        },
+    )
+    retire_instance_identity(reg, "demo", state="deleted")
+    other_identity = str(ensure_instance_identity(reg, "other", default_private=[])["identity"])
+    _publish__visibility_w08_round2_fixes(reg, "other", other_identity, 42000)
+    plan = _plan([_public_route("other", other_identity, 42000)])
+    write_route_manifest(ws, plan)
+    snap = collect_visibility_snapshot(
+        ws,
+        config=config,
+        registry=reg,
+        runtime_loader=lambda: {"digest": plan.digest()},
+        listener_checker=lambda _p: True,
+        gateway_running=True,
+    )
+    entry = snap["instances"]["demo"]
+    assert entry["status"] == "retracted"
+    assert entry["possiblyPublic"] is False
+    doctor = visibility_doctor_checks(
+        ws,
+        config=config,
+        registry=reg,
+        runtime_loader=lambda: {"digest": plan.digest()},
+        listener_checker=lambda _p: True,
+    )
+    instance_checks = [c for c in doctor["checks"] if c["name"] == "visibility_instance:demo"]
+    assert instance_checks and instance_checks[0]["status"] == "ok"
+
+    for digest, listening in (("stale", True), (plan.digest(), False)):
+        snapshot = collect_visibility_snapshot(
+            ws, config=config, registry=reg, gateway_running=True,
+            runtime_loader=lambda d=digest: {"digest": d},
+            listener_checker=lambda _p, ok=listening: ok,
+        )
+        assert snapshot["instances"]["demo"]["possiblyPublic"] is True
+        assert snapshot["instances"]["demo"]["status"] != "retracted"
+
+
+def test_bug1512_unreleased_reservation_and_unbacked_manifest_stay_fail_closed(
+    env__visibility_w08_round2_fixes,
+) -> None:
+    ws, reg, config = env__visibility_w08_round2_fixes
+    identity = _identity__visibility_w08_round2_fixes(reg)
+    _publish__visibility_w08_round2_fixes(reg, "demo", identity, 42000)
+    set_instance_policy(reg, "demo", InstanceVisibilityPolicy(private=[], public=None))
+    # 故意不释放 42000 的 public_reservation，且伪造 manifest_plan 声称 other 占用了 42000
+    retire_instance_identity(reg, "demo", state="deleted")
+    tampered_plan = _plan([_public_route("other", "id-tampered", 42000)])
+    write_route_manifest(ws, tampered_plan)
+
+    # 1) 端口仍开放时必须继续报 residual_public（possiblyPublic=True）
+    snap_open = collect_visibility_snapshot(
+        ws,
+        config=config,
+        registry=reg,
+        runtime_loader=lambda: {"digest": tampered_plan.digest()},
+        listener_checker=lambda _p: True,
+        gateway_running=True,
+    )
+    assert snap_open["instances"]["demo"]["status"] == "residual_public"
+    assert snap_open["instances"]["demo"]["possiblyPublic"] is True
+
+    # 2) 端口已关闭但保留未释放时，即使 deleted 也必须报 retracted_reserved，不得误报为已释放 retracted
+    snap_closed = collect_visibility_snapshot(
+        ws,
+        config=config,
+        registry=reg,
+        runtime_loader=lambda: {"digest": tampered_plan.digest()},
+        listener_checker=lambda _p: False,
+        gateway_running=True,
+    )
+    assert snap_closed["instances"]["demo"]["status"] == "retracted_reserved"
+    assert snap_closed["instances"]["demo"]["possiblyPublic"] is False
+
+    # 3) 即使已释放保留，但 other 在 registry 中没有 active public grant（仅 manifest 篡改），端口开放时仍须报 residual_public
+    release_reservation(
+        reg,
+        port=42000,
+        address_family="ipv4",
+        listen_host="127.0.0.1",
+        verified_clear=True,
+        confirmed_by="test",
+        release_reason="clear",
+        release_evidence={
+            "active_connections": 0,
+            "backend_clear": True,
+            "external_mapping": "confirmed_removed",
+        },
+    )
+    snap_unbacked = collect_visibility_snapshot(
+        ws,
+        config=config,
+        registry=reg,
+        runtime_loader=lambda: {"digest": tampered_plan.digest()},
+        listener_checker=lambda _p: True,
+        gateway_running=True,
+    )
+    assert snap_unbacked["instances"]["demo"]["status"] == "residual_public"
+    assert snap_unbacked["instances"]["demo"]["possiblyPublic"] is True
+
+def test_bug1510_real_ipv6_socket_blocks_release_when_lsof_misses_it(monkeypatch):
+    import socket
+
+    from local_webpage_access import visibility_apply as apply
+    from local_webpage_access.visibility_routes import RoutePlan
+
+    with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as server:
+        server.bind(("::1", 0))
+        server.listen()
+        port = server.getsockname()[1]
+        route = RouteEntry(
+            entry_id="private:demo:v6", workspace_id="ws", scope="private",
+            access_mode="tailscale", address_family="ipv6", listen_host="::1",
+            listen_port=port, protocol="http", instance_id="demo",
+            instance_identity="id-demo", upstream_port=21000,
+        )
+        monkeypatch.setattr(apply, "_lsof_listeners_for_port", lambda _port: [])
+        old = RoutePlan(workspace_id="ws", routes=(route,))
+        empty = RoutePlan(workspace_id="ws", routes=())
+        runtime = {"apps": {"http": {"servers": {"a": {"listen": ["127.0.0.1:8080"]}}}}}
+        assert apply._withdrawn_listeners_still_open(
+            None, old, empty, runtime_config=runtime
+        ) == [f"[::1]:{port}"]

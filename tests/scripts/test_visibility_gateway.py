@@ -1340,7 +1340,9 @@ def test_bug04_public_render_uses_exclusive_handles_no_404_shadowing() -> None:
     assert "handle {\n\t\tvars lwa_instance_id `demo`\n\t\tvars lwa_instance_identity `id-demo`\n" in text
     handle_idx = text.index("handle {\n\t\tvars lwa_instance_id `demo`")
     assert "reverse_proxy 127.0.0.1:21001" in text[handle_idx:]
-    assert "X-LWA-Route-Marker" in text[handle_idx:]
+    # BUG-1508：反代上游（例如本机静态路由）也会返回路由标记，必须用覆盖操作
+    # 删除上游值后再写入当前路由标记，否则响应中可能出现两个标记并误判探针。
+    assert "header >X-LWA-Route-Marker" in text[handle_idx:]
     assert "\n\treverse_proxy" not in text
     assert "respond 404" in text
 
@@ -6485,6 +6487,55 @@ def test_bug1143_tailscale_ipv6_timeout_is_not_verified_and_only_prunes_ipv6(
     assert apply_mod._default_probe({"url": "http://127.0.0.1:1/", "allow_timeout": True}) is False
 
 
+def test_build_plan_omitted_lan_networks_preserves_persisted_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from local_webpage_access.visibility_gateway_adapter import StaticVisibilityGateway
+    from local_webpage_access.visibility_routes import RoutePlan
+
+    import local_webpage_access.visibility_gateway_adapter as adapter_mod
+
+    ws_root = tmp_path / "ws-adapter"
+    init_workspace(ws_root, start_manager=False)
+    ws = Workspace(ws_root)
+    adapter = StaticVisibilityGateway.__new__(StaticVisibilityGateway)
+    adapter.ws = ws
+    adapter.config = SimpleNamespace()
+    captured: dict[str, object] = {}
+
+    def fake_compile(_ws, _cfg, _reg, **kwargs):
+        captured.clear()
+        captured.update(kwargs)
+        return RoutePlan(workspace_id=str(ws.root), routes=(), policy_revision=0)
+
+    monkeypatch.setattr(adapter_mod, "compile_workspace_routes_from_state", fake_compile)
+    adapter._build_plan(
+        {
+            "instance_id": "demo",
+            "target_policy": {"private": ["lan"], "public": None, "lanNetworks": None},
+            "target_binding": None,
+            "route_version": 1,
+        }
+    )
+    assert "override_lan_networks" not in captured
+
+    adapter._build_plan(
+        {
+            "instance_id": "demo",
+            "target_policy": {
+                "private": ["lan"],
+                "public": None,
+                "lanNetworks": ["10.181.0.0/16"],
+            },
+            "target_binding": None,
+            "route_version": 2,
+        }
+    )
+    assert captured["override_lan_networks"] == ["10.181.0.0/16"]
+
+
 # ---- BUG-1144 -------------------------------------------------------------
 
 
@@ -6921,3 +6972,35 @@ def test_shared_management_ipv6_failure_keeps_healthy_routes(
     assert {r.listen_host for r in applied.by_scope("private")} == {"192.168.1.10", "100.64.0.8"}
     assert [r.listen_host for r in applied.by_scope("management")] == ["100.64.0.8"]
     assert any("IPv6" in warning and "管理" in warning for warning in applied.warnings)
+
+
+def test_bug1508_route_marker_uses_override_operator_for_proxy_and_static_routes() -> None:
+    from local_webpage_access.visibility_routes import render_alias_rules
+
+    plan = compile_route_plan(
+        "ws",
+        [
+            {
+                "entry_id": "public:demo",
+                "workspace_id": "ws",
+                "scope": "public",
+                "access_mode": "loopback",
+                "address_family": "ipv4",
+                "listen_host": "127.0.0.1",
+                "listen_port": 42010,
+                "protocol": "http",
+                "upstream_port": 21011,
+                "instance_id": "demo",
+                "instance_identity": "id-demo",
+                "aliases": ("demo",),
+            }
+        ],
+    )
+    text = "\n".join(render_public_routes(plan))
+    alias_text = render_alias_rules(
+        "demo", 21011, instance_id="demo", instance_identity="id-demo", route_identity="marker-a"
+    )
+    assert "header >X-LWA-Route-Marker" in text or ">X-LWA-Route-Marker" in text
+    assert "header >X-LWA-Route-Marker marker-a" in alias_text
+    assert "header X-LWA-Route-Marker" not in text
+    assert "header X-LWA-Route-Marker" not in alias_text

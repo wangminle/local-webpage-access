@@ -57,8 +57,7 @@ description: >-
      `src/main.py` → `main:app`（Dockerfile 注 `PYTHONPATH=src`）；根 `main.py` →
      `main:app`；否则回退 `main:app`。
    - 顶层有 `alembic.ini` 时前置：`sh -c "alembic upgrade head && exec uvicorn …"`。
-   - Flask：`flask --app app run --host 0.0.0.0 --port 5000`
-   - Django：`python manage.py runserver 0.0.0.0:8000`
+   - Flask / Django（IMP-066，V0.9.6+）：未显式声明 `entry.start` 且可唯一推断 WSGI 入口时，模板默认生成 **Gunicorn** 生产启动命令并按需补装依赖；无法唯一推断 WSGI 入口时才回退开发服务器（`flask --app app run --host 0.0.0.0 --port 5000` / `python manage.py runserver 0.0.0.0:8000`）并在 `lwa doctor` 与管理页详情输出开发服务器警告。
 4. 生成 Dockerfile：依赖层（含可选 Node 工具链）在完整 `COPY current/` **之前**，
    避免源码改动打掉 pip/npm 缓存。
 5. 写回 `local-web.json`。

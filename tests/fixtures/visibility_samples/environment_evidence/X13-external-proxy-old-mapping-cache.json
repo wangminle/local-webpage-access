@@ -1,0 +1,33 @@
+{
+  "scenario": "X13",
+  "result": "passed",
+  "environment": "真实上层代理旧映射与缓存观察",
+  "observer": "host-a 外部 Caddy 代理 127.0.0.1:38200 + 临时工作区 ws-mac + 第二工作区 ws-alt + 系统 Chrome (Playwright channel=chrome)",
+  "expected": "旧代理映射指向 demo 时可用；撤回并删除 demo、重启后旧链路不可取得 demo/新实例内容且 blog 保持；同工作区与另一工作区复用旧端口/别名被阻断；确认移除外部映射并释放保留后旧端口可复用且旧映射保持 404；浏览器缓存另列不作为 LWA 成功依据",
+  "actual": "撤回前 Chrome 经外部代理 /old/ 200 W12_REAL_DEMO；撤回后 127.0.0.1:38290 关闭、/old/ 502、新标签同源缓存旧文档但 page.reload 得到 502/ERR_HTTP_RESPONSE_CODE_FAILURE 且无旧内容，/blog/ 200（外部代理未加 Cache-Control，缓存单列）；删除 demo 并重启后 /old/ 502、/blog/ 200、38290 无监听；同工作区端口、别名复用及 ws-alt 跨工作区端口复用均 blocked=true；移除外部映射 reload 后 /old/ 404、/blog/ 200；确认 release-reservation 后 root-a 复用 38290 成功本机 200，外部旧映射保持 404。首次运行额外私有 LAN 保留检查受 BUG-1511 影响失败；修复后等价 root-b 复测公网撤回成功、Caddyfile remote_ip 192.0.2.1/16 保持、client-lan 200（post-fix 记录）。",
+  "version": "V0.10.12",
+  "executedAt": "2026-12-20T00:30:16+08:00",
+  "details": {
+    "initial_run_record_count": 30,
+    "initial_passed": 29,
+    "initial_failed": [
+      "private-lan-preserved-after-public-revoke"
+    ],
+    "initial_failure_note": "private-lan-preserved-after-public-revoke 因 BUG-1511（公网撤回/发布时未沿用已持久化 LAN 网段）在首次运行时失败；修复后以等价 root-b 场景复测通过，未改写原始失败记录。",
+    "post_fix_recheck": {
+      "instance": "w12-root-b",
+      "status": "retracted_reserved",
+      "authorized": {
+        "private": [
+          "lan"
+        ],
+        "public": null
+      },
+      "caddyfile_remote_ip": "192.0.2.1/16",
+      "client-lan_root_b": "200 W12_REAL_ROOT_B",
+      "client-lan_root_a": "200 W12_REAL_ROOT_A",
+      "time": "2026-12-20T00:30:16.511559+08:00"
+    },
+    "browser_cache_note": "Chrome 同上下文新标签可从缓存取得旧文档；刷新后 ERR_HTTP_RESPONSE_CODE_FAILURE(502)，外部代理未发送 Cache-Control；缓存不得作为 LWA 转发成功证据。"
+  }
+}

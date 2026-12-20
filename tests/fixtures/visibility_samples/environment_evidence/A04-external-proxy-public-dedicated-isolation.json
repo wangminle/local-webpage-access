@@ -1,0 +1,45 @@
+{
+  "scenario": "A04",
+  "result": "passed",
+  "environment": "真实外部代理/公网观察点（公网 loopback 回源模式）",
+  "observer": "host-a 独立外部 Caddy（127.0.0.1:38280，独立 HOME/XDG/admin 127.0.0.1:20250）+ 临时 LWA 工作区 blog 公网 loopback 专用入口 127.0.0.1:39011 + 系统 Chrome/curl",
+  "expected": "外部代理通过回环连接公网专用入口时只命中该入口绑定的公开应用；改变 Host/路径不能切换到私有实例或管理面，其他应用与管理入口不可达",
+  "actual": "外部 Caddy 将 blog.w12.test 代理到 127.0.0.1:39011，返回 200 W12_SUPP_BLOG 且带 LWA 路由标记；请求 /api/visibility 返回 404；未知 Host 返回外部 Caddy 404；直接对 127.0.0.1:39011 发送 Host: demo.w12.test 仍返回 blog 内容与同一路由标记（不能切换到 demo/album）；album 私有直连端口 38302 与管理 27900 不在该公网入口后；已撤回 demo 的旧外部映射返回 502。公网 direct 外部正向观察不在本项，按确认延期 DEFER-PUBLIC-DIRECT 留待 A31/A33。",
+  "version": "V0.10.12",
+  "executedAt": "2026-12-20T08:25:10+08:00",
+  "details": {
+    "checks": [
+      {
+        "name": "external_proxy_blog_domain",
+        "http": 200,
+        "marker": "e083e1caf7cb7a23"
+      },
+      {
+        "name": "external_proxy_api_path",
+        "http": 404
+      },
+      {
+        "name": "external_proxy_unknown_host",
+        "http": 404
+      },
+      {
+        "name": "loopback_public_host_spoof",
+        "http": 200,
+        "served": "blog_only"
+      },
+      {
+        "name": "loopback_public_api_path",
+        "http": 404
+      },
+      {
+        "name": "management_not_exposed",
+        "http": 404
+      },
+      {
+        "name": "revoked_demo_old_mapping",
+        "http": 502
+      }
+    ],
+    "scope_note": "公网 loopback 回源路径；direct 真实公网直连延期"
+  }
+}

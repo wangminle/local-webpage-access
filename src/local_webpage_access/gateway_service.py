@@ -23,8 +23,10 @@ master 真实存活的可信信号；``run/caddy.pid`` 仅作 pid 记录，可�
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
+import socket
 import threading
 import time
 from dataclasses import asdict, dataclass
@@ -397,6 +399,7 @@ def verify_tls_entries_report(
                 "errors": [],
             },
             "errors": [],
+            "warnings": [],
         }
 
     report = _empty_report()
@@ -478,6 +481,11 @@ def verify_tls_entries_report(
                     "url": f"https://{url_host}:{route.listen_port}/api/health",
                     "kind": "https",
                     "host": host,
+                    "tailscale_ipv6": bool(
+                        route.scope == "management"
+                        and route.access_mode == "tailscale"
+                        and ":" in host
+                    ),
                 }
             )
         if not management_routes and report["management"]["errors"]:
@@ -553,15 +561,21 @@ def verify_tls_entries_report(
                     "host": host,
                     "scope": route.scope,
                     "instance_id": route.instance_id,
+                    "tailscale_ipv6": bool(
+                        route.scope in ("private", "management")
+                        and route.access_mode == "tailscale"
+                        and ":" in host
+                    ),
                 }
             )
         if not any(t.get("category") == "application" for t in targets) and not report["application"]["errors"]:
             report["application"]["detail"] = "当前路由清单未生成应用 HTTPS 入口，跳过应用入口检查"
 
-    def _run_https(target: dict) -> str | None:
+    def _run_https(target: dict) -> tuple[str, str] | None:
         label = target["label"]
         url = target["url"]
         last_reason: object = None
+        last_kind = "unreachable"
         for attempt in range(attempts):
             context = make_https_ssl_context(workspace)
             try:
@@ -575,17 +589,50 @@ def verify_tls_entries_report(
                 if isinstance(reason, (ssl.SSLCertVerificationError, ssl.CertificateError)):
                     if not caddy_root_cert_path(workspace).is_file():
                         last_reason = reason
+                        last_kind = "certificate"
                         if attempt < attempts - 1:
                             time_mod.sleep(retry_delay)
                         continue
                     return (
                         f"{label} 证书验证失败（{reason}）——不降级明文，"
-                        "请检查 run/caddy-data 证书状态后重试 `lwa gateway on`"
+                        "请检查 run/caddy-data 证书状态后重试 `lwa gateway on`",
+                        "certificate",
                     )
-                last_reason = reason
+                if isinstance(reason, ssl.SSLError):
+                    return f"{label} TLS 协议核验失败（{reason}）——不降级明文", "tls"
+                if isinstance(reason, ConnectionRefusedError):
+                    if last_kind != "certificate":
+                        last_reason = reason
+                        last_kind = "refused"
+                    if attempt < attempts - 1:
+                        time_mod.sleep(retry_delay)
+                    continue
+                is_timeout_or_net_unreach = isinstance(
+                    reason, (TimeoutError, socket.timeout)
+                ) or (
+                    isinstance(reason, OSError)
+                    and getattr(reason, "errno", None)
+                    in {
+                        errno.EHOSTUNREACH,
+                        errno.ENETUNREACH,
+                        errno.EADDRNOTAVAIL,
+                        errno.ETIMEDOUT,
+                    }
+                )
+                if not is_timeout_or_net_unreach:
+                    return f"{label} TLS 核验失败（{reason}）", "other"
+                # 重试成功可解除启动期错误，但超时不能抹去已观测到的证书错误或拒绝。
+                if last_kind == "unreachable":
+                    last_reason = reason
                 if attempt < attempts - 1:
                     time_mod.sleep(retry_delay)
-        return f"{label} 不可达（{last_reason}）"
+        if last_kind == "certificate":
+            return (
+                f"{label} 证书验证失败（{last_reason}）——不降级明文，"
+                "请检查 run/caddy-data 证书状态后重试 `lwa gateway on`",
+                "certificate",
+            )
+        return f"{label} 不可达（{last_reason}）", last_kind
 
     def _run_http_local(target: dict) -> str | None:
         label = target["label"]
@@ -604,25 +651,55 @@ def verify_tls_entries_report(
                     time_mod.sleep(retry_delay)
         return f"{label} 不可达（{last_reason}）"
 
+    probed_entries: list[tuple[dict, dict, str | None, str]] = []
     for target in targets:
         if target.get("local_management") and not include_local_management:
             continue
-        category = target["category"]
         if target.get("kind") == "http":
             error = _run_http_local(target)
+            error_kind = "unreachable" if error else ""
         else:
-            error = _run_https(target)
+            https_result = _run_https(target)
+            if https_result is None:
+                error, error_kind = None, ""
+            else:
+                error, error_kind = https_result
         record = {
             "label": target["label"],
             "url": target["url"],
             "host": target.get("host"),
-            "ok": error is None,
+            "ok": not error,
         }
+        probed_entries.append((target, record, error, error_kind))
+
+    # 仅当同一 (category, instance_id) 组内至少存在一个健康 HTTPS 入口时，
+    # 才允许将 Tailscale IPv6 自连超时/路由不可达降级为非阻断告警；
+    # 唯一入口失败、连接拒绝、TLS 协议或证书错误必须保持阻断。
+    healthy_https_groups = {
+        (target["category"], target.get("instance_id"))
+        for target, record, _error, _kind in probed_entries
+        if target.get("kind") == "https" and record["ok"] is True
+    }
+
+    for target, record, error, error_kind in probed_entries:
+        category = target["category"]
         if error:
             record["error"] = error
-            report[category]["errors"].append(error)
-            if target.get("local_management"):
-                report["localManagement"]["errors"].append(error)
+            group_key = (category, target.get("instance_id"))
+            if (
+                target.get("tailscale_ipv6")
+                and error_kind == "unreachable"
+                and group_key in healthy_https_groups
+            ):
+                record["advisory"] = "tailscale_ipv6_self_connect_unverified"
+                report["warnings"].append(
+                    f"{error}（Tailscale IPv6 本机自连不可核实，按非阻断告警处理）"
+                )
+                report[category].setdefault("advisories", []).append(error)
+            else:
+                report[category]["errors"].append(error)
+                if target.get("local_management"):
+                    report["localManagement"]["errors"].append(error)
         report[category]["targets"].append(record)
         if target.get("local_management"):
             report["localManagement"]["targets"].append(record)
@@ -631,6 +708,8 @@ def verify_tls_entries_report(
         section = report[category]
         if section["errors"]:
             section["status"] = "fail"
+        elif section.get("advisories"):
+            section["status"] = "warning"
         elif section["targets"]:
             section["status"] = "ok"
         else:

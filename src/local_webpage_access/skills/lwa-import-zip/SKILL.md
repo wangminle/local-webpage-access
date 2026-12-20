@@ -36,7 +36,9 @@ description: >-
 
 ```bash
 lwa import inbox/foo.zip
-# 可选：起一个路径别名（IMP-006 / IMP-014，静态与容器均可），通过 http://<LAN-IP>:<gatewayPort>/<alias>/ 访问
+# 可选：导入时指定私网可见范围（local|lan|tailscale|lan+tailscale，拒绝 public；新工作区默认仅本机回环）
+lwa import inbox/foo.zip --visibility lan
+# 可选：起一个路径别名（IMP-006 / IMP-014，静态与容器均可），授权对应私网范围后经网关别名入口访问（HTTPS 或本机回环）
 lwa import inbox/foo.zip --path-alias myapp
 # 可选：自定义显示名称（优先于主页 <title>；影响 instance id slug）
 lwa import inbox/foo.zip --name "My App"
@@ -93,7 +95,7 @@ lwa remove --redundant --purge  # 连磁盘一起清
 ## update（原地升级，IMP-009）
 
 ```bash
-# 推荐：显式指定要更新的实例
+# 推荐：显式指定要更新的实例（若该实例已公开发布且更换来源，须追加 --confirm-continue-public）
 lwa import inbox/foo-v2.zip --update foo
 
 # 预演：看 hash 差异和形态变化，不写盘

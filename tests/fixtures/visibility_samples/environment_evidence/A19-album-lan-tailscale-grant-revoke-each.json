@@ -1,0 +1,41 @@
+{
+  "scenario": "A19",
+  "result": "passed",
+  "environment": "真实 LAN + Tailscale 双路径设备",
+  "observer": "临时 LWA 工作区 album（LAN 网段 192.0.2.1/16 + Tailscale）+ client-lan 真实 LAN 客户端 + client-ts-a 真实 Tailscale 节点",
+  "expected": "同一实例同时授权 LAN 与 Tailscale 时两条入口分别可达；逐条撤回其一保留另一条，撤回后对应旧入口关闭",
+  "actual": "album 同时授权 lan+tailscale 后：client-lan 经 http://192.0.2.1:38370/ 返回 200 W12_SUPP_ALBUM，client-ts-a 经 http://100.64.0.1:38410/ 返回 200；交叉路径 client-lan→Tailscale 超时、client-ts-a→LAN 超时。仅撤回 tailscale：apply verified，38410 监听消失，本机/client-ts-a 访问 38410 连接拒绝 rc=7，client-lan 访问 38370 仍 200。重新加入 tailscale 后仅撤回 lan：apply verified，38370 监听消失，client-lan 访问 38370 连接拒绝 rc=7，client-ts-a 访问 38410 仍 200。未获准的第二个 LAN 子网拒绝由本地证据节点覆盖。",
+  "version": "V0.10.12",
+  "executedAt": "2026-12-20T08:10:55+08:00",
+  "details": {
+    "checks": [
+      {
+        "name": "both_granted_client-lan_lan",
+        "http": 200
+      },
+      {
+        "name": "both_granted_client-ts-a_tailscale",
+        "http": 200
+      },
+      {
+        "name": "client-lan_to_tailscale",
+        "curl_rc": 28
+      },
+      {
+        "name": "client-ts-a_to_lan",
+        "curl_rc": 28
+      },
+      {
+        "name": "revoke_tailscale_keeps_lan",
+        "client-lan_lan_http": 200,
+        "tailscale_listener": "closed"
+      },
+      {
+        "name": "revoke_lan_keeps_tailscale",
+        "client-ts-a_tailscale_http": 200,
+        "lan_listener": "closed"
+      }
+    ],
+    "note": "该观测在 gatewayTls=off 的临时工作区执行，入口协议为 http"
+  }
+}

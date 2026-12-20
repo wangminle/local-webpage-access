@@ -7,7 +7,7 @@ description: >-
 # lwa-diagnose-health-check
 
 > 诊断健康检查（HTTP 探测）失败原因，给出修复建议。
-> **口径**：`lwa` 对容器/静态实例的探活固定请求 `http://127.0.0.1:{hostPort}/`（带 `__lwa_probe=1`），默认超时约 2s；**没有**可配置的 `healthCheck.path` / `timeout` / `startPeriod` / `enabled` 字段。
+> **口径**：`lwa` 对容器/静态实例的基础探活默认请求 `http://127.0.0.1:{hostPort}/`（带 `__lwa_probe=1`），默认超时约 2s；manifest **没有** `healthCheck.path` / `timeout` / `startPeriod` / `enabled` 字段。如需覆盖就绪探针路径或期望状态码，须使用 `lwa probe set/show/reset/auto`（写入 `verificationOverrides`，对应 `PATCH /api/instances/{id}/verification`），切勿手写不存在的 `healthCheck` 字段。
 
 ## 何时触发
 
@@ -24,7 +24,7 @@ description: >-
 ## 输出
 
 - 诊断说明（事件日志）：根因分类 + 建议。
-- **不**通过改 `local-web.json`「换探测路径」——当前实现不支持；应修应用或启动配置。
+- **不**在 `local-web.json` 编造 `healthCheck` 字段；若应用仅暴露 `/healthz` 等就绪路径，可通过 `lwa probe set <id> --path /healthz` 配置 `verificationOverrides`，或在应用侧补齐 `/` 根路径响应。
 
 ## 可修改文件
 
@@ -41,7 +41,7 @@ description: >-
 
 1. 按状态码/现象归类：
    - **连接拒绝**：应用没起来或没监听该端口 → 转 `lwa-fix-container-startup-failure`。
-   - **404 / 非 2xx 根路径**：探活固定打 `/`。若应用只暴露 `/healthz` 等，应在应用侧增加根路径健康响应，或调整反向代理/静态入口，使 `/` 可用；**不要**指望改 JSON 探测路径。
+   - **404 / 非 2xx 根路径**：基础探活默认打 `/`。若应用只暴露 `/healthz` 等就绪端点，可用 `lwa probe set <id> --path /healthz` 配置就绪探针覆盖（写入 `verificationOverrides`），或在应用侧增加 `/` 根路径健康响应；**不要**手写不存在的 `healthCheck` 字段。
    - **5xx**：应用内部错误 → 查 `run.log`，建议修业务代码或依赖。
    - **超时**：启动慢 → 先确认进程是否最终监听成功；可稍后 `lwa restart` / 拉长应用自身就绪后再观察。LWA **无** `startPeriod` 配置项。
    - **管理页显示 stopped / unknown 但容器其实在跑**：先查 `runtimeAccess` /
@@ -55,6 +55,6 @@ description: >-
 健康检查返回 404，应用实际只有 `/healthz`：
 
 - **错误做法**：在 `local-web.json` 写 `{ "healthCheck": { "path": "/healthz" } }`（字段不存在，无效）。
-- **正确做法**：让应用或网关对 `/` 返回 200（或等价可探文档），再 `lwa restart <id>`。
+- **正确做法**：用 `lwa probe set <id> --path /healthz` 配置就绪探针，或让应用对 `/` 返回 200（或等价可探文档），再 `lwa restart <id>`。
 
 FastAPI 启动慢导致初次探测超时 → 查 `run.log` 是否最终起来；起来后 `lwa restart` 或等下一轮观测；说明「非配置开关问题，是启动窗口」。

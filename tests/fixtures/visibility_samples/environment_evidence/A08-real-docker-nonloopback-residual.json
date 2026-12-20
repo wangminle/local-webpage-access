@@ -1,0 +1,29 @@
+{
+  "scenario": "A08",
+  "result": "passed",
+  "environment": "真实 Docker 映射残留注入验证",
+  "observer": "host-a Docker 29.10.1 + Compose v5.8.1 + python:3.13-slim 容器项目 lwa-dockerdemo + 临时 LWA `lwa access status --json` platformChecks.docker",
+  "expected": "真实容器端口发布到非回环地址时被识别为 fail 并列出残留映射；仅绑定回环时返回 ok；不把网关规则当作直连端口保护",
+  "actual": "以 Compose 启动 0.0.0.0:39121->8000 容器并登记临时容器实例后，access status platformChecks.docker = {status: fail, detail: \"发现非回环容器端口映射：dockerdemo: 容器端口发布到非回环地址 0.0.0.0:39121\", issues: [...] }；改为 127.0.0.1:39122->8000 重建后 platformChecks.docker = {status: ok, detail: \"已核实 1 个容器实例端口映射均仅绑定回环\"}。测试后 Compose down 移除容器与网络并清理临时 Docker 实例记录。builtin/网关缺失分支由本地证据节点覆盖。",
+  "version": "V0.10.12",
+  "executedAt": "2026-12-20T08:21:35+08:00",
+  "details": {
+    "checks": [
+      {
+        "name": "compose_wildcard_publish",
+        "status": "fail",
+        "issue": "容器端口发布到非回环地址 0.0.0.0:39121"
+      },
+      {
+        "name": "compose_loopback_publish",
+        "status": "ok",
+        "detail": "已核实 1 个容器实例端口映射均仅绑定回环"
+      },
+      {
+        "name": "cleanup",
+        "container": "removed",
+        "network": "removed"
+      }
+    ]
+  }
+}

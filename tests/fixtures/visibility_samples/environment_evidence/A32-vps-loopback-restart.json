@@ -1,0 +1,21 @@
+{
+  "scenario": "A32",
+  "result": "passed",
+  "environment": "真实隔离 Caddy 回环监听与重启前后复核",
+  "observer": "client-ts-b 临时独立工作区/Caddy 进程 + 外部观察点 host-a/client-lan",
+  "expected": "无上层代理时启用仅回环方式：仅 127.0.0.1 监听并取得目标内容；非回环地址无入口；网关重启前后实际监听复核一致",
+  "actual": "vps-blog 授权 loopback 127.0.0.1:38082 后 apply verified、后台 vps-blog 127.0.0.1:39101；VPS 本机 curl 127.0.0.1:38082 返回 200 W12_VPS_BLOG，ss 仅见 127.0.0.1:38082（非 0.0.0.0/公网 IP），外部 host-a/client-lan 访问 203.0.113.1:38082 超时。执行 gateway off 后入口关闭，gateway on 后监听与内容恢复；后续直接/回环切换仍仅 127.0.0.1:38082 保留且 direct 旧端口关闭。",
+  "version": "V0.10.12",
+  "executedAt": "2026-12-20T00:20:35+08:00",
+  "details": {
+    "loopback_listener": "127.0.0.1:38082",
+    "backend": "127.0.0.1:39101",
+    "local_curl": "200 W12_VPS_BLOG",
+    "external_curl": {
+      "host-a": "timeout",
+      "client-lan": "timeout"
+    },
+    "gateway_restart": "off closed listeners; on restored 127.0.0.1:38082 and local 200",
+    "proxy_independent": true
+  }
+}

@@ -46,8 +46,8 @@ lwa import --from-git https://github.com/<owner>/<repo> --ref dev
 lwa import --from-git https://github.com/<owner>/<repo> --ref v1.0
 lwa import --from-git https://github.com/<owner>/<repo> --subdir frontend
 
-# 实例名 / 路径别名
-lwa import --from-git https://github.com/<owner>/<repo> -n "My App" --path-alias myapp
+# 实例名 / 路径别名 / 私网可见范围（local|lan|tailscale|lan+tailscale，拒绝 public；新工作区默认仅本机回环）
+lwa import --from-git https://github.com/<owner>/<repo> -n "My App" --path-alias myapp --visibility lan
 ```
 
 导入后：`sourceKind=git`，`sourceDirPath` 恒为空；manifest 记录规范化 url、
@@ -65,12 +65,12 @@ lwa import --from-git https://github.com/<owner>/<repo> --update <instance-id>
 - 有新提交 → 重新浅克隆 → 原地升级（保留 id / 端口 / data / 别名）。
 - 钉版实例（`sourceGitRefKind=commit`）的 `--update` 不探测远端、始终「无需更新」；
   换版本或改分支/标签/子目录须显式传新 `--ref` / `--subdir` 并加
-  `--allow-source-change`，否则报 `ref_change_requires_allow`（避免静默换版本）。
+  `--allow-source-change`（若实例已公开发布且更换来源，还须追加 `--confirm-continue-public`），否则报 `ref_change_requires_allow`（避免静默换版本）。
 - git 实例传入 URL 规范化后必须与实例记录一致（换**另一个仓库**会被拒，
   `source_mismatch`；须先 `lwa remove` 再重新导入）。
 - **源类型切换**（V0.8.12 / issue #28）：zip/folder 源实例显式传
   `--from-git <url> --update` 即原地切换为 git 源（「换源不换实例」：保留
-  id / hostPort / 路径别名 / data/，登记新 git 身份并清 folder 指纹残留）。
+  id / hostPort / 路径别名 / data/，登记新 git 身份并清 folder 指纹残留；公开实例须追加 `--confirm-continue-public`）。
 - git 源实例不能用 zip `--update` 更新（会切断内容与远端身份的关联）；
   改走本地目录可用 `--from-dir <目录> --update` 切换（见
   [lwa-import-folder](../lwa-import-folder/SKILL.md)）。

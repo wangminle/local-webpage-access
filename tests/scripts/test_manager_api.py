@@ -907,6 +907,12 @@ def test_health_capabilities_for_authenticated_lan(manager_env: EnvBundle) -> No
 
 def test_health_does_not_call_collect_capability(manager_env: EnvBundle, monkeypatch) -> None:
     """BUG-254：/api/health 不得同步跑昂贵 collect_capability_report。"""
+    # 等启动探测退出后再注入固定缓存，避免后台首轮刷新与本用例的写入竞争。
+    state = manager_env.app.state
+    state.capability_stop_event.set()
+    state.capability_probe_thread.join(timeout=5)
+    assert not state.capability_probe_thread.is_alive()
+
     calls: list[str] = []
 
     def boom(**kwargs):  # noqa: ANN003

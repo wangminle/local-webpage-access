@@ -123,11 +123,12 @@ if [[ "$JOBS" != "0" && "$JOBS" != "1" ]]; then
     if "${PY[@]}" -c 'import xdist' >/dev/null 2>&1; then
         PYTEST_PAR=(-n "$JOBS" --dist loadgroup)
         echo "gate: pytest 并行 = -n $JOBS --dist loadgroup（LWA_GATE_JOBS=1 可强制串行）"
-        # 这两条用例会在子进程重跑全部 W12 证据节点（含真实浏览器/固定端口），
+        # 这三条用例会在子进程重跑全部 W12 证据节点（含真实浏览器/固定端口），
         # 并行阶段统一排除（避免与外层 worker 重叠）；无过滤参数时并行结束后自动串行补跑。
         _SERIAL_NODES=(
             "tests/scripts/test_visibility_acceptance.py::test_acceptance_scenario_evidence_actually_passes_this_run"
             "tests/scripts/test_visibility_acceptance.py::test_acceptance_checkpoint_is_current_and_traceable"
+            "tests/scripts/test_visibility_acceptance.py::test_archived_acceptance_checkpoint_is_current_and_traceable"
         )
         for _node in "${_SERIAL_NODES[@]}"; do
             PYTEST_PAR+=(--deselect "$_node")

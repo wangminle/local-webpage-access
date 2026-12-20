@@ -1,0 +1,34 @@
+{
+  "scenario": "A10",
+  "result": "passed",
+  "environment": "真实浏览器界面复核",
+  "observer": "系统 Chrome（Playwright channel=chrome）打开临时 LWA 管理页 + 临时 LWA `access outlet` + lsof 监听核对",
+  "expected": "未激活出口或仅激活空出口时不公开任何应用，界面明确显示出口状态、空出口与无公网授权，且无可达公网监听",
+  "actual": "激活空出口后 Chrome 管理页入口区块显示“状态：已激活；依赖实例：0 个；实际公网监听：未核实/未监听（empty）”“当前为空出口：未公开任何应用。”；demo/blog/album 三行均显示“已授权公网绑定（配置目标）：无”。lsof 未见任何公网专用监听，access status outlet={enabled:true,dependencies:[],empty:true,publicListening:false,publicListeningStatus:\"empty\"}。未激活出口时 CLI/API 拒绝公开申请纳入本地证据节点。",
+  "version": "V0.10.12",
+  "executedAt": "2026-12-20T08:13:00+08:00",
+  "details": {
+    "checks": [
+      {
+        "name": "browser_outlet_text",
+        "state": "已激活",
+        "dependencies": 0,
+        "empty": true
+      },
+      {
+        "name": "browser_public_bindings",
+        "demo": "无",
+        "blog": "无",
+        "album": "无"
+      },
+      {
+        "name": "public_listener",
+        "absent": true
+      },
+      {
+        "name": "inactive_outlet_rejection",
+        "covered_by": "local pytest nodes"
+      }
+    ]
+  }
+}

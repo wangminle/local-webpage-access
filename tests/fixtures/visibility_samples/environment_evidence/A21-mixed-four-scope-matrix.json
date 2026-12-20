@@ -1,0 +1,68 @@
+{
+  "scenario": "A21",
+  "result": "passed",
+  "environment": "真实 LAN 设备 + 真实 Tailscale 设备 + 真实外部代理/浏览器观察点（公网 loopback 模式）",
+  "observer": "host-a 临时 LWA 工作区：management local、demo LAN(192.0.2.1/16)、album Tailscale、blog 公网 loopback 127.0.0.1:39011；观察点：本机回环、client-lan LAN、client-ts-a Tailscale、独立外部 Caddy + Chrome",
+  "expected": "公网入口只能访问明确发布的 blog；私有别名、管理 API、实例直连端口均不可达；各范围互不串站",
+  "actual": "本机回环：管理 /api/health 200、demo/blog/album 直连 38300/38301/38302 均 200、demo LAN HTTPS 200、album Tailscale HTTPS 200、blog loopback 200。client-lan LAN：demo LAN HTTPS 200，album Tailscale 超时 rc=28，blog loopback 连接拒绝 rc=7，管理 27900 拒绝 rc=7，三个实例后端端口 38300/38301/38302 从 LAN 均拒绝 rc=7。client-ts-a Tailscale：album Tailscale HTTPS 200，demo LAN 超时 rc=28，blog loopback/管理/三个后端端口均连接拒绝 rc=7。外部 Caddy：blog.w12.test 200 W12_SUPP_BLOG，已撤回 demo 旧映射 502，未知 Host 404，/api/visibility 404；浏览器 A24 验证外部域名/路径内容正确。公网 direct 直连外部观察不在本项，按 DEFER-PUBLIC-DIRECT 延期。",
+  "version": "V0.10.12",
+  "executedAt": "2026-12-20T08:25:02+08:00",
+  "details": {
+    "observers": [
+      "local",
+      "client-lan LAN",
+      "client-ts-a Tailscale",
+      "external Caddy + Chrome"
+    ],
+    "checks": [
+      {
+        "name": "client-lan_demo_lan",
+        "http": 200
+      },
+      {
+        "name": "client-lan_album_tailscale",
+        "curl_rc": 28
+      },
+      {
+        "name": "client-lan_blog_loopback",
+        "curl_rc": 7
+      },
+      {
+        "name": "client-lan_mgmt",
+        "curl_rc": 7
+      },
+      {
+        "name": "client-ts-a_album_tailscale",
+        "http": 200
+      },
+      {
+        "name": "client-ts-a_demo_lan",
+        "curl_rc": 28
+      },
+      {
+        "name": "client-ts-a_blog_loopback",
+        "curl_rc": 7
+      },
+      {
+        "name": "client-ts-a_mgmt",
+        "curl_rc": 7
+      },
+      {
+        "name": "external_proxy_blog",
+        "http": 200
+      },
+      {
+        "name": "external_proxy_old_demo",
+        "http": 502
+      },
+      {
+        "name": "external_proxy_unknown",
+        "http": 404
+      },
+      {
+        "name": "external_proxy_api_path",
+        "http": 404
+      }
+    ]
+  }
+}

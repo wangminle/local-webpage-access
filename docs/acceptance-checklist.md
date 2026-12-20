@@ -54,7 +54,7 @@ python3 -c "from tests.fixtures import build_all, SAMPLES; build_all('acceptance
 | 29.18 | 记录结果与问题 | — | 填写下表 | 完成本清单 |
 | 29.19 | 浏览量 API/UI（IMP-024～028） | ✓ `test_pageviews.py` / `test_manager_api.py` | 管理页列表见浏览量列；`GET /api/pageviews` 有汇总；详情含 `uniqueIpList` | page 级 hits/source；Caddy 无别名静态直连端口可计入；有别名容器走 Caddy 源 |
 | 29.20 | 冗余清理（IMP-019） | ✓ `test_lifecycle.py` / `test_manager_api.py` | 重复导入同 zip 后 `lwa remove --redundant` 或管理页批量删除 | 每组仅保留最早者 |
-| 29.21 | 安装保留模式（已有系统 Caddy 服务） | ✓ `test_host_bootstrap.py` / `test_autostart.py` | 在已有 active/enabled 系统 `caddy.service` 的主机执行 `lwa setup --full`（或 `lwa init --default`）安装 Caddy | 默认/保留模式检测到已有系统 `caddy.service` 时停止安装并提示由运维处理，不停止或接管既有服务；仅 Full Profile 显式确认后才停用冲突系统服务，否则能力验收不得假绿 |
+| 29.21 | 安装保留模式（已有系统 Caddy 服务） | ✓ `test_capability.py` / `test_autostart.py` / `test_visibility_gateway.py` | 在已有 active/enabled 系统 `caddy.service` 的主机执行 `lwa setup --full`（或 `lwa init --default`）安装 Caddy | 默认/保留模式检测到已有系统 `caddy.service` 时停止安装并提示由运维处理，不停止或接管既有服务；仅 Full Profile 显式确认后才停用冲突系统服务，否则能力验收不得假绿 |
 
 ## 验收标准
 
@@ -226,4 +226,5 @@ python3 -m pytest tests/scripts/test_docker_integration.py -v
 - [ ] 网关适配器/隔离 Caddy 测试通过；编译失败不静默空路由上线；失败/重载异常/回滚/资源保留/冷启动同步清单与 apply state 路径有自动化覆盖。
 - [ ] 旧工作区迁移预览只读指纹不变；整体切换、失败恢复、快照恢复测试通过；版本迁移/LAN+Tailscale 逐条撤回/无别名根路径应用（X12 双层 Caddy 隔离、X13 旧映射残留与端口保留）见可见范围专项报告与真实隔离 Caddy 用例。
 - [ ] 自动化门禁（Ruff + pytest + gate）与真实浏览器/管理页静态+状态机测试通过。
-- [ ] 需环境矩阵另行留证（未自动签收）：独立 LAN 设备、Tailscale 设备、Windows/WSL、真实 Docker 映射、真实外部 Caddy/隧道/X12/X13 公网观察点、跨机迁移恢复。
+- [ ] 需环境矩阵另行留证（按 `tests/fixtures/visibility_samples/first-release-scope.json` 区分支持范围与确认延期）：已取得真实证据的独立 LAN 设备、独立 Tailscale 节点、真实 Docker 端口映射、真实外部 Caddy 双域名/路径与旧映射（对应证据归档于 `tests/fixtures/visibility_samples/environment_evidence/`）已登记指纹；Windows/WSL、Tailscale user-space/其他发行版、真实 Tailscale 离线/漂移、公网 direct 真实外部正向、双栈/IPv6、第三方隧道、跨机迁移恢复、宿主机重启/冷启动/自动更新、干净安装器、受控上传限速、网关重载失败提示、跨平台实机报告等 18 项明确为 `confirmed_deferred`（详见 [已知限制](known-limitations.md#可见范围首版支持范围与确认延期2026-12-20)），不作为首版支持声明。
+- [x] 首版支持范围与确认延期边界已登记：47 项（关联 104 条自动化证据节点）= 19 项 `overall_status=passed`（含真实/隔离环境证据指纹）+ 10 项纯本地通过 + 18 项 `confirmed_deferred`；矩阵校验要求延期项必须带理由、重验条件与 fixture 引用，支持范围内不得有未分类未验/失败；`docs/known-limitations.md` 与发布检查清单同步该边界。

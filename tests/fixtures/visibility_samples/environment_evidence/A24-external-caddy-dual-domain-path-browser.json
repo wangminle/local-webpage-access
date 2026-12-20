@@ -1,0 +1,37 @@
+{
+  "scenario": "A24",
+  "result": "passed",
+  "environment": "真实外部 Caddy 双域名/路径样本 + 真实浏览器",
+  "observer": "独立外部 Caddy（127.0.0.1:38280，独立 HOME/XDG/admin 20250）+ 临时 LWA 公网 loopback（demo 39010、blog 39011）+ 系统 Chrome（host-resolver 映射 demo.w12.test/blog.w12.test/unknown.w12.test 到 127.0.0.1）",
+  "expected": "上层代理按独立域名和同域路径映射到各自专用回源目标，LWA 不要求绑定域名；改变 Host/路径不会串到其他实例",
+  "actual": "Chrome 打开 http://demo.w12.test:38280/ 返回 200 内容 W12_SUPP_DEMO（路由标记 ead2623c5134225d）；http://blog.w12.test:38280/ 返回 200 W12_SUPP_BLOG（路由标记 e083e1caf7cb7a23）；http://blog.w12.test:38280/path-demo/ 经 strip_prefix 映射到 demo 回源返回 200 W12_SUPP_DEMO（demo 标记）；http://unknown.w12.test:38280/ 返回 404 外部 Caddy 拒绝页且无 LWA 路由标记。",
+  "version": "V0.10.12",
+  "executedAt": "2026-12-20T08:19:57+08:00",
+  "details": {
+    "checks": [
+      {
+        "name": "demo_domain",
+        "http": 200,
+        "body": "W12_SUPP_DEMO",
+        "marker": "ead2623c5134225d"
+      },
+      {
+        "name": "blog_domain",
+        "http": 200,
+        "body": "W12_SUPP_BLOG",
+        "marker": "e083e1caf7cb7a23"
+      },
+      {
+        "name": "blog_path_prefix_to_demo",
+        "http": 200,
+        "body": "W12_SUPP_DEMO",
+        "marker": "ead2623c5134225d"
+      },
+      {
+        "name": "unknown_domain",
+        "http": 404,
+        "route_marker": null
+      }
+    ]
+  }
+}

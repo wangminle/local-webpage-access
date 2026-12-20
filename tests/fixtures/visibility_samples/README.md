@@ -14,4 +14,13 @@
 | `root-beta/` | `LWA-SAMPLE-ROOT-BETA-1f5a8c7d` | 私网独立受限端口 | 与 `root-alpha` 同时使用根路径，验证无串站 |
 
 `manifest.json` 同时列出旧版对照变体（有别名 / 无别名 / Docker / builtin），供 W04、W06、W07、W09、W12 复用。
-可见范围验收见 `tests/scripts/test_visibility_acceptance.py`、`tests/scripts/test_visibility_w12_evidence.py` 及 `tests/scripts/test_visibility_{policy,private,gateway,public,status,manager,migration}.py`。
+
+## 配套范围、平台与脱敏实机证据夹具
+
+| 路径 | 用途 |
+| --- | --- |
+| `first-release-scope.json` | 首版支持范围与 15 条 / 18 项场景 `confirmed_deferred` 清单（含延期理由、重验条件及用户文档引用） |
+| `tailscale-platforms.json` | W00.06 Tailscale 平台实采路径证据（macOS 14+ 与 Ubuntu 24.04 LTS） |
+| `environment_evidence/` | 19 份受 SHA-256 指纹校验的脱敏实机/隔离环境证据（A01/A03/A04/A08/A10/A11/A14/A16/A18/A19/A20/A21/A22/A24/A30/A32/X12/X13/X14）及 1 份 `X09-platform-scope-consistency.json` 一致性复核记录（`X09` 归入 `confirmed_deferred`，不计入 `passed` 实机证据） |
+
+可见范围验收见 `tests/scripts/test_visibility_acceptance.py`、`tests/scripts/test_visibility_w12_evidence.py`、`tests/scripts/test_w12_audit_fixes.py` 及 `tests/scripts/test_visibility_{policy,private,gateway,public,status,manager,migration}.py`。

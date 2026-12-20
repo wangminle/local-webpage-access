@@ -2640,3 +2640,69 @@ def test_w12_03_caddy_rollback_instance_end_to_end_and_compensation(
         )
     finally:
         reg.close()
+
+
+def test_x09_first_release_scope_deferrals_match_docs_and_matrix() -> None:
+    """X09：首版支持范围、确认延期、平台未验限制与矩阵/用户文档一致。"""
+    fixture_path = Path("tests/fixtures/visibility_samples/first-release-scope.json")
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    decision = Path(fixture["decision_ref"])
+    assert decision.is_file(), fixture["decision_ref"]
+    decision_text = decision.read_text(encoding="utf-8")
+    known = Path("docs/known-limitations.md").read_text(encoding="utf-8")
+    assert "### 可见范围首版支持范围与确认延期（2026-12-20）" in known
+    for token in (
+        "macOS 14+",
+        "Ubuntu 24.04 LTS",
+        "loopback",
+        "direct",
+        "Windows/WSL2",
+        "user-space",
+        "隧道",
+        "跨盘/跨机",
+        "IMP-042.b",
+        "staticRateLimit",
+    ):
+        assert token in known, token
+    assert "确认延期" in known and "不作为首版支持" in known
+
+    from tests.scripts.test_visibility_acceptance import SCENARIOS
+
+    deferred = {
+        key for key, entry in SCENARIOS.items()
+        if entry.get("support_scope") == "confirmed_deferred"
+    }
+    fixture_scenarios = {
+        scenario
+        for item in fixture["confirmed_deferred"]
+        for scenario in item.get("scenarios", [])
+    }
+    assert deferred == fixture_scenarios
+    assert len(deferred) == 18
+    for item in fixture["confirmed_deferred"]:
+        assert item["status"] == "confirmed_deferred"
+        assert item["id"] in decision_text
+        assert item["reason"].strip() and item["reverify"].strip()
+        for scenario in item.get("scenarios", []):
+            assert scenario in deferred
+            assert scenario in decision_text
+            entry = SCENARIOS[scenario]
+            assert entry["deferral_ids"] and item["id"] in entry["deferral_ids"]
+            assert entry["missing_environment"]
+    # 支持范围内的场景必须是整体通过或纯本地通过，不能有未分类未验/失败。
+    for key, entry in SCENARIOS.items():
+        if key in deferred:
+            continue
+        assert entry.get("support_scope", "supported_required") == "supported_required", key
+        assert entry.get("overall_status") == "passed" or not entry.get("missing_environment"), key
+    host_ids = {item["id"] for item in fixture["supported"]["host_platforms"]}
+    assert {"macos-14-plus", "ubuntu-2404"} <= host_ids
+    assert fixture["supported"]["public_outlet"]["mode"] == "loopback"
+    assert "direct" in fixture["supported"]["public_outlet"]["note"]
+    assert "WSL2 NAT/mirrored" in fixture["unverified_platforms"]
+    assert "真实公网 direct 直连" in fixture["unverified_platforms"]
+
+    release = Path("docs/release-checklist.md").read_text(encoding="utf-8")
+    acceptance = Path("docs/acceptance-checklist.md").read_text(encoding="utf-8")
+    assert "first-release-scope.json" in release
+    assert "first-release-scope.json" in acceptance

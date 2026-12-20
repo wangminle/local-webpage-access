@@ -35,6 +35,8 @@ description: >-
 ```bash
 lwa import --from-dir /abs/path/to/my-site
 lwa import --from-dir /abs/path/to/my-site --name "My App" --path-alias myapp
+# 可选：指定私网可见范围（local|lan|tailscale|lan+tailscale，拒绝 public；新工作区默认仅本机回环）
+lwa import --from-dir /abs/path/to/my-site --visibility lan
 ```
 
 导入后：`sourceKind=folder`，`sourceDirPath` 为关联绝对路径；内容在 `apps/<id>/current/`。
@@ -46,11 +48,12 @@ lwa import --from-dir /abs/path/to/my-site --name "My App" --path-alias myapp
 lwa import --from-dir /abs/path/to/my-site --update <instance-id>
 
 # folder 实例更换关联目录（V0.9.1 / issue #45）：保留 id / 端口 / 别名 / data/
+# 若该实例已公开发布，换源/换目录时还须追加 --confirm-continue-public
 lwa import --from-dir /abs/path/to/new-site --update <instance-id> --allow-source-change
 lwa import --from-dir /abs/path/to/new-site --update <instance-id> --dry-run
 
 # zip/git 实例原地切换为 folder 源（V0.8.12 / issue #28，「换源不换实例」：
-# 保留实例 id / hostPort / 路径别名 / data/，仅覆盖 current/ 并登记新源身份）
+# 保留实例 id / hostPort / 路径别名 / data/，仅覆盖 current/ 并登记新源身份；公开实例须加 --confirm-continue-public）
 lwa import --from-dir /abs/path/to/my-site --update <instance-id>
 ```
 

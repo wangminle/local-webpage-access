@@ -1,0 +1,47 @@
+{
+  "scenario": "X12",
+  "result": "passed",
+  "environment": "真实外部 Caddy 实例与真实浏览器",
+  "observer": "独立虚拟环境与两套临时 Caddy，配置、管理端口、进程和数据目录独立，系统 Chrome",
+  "expected": "外部 Caddy 与工作区 Caddy 配置/进程/admin/数据目录隔离；工作区发布/重载/重启/停止不修改外部 Caddy；外部重载不修改 LWA 授权；真实浏览器验证对照站点与管理页",
+  "actual": "外部服务运行时离线安装 LWA 0.10.11，初始化后升级至当前 0.10.12。临时管理端口冲突被拒绝，释放后启动成功。外部进程与配置摘要不变。停用与恢复期间代理返回 200、502、200，对照站保持正常。反向重载后工作区授权和运行配置未变，Chrome 两个页面均为 200。",
+  "version": "V0.10.12",
+  "executedAt": "2026-12-20T15:47:13.899972+00:00",
+  "details": {
+    "checks": [
+      {
+        "name": "install_with_external_caddy",
+        "result": "passed"
+      },
+      {
+        "name": "upgrade_preserves_external",
+        "result": "passed"
+      },
+      {
+        "name": "conflict_rejected_and_recovered",
+        "result": "passed"
+      }
+    ],
+    "observed": {
+      "install": "0.10.11",
+      "upgrade": "0.10.12",
+      "conflict_rejected": true,
+      "recovered": true,
+      "external_unchanged": true,
+      "external_health": [
+        200,
+        200
+      ],
+      "proxy_cycle": [
+        200,
+        502,
+        200
+      ],
+      "chrome": [
+        200,
+        200
+      ],
+      "reverse_reload_preserved": true
+    }
+  }
+}

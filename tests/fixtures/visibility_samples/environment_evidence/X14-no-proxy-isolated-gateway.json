@@ -1,0 +1,44 @@
+{
+  "scenario": "X14",
+  "result": "passed",
+  "environment": "真实无代理隔离网关运行观察",
+  "observer": "临时 LWA、两个静态样本、临时外部 Caddy 和 CLI Python 审计钩子",
+  "expected": "无上层代理/无外部域名的隔离环境可直接启用 direct 与 loopback 两种方式，不依赖代理探测、第三方配置或外部域名；依赖清单与运行观察可核实；重启/切换不改变授权边界",
+  "actual": "无代理、无域名、无代理环境变量时启用出口，direct 绑定本机非回环组网地址，loopback 绑定回环。两个入口内容均正确。启停临时外部代理前后，两实例授权、运行配置、监听与响应一致。记录 CLI 的连接、子进程及外部配置文件打开事件，未访问测试代理管理端口或读取其配置。此项未验证公网可达性。",
+  "version": "V0.10.12",
+  "executedAt": "2026-12-20T15:47:13.900432+00:00",
+  "details": {
+    "checks": [
+      {
+        "name": "dependency_calls_recorded",
+        "result": "passed"
+      },
+      {
+        "name": "proxy_stop_preserves_authorization_and_listeners",
+        "result": "passed"
+      }
+    ],
+    "observed": {
+      "no_proxy": true,
+      "static_status": [
+        200,
+        200
+      ],
+      "scope": "LWA CLI python audit hook",
+      "calls": {
+        "connect": 84,
+        "exec": 96
+      },
+      "tools": [
+        "caddy",
+        "ifconfig",
+        "lsof",
+        "networksetup",
+        "ps"
+      ],
+      "external_config_reads": 0,
+      "external_admin_connections": 0,
+      "unchanged_after_stop": true
+    }
+  }
+}

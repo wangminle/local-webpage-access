@@ -3539,6 +3539,9 @@ def check_gateway_tls(ws: Workspace, config: Config) -> CheckResult:
     tls_report = verify_tls_entries_report(
         ws, config, attempts=2, timeout=2.0, retry_delay=0.5
     )
+    for warning in tls_report.get("warnings") or []:
+        notes.append(f"网关 TLS 非阻断告警：{warning}")
+        worst = _worse(worst, STATUS_WARN)
     local_mgmt = tls_report.get("localManagement") or {}
     local_mgmt_errors = [str(item) for item in (local_mgmt.get("errors") or [])]
     if local_mgmt.get("status") == "ok" and not local_mgmt_errors:
@@ -3564,9 +3567,18 @@ def check_gateway_tls(ws: Workspace, config: Config) -> CheckResult:
                 urls = ", ".join(
                     str(item.get("url"))
                     for item in section.get("targets") or []
-                    if item.get("url")
+                    if item.get("ok") is True and item.get("url")
                 )
                 notes.append(f"{label}验证通过（{urls}）")
+            elif section_status == "warning":
+                ok_urls = ", ".join(
+                    str(item.get("url"))
+                    for item in section.get("targets") or []
+                    if item.get("ok") is True and item.get("url")
+                )
+                suffix = f"（已通过：{ok_urls}）" if ok_urls else ""
+                notes.append(f"{label}部分入口未完成核实（非阻断告警，不记为验证通过）{suffix}")
+                worst = _worse(worst, STATUS_WARN)
             elif section_status == "skipped":
                 detail = str(section.get("detail") or "").strip()
                 notes.append(f"{label}检查跳过：{detail or '未生成对应 HTTPS 入口'}")

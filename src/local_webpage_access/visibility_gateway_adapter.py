@@ -68,16 +68,23 @@ class StaticVisibilityGateway:
             else:
                 # 目标策略没有公网授权时必须显式清空，不能退回保留旧公网授权。
                 override_public = None
+            compile_kwargs: dict[str, Any] = {
+                "override_instance_id": plan.get("instance_id"),
+                "override_private": list(target.get("private") or []),
+                "override_public": override_public,
+                "override_route_version": int(plan.get("route_version") or 0),
+                "override_alias": plan.get("alias"),
+            }
+            # 目标策略未显式给出 lanNetworks（None）时必须沿用已持久化的实例
+            # LAN 网段；传 None 会被编译器当作“覆盖为空并回退自动探测网段”，
+            # 导致发布公网/撤回阶段把既有 LAN allowed_sources 改窄或放大。
+            if target.get("lanNetworks") is not None:
+                compile_kwargs["override_lan_networks"] = target.get("lanNetworks")
             return compile_workspace_routes_from_state(
                 self.ws,
                 self.config,
                 reg,
-                override_instance_id=plan.get("instance_id"),
-                override_private=list(target.get("private") or []),
-                override_public=override_public,
-                override_lan_networks=target.get("lanNetworks"),
-                override_route_version=int(plan.get("route_version") or 0),
-                override_alias=plan.get("alias"),
+                **compile_kwargs,
             )
         finally:
             reg.close()

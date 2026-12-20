@@ -1,0 +1,43 @@
+{
+  "scenario": "A01",
+  "result": "passed",
+  "environment": "真实 LAN 设备、独立 Tailscale 设备、公网观察点",
+  "observer": "host-a 临时 LWA 工作区 ws（manager 127.0.0.1:27900，management.scope=local）；client-lan LAN 客户端；client-ts-a 与 client-ts-b Tailscale/公网观察点；本机 lsof/curl",
+  "expected": "新工作区默认管理面仅监听回环 127.0.0.1:27900；LAN、Tailscale 与公网观察点均无法访问管理端口",
+  "actual": "本机 http://127.0.0.1:27900/api/health 返回 HTTP 200；lsof 仅见 127.0.0.1:27900 监听；client-lan 访问 LAN 192.0.2.1:27900 连接拒绝 rc=7；client-ts-a/client-ts-b 访问 Tailscale 100.64.0.1:27900 连接拒绝 rc=7；client-ts-a/client-ts-b 经公网出口访问家庭公网地址:27900 连接拒绝 rc=7；访问快照 management.scope=local、networks=[]、localRecoveryUrl=http://127.0.0.1:27900/。",
+  "version": "V0.10.12",
+  "executedAt": "2026-12-20T08:11:05+08:00",
+  "details": {
+    "checks": [
+      {
+        "name": "local_health_loopback",
+        "http": 200
+      },
+      {
+        "name": "listener",
+        "bind": "127.0.0.1:27900"
+      },
+      {
+        "name": "client-lan_to_lan_mgmt",
+        "curl_rc": 7
+      },
+      {
+        "name": "client-ts-a_to_tailscale_mgmt",
+        "curl_rc": 7
+      },
+      {
+        "name": "client-ts-b_to_tailscale_mgmt",
+        "curl_rc": 7
+      },
+      {
+        "name": "client-ts-a_to_public_egress_mgmt",
+        "curl_rc": 7
+      },
+      {
+        "name": "client-ts-b_to_public_egress_mgmt",
+        "curl_rc": 7
+      }
+    ],
+    "production_untouched": true
+  }
+}

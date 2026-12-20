@@ -1,6 +1,6 @@
 # Agent 接入指南（Agent Guide）
 
-> **状态：本文描述 V0.10.12 当前实际可用的接入方式。**
+> **状态：本文描述 V0.10.13 当前实际可用的接入方式。**
 > V0.8.18 起提供 **M1 本机协作通道**：Agent 专用 HTTP API `GET/POST /api/agent/v1/*`（仅本机回环）、stdio MCP 适配器 `lwa mcp`、接入引导 `lwa agent connection-info`（见[第 9 节](#9-agent-专用通道m1-本机已落地)）。远程/LAN Agent 通道（M2）仍处规划阶段。管理页另有公开发现入口 `GET /llms.txt`、`GET /agent-info.json` 与 `GET /agent-guide`（即本指南精简版），可用来自动确认目标运行的是 LWA。
 
 **读者：** 代表用户操作 LWA 的 LLM Agent（本机或局域网），以及配置、监督这些 Agent 的人。
@@ -118,7 +118,7 @@
 6. **记下身份。** 记录实例 id、访问 URL、`lwa versions <id>` 里的版本。更新用 `lwa import ... --update <id>`，保留 id 和 `data/`。
 7. **MCP / API 导入本机目录。** 现网 `agent.allowedSourceRoots` 为空时，`server_directory` 会被拒绝。先让管理员配置允许的源码根，不要自行放宽。MCP 适合要幂等和 revision 的自动化；同机一次性部署用 CLI 即可。
 
-常用命令（完整参考见 README「命令参考」）：
+常用命令（完整参考见 [命令参考](cli-reference.md)）：
 
 ```bash
 lwa status                        # 实例与各服务状态总览
@@ -229,7 +229,7 @@ lwa configure <id> --build-env K=V  # 实例级构建环境变量
 - [operations-playbook.md](operations-playbook.md)——日常运维手册
 - CLI 操作可在任意目录执行：`lwa --workspace <工作区根> <命令>`（或先 `lwa workspace use <工作区根>` 设默认；优先级为显式 `--workspace` > 当前目录向上发现 > `LWA_WORKSPACE` > 保存的默认值，V0.9.7）。
 - [runtime-workspace.md](runtime-workspace.md)——工作区目录与端口结构
-- README「命令参考」——CLI 全量命令
+- [命令参考](cli-reference.md)——CLI 全量命令
 
 ## 可见范围：Agent/MCP 只读优先
 

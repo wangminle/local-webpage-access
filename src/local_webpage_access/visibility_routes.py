@@ -752,7 +752,7 @@ def render_alias_rules(
         instance_id=instance_id, instance_identity=instance_identity
     )
     if route_identity:
-        identity_lines.append(f"header X-LWA-Route-Marker {route_identity}")
+        identity_lines.append(f"header >X-LWA-Route-Marker {route_identity}")
     identity = "".join(f"\t{line}\n" for line in identity_lines)
     return (
         f"handle_path /{alias}/* {{\n"
@@ -999,7 +999,7 @@ def _render_static_directives(
     lines.extend(rate_limit_block)
     header_lines = list(_SECURITY_HEADER_LINES)
     if entry.entry_id:
-        header_lines.append(f"\t\tX-LWA-Route-Marker {route_probe_identity(entry)}")
+        header_lines.append(f"\t\t>X-LWA-Route-Marker {route_probe_identity(entry)}")
     lines.append("\theader {")
     lines.extend(header_lines)
     lines.append("\t}")
@@ -1086,7 +1086,7 @@ def _render_group(
         inner.append(
             [
                 "handle {",
-                f"\theader X-LWA-Route-Marker {route_probe_identity(first)}",
+                f"\theader >X-LWA-Route-Marker {route_probe_identity(first)}",
                 f"\treverse_proxy 127.0.0.1:{upstream_port}",
                 "}",
             ]
@@ -1132,7 +1132,7 @@ def _render_group(
             )
             proxy_block.extend(
                 [
-                    f"\theader X-LWA-Route-Marker {route_probe_identity(entry)}",
+                    f"\theader >X-LWA-Route-Marker {route_probe_identity(entry)}",
                     f"\treverse_proxy {entry.upstream_host}:{entry.upstream_port}",
                     "}",
                 ]
@@ -1220,7 +1220,7 @@ def _render_group(
                 '\t\theader Authorization "LwaProbe *"',
                 "\t}",
                 "\thandle @lwa_self_health {",
-                f"\t\theader X-LWA-Route-Marker {route_probe_identity(first)}",
+                f"\t\theader >X-LWA-Route-Marker {route_probe_identity(first)}",
                 f"\t\treverse_proxy 127.0.0.1:{first.upstream_port}",
                 "\t}",
             ])

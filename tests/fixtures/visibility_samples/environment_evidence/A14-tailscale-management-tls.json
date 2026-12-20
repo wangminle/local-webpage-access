@@ -1,0 +1,39 @@
+{
+  "scenario": "A14",
+  "result": "passed",
+  "environment": "真实 Tailscale 设备与不信任 CA 客户端",
+  "observer": "临时 LWA 内部 HTTPS 与独立 Tailscale 客户端，临时根 CA 仅在客户端内存使用",
+  "expected": "管理面仅 Tailscale（HTTPS internal CA）远程可访问；带导出根 CA 的授权设备验证通过；不信任 CA 的 curl 与浏览器被拒绝；普通 LAN 客户端无法访问；本机回环恢复通道仍可管理",
+  "actual": "GET /api/instances 有效令牌、无令牌、错误令牌分别为 200、401、401。未信任 CA 时证书验证失败。POST /api/visibility/outlet/preview 使用有效令牌，同源为 200，异源为 403。关闭网关后回环管理仍可达。",
+  "version": "V0.10.12",
+  "executedAt": "2026-12-20T15:44:16.938491+00:00",
+  "details": {
+    "checks": [
+      {
+        "name": "valid_token",
+        "result": "passed"
+      },
+      {
+        "name": "missing_token_rejected",
+        "result": "passed"
+      },
+      {
+        "name": "invalid_token_rejected",
+        "result": "passed"
+      },
+      {
+        "name": "management_write_source_validated",
+        "result": "passed"
+      }
+    ],
+    "observed": {
+      "valid_token": 200,
+      "missing_token_rejected": 401,
+      "invalid_token_rejected": 401,
+      "untrusted_ca": "CA_REJECTED",
+      "write_allowed": 200,
+      "write_rejected": 403,
+      "local_recovery": 200
+    }
+  }
+}

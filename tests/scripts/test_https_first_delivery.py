@@ -967,6 +967,8 @@ def test_missing_openssl_falls_back_to_tls_internal_with_warning(
 ) -> None:
     _wsl_nat(monkeypatch)
     monkeypatch.setattr("local_webpage_access.static_gateway._openssl_binary", lambda: None)
+    # 管理页/CLI 可先初始化独立日志，确保本测试的告警也传给 pytest 的捕获器。
+    monkeypatch.setattr(logging.getLogger("local_webpage_access"), "propagate", True)
     with caplog.at_level(logging.WARNING, logger="local_webpage_access"):
         text = _render(workspace)
     assert text.count("\ttls internal") == 2, "签不出多 SAN 证书时退回旧行为，不让网关起不来"
@@ -986,6 +988,8 @@ def test_signing_failure_falls_back_without_partial_files(
     monkeypatch.setattr(
         "local_webpage_access.static_gateway._openssl_binary", lambda: str(fake)
     )
+    # 管理页/CLI 可先初始化独立日志，确保本测试的告警也传给 pytest 的捕获器。
+    monkeypatch.setattr(logging.getLogger("local_webpage_access"), "propagate", True)
     with caplog.at_level(logging.WARNING, logger="local_webpage_access"):
         text = _render(workspace)
     assert text.count("\ttls internal") == 2

@@ -425,7 +425,7 @@ lwa list
 | 实例 | 快照中的 ID 均为 running；直连 hostPort / 别名入口 200 |
 | 容器挂载 | `docker inspect … Mounts` 的 Source 均在 `$NEW/apps/.../data` |
 | 业务数据 | 如 SQLite 用户数、登录接口与迁前一致 |
-| Caddy | 主配置与 import **无 OLD**；`:8080` / admin `:2019` 符合预期 |
+| Caddy | 主配置与 import **无 OLD**；工作区入口端口与 admin（`run/admin-port`，旧工作区兼容 `:2019`）符合预期 |
 | pageviews | 各实例 hits ≥ 迁前基线且**未异常翻倍**（升级 BUG-383 后应接近相等） |
 | 残留扫描 | `grep -R -F "$OLD" --include='*.json' --include='Caddyfile' --include='*.conf' .` 运行配置为空；日志旧行可忽略 |
 | 能力 | Full：`overall=ready`（必要时刷新 capability 缓存） |
