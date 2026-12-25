@@ -1523,6 +1523,7 @@ def _build_instance_materials(
     applied_plan: RoutePlan | None,
     reservations: list[dict[str, Any]],
     operations: list[dict[str, Any]],
+    reservations_unavailable: bool = False,
 ) -> dict[str, Any]:
     active_grants = [
         g
@@ -1629,7 +1630,7 @@ def _build_instance_materials(
     }
     foreign_public_endpoints: set[tuple[str, int]] = set()
     reused_endpoints: set[tuple[str, int]] = set()
-    if manifest_plan is not None:
+    if manifest_plan is not None and not reservations_unavailable:
         for route in manifest_plan.routes:
             if route.scope != "public":
                 continue
@@ -1823,6 +1824,7 @@ def _build_instance_materials(
         "reusedEndpoints": sorted(reused_endpoints),
         "hasPublicHistory": has_public_history,
         "reservations": instance_reservations,
+        "reservationsUnavailable": reservations_unavailable,
         "unfinished": unfinished,
         "identityOperations": identity_ops,
     }
@@ -1986,8 +1988,11 @@ def _instance_snapshot_from_materials(
     workspace_root: str | None = None,
     required_listener_evidence: dict[str, Any],
     operations_unavailable: bool,
+    reservations_unavailable: bool | None = None,
     default_lan_networks: list[str] | None = None,
 ) -> dict[str, Any]:
+    if reservations_unavailable is None:
+        reservations_unavailable = bool(materials.get("reservationsUnavailable"))
     instance_id = materials["instanceId"]
     identity = materials["identity"]
     state = materials["state"]
@@ -2194,6 +2199,7 @@ def _instance_snapshot_from_materials(
                 not unknown_endpoints
                 and not unfinished
                 and not operations_unavailable
+                and not reservations_unavailable
                 and listener_evidence.get("available")
                 and runtime_evidence.get("status") not in ("unknown", "not_configured")
                 and not any(
@@ -2209,13 +2215,14 @@ def _instance_snapshot_from_materials(
                 status = "retracted_pending"
                 reason = "实例可见范围身份处于撤回待确认态，旧公网入口未确认清理"
                 possibly_public = True
-            elif unfinished or operations_unavailable:
+            elif unfinished or operations_unavailable or reservations_unavailable:
                 status = "retracted_pending"
-                reason = (
-                    "撤回记录尚未核实完成，或存在未完成操作"
-                    if unfinished
-                    else "操作记录读取失败，无法确认撤回已完成"
-                )
+                if unfinished:
+                    reason = "撤回记录尚未核实完成，或存在未完成操作"
+                elif reservations_unavailable:
+                    reason = "资源保留记录读取失败，无法确认旧公网保留已释放"
+                else:
+                    reason = "操作记录读取失败，无法确认撤回已完成"
                 possibly_public = True
             elif (
                 unknown_endpoints
@@ -2703,20 +2710,25 @@ def instance_visibility_snapshot(
     if state is None:
         return _unmanaged_snapshot(instance_id, host_port)
     identity = state["identity"]
+    # 读取完整授权历史（含其他实例的 active 公网授权），以便单实例快照也能
+    # 核实被新实例合法复用的端点。
     try:
-        grants_history = list_grants(
-            registry, instance_id=instance_id, include_revoked=True
-        )
+        grants_history = list_grants(registry, include_revoked=True)
     except Exception:  # noqa: BLE001
-        grants_history = list_grants(registry, instance_id=instance_id)
+        try:
+            grants_history = list_grants(registry)
+        except Exception:  # noqa: BLE001
+            grants_history = list_grants(registry, instance_id=instance_id)
+    reservations_error: str | None = None
     try:
         reservations = [
             r
             for r in active_reservations(registry)
             if r.get("instance_id") == instance_id or r.get("instance_identity") == identity
         ]
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         reservations = []
+        reservations_error = str(exc) or type(exc).__name__
     operations, _, operations_error = _load_operation_history(registry, instance_id=instance_id)
     plan = manifest_plan if isinstance(manifest_plan, RoutePlan) else None
     applied_plan = _plan_from_dict((apply_state or {}).get("applied_plan"))
@@ -2729,6 +2741,7 @@ def instance_visibility_snapshot(
         applied_plan=applied_plan,
         reservations=reservations,
         operations=operations,
+        reservations_unavailable=reservations_error is not None,
     )
     if gateway_running is None and workspace is not None and config is not None:
         detected, _loader = _detect_gateway_state(workspace, config)
@@ -2777,6 +2790,7 @@ def instance_visibility_snapshot(
             else listener_evidence
         ),
         operations_unavailable=operations_error is not None,
+        reservations_unavailable=reservations_error is not None,
         default_lan_networks=_effective_default_lan_networks(config),
     )
 
@@ -2862,10 +2876,12 @@ def collect_visibility_snapshot(
             except Exception:  # noqa: BLE001
                 all_grants = []
     reservations_all: list[dict[str, Any]] = []
+    reservations_error: str | None = None
     if registry is not None:
         try:
             reservations_all = active_reservations(registry)
         except Exception as exc:  # noqa: BLE001
+            reservations_error = str(exc) or type(exc).__name__
             notes.append(f"无法读取资源保留记录：{exc}")
     operations_all: list[dict[str, Any]] = []
     unfinished_all: list[dict[str, Any]] = []
@@ -2930,6 +2946,7 @@ def collect_visibility_snapshot(
             applied_plan=applied_plan,
             reservations=reservations_all,
             operations=instance_operations,
+            reservations_unavailable=reservations_error is not None,
         )
 
     # W08：枚举身份墓碑之外的孤儿公开路由/保留记录（例如同名重建后残留
@@ -3187,6 +3204,7 @@ def collect_visibility_snapshot(
             apply_state=apply_state,
             runtime_evidence=runtime_evidence,
             operations_unavailable=operations_error is not None,
+            reservations_unavailable=reservations_error is not None,
             listener_evidence=listener_evidence,
             host_port=host_port_value,
             host_port_evidence=host_port_evidence,
@@ -3384,6 +3402,10 @@ def collect_visibility_snapshot(
             }
             for r in reservations_all
         ],
+        "reservationsStatus": {
+            "status": "unavailable" if reservations_error is not None else "ok",
+            "error": _redact_text(reservations_error, workspace_root) if reservations_error is not None else None,
+        },
         "unfinishedOperations": [
             op.get("operation_id") for op in unfinished_all
         ],
@@ -3766,56 +3788,64 @@ def visibility_doctor_checks(
                 "warn" if unfinished else "ok",
                 f"{len(unfinished)} 个未完成/运行中操作",
             )
-        try:
-            reservations = snapshot.get("reservations") or []
-            instances_by_identity = {
-                str(entry.get("instanceIdentity")): entry
-                for entry in (snapshot.get("instances") or {}).values()
-                if isinstance(entry, dict) and entry.get("instanceIdentity")
-            }
-            abnormal_reservations: list[dict[str, Any]] = []
-            for reservation in reservations:
-                if not isinstance(reservation, dict):
-                    continue
-                purpose = str(reservation.get("purpose") or "")
-                ident = str(reservation.get("instanceIdentity") or "")
-                entry = instances_by_identity.get(ident) if ident else None
-                healthy = bool(
-                    entry
-                    and entry.get("managed")
-                    and not entry.get("orphan")
-                    and str(entry.get("identityState") or "active") == "active"
-                )
-                if healthy and purpose == "public":
-                    public = (entry.get("authorized") or {}).get("public") or {}
+        reservations_status = snapshot.get("reservationsStatus") or {}
+        if reservations_status.get("status") == "unavailable":
+            add(
+                "reservations",
+                "unknown",
+                f"无法读取保留记录：{reservations_status.get('error')}",
+            )
+        else:
+            try:
+                reservations = snapshot.get("reservations") or []
+                instances_by_identity = {
+                    str(entry.get("instanceIdentity")): entry
+                    for entry in (snapshot.get("instances") or {}).values()
+                    if isinstance(entry, dict) and entry.get("instanceIdentity")
+                }
+                abnormal_reservations: list[dict[str, Any]] = []
+                for reservation in reservations:
+                    if not isinstance(reservation, dict):
+                        continue
+                    purpose = str(reservation.get("purpose") or "")
+                    ident = str(reservation.get("instanceIdentity") or "")
+                    entry = instances_by_identity.get(ident) if ident else None
                     healthy = bool(
-                        public
-                        and public.get("listenPort") == reservation.get("port")
-                        and str(public.get("listenHost") or "")
-                        == str(reservation.get("listenHost") or "")
+                        entry
+                        and entry.get("managed")
+                        and not entry.get("orphan")
+                        and str(entry.get("identityState") or "active") == "active"
                     )
-                if not healthy:
-                    abnormal_reservations.append(reservation)
-            if abnormal_reservations:
-                ports = ", ".join(
-                    sorted(
-                        {
-                            str(r.get("port"))
-                            for r in abnormal_reservations
-                            if r.get("port") is not None
-                        }
+                    if healthy and purpose == "public":
+                        public = (entry.get("authorized") or {}).get("public") or {}
+                        healthy = bool(
+                            public
+                            and public.get("listenPort") == reservation.get("port")
+                            and str(public.get("listenHost") or "")
+                            == str(reservation.get("listenHost") or "")
+                        )
+                    if not healthy:
+                        abnormal_reservations.append(reservation)
+                if abnormal_reservations:
+                    ports = ", ".join(
+                        sorted(
+                            {
+                                str(r.get("port"))
+                                for r in abnormal_reservations
+                                if r.get("port") is not None
+                            }
+                        )
                     )
-                )
-                add(
-                    "reservations",
-                    "warn",
-                    f"{len(reservations)} 条资源保留，其中 {len(abnormal_reservations)} 条"
-                    f"孤儿/撤回未完成/异常保留：{ports}",
-                )
-            else:
-                add("reservations", "ok", f"{len(reservations)} 条资源保留均对应有效授权")
-        except Exception as exc:  # noqa: BLE001
-            add("reservations", "unknown", f"无法读取保留记录：{exc}")
+                    add(
+                        "reservations",
+                        "warn",
+                        f"{len(reservations)} 条资源保留，其中 {len(abnormal_reservations)} 条"
+                        f"孤儿/撤回未完成/异常保留：{ports}",
+                    )
+                else:
+                    add("reservations", "ok", f"{len(reservations)} 条资源保留均对应有效授权")
+            except Exception as exc:  # noqa: BLE001
+                add("reservations", "unknown", f"无法读取保留记录：{exc}")
     platform_checks = snapshot.get("platformChecks") or {}
     if docker_checker is not None:
         docker_result = platform_checks.get("docker")

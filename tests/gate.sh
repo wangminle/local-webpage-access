@@ -116,6 +116,12 @@ run_step() {
 }
 
 # ---- pytest 并行参数 -----------------------------------------------------------
+_ARCHIVED_NODE="tests/scripts/test_visibility_acceptance.py::test_archived_acceptance_checkpoint_is_current_and_traceable"
+_SERIAL_NODES=(
+    "tests/scripts/test_visibility_acceptance.py::test_acceptance_scenario_evidence_actually_passes_this_run"
+    "tests/scripts/test_visibility_acceptance.py::test_acceptance_checkpoint_is_current_and_traceable"
+    "$_ARCHIVED_NODE"
+)
 PYTEST_PAR=()
 PYTEST_SERIAL_EVIDENCE=()
 JOBS="${LWA_GATE_JOBS:-5}"
@@ -125,17 +131,9 @@ if [[ "$JOBS" != "0" && "$JOBS" != "1" ]]; then
         echo "gate: pytest 并行 = -n $JOBS --dist loadgroup（LWA_GATE_JOBS=1 可强制串行）"
         # 这三条用例会在子进程重跑全部 W12 证据节点（含真实浏览器/固定端口），
         # 并行阶段统一排除（避免与外层 worker 重叠）；无过滤参数时并行结束后自动串行补跑。
-        _SERIAL_NODES=(
-            "tests/scripts/test_visibility_acceptance.py::test_acceptance_scenario_evidence_actually_passes_this_run"
-            "tests/scripts/test_visibility_acceptance.py::test_acceptance_checkpoint_is_current_and_traceable"
-            "tests/scripts/test_visibility_acceptance.py::test_archived_acceptance_checkpoint_is_current_and_traceable"
-        )
         for _node in "${_SERIAL_NODES[@]}"; do
             PYTEST_PAR+=(--deselect "$_node")
         done
-        if [[ $# -eq 0 ]]; then
-            PYTEST_SERIAL_EVIDENCE=("${_SERIAL_NODES[@]}")
-        fi
     else
         echo "gate: 未安装 pytest-xdist —— pytest 串行执行（uv sync --extra dev 可启用并行）"
     fi
@@ -143,15 +141,57 @@ else
     echo "gate: pytest 串行（LWA_GATE_JOBS=${JOBS}）"
 fi
 
+
+# 显式指定的归档不受 -k、-m、路径或 xdist 可用性影响。收集模式不执行验收。
+_HAS_TEST_FILTER=0
+_COLLECT_ONLY=0
+_SKIP_NEXT=0
+for _arg in "$@"; do
+    if [[ $_SKIP_NEXT -eq 1 ]]; then
+        _SKIP_NEXT=0
+        continue
+    fi
+    case "$_arg" in
+        -k|-m|--lf|--last-failed|--sw|--stepwise|--deselect|--deselect=*|--ignore|--ignore=*|--ignore-glob|--ignore-glob=*)
+            _HAS_TEST_FILTER=1
+            if [[ "$_arg" == "-k" || "$_arg" == "-m" ]]; then
+                _SKIP_NEXT=1
+            fi
+            ;;
+        -k*|-m*)
+            _HAS_TEST_FILTER=1
+            ;;
+        --co|--collect-only)
+            _COLLECT_ONLY=1
+            _HAS_TEST_FILTER=1
+            ;;
+        -p|-o|-r|-c|--tb|--maxfail|--durations|--capture|--show-capture|--color|--basetemp|--junitxml|--log-level|--override-ini|--rootdir|--confcutdir)
+            _SKIP_NEXT=1
+            ;;
+        -*)
+            ;;
+        *)
+            _HAS_TEST_FILTER=1
+            ;;
+    esac
+done
+if [[ $_COLLECT_ONLY -eq 0 ]]; then
+    if [[ ${#PYTEST_PAR[@]} -gt 0 && $_HAS_TEST_FILTER -eq 0 ]]; then
+        PYTEST_SERIAL_EVIDENCE=("${_SERIAL_NODES[@]}")
+    elif [[ ${LWA_W12_CHECKPOINT+x} == x && ( $_HAS_TEST_FILTER -eq 1 || -n "${PYTEST_ADDOPTS:-}" ) ]]; then
+        PYTEST_SERIAL_EVIDENCE=("$_ARCHIVED_NODE")
+    fi
+fi
+
 run_step "ruff" "${PY[@]}" -m ruff check src tests
 # Bash 3.2 在 set -u + LC_ALL=C 下展开空数组会报 unbound variable；按是否有参数分支调用。
 if [[ ${#PYTEST_PAR[@]} -gt 0 ]]; then
     run_step "pytest" env LC_ALL=C LANG=C "${PY[@]}" -m pytest "${PYTEST_PAR[@]}" "$@"
-    if [[ ${#PYTEST_SERIAL_EVIDENCE[@]} -gt 0 ]]; then
-        run_step "pytest-acceptance-serial" env LC_ALL=C LANG=C "${PY[@]}" -m pytest -p no:xdist "${PYTEST_SERIAL_EVIDENCE[@]}"
-    fi
 else
     run_step "pytest" env LC_ALL=C LANG=C "${PY[@]}" -m pytest "$@"
+fi
+if [[ ${#PYTEST_SERIAL_EVIDENCE[@]} -gt 0 ]]; then
+    run_step "pytest-acceptance-serial" env PYTEST_ADDOPTS= LC_ALL=C LANG=C "${PY[@]}" -m pytest -p no:xdist "${PYTEST_SERIAL_EVIDENCE[@]}"
 fi
 run_step "diff-check(工作区)" git diff --check
 run_step "diff-check(暂存区)" git diff --cached --check

@@ -6,50 +6,162 @@ from collections.abc import Mapping
 import ipaddress
 import json
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from local_webpage_access.redaction import redact_payload, redact_text
+from local_webpage_access.redaction import redact_text
 
-_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
-_ACCOUNT_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-_MDNS_HOST_RE = re.compile(r"\b[A-Za-z0-9][A-Za-z0-9-]*(?:\.[A-Za-z0-9-]+)*\.local\b")
-_PROCESS_RE = re.compile(r"(?i)\b(?:pid|process(?:es)?)\s*[:#]?\s*\d+\b")
+_IPV4_RE = re.compile(r"(?<![0-9A-Za-z.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9A-Za-z]|\.[0-9A-Za-z])")
+_ACCOUNT_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9])"
+)
+_MDNS_HOST_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9-])[A-Za-z0-9][A-Za-z0-9-]*(?:\.[A-Za-z0-9-]+)*\.local(?![A-Za-z0-9-]|\.[A-Za-z0-9-])"
+)
+_PROCESS_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(?:pid|process(?:es)?)\s*[:#]?\s*\d+(?![0-9A-Za-z_])"
+)
 _PRODUCTION_PROCESS_RE = re.compile(r"生产进程(?!(?:信息已脱敏))(?:\s+\d+(?:/\d+)*)?")
 _TAILSCALE_V6_RE = re.compile(
-    r"\bfd7a:115c:a1e0:[0-9a-fA-F:]*[0-9a-fA-F]\b"
+    r"(?i)(?<![0-9a-f:])fd7a:115c:a1e0:[0-9a-f:]*[0-9a-f](?![0-9a-f:])"
 )
+_CREDENTIAL_KEY_RE = re.compile(
+    r"(?i)^(?:"
+    r"(?:access|refresh|id|auth|api|bearer|session|csrf|manager|management|agent|client|x[-_]auth|x[-_]lwa(?:[-_](?:agent|manager))?|user|admin)[-_ ]?token|"
+    r"token|"
+    r"password|passwd|pwd|passphrase|"
+    r"(?:client[-_ ]?|api[-_ ]?|app[-_ ]?)?secret|"
+    r"(?:api|x[-_]api|access|secret|private|signing)[-_ ]?key|apikey|"
+    r"(?:proxy[-_ ]?)?authorization|signature|sig|"
+    r"(?:set[-_ ])?cookie|"
+    r"credentials?"
+    r")$"
+)
+_DOC_PRIVATE_NET = ipaddress.IPv4Network("192.0.2.0/24")
+_DOC_PUBLIC_NET = ipaddress.IPv4Network("203.0.113.0/24")
+_TAILSCALE_CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
+_PLACEHOLDER_TAILSCALE_NET = ipaddress.IPv4Network("100.64.0.0/24")
 
 
-def _replace_ipv4(value: str) -> str:
-    counters = {"private": 0, "tailscale": 0, "public": 0}
+@dataclass
+class _SanitizationState:
+    ipv4_map: dict[str, str] = field(default_factory=dict)
+    ipv6_map: dict[str, str] = field(default_factory=dict)
+    reserved_ipv4: set[str] = field(default_factory=set)
+    counters: dict[str, int] = field(
+        default_factory=lambda: {"private": 0, "tailscale": 0, "public": 0}
+    )
 
-    def replace(match: re.Match[str]) -> str:
-        raw = match.group(0)
+    def _allocate_ipv4(self, bucket: str, prefix: str) -> str:
+        while True:
+            self.counters[bucket] += 1
+            num = self.counters[bucket]
+            if num > 254:
+                raise ValueError(f"脱敏占位 IPv4 地址已耗尽：{bucket}")
+            candidate = f"{prefix}.{num}"
+            if candidate not in self.reserved_ipv4:
+                self.reserved_ipv4.add(candidate)
+                return candidate
+
+    def replace_ipv4(self, raw: str) -> str:
         if raw in {"0.0.0.0", "127.0.0.1", "255.255.255.255"}:
             return raw
         try:
             address = ipaddress.IPv4Address(raw)
         except ipaddress.AddressValueError:
             return raw
-        if address in ipaddress.IPv4Network("192.0.2.0/24"):
-            return raw
-        if address in ipaddress.IPv4Network("203.0.113.0/24"):
-            return raw
-        if address in ipaddress.IPv4Network("100.64.0.0/10"):
-            counters["tailscale"] += 1
-            return f"100.64.0.{counters['tailscale']}"
-        if address.is_private:
-            counters["private"] += 1
-            return f"192.0.2.{counters['private']}"
-        counters["public"] += 1
-        return f"203.0.113.{counters['public']}"
+        canonical = str(address)
+        if canonical in self.ipv4_map:
+            return self.ipv4_map[canonical]
+        if (
+            address in _DOC_PRIVATE_NET
+            or address in _DOC_PUBLIC_NET
+            or address in _PLACEHOLDER_TAILSCALE_NET
+        ):
+            self.reserved_ipv4.add(canonical)
+            self.ipv4_map[canonical] = canonical
+            return canonical
+        if address in _TAILSCALE_CGNAT_NET:
+            replacement = self._allocate_ipv4("tailscale", "100.64.0")
+        elif address.is_private:
+            replacement = self._allocate_ipv4("private", "192.0.2")
+        else:
+            replacement = self._allocate_ipv4("public", "203.0.113")
+        self.ipv4_map[canonical] = replacement
+        return replacement
 
-    return _IPV4_RE.sub(replace, value)
+    def replace_tailscale_v6(self, raw: str) -> str:
+        try:
+            canonical = ipaddress.IPv6Address(raw).compressed.lower()
+        except ipaddress.AddressValueError:
+            canonical = raw.lower()
+        if canonical in self.ipv6_map:
+            return self.ipv6_map[canonical]
+        suffix = 0x10 + len(self.ipv6_map)
+        replacement = f"fd7a:115c:a1e0::{suffix:x}"
+        self.ipv6_map[canonical] = replacement
+        return replacement
 
 
-def sanitize_environment_text(
+def _seed_reserved_placeholders(value: Any, state: _SanitizationState) -> None:
+    if isinstance(value, str):
+        for match in _IPV4_RE.finditer(value):
+            raw = match.group(0)
+            try:
+                address = ipaddress.IPv4Address(raw)
+            except ipaddress.AddressValueError:
+                continue
+            if (
+                address in _DOC_PRIVATE_NET
+                or address in _DOC_PUBLIC_NET
+                or address in _PLACEHOLDER_TAILSCALE_NET
+            ):
+                state.reserved_ipv4.add(str(address))
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _seed_reserved_placeholders(str(key), state)
+            _seed_reserved_placeholders(item, state)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _seed_reserved_placeholders(item, state)
+
+
+def _is_credential_key(key: Any) -> bool:
+    return bool(_CREDENTIAL_KEY_RE.match(str(key).strip()))
+
+
+def _mask_credential_value(
+    value: Any,
+    state: _SanitizationState,
+    *,
+    host_aliases: Mapping[str, str] | None = None,
+) -> Any:
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, (str, int, float)):
+        return "***"
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            new_key = _sanitize_text(str(key), state, host_aliases=host_aliases)
+            if new_key in out:
+                raise ValueError(f"脱敏后出现重复字典键：{new_key!r}")
+            out[new_key] = _mask_credential_value(
+                item, state, host_aliases=host_aliases
+            )
+        return out
+    if isinstance(value, (list, tuple)):
+        return [
+            _mask_credential_value(item, state, host_aliases=host_aliases)
+            for item in value
+        ]
+    return "***"
+
+
+def _sanitize_text(
     value: str,
+    state: _SanitizationState,
     *,
     host_aliases: Mapping[str, str] | None = None,
 ) -> str:
@@ -61,12 +173,53 @@ def sanitize_environment_text(
             if name:
                 out = re.sub(re.escape(name), replacement, out, flags=re.IGNORECASE)
     out = _MDNS_HOST_RE.sub("<redacted-host>.local", out)
-    out = _TAILSCALE_V6_RE.sub("fd7a:115c:a1e0::10", out)
+    out = _TAILSCALE_V6_RE.sub(lambda m: state.replace_tailscale_v6(m.group(0)), out)
     out = _PRODUCTION_PROCESS_RE.sub("生产进程信息已脱敏", out)
     out = _PROCESS_RE.sub("process <redacted>", out)
-    out = _replace_ipv4(out)
+    out = _IPV4_RE.sub(lambda m: state.replace_ipv4(m.group(0)), out)
     sanitized = redact_text(out)
     return sanitized if isinstance(sanitized, str) else out
+
+
+def _sanitize_value(
+    value: Any,
+    state: _SanitizationState,
+    *,
+    host_aliases: Mapping[str, str] | None = None,
+) -> Any:
+    if isinstance(value, str):
+        return _sanitize_text(value, state, host_aliases=host_aliases)
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            new_key = _sanitize_text(str(key), state, host_aliases=host_aliases)
+            if new_key in out:
+                raise ValueError(f"脱敏后出现重复字典键：{new_key!r}")
+            if _is_credential_key(key):
+                out[new_key] = _mask_credential_value(
+                    item, state, host_aliases=host_aliases
+                )
+            else:
+                out[new_key] = _sanitize_value(
+                    item, state, host_aliases=host_aliases
+                )
+        return out
+    if isinstance(value, (list, tuple)):
+        return [
+            _sanitize_value(item, state, host_aliases=host_aliases)
+            for item in value
+        ]
+    return value
+
+
+def sanitize_environment_text(
+    value: str,
+    *,
+    host_aliases: Mapping[str, str] | None = None,
+) -> str:
+    state = _SanitizationState()
+    _seed_reserved_placeholders(value, state)
+    return _sanitize_text(value, state, host_aliases=host_aliases)
 
 
 def sanitize_environment_payload(
@@ -74,22 +227,9 @@ def sanitize_environment_payload(
     *,
     host_aliases: Mapping[str, str] | None = None,
 ) -> Any:
-    if isinstance(value, str):
-        return sanitize_environment_text(value, host_aliases=host_aliases)
-    redacted = redact_payload(value)
-    if isinstance(redacted, dict):
-        return {
-            sanitize_environment_text(str(key), host_aliases=host_aliases): sanitize_environment_payload(
-                item, host_aliases=host_aliases
-            )
-            for key, item in redacted.items()
-        }
-    if isinstance(redacted, list):
-        return [
-            sanitize_environment_payload(item, host_aliases=host_aliases)
-            for item in redacted
-        ]
-    return redacted
+    state = _SanitizationState()
+    _seed_reserved_placeholders(value, state)
+    return _sanitize_value(value, state, host_aliases=host_aliases)
 
 
 def sanitize_environment_file(

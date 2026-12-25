@@ -1851,3 +1851,83 @@ def test_run_doctor_includes_service_version_drift(workspace) -> None:
 
     report = run_doctor(workspace, default_config())
     assert "service_version_drift" in [c.name for c in report.checks]
+
+
+def test_invalidate_version_check_cache_and_head_change_bypass(ws, monkeypatch) -> None:
+    """lwa update 失效缓存 + 仓库 HEAD 变化自动穿透旧缓存，不再短期误报落后。"""
+    import local_webpage_access.doctor as doctor_mod
+    import local_webpage_access.update_source as us
+    from local_webpage_access.doctor import invalidate_version_check_cache
+
+    _write_cache(
+        ws,
+        {
+            "status": "updateAvailable",
+            "checkedAt": "2099-01-01T00:00:00+08:00",
+            "currentHead": "oldhead000001",
+            "behindBy": 9,
+            "target": {"version": "0.10.13"},
+        },
+    )
+    assert (ws.run / "version-check.json").is_file()
+
+    # HEAD 变化后，即使缓存未过期也必须穿透重探
+    monkeypatch.setattr("local_webpage_access.updater.locate_repo", lambda: Path("/repo"))
+    monkeypatch.setattr(doctor_mod, "_current_repo_head", lambda repo: "newhead000002")
+    monkeypatch.setattr(us, "acquire_repo_lock", lambda repo, workspace=None: 1)
+    monkeypatch.setattr(us, "run_source_check", lambda repo, **kw: _Report("upToDate", behind_by=0))
+
+    res = check_version_freshness(ws)
+    assert res.status == "ok"
+    assert "已是最新版本" in res.message
+    saved = json.loads((ws.run / "version-check.json").read_text(encoding="utf-8"))
+    assert saved["currentHead"] == "newhead000002"
+
+    # 显式失效辅助函数应移除缓存文件且幂等
+    assert invalidate_version_check_cache(ws) is True
+    assert not (ws.run / "version-check.json").exists()
+    assert invalidate_version_check_cache(ws) is False
+
+
+def test_run_update_invalidates_version_cache_but_dry_run_preserves(ws, monkeypatch) -> None:
+    """非 dry-run lwa update 失效 version-check.json；dry-run 严格零写入不删除。"""
+    from local_webpage_access.config import default_config
+    from local_webpage_access.registry import Registry
+    from local_webpage_access.updater import UpdateOptions, run_update
+
+    cache_path = ws.run / "version-check.json"
+    _write_cache(
+        ws,
+        {
+            "status": "updateAvailable",
+            "checkedAt": "2099-01-01T00:00:00+08:00",
+            "behindBy": 9,
+        },
+    )
+    cfg = default_config()
+
+    # dry-run 不得触碰缓存
+    run_update(ws, cfg, None, options=UpdateOptions(dry_run=True, skip_pip=True))
+    assert cache_path.is_file()
+
+    # 正常 runtime phase 必须清掉旧缓存
+    reg = Registry(ws.db_path)
+    reg.open()
+    try:
+        run_update(
+            ws,
+            cfg,
+            reg,
+            options=UpdateOptions(
+                skip_pip=True,
+                sync_skills=False,
+                restart_manager=False,
+                restart_daemon=False,
+                restart_gateway=False,
+                review_access=False,
+                run_doctor=False,
+            ),
+        )
+    finally:
+        reg.close()
+    assert not cache_path.exists()

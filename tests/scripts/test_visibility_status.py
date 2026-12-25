@@ -7662,3 +7662,239 @@ def test_bug1510_real_ipv6_socket_blocks_release_when_lsof_misses_it(monkeypatch
         assert apply._withdrawn_listeners_still_open(
             None, old, empty, runtime_config=runtime
         ) == [f"[::1]:{port}"]
+
+
+@pytest.mark.parametrize("message", ["reservations table locked", ""])
+def test_reservation_read_failure_forbids_deleted_retracted_and_reuse_exemption(
+    message,
+    env__visibility_w08_round2_fixes,
+    monkeypatch,
+) -> None:
+    """保留记录读取失败时，禁止将删除实例判定为 retracted 或豁免复用端点。"""
+    import local_webpage_access.visibility_status as status_mod
+
+    ws, reg, config = env__visibility_w08_round2_fixes
+    identity = _identity__visibility_w08_round2_fixes(reg)
+    _publish__visibility_w08_round2_fixes(reg, "demo", identity, 42000)
+    set_instance_policy(reg, "demo", InstanceVisibilityPolicy(private=[], public=None))
+    retire_instance_identity(reg, "demo", state="deleted")
+
+    empty_plan = _plan([])
+    write_route_manifest(ws, empty_plan)
+
+    def _boom(_registry):
+        raise RuntimeError(message)
+
+    monkeypatch.setattr(status_mod, "active_reservations", _boom)
+
+    full = collect_visibility_snapshot(
+        ws,
+        config=config,
+        registry=reg,
+        runtime_loader=lambda: {"digest": empty_plan.digest()},
+        listener_checker=lambda _p: False,
+        gateway_running=True,
+    )
+    assert full["instances"]["demo"]["status"] == "retracted_pending"
+    assert full["instances"]["demo"]["possiblyPublic"] is True
+    assert "保留记录读取失败" in full["instances"]["demo"]["reason"]
+    assert full["reservationsStatus"]["status"] == "unavailable"
+
+    single = instance_visibility_snapshot(
+        reg,
+        "demo",
+        manifest_plan=empty_plan,
+        runtime_loader=lambda: {"digest": empty_plan.digest()},
+        listener_checker=lambda _p: False,
+        config=config,
+        workspace=ws,
+        gateway_running=True,
+    )
+    assert single["status"] == "retracted_pending"
+    assert single["possiblyPublic"] is True
+    assert "保留记录读取失败" in single["reason"]
+
+    doctor = visibility_doctor_checks(
+        ws,
+        config=config,
+        registry=reg,
+        runtime_loader=lambda: {"digest": empty_plan.digest()},
+        listener_checker=lambda _p: False,
+    )
+    res_check = next(c for c in doctor["checks"] if c["name"] == "reservations")
+    assert res_check["status"] == "unknown"
+
+    # 若另一实例在 manifest 与 active grant 中复用了 42000，保留记录读取失败时仍不得豁免旧实例
+    release_reservation(
+        reg,
+        port=42000,
+        address_family="ipv4",
+        listen_host="127.0.0.1",
+        verified_clear=True,
+        confirmed_by="test",
+        release_reason="clear",
+        release_evidence={
+            "active_connections": 0,
+            "backend_clear": True,
+            "external_mapping": "confirmed_removed",
+        },
+    )
+    other_id = ensure_instance_identity(reg, "other", default_private=[])["identity"]
+    _publish__visibility_w08_round2_fixes(reg, "other", other_id, 42000)
+    reused_plan = _plan([_public_route("other", other_id, 42000)])
+    write_route_manifest(ws, reused_plan)
+    single_reuse_fail = instance_visibility_snapshot(
+        reg,
+        "demo",
+        manifest_plan=reused_plan,
+        runtime_loader=lambda: {"digest": reused_plan.digest()},
+        listener_checker=lambda _p: True,
+        config=config,
+        workspace=ws,
+        gateway_running=True,
+    )
+    assert single_reuse_fail["status"] == "residual_public"
+    assert single_reuse_fail["possiblyPublic"] is True
+
+
+def test_single_instance_snapshot_verifies_foreign_active_grant_reuse(
+    env__visibility_w08_round2_fixes,
+) -> None:
+    """删除旧实例、释放保留并由新实例合法复用 42000 后，单实例与全量快照均应为 retracted。"""
+    ws, reg, config = env__visibility_w08_round2_fixes
+    identity = _identity__visibility_w08_round2_fixes(reg)
+    _publish__visibility_w08_round2_fixes(reg, "demo", identity, 42000)
+    set_instance_policy(reg, "demo", InstanceVisibilityPolicy(private=[], public=None))
+    retire_instance_identity(reg, "demo", state="deleted")
+    release_reservation(
+        reg,
+        port=42000,
+        address_family="ipv4",
+        listen_host="127.0.0.1",
+        verified_clear=True,
+        confirmed_by="test",
+        release_reason="clear",
+        release_evidence={
+            "active_connections": 0,
+            "backend_clear": True,
+            "external_mapping": "confirmed_removed",
+        },
+    )
+    other_id = ensure_instance_identity(reg, "other", default_private=[])["identity"]
+    _publish__visibility_w08_round2_fixes(reg, "other", other_id, 42000)
+    reused_plan = _plan([_public_route("other", other_id, 42000)])
+    write_route_manifest(ws, reused_plan)
+
+    full = collect_visibility_snapshot(
+        ws,
+        config=config,
+        registry=reg,
+        runtime_loader=lambda: {"digest": reused_plan.digest()},
+        listener_checker=lambda _p: True,
+        gateway_running=True,
+    )
+    single = instance_visibility_snapshot(
+        reg,
+        "demo",
+        manifest_plan=reused_plan,
+        runtime_loader=lambda: {"digest": reused_plan.digest()},
+        listener_checker=lambda _p: True,
+        config=config,
+        workspace=ws,
+        gateway_running=True,
+    )
+    assert full["instances"]["demo"]["status"] == "retracted"
+    assert single["status"] == "retracted"
+    assert single["possiblyPublic"] is False
+
+
+def test_https_probe_retries_transient_connection_reset_and_never_downgrades_to_ipv6_warning(
+    tmp_path, monkeypatch
+) -> None:
+    """HTTPS 启动探针遭遇瞬时连接重置须继续重试；耗尽后分类保持 other 不降级 IPv6 告警。"""
+    import http.client
+    import urllib.error
+
+    import local_webpage_access.probe as probe_mod
+    from local_webpage_access.gateway_service import verify_tls_entries, verify_tls_entries_report
+
+    ws = _tls_workspace(tmp_path, management_scope="local")
+    config = load_config(ws)
+    plan = _route_plan_from_raw(
+        [
+            {
+                "entry_id": "private:demo:v6",
+                "workspace_id": "ws",
+                "scope": "private",
+                "access_mode": "tailscale",
+                "address_family": "ipv6",
+                "listen_host": "fd7a:115c:a1e0::8",
+                "listen_port": 8443,
+                "protocol": "https",
+                "tls": "internal",
+                "tls_names": ("fd7a:115c:a1e0::8",),
+                "allowed_sources": ("fd7a:115c:a1e0::/48",),
+                "upstream_port": 21001,
+                "instance_id": "demo",
+                "instance_identity": "id-demo",
+            },
+            {
+                "entry_id": "private:demo:lan",
+                "workspace_id": "ws",
+                "scope": "private",
+                "access_mode": "lan",
+                "address_family": "ipv4",
+                "listen_host": "192.168.1.10",
+                "listen_port": 8443,
+                "protocol": "https",
+                "tls": "internal",
+                "tls_names": ("192.168.1.10",),
+                "allowed_sources": ("192.168.1.0/24",),
+                "upstream_port": 21001,
+                "instance_id": "demo",
+                "instance_identity": "id-demo",
+            },
+        ]
+    )
+    write_route_manifest(ws, plan)
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    # 1) 第一次连接重置、第二次成功 -> 重试后通过
+    attempts_seen: dict[str, int] = {}
+
+    def flake_once(url, *args, **kwargs):
+        attempts_seen[url] = attempts_seen.get(url, 0) + 1
+        if "192.168.1.10" in url and attempts_seen[url] == 1:
+            raise urllib.error.URLError(ConnectionResetError("connection reset by peer"))
+        return _Resp()
+
+    monkeypatch.setattr(probe_mod, "urlopen_direct", flake_once)
+    assert verify_tls_entries(ws, config, attempts=2, timeout=0.1, retry_delay=0) is None
+    assert attempts_seen["https://192.168.1.10:8443/"] == 2
+
+    # 2) Tailscale IPv6 持续 RemoteDisconnected -> 仍重试耗尽，且不得降级为 IPv6 告警
+    v6_attempts = 0
+
+    def always_disconnect(url, *args, **kwargs):
+        nonlocal v6_attempts
+        if "fd7a:115c:a1e0::8" in url:
+            v6_attempts += 1
+            raise urllib.error.URLError(
+                http.client.RemoteDisconnected("Remote end closed connection without response")
+            )
+        return _Resp()
+
+    monkeypatch.setattr(probe_mod, "urlopen_direct", always_disconnect)
+    report = verify_tls_entries_report(
+        ws, config, attempts=2, timeout=0.1, retry_delay=0
+    )
+    assert v6_attempts == 2
+    assert report["application"]["status"] == "fail"
+    assert report["gateErrors"]
+    assert not any("Tailscale IPv6" in w for w in report["warnings"])

@@ -281,7 +281,7 @@ SCENARIOS: dict[str, dict] = {
         ),
         "missing_environment": [],
         "environment_evidence": [
-            {"path": "tests/fixtures/visibility_samples/environment_evidence/A14-tailscale-management-tls.json", "sha256": "d097af5ef70bde4424841fff28971f5ea4c003a1c8c6ea9b90fc16541676bf45", "result": "passed"}
+            {"path": "tests/fixtures/visibility_samples/environment_evidence/A14-tailscale-management-tls.json", "sha256": "1ae7c6e9a5a6a9fa2725494a2c49980b49bf68ba6a5c2965de2c9d94a90122f9", "result": "passed"}
         ],
         "overall_status": "passed",
     },
@@ -344,7 +344,7 @@ SCENARIOS: dict[str, dict] = {
         ),
         "missing_environment": [],
         "environment_evidence": [
-            {"path": "tests/fixtures/visibility_samples/environment_evidence/A18-tailscale-real-node-path-contrast.json", "sha256": "0b5460f7520546b5740c8cc86f4af06d0611dffdf1d8d5f91025507c880cd7c2", "result": "passed"}
+            {"path": "tests/fixtures/visibility_samples/environment_evidence/A18-tailscale-real-node-path-contrast.json", "sha256": "47d547c313e7b6400a7122d3078bba6d342441f8a0a70bfe48d8fa0fb322d226", "result": "passed"}
         ],
         "overall_status": "passed",
     },
@@ -874,8 +874,123 @@ _REQUIRED_ENVIRONMENTS = {
     for key, entry in SCENARIOS.items()
 }
 _REQUIRED_OBSERVATION_CHECKS = {
-    "A14": frozenset({"valid_token", "missing_token_rejected", "invalid_token_rejected", "management_write_source_validated"}),
+    "A01": frozenset({
+        "local_health_loopback",
+        "listener",
+        "client-lan_to_lan_mgmt",
+        "client-ts-a_to_tailscale_mgmt",
+        "client-ts-b_to_tailscale_mgmt",
+        "client-ts-a_to_public_egress_mgmt",
+        "client-ts-b_to_public_egress_mgmt",
+    }),
+    "A03": frozenset({
+        "browser_page",
+        "browser_bad_host",
+        "browser_cross_origin_write_no_token",
+        "curl_cross_origin_write_no_token",
+        "curl_cross_origin_write_with_manager_token",
+        "agent_no_token",
+        "agent_readonly_with_token",
+        "agent_token_to_manager_write",
+    }),
+    "A04": frozenset({
+        "external_proxy_blog_domain",
+        "external_proxy_api_path",
+        "external_proxy_unknown_host",
+        "loopback_public_host_spoof",
+        "loopback_public_api_path",
+        "management_not_exposed",
+        "revoked_demo_old_mapping",
+    }),
+    "A08": frozenset({
+        "compose_wildcard_publish",
+        "compose_loopback_publish",
+        "cleanup",
+    }),
+    "A10": frozenset({
+        "browser_outlet_text",
+        "browser_public_bindings",
+        "public_listener",
+        "inactive_outlet_rejection",
+    }),
+    "A11": frozenset({
+        "browser_preview_digest",
+        "browser_apply_scope",
+        "client-lan_with_ca_token",
+        "client-lan_without_token",
+        "client-lan_without_ca",
+        "client-ts-a_to_lan_mgmt",
+        "browser_lan_https_entry",
+        "browser_restore_scope",
+        "client-lan_after_restore",
+        "local_recovery_health",
+    }),
+    "A14": frozenset({
+        "valid_token",
+        "missing_token_rejected",
+        "invalid_token_rejected",
+        "management_write_source_validated",
+        "lan_client_tailscale_mgmt_blocked",
+        "lan_client_lan_mgmt_refused",
+    }),
+    "A16": frozenset({
+        "gateway_off_command",
+        "browser_after_off",
+        "gateway_on_command",
+        "browser_after_on",
+        "client_without_ca",
+        "local_recovery",
+    }),
+    "A18": frozenset({
+        "tailscale_peer_status",
+        "client-ts-a_tailscale_with_ca",
+        "client-ts-a_tailscale_without_ca",
+        "local_self_with_ca",
+        "client-lan_to_tailscale_ip",
+        "client-lan_to_revoked_lan_listener",
+    }),
+    "A19": frozenset({
+        "both_granted_client-lan_lan",
+        "both_granted_client-ts-a_tailscale",
+        "client-lan_to_tailscale",
+        "client-ts-a_to_lan",
+        "revoke_tailscale_keeps_lan",
+        "revoke_lan_keeps_tailscale",
+    }),
+    "A20": frozenset(),
+    "A21": frozenset({
+        "client-lan_demo_lan",
+        "client-lan_album_tailscale",
+        "client-lan_blog_loopback",
+        "client-lan_mgmt",
+        "client-ts-a_album_tailscale",
+        "client-ts-a_demo_lan",
+        "client-ts-a_blog_loopback",
+        "client-ts-a_mgmt",
+        "external_proxy_blog",
+        "external_proxy_old_demo",
+        "external_proxy_unknown",
+        "external_proxy_api_path",
+    }),
+    "A22": frozenset({
+        "before_revoke_external_demo",
+        "after_revoke_direct_port",
+        "after_revoke_external_demo",
+        "other_public_app_external_blog",
+        "demo_status",
+        "reservation_port",
+        "reuse_by_blog_blocked",
+    }),
+    "A24": frozenset({
+        "demo_domain",
+        "blog_domain",
+        "blog_path_prefix_to_demo",
+        "unknown_domain",
+    }),
+    "A30": frozenset(),
+    "A32": frozenset(),
     "X12": frozenset({"install_with_external_caddy", "upgrade_preserves_external", "conflict_rejected_and_recovered"}),
+    "X13": frozenset(),
     "X14": frozenset({"dependency_calls_recorded", "proxy_stop_preserves_authorization_and_listeners"}),
 }
 
@@ -954,68 +1069,410 @@ def _environment_requirements_met(covered: set[str], required: set[str]) -> bool
     return True
 
 
-# 本轮实机环境证据采集于 V0.10.12 基线工作树（含 BUG-1508～1512 修复，即待发布的 V0.10.13）；
-# 发布提交将版本升至 0.10.13 时不得篡改历史实机记录的版本字面量，仅显式白名单放行该实机基线。
-_ACCEPTED_EVIDENCE_BASE_VERSIONS = frozenset({"0.10.12"})
+# 本轮实机环境证据采集于 V0.10.12 基线工作树（含 BUG-1508～1512 修复）；
+# 仅允许显式登记的版本继承。V0.11.0 还须核对逐场景复核清单。
+_ACCEPTED_EVIDENCE_BASE_VERSIONS_BY_RELEASE: dict[str, frozenset[str]] = {
+    "0.10.13": frozenset({"0.10.12"}),
+    "0.11.0": frozenset({"0.10.12"}),
+}
+
+
+def _validate_inheritance(key: str, source: str, digest: str) -> None:
+    from local_webpage_access.version_info import resolve_version
+
+    target = resolve_version()
+    if target != "0.11.0" or source == f"V{target}":
+        return
+    path = ROOT / "tests/fixtures/visibility_samples/evidence-inheritance-0.11.0.json"
+    approval = json.loads(path.read_text(encoding="utf-8"))
+    item = approval["scenarios"].get(key, {})
+    if (
+        approval["targetVersion"] != target
+        or f"V{approval['sourceVersion']}" != source
+        or item.get("sha256") != digest
+        or not isinstance(item.get("review"), str)
+        or not item["review"].strip()
+    ):
+        raise AssertionError(f"{key}: 环境证据未通过 V{target} 继承复核")
 
 
 def _accepted_evidence_versions() -> set[str]:
     from local_webpage_access.version_info import resolve_version
 
-    return {resolve_version(), *_ACCEPTED_EVIDENCE_BASE_VERSIONS}
+    current = resolve_version()
+    return {current, *_ACCEPTED_EVIDENCE_BASE_VERSIONS_BY_RELEASE.get(current, frozenset())}
+
+
+def _validate_checks_map(
+    key: str,
+    details: dict,
+    *,
+    allowed_results: dict[str, str] | None = None,
+) -> dict[str, dict]:
+    checks = details.get("checks") if isinstance(details, dict) else None
+    required = _REQUIRED_OBSERVATION_CHECKS[key]
+    if not isinstance(checks, list) or not checks:
+        raise AssertionError(f"{key}: 环境观察项缺失或为空")
+    by_name: dict[str, dict] = {}
+    allowed_map = allowed_results or {}
+    for item in checks:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"].strip():
+            raise AssertionError(f"{key}: 环境观察项格式非法")
+        name = item["name"]
+        if name in by_name:
+            raise AssertionError(f"{key}: 重复的环境观察项: {name}")
+        if "result" in item:
+            expected_result = allowed_map.get(name, "passed")
+            if item["result"] != expected_result:
+                raise AssertionError(
+                    f"{key}: 环境观察项未通过 ({name}: {item['result']!r} != {expected_result!r})"
+                )
+        if "http" in item and (item.get("curl_rc", 0) != 0 or item.get("result") == "timeout"):
+            raise AssertionError(f"{key}: {name} 不应返回 HTTP 响应")
+        by_name[name] = item
+    if not required.issubset(by_name):
+        raise AssertionError(f"{key}: 缺少必需环境观察项: {sorted(required - set(by_name))}")
+    return by_name
+
+
+def _require_eq(key: str, name: str, actual: object, expected: object) -> None:
+    if type(actual) is not type(expected) or actual != expected:
+        raise AssertionError(f"{key}: 实测值不符 ({name}: {actual!r} != {expected!r})")
+
+
+def _require_in(key: str, name: str, actual: object, allowed: tuple[object, ...]) -> None:
+    if not any(type(actual) is type(opt) and actual == opt for opt in allowed):
+        raise AssertionError(f"{key}: 实测值不在允许集合 ({name}: {actual!r} not in {allowed!r})")
 
 
 def _validate_observations(key: str, details: dict) -> None:
     """检查实测结果与原始判据的一致性，不能仅凭名称或通过标志签收。"""
-    checks = details.get("checks") if isinstance(details, dict) else None
-    if not isinstance(checks, list) or not all(
-        isinstance(c, dict) and isinstance(c.get("name"), str) and c.get("result") == "passed"
-        for c in checks
-    ):
-        raise AssertionError(f"{key}: 环境观察项缺失或未通过")
-    names = {c["name"] for c in checks}
-    if len(names) != len(checks) or not _REQUIRED_OBSERVATION_CHECKS[key].issubset(names):
-        raise AssertionError(f"{key}: 重复或缺少必需环境观察项")
-    observed = details.get("observed")
-    expected = {
-        "A14": {
-            "valid_token": 200, "missing_token_rejected": 401, "invalid_token_rejected": 401,
-            "write_allowed": 200, "write_rejected": 403,
-            "untrusted_ca": "CA_REJECTED", "local_recovery": 200,
-        },
-        "X12": {
-            "conflict_rejected": True, "recovered": True, "external_unchanged": True,
-            "external_health": [200, 200], "proxy_cycle": [200, 502, 200],
-            "chrome": [200, 200], "reverse_reload_preserved": True,
-        },
-        "X14": {
-            "no_proxy": True, "static_status": [200, 200], "external_config_reads": 0,
-            "external_admin_connections": 0, "unchanged_after_stop": True,
-        },
-    }[key]
-    if not isinstance(observed, dict) or any(
-        type(observed.get(k)) is not type(value) or observed[k] != value
-        for k, value in expected.items()
-    ):
-        raise AssertionError(f"{key}: 实测值缺失或与判据不符")
-    if key == "X12":
-        allowed_versions = _accepted_evidence_versions()
-        previous = observed.get("install")
-        upgrade = observed.get("upgrade")
-        if (
-            not isinstance(previous, str)
-            or not re.fullmatch(r"\d+\.\d+\.\d+", previous)
-            or not isinstance(upgrade, str)
-            or not re.fullmatch(r"\d+\.\d+\.\d+", upgrade)
-            or upgrade not in allowed_versions
-            or tuple(map(int, previous.split("."))) >= tuple(map(int, upgrade.split(".")))
+    if not isinstance(details, dict):
+        raise AssertionError(f"{key}: 环境观察 details 必须是对象")
+    if "result" in details and details["result"] != "passed":
+        raise AssertionError(f"{key}: details.result 未通过: {details.get('result')!r}")
+
+    if key in ("A14", "X12", "X14"):
+        by_name = _validate_checks_map(key, details)
+        for name in _REQUIRED_OBSERVATION_CHECKS[key]:
+            _require_eq(key, f"{name}.result", by_name[name].get("result"), "passed")
+        observed = details.get("observed")
+        expected = {
+            "A14": {
+                "valid_token": 200, "missing_token_rejected": 401, "invalid_token_rejected": 401,
+                "write_allowed": 200, "write_rejected": 403,
+                "untrusted_ca": "CA_REJECTED", "local_recovery": 200,
+                "lan_client_tailscale_mgmt": "timeout",
+                "lan_client_lan_mgmt": "connection_refused",
+            },
+            "X12": {
+                "conflict_rejected": True, "recovered": True, "external_unchanged": True,
+                "external_health": [200, 200], "proxy_cycle": [200, 502, 200],
+                "chrome": [200, 200], "reverse_reload_preserved": True,
+            },
+            "X14": {
+                "no_proxy": True, "static_status": [200, 200], "external_config_reads": 0,
+                "external_admin_connections": 0, "unchanged_after_stop": True,
+            },
+        }[key]
+        if not isinstance(observed, dict) or any(
+            type(observed.get(k)) is not type(value) or observed[k] != value
+            for k, value in expected.items()
         ):
-            raise AssertionError("X12: 安装升级版本不符")
-    if key == "X14":
-        calls = observed.get("calls")
-        if (not isinstance(calls, dict) or not observed.get("tools")
-                or not all(type(calls.get(k)) is int and calls[k] > 0 for k in ("connect", "exec"))):
-            raise AssertionError("X14: 缺少依赖调用记录")
+            raise AssertionError(f"{key}: 实测值缺失或与判据不符")
+        if key == "X12":
+            allowed_versions = _accepted_evidence_versions()
+            previous = observed.get("install")
+            upgrade = observed.get("upgrade")
+            if (
+                not isinstance(previous, str)
+                or not re.fullmatch(r"\d+\.\d+\.\d+", previous)
+                or not isinstance(upgrade, str)
+                or not re.fullmatch(r"\d+\.\d+\.\d+", upgrade)
+                or upgrade not in allowed_versions
+                or tuple(map(int, previous.split("."))) >= tuple(map(int, upgrade.split(".")))
+            ):
+                raise AssertionError("X12: 安装升级版本不符")
+        if key == "X14":
+            calls = observed.get("calls")
+            if (not isinstance(calls, dict) or not observed.get("tools")
+                    or not all(type(calls.get(k)) is int and calls[k] > 0 for k in ("connect", "exec"))):
+                raise AssertionError("X14: 缺少依赖调用记录")
+        return
+
+    if key == "A01":
+        by_name = _validate_checks_map(key, details)
+        _require_eq(key, "local_health_loopback.http", by_name["local_health_loopback"].get("http"), 200)
+        bind = by_name["listener"].get("bind")
+        if not isinstance(bind, str) or not bind.startswith("127.0.0.1:"):
+            raise AssertionError(f"{key}: 管理面未仅绑定回环: {bind!r}")
+        for name in (
+            "client-lan_to_lan_mgmt",
+            "client-ts-a_to_tailscale_mgmt",
+            "client-ts-b_to_tailscale_mgmt",
+            "client-ts-a_to_public_egress_mgmt",
+            "client-ts-b_to_public_egress_mgmt",
+        ):
+            if "http" in by_name[name]:
+                raise AssertionError(f"{key}: {name} 不应返回 HTTP 响应: {by_name[name]!r}")
+            _require_eq(key, f"{name}.curl_rc", by_name[name].get("curl_rc"), 7)
+        return
+
+    if key == "A03":
+        by_name = _validate_checks_map(
+            key,
+            details,
+            allowed_results={"browser_cross_origin_write_no_token": "blocked_by_browser_cors"},
+        )
+        _require_eq(key, "browser_page.panel_visible", by_name["browser_page"].get("panel_visible"), True)
+        if not isinstance(by_name["browser_page"].get("title"), str) or not by_name["browser_page"]["title"].strip():
+            raise AssertionError(f"{key}: browser_page 缺少 title")
+        _require_eq(key, "browser_bad_host.http", by_name["browser_bad_host"].get("http"), 403)
+        _require_eq(key, "browser_bad_host.code", by_name["browser_bad_host"].get("code"), "scope_denied")
+        _require_eq(key, "browser_cross_origin_write_no_token.result", by_name["browser_cross_origin_write_no_token"].get("result"), "blocked_by_browser_cors")
+        _require_eq(key, "curl_cross_origin_write_no_token.http", by_name["curl_cross_origin_write_no_token"].get("http"), 403)
+        _require_eq(key, "curl_cross_origin_write_no_token.code", by_name["curl_cross_origin_write_no_token"].get("code"), "origin_mismatch")
+        _require_eq(key, "curl_cross_origin_write_with_manager_token.http", by_name["curl_cross_origin_write_with_manager_token"].get("http"), 400)
+        _require_eq(key, "curl_cross_origin_write_with_manager_token.code", by_name["curl_cross_origin_write_with_manager_token"].get("code"), "invalid_request")
+        _require_eq(key, "agent_no_token.http", by_name["agent_no_token"].get("http"), 401)
+        _require_eq(key, "agent_readonly_with_token.http", by_name["agent_readonly_with_token"].get("http"), 200)
+        _require_eq(key, "agent_token_to_manager_write.http", by_name["agent_token_to_manager_write"].get("http"), 403)
+        _require_eq(key, "agent_token_to_manager_write.code", by_name["agent_token_to_manager_write"].get("code"), "csrf_forbidden")
+        return
+
+    if key == "A04":
+        by_name = _validate_checks_map(key, details)
+        _require_eq(key, "external_proxy_blog_domain.http", by_name["external_proxy_blog_domain"].get("http"), 200)
+        if not isinstance(by_name["external_proxy_blog_domain"].get("marker"), str) or not by_name["external_proxy_blog_domain"]["marker"].strip():
+            raise AssertionError(f"{key}: external_proxy_blog_domain 缺少 marker")
+        _require_eq(key, "external_proxy_api_path.http", by_name["external_proxy_api_path"].get("http"), 404)
+        _require_eq(key, "external_proxy_unknown_host.http", by_name["external_proxy_unknown_host"].get("http"), 404)
+        _require_eq(key, "loopback_public_host_spoof.http", by_name["loopback_public_host_spoof"].get("http"), 200)
+        _require_eq(key, "loopback_public_host_spoof.served", by_name["loopback_public_host_spoof"].get("served"), "blog_only")
+        _require_eq(key, "loopback_public_api_path.http", by_name["loopback_public_api_path"].get("http"), 404)
+        _require_eq(key, "management_not_exposed.http", by_name["management_not_exposed"].get("http"), 404)
+        _require_eq(key, "revoked_demo_old_mapping.http", by_name["revoked_demo_old_mapping"].get("http"), 502)
+        return
+
+    if key == "A08":
+        by_name = _validate_checks_map(key, details)
+        _require_eq(key, "compose_wildcard_publish.status", by_name["compose_wildcard_publish"].get("status"), "fail")
+        if "非回环" not in str(by_name["compose_wildcard_publish"].get("issue") or ""):
+            raise AssertionError(f"{key}: compose_wildcard_publish 缺少非回环问题描述")
+        _require_eq(key, "compose_loopback_publish.status", by_name["compose_loopback_publish"].get("status"), "ok")
+        if "回环" not in str(by_name["compose_loopback_publish"].get("detail") or ""):
+            raise AssertionError(f"{key}: compose_loopback_publish 缺少回环核实说明")
+        _require_eq(key, "cleanup.container", by_name["cleanup"].get("container"), "removed")
+        _require_eq(key, "cleanup.network", by_name["cleanup"].get("network"), "removed")
+        return
+
+    if key == "A10":
+        by_name = _validate_checks_map(key, details)
+        _require_eq(key, "browser_outlet_text.dependencies", by_name["browser_outlet_text"].get("dependencies"), 0)
+        _require_eq(key, "browser_outlet_text.empty", by_name["browser_outlet_text"].get("empty"), True)
+        bindings = by_name["browser_public_bindings"]
+        app_vals = [v for k, v in bindings.items() if k not in ("name", "result")]
+        if not app_vals or any(v != "无" for v in app_vals):
+            raise AssertionError(f"{key}: 空出口存在非空公网绑定: {bindings!r}")
+        _require_eq(key, "public_listener.absent", by_name["public_listener"].get("absent"), True)
+        if not isinstance(by_name["inactive_outlet_rejection"].get("covered_by"), str) or not by_name["inactive_outlet_rejection"]["covered_by"].strip():
+            raise AssertionError(f"{key}: inactive_outlet_rejection 缺少 covered_by")
+        return
+
+    if key == "A11":
+        by_name = _validate_checks_map(
+            key,
+            details,
+            allowed_results={"client-ts-a_to_lan_mgmt": "timeout"},
+        )
+        _require_eq(key, "browser_preview_digest.requires_confirmation", by_name["browser_preview_digest"].get("requires_confirmation"), True)
+        if not isinstance(by_name["browser_preview_digest"].get("value"), str) or not by_name["browser_preview_digest"]["value"].strip():
+            raise AssertionError(f"{key}: browser_preview_digest 缺少摘要")
+        _require_eq(key, "browser_apply_scope.after", by_name["browser_apply_scope"].get("after"), "lan")
+        _require_eq(key, "client-lan_with_ca_token.http", by_name["client-lan_with_ca_token"].get("http"), 200)
+        _require_eq(key, "client-lan_with_ca_token.scope", by_name["client-lan_with_ca_token"].get("scope"), "lan")
+        _require_eq(key, "client-lan_without_token.http", by_name["client-lan_without_token"].get("http"), 401)
+        _require_eq(key, "client-lan_without_ca.curl_rc", by_name["client-lan_without_ca"].get("curl_rc"), 60)
+        _require_eq(key, "client-ts-a_to_lan_mgmt.result", by_name["client-ts-a_to_lan_mgmt"].get("result"), "timeout")
+        _require_eq(key, "browser_lan_https_entry.http", by_name["browser_lan_https_entry"].get("http"), 200)
+        _require_eq(key, "browser_lan_https_entry.scope", by_name["browser_lan_https_entry"].get("scope"), "lan")
+        _require_eq(key, "browser_restore_scope.after", by_name["browser_restore_scope"].get("after"), "local")
+        _require_eq(key, "client-lan_after_restore.curl_rc", by_name["client-lan_after_restore"].get("curl_rc"), 7)
+        _require_eq(key, "local_recovery_health.http", by_name["local_recovery_health"].get("http"), 200)
+        return
+
+    if key == "A16":
+        by_name = _validate_checks_map(key, details)
+        _require_eq(key, "gateway_off_command.rc", by_name["gateway_off_command"].get("rc"), 0)
+        if "状态未知" not in str(by_name["browser_after_off"].get("status_contains") or ""):
+            raise AssertionError(f"{key}: browser_after_off 缺少状态未知提示")
+        if "不能确认公网未公开" not in str(by_name["browser_after_off"].get("reason_contains") or ""):
+            raise AssertionError(f"{key}: browser_after_off 缺少未公开风险提示")
+        _require_eq(key, "gateway_on_command.rc", by_name["gateway_on_command"].get("rc"), 0)
+        if "未公开/仅本机或私网" not in str(by_name["browser_after_on"].get("status_contains") or ""):
+            raise AssertionError(f"{key}: browser_after_on 缺少恢复提示")
+        _require_eq(key, "client_without_ca.curl_rc", by_name["client_without_ca"].get("curl_rc"), 60)
+        _require_eq(key, "local_recovery.http", by_name["local_recovery"].get("http"), 200)
+        return
+
+    if key == "A18":
+        by_name = _validate_checks_map(key, details)
+        _require_eq(key, "tailscale_peer_status.client-ts-a", by_name["tailscale_peer_status"].get("client-ts-a"), "active direct")
+        _require_eq(key, "client-ts-a_tailscale_with_ca.http", by_name["client-ts-a_tailscale_with_ca"].get("http"), 200)
+        _require_eq(key, "client-ts-a_tailscale_without_ca.curl_rc", by_name["client-ts-a_tailscale_without_ca"].get("curl_rc"), 60)
+        _require_eq(key, "local_self_with_ca.http", by_name["local_self_with_ca"].get("http"), 200)
+        _require_in(key, "client-lan_to_tailscale_ip.curl_rc", by_name["client-lan_to_tailscale_ip"].get("curl_rc"), (7, 28))
+        _require_eq(key, "client-lan_to_revoked_lan_listener.curl_rc", by_name["client-lan_to_revoked_lan_listener"].get("curl_rc"), 7)
+        return
+
+    if key == "A19":
+        by_name = _validate_checks_map(key, details)
+        _require_eq(key, "both_granted_client-lan_lan.http", by_name["both_granted_client-lan_lan"].get("http"), 200)
+        _require_eq(key, "both_granted_client-ts-a_tailscale.http", by_name["both_granted_client-ts-a_tailscale"].get("http"), 200)
+        _require_in(key, "client-lan_to_tailscale.curl_rc", by_name["client-lan_to_tailscale"].get("curl_rc"), (7, 28))
+        _require_in(key, "client-ts-a_to_lan.curl_rc", by_name["client-ts-a_to_lan"].get("curl_rc"), (7, 28))
+        _require_eq(key, "revoke_tailscale_keeps_lan.client-lan_lan_http", by_name["revoke_tailscale_keeps_lan"].get("client-lan_lan_http"), 200)
+        _require_eq(key, "revoke_tailscale_keeps_lan.tailscale_listener", by_name["revoke_tailscale_keeps_lan"].get("tailscale_listener"), "closed")
+        _require_eq(key, "revoke_lan_keeps_tailscale.client-ts-a_tailscale_http", by_name["revoke_lan_keeps_tailscale"].get("client-ts-a_tailscale_http"), 200)
+        _require_eq(key, "revoke_lan_keeps_tailscale.lan_listener", by_name["revoke_lan_keeps_tailscale"].get("lan_listener"), "closed")
+        return
+
+    if key == "A20":
+        _require_eq(key, "all_passed", details.get("all_passed"), True)
+        count = details.get("raw_record_count")
+        if type(count) is not int or count < 12:
+            raise AssertionError(f"{key}: raw_record_count 无效: {count!r}")
+        ports = details.get("ports")
+        markers = details.get("markers")
+        if not isinstance(ports, dict) or not all(
+            type(ports.get(name)) is int and 0 < ports[name] <= 65535
+            for name in ("rootA", "rootB", "backendA", "backendB")
+        ):
+            raise AssertionError(f"{key}: 缺少有效端口记录")
+        if not isinstance(markers, dict) or not all(
+            isinstance(markers.get(name), str) and markers[name].strip()
+            for name in ("rootA", "rootB")
+        ):
+            raise AssertionError(f"{key}: 缺少有效内容标记")
+        if len({ports[name] for name in ("rootA", "rootB", "backendA", "backendB")}) != 4:
+            raise AssertionError(f"{key}: 双样本独立端口与回环后端端口必须互异")
+        if markers["rootA"].strip() == markers["rootB"].strip():
+            raise AssertionError(f"{key}: 两个根路径返回了相同内容标记")
+        return
+
+    if key == "A21":
+        by_name = _validate_checks_map(key, details)
+        _require_eq(key, "client-lan_demo_lan.http", by_name["client-lan_demo_lan"].get("http"), 200)
+        _require_in(key, "client-lan_album_tailscale.curl_rc", by_name["client-lan_album_tailscale"].get("curl_rc"), (7, 28))
+        _require_eq(key, "client-lan_blog_loopback.curl_rc", by_name["client-lan_blog_loopback"].get("curl_rc"), 7)
+        _require_eq(key, "client-lan_mgmt.curl_rc", by_name["client-lan_mgmt"].get("curl_rc"), 7)
+        _require_eq(key, "client-ts-a_album_tailscale.http", by_name["client-ts-a_album_tailscale"].get("http"), 200)
+        _require_in(key, "client-ts-a_demo_lan.curl_rc", by_name["client-ts-a_demo_lan"].get("curl_rc"), (7, 28))
+        _require_eq(key, "client-ts-a_blog_loopback.curl_rc", by_name["client-ts-a_blog_loopback"].get("curl_rc"), 7)
+        _require_eq(key, "client-ts-a_mgmt.curl_rc", by_name["client-ts-a_mgmt"].get("curl_rc"), 7)
+        _require_eq(key, "external_proxy_blog.http", by_name["external_proxy_blog"].get("http"), 200)
+        _require_eq(key, "external_proxy_old_demo.http", by_name["external_proxy_old_demo"].get("http"), 502)
+        _require_eq(key, "external_proxy_unknown.http", by_name["external_proxy_unknown"].get("http"), 404)
+        _require_eq(key, "external_proxy_api_path.http", by_name["external_proxy_api_path"].get("http"), 404)
+        return
+
+    if key == "A22":
+        by_name = _validate_checks_map(key, details)
+        _require_eq(key, "before_revoke_external_demo.http", by_name["before_revoke_external_demo"].get("http"), 200)
+        _require_eq(key, "after_revoke_direct_port.listener", by_name["after_revoke_direct_port"].get("listener"), "closed")
+        _require_eq(key, "after_revoke_external_demo.http", by_name["after_revoke_external_demo"].get("http"), 502)
+        _require_eq(key, "other_public_app_external_blog.http", by_name["other_public_app_external_blog"].get("http"), 200)
+        _require_eq(key, "demo_status.status", by_name["demo_status"].get("status"), "retracted_reserved")
+        _require_eq(key, "demo_status.possiblyPublic", by_name["demo_status"].get("possiblyPublic"), False)
+        _require_eq(key, "reservation_port.state", by_name["reservation_port"].get("state"), "reserved")
+        if type(by_name["reservation_port"].get("port")) is not int or by_name["reservation_port"]["port"] <= 0:
+            raise AssertionError(f"{key}: reservation_port 缺少有效端口")
+        if not isinstance(by_name["reuse_by_blog_blocked"].get("reason"), str) or not by_name["reuse_by_blog_blocked"]["reason"].strip():
+            raise AssertionError(f"{key}: reuse_by_blog_blocked 缺少阻断理由")
+        return
+
+    if key == "A24":
+        by_name = _validate_checks_map(key, details)
+        for name in ("demo_domain", "blog_domain", "blog_path_prefix_to_demo"):
+            _require_eq(key, f"{name}.http", by_name[name].get("http"), 200)
+            if not isinstance(by_name[name].get("body"), str) or not by_name[name]["body"].strip():
+                raise AssertionError(f"{key}: {name} 缺少 body")
+            if not isinstance(by_name[name].get("marker"), str) or not by_name[name]["marker"].strip():
+                raise AssertionError(f"{key}: {name} 缺少 marker")
+        for field in ("body", "marker"):
+            demo = by_name["demo_domain"][field].strip()
+            if demo == by_name["blog_domain"][field].strip():
+                raise AssertionError(f"{key}: 两个域名的 {field} 无法区分目标站点")
+            _require_eq(key, f"blog_path_prefix_to_demo.{field}",
+                        by_name["blog_path_prefix_to_demo"][field].strip(), demo)
+        _require_eq(key, "demo_domain.body", by_name["demo_domain"]["body"], "W12_SUPP_DEMO")
+        _require_eq(key, "blog_domain.body", by_name["blog_domain"]["body"], "W12_SUPP_BLOG")
+        _require_eq(key, "unknown_domain.http", by_name["unknown_domain"].get("http"), 404)
+        _require_eq(key, "unknown_domain.route_marker", by_name["unknown_domain"].get("route_marker"), None)
+        return
+
+    if key == "A30":
+        local_curl = details.get("local_curl")
+        if not isinstance(local_curl, list) or len(local_curl) < 2 or not all(
+            isinstance(item, str) and "-> 200 " in item for item in local_curl
+        ):
+            raise AssertionError(f"{key}: local_curl 实测值无效: {local_curl!r}")
+        observers = details.get("external_observers")
+        if not isinstance(observers, dict) or not observers or any(v != "timeout" for v in observers.values()):
+            raise AssertionError(f"{key}: external_observers 实测值无效: {observers!r}")
+        doctor_checks = details.get("doctor_checks")
+        if not isinstance(doctor_checks, dict):
+            raise AssertionError(f"{key}: 缺少 doctor_checks")
+        _require_eq(key, "doctor_checks.route_apply", doctor_checks.get("route_apply"), "ok")
+        _require_eq(key, "doctor_checks.runtime_config", doctor_checks.get("runtime_config"), "ok")
+        if "unknown" not in str(doctor_checks.get("external_reachability") or ""):
+            raise AssertionError(f"{key}: external_reachability 应保持 unknown")
+        return
+
+    if key == "A32":
+        for field in ("loopback_listener", "backend"):
+            val = details.get(field)
+            if not isinstance(val, str) or not val.startswith("127.0.0.1:"):
+                raise AssertionError(f"{key}: {field} 未仅绑定回环: {val!r}")
+        local_curl = details.get("local_curl")
+        if not isinstance(local_curl, str) or not local_curl.startswith("200 "):
+            raise AssertionError(f"{key}: local_curl 未返回 200: {local_curl!r}")
+        external_curl = details.get("external_curl")
+        if not isinstance(external_curl, dict) or not external_curl or any(v != "timeout" for v in external_curl.values()):
+            raise AssertionError(f"{key}: external_curl 实测值无效: {external_curl!r}")
+        # 旧归档的重启观测是固定格式，须核实关闭、同一地址恢复和实际响应。
+        _require_eq(
+            key, "gateway_restart", details.get("gateway_restart"),
+            f"off closed listeners; on restored {details['loopback_listener']} and local 200",
+        )
+        _require_eq(key, "proxy_independent", details.get("proxy_independent"), True)
+        return
+
+    if key == "X13":
+        total = details.get("initial_run_record_count")
+        passed = details.get("initial_passed")
+        failed = details.get("initial_failed")
+        if type(total) is not int or total <= 0 or type(passed) is not int or not isinstance(failed, list):
+            raise AssertionError(f"{key}: 初始记录计数缺失或无效")
+        if passed + len(failed) != total:
+            raise AssertionError(f"{key}: 初始记录计数不一致")
+        recheck = details.get("post_fix_recheck")
+        if not isinstance(recheck, dict):
+            raise AssertionError(f"{key}: 缺少 post_fix_recheck")
+        if "result" in recheck:
+            _require_eq(key, "post_fix_recheck.result", recheck["result"], "passed")
+        _require_eq(key, "post_fix_recheck.status", recheck.get("status"), "retracted_reserved")
+        auth = recheck.get("authorized")
+        if not isinstance(auth, dict):
+            raise AssertionError(f"{key}: post_fix_recheck 缺少 authorized")
+        _require_eq(key, "post_fix_recheck.authorized.public", auth.get("public"), None)
+        _require_eq(key, "post_fix_recheck.authorized.private", auth.get("private"), ["lan"])
+        for sample in ("a", "b"):
+            field = f"client-lan_root_{sample}"
+            _require_eq(key, field, recheck.get(field), f"200 W12_REAL_ROOT_{sample.upper()}")
+        return
+
+    raise AssertionError(f"{key}: 缺少结构化实测结果校验规则")
 
 
 def _validate_environment_evidence(key: str, entry: dict, root: Path) -> None:
@@ -1084,6 +1541,7 @@ def _validate_environment_evidence(key: str, entry: dict, root: Path) -> None:
 
         if key in _REQUIRED_OBSERVATION_CHECKS:
             _validate_observations(key, record.get("details"))
+        _validate_inheritance(key, record["version"], actual)
     if not _environment_requirements_met(covered, required_environments):
         raise AssertionError(f"{key}: 环境证据未覆盖全部要求")
 
@@ -2574,15 +3032,23 @@ def test_environment_evidence_rejects_wrong_version_time_and_environment(tmp_pat
         with pytest.raises(AssertionError, match=expected):
             _validate_environment_evidence("A14", entry, tmp_path)
 
-    # 发布升至 V0.10.13 时，V0.10.12 基线实机证据仍应通过，无需伪造历史实机版本号。
-    from local_webpage_access import version_info
 
-    orig_resolve = version_info.resolve_version
-    version_info.resolve_version = lambda: "0.10.13"  # type: ignore[assignment]
-    try:
-        validate_scenario_matrix(SCENARIOS)
-    finally:
-        version_info.resolve_version = orig_resolve
+@pytest.mark.parametrize("version", ["0.10.13", "0.11.0", "0.11.1"])
+def test_real_evidence_inheritance_is_release_specific(version, monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr("local_webpage_access.version_info.resolve_version", lambda: version)
+    if version == "0.11.1":
+        with pytest.raises(AssertionError, match="版本过期"):
+            validate_scenario_matrix(SCENARIOS)
+        return
+    validate_scenario_matrix(SCENARIOS)
+    if version == "0.11.0":
+        entry = copy.deepcopy(SCENARIOS["A14"])
+        ref = entry["environment_evidence"][0]
+        target = tmp_path / "rehashed.json"
+        target.write_bytes((ROOT / ref["path"]).read_bytes() + b" ")
+        ref.update(path=target.name, sha256=hashlib.sha256(target.read_bytes()).hexdigest())
+        with pytest.raises(AssertionError, match="继承复核"):
+            _validate_environment_evidence("A14", entry, tmp_path)
 
 
 def test_environment_requirements_stay_independent_and_portable() -> None:
@@ -2624,8 +3090,50 @@ def test_reject_inconsistent_observation_even_after_rehash(key, tmp_path):
             _validate_environment_evidence(key, entry, tmp_path)
 
 
+def test_reject_a01_lan_failure_and_a14_missing_lan_denial(tmp_path: Path) -> None:
+    """其余已提升场景必须校验结构化实测结果；A14 必须包含普通 LAN 拒绝观测。"""
+    promoted = {k for k, v in SCENARIOS.items() if v.get("overall_status") == "passed"}
+    assert promoted == set(_REQUIRED_OBSERVATION_CHECKS)
+
+    a01_entry = copy.deepcopy(SCENARIOS["A01"])
+    a01_ref = a01_entry["environment_evidence"][0]
+    a01_record = json.loads((ROOT / a01_ref["path"]).read_text(encoding="utf-8"))
+    for check in a01_record["details"]["checks"]:
+        if check["name"] == "client-lan_to_lan_mgmt":
+            check.pop("curl_rc", None)
+            check["http"] = 200
+            check["result"] = "failed"
+    target = tmp_path / "a01-bad.json"
+    target.write_text(json.dumps(a01_record), encoding="utf-8")
+    a01_ref.update(path=target.name, sha256=_sha256_path(target))
+    with pytest.raises(AssertionError, match="未通过|HTTP|实测值"):
+        _validate_environment_evidence("A01", a01_entry, tmp_path)
+
+    # 即使去掉 result="failed"，仅将 client-lan 改成 HTTP 200 仍须拒绝
+    for check in a01_record["details"]["checks"]:
+        if check["name"] == "client-lan_to_lan_mgmt":
+            check.pop("result", None)
+    target.write_text(json.dumps(a01_record), encoding="utf-8")
+    a01_ref.update(sha256=_sha256_path(target))
+    with pytest.raises(AssertionError, match="不应返回 HTTP|实测值"):
+        _validate_environment_evidence("A01", a01_entry, tmp_path)
+
+    a14_entry = copy.deepcopy(SCENARIOS["A14"])
+    a14_ref = a14_entry["environment_evidence"][0]
+    a14_record = json.loads((ROOT / a14_ref["path"]).read_text(encoding="utf-8"))
+    a14_record["details"]["observed"].pop("lan_client_lan_mgmt", None)
+    a14_target = tmp_path / "a14-missing-lan.json"
+    a14_target.write_text(json.dumps(a14_record), encoding="utf-8")
+    a14_ref.update(path=a14_target.name, sha256=_sha256_path(a14_target))
+    with pytest.raises(AssertionError, match="实测值缺失"):
+        _validate_environment_evidence("A14", a14_entry, tmp_path)
+
+
 def test_evidence_sanitizer_removes_real_network_identity_from_keys_and_values() -> None:
-    from local_webpage_access.evidence_sanitization import sanitize_environment_payload
+    from local_webpage_access.evidence_sanitization import (
+        sanitize_environment_payload,
+        sanitize_environment_text,
+    )
 
     aliases = {
         "sample-host-mac": "host-a",
@@ -2651,3 +3159,204 @@ def test_evidence_sanitizer_removes_real_network_identity_from_keys_and_values()
     assert "host-a" in serialized and "client-lan" in serialized
     assert "100.64.0." in serialized and "192.0.2." in serialized and "203.0.113." in serialized
     assert "生产进程信息已脱敏信息已脱敏" not in serialized
+
+    # 结构化凭据字段必须脱敏，同时保留 valid_token 等非凭据验收结果字段
+    cred_sanitized = sanitize_environment_payload(
+        {
+            "token": "1234567",
+            "password": "example",
+            "api_key": "my-secret-key",
+            "valid_token": 200,
+            "missing_token_rejected": 401,
+            "credentials": {"access_token": "tok-abc", "secret": "sec-xyz"},
+        }
+    )
+    assert cred_sanitized["token"] == "***"
+    assert cred_sanitized["password"] == "***"
+    assert cred_sanitized["api_key"] == "***"
+    assert cred_sanitized["valid_token"] == 200
+    assert cred_sanitized["missing_token_rejected"] == 401
+    assert cred_sanitized["credentials"] == {"access_token": "***", "secret": "***"}
+
+    # 整份 payload 内 IP 映射必须稳定且互异（不覆写不同键，同一地址不漂移）
+    ip_map_sanitized = sanitize_environment_payload(
+        {
+            "10.0.0.1": "10.0.0.1 与 10.0.0.2",
+            "10.0.0.2": "再次提到 10.0.0.1",
+            "preexisting_doc": "192.0.2.1",
+        }
+    )
+    non_doc_keys = [k for k in ip_map_sanitized if k != "preexisting_doc"]
+    assert len(non_doc_keys) == 2
+    assert len(set(non_doc_keys)) == 2
+    assert "192.0.2.1" not in non_doc_keys
+    k1, k2 = non_doc_keys
+    assert ip_map_sanitized[k1] == f"{k1} 与 {k2}"
+    assert ip_map_sanitized[k2] == f"再次提到 {k1}"
+
+    # 脱敏后仍发生键冲突时必须报错，禁止静默丢数据
+    with pytest.raises(ValueError, match="重复字典键"):
+        sanitize_environment_payload({"alice@a.com": 1, "bob@b.com": 2})
+
+    # 中文上下文及大小写变体脱敏
+    cn_text = sanitize_environment_text(
+        "地址192.168.10.34已上线，主机example.local已上线，alice@example.com已登录，FD7A:115C:A1E0::12可达"
+    )
+    for secret in ("192.168.10.34", "example.local", "alice@example.com", "FD7A:115C:A1E0::12"):
+        assert secret not in cn_text
+    assert "地址192.0.2.1已上线" in cn_text
+    assert "主机<redacted-host>.local已上线" in cn_text
+    assert "<redacted-account>已登录" in cn_text
+    assert "fd7a:115c:a1e0::10可达" in cn_text
+
+
+def test_sanitize_environment_file_masks_credentials_and_preserves_results(tmp_path: Path) -> None:
+    from local_webpage_access.evidence_sanitization import (
+        sanitize_environment_file,
+        sanitize_environment_payload,
+    )
+
+    raw = {
+        "token": "1234567",
+        "password": "example",
+        "valid_token": 200,
+        "missing_token_rejected": 401,
+        "192.168.10.34": "地址192.168.10.34与192.168.10.35",
+        "192.168.10.35": "同一地址192.168.10.34再次出现",
+    }
+    source = tmp_path / "raw.json"
+    destination = tmp_path / "nested" / "sanitized.json"
+    source.write_text(json.dumps(raw), encoding="utf-8")
+    sanitize_environment_file(source, destination)
+    saved = json.loads(destination.read_text(encoding="utf-8"))
+
+    assert saved["token"] == "***"
+    assert saved["password"] == "***"
+    assert saved["valid_token"] == 200
+    assert saved["missing_token_rejected"] == 401
+    serialized = json.dumps(saved, ensure_ascii=False)
+    assert "192.168.10.34" not in serialized
+    assert "192.168.10.35" not in serialized
+    keys = [key for key in saved if key not in {"token", "password", "valid_token", "missing_token_rejected"}]
+    assert len(keys) == 2 and len(set(keys)) == 2
+    assert sanitize_environment_payload(saved) == saved
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "A01", "A03", "A04", "A08", "A10", "A11", "A14", "A16", "A18", "A19",
+        "A20", "A21", "A22", "A24", "A30", "A32", "X12", "X13", "X14",
+    ],
+)
+def test_every_promoted_scenario_rejects_tampered_observation(key: str, tmp_path: Path) -> None:
+    entry = copy.deepcopy(SCENARIOS[key])
+    ref = entry["environment_evidence"][0]
+    record = json.loads((ROOT / ref["path"]).read_text(encoding="utf-8"))
+
+    def check_item(name: str) -> dict:
+        return next(item for item in record["details"]["checks"] if item["name"] == name)
+
+    details = record["details"]
+    if key == "A01":
+        item = check_item("client-lan_to_lan_mgmt")
+        item.pop("curl_rc", None)
+        item.update(http=200, result="failed")
+    elif key == "A03":
+        check_item("browser_bad_host")["http"] = 200
+    elif key == "A04":
+        check_item("management_not_exposed")["http"] = 200
+    elif key == "A08":
+        check_item("compose_loopback_publish")["status"] = "fail"
+    elif key == "A10":
+        check_item("public_listener")["absent"] = False
+    elif key == "A11":
+        check_item("client-lan_without_token")["http"] = 200
+    elif key == "A14":
+        details["observed"]["lan_client_lan_mgmt"] = "http_200"
+    elif key == "A16":
+        check_item("client_without_ca")["curl_rc"] = 0
+    elif key == "A18":
+        check_item("client-ts-a_tailscale_without_ca")["curl_rc"] = 0
+    elif key == "A19":
+        check_item("revoke_tailscale_keeps_lan")["tailscale_listener"] = "open"
+    elif key == "A20":
+        details["all_passed"] = False
+    elif key == "A21":
+        check_item("client-lan_mgmt")["curl_rc"] = 0
+    elif key == "A22":
+        check_item("after_revoke_direct_port")["listener"] = "open"
+    elif key == "A24":
+        check_item("unknown_domain")["http"] = 200
+    elif key == "A30":
+        details["external_observers"][next(iter(details["external_observers"]))] = "http_200"
+    elif key == "A32":
+        details["loopback_listener"] = "0.0.0.0:8443"
+    elif key == "X12":
+        details["observed"]["external_health"] = [200, 500]
+    elif key == "X13":
+        details["post_fix_recheck"]["status"] = "residual_public"
+    elif key == "X14":
+        details["observed"]["external_config_reads"] = 1
+    else:
+        raise AssertionError(f"测试未覆盖场景：{key}")
+
+    target = tmp_path / "tampered.json"
+    target.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+    ref.update(path=target.name, sha256=_sha256_path(target))
+    with pytest.raises(AssertionError):
+        _validate_environment_evidence(key, entry, tmp_path)
+
+
+def test_evidence_credentials_headers_and_sentence_end(tmp_path: Path) -> None:
+    from local_webpage_access.evidence_sanitization import sanitize_environment_file
+
+    source = tmp_path / "raw.json"
+    output = tmp_path / "safe.json"
+    fields = ["X-Auth-Token", "signature", "sig", "Proxy-Authorization",
+              "X-LWA-Agent-Token", "managementToken", "Set-Cookie"]
+    source.write_text(json.dumps({
+        "headers": dict.fromkeys(fields, "dummyValue"),
+        "valid_token": 200, "missing_token_rejected": 401,
+        "credentials": [{"nested": ["dummyValue"]}],
+    }), encoding="utf-8")
+    sanitize_environment_file(source, output)
+    result = json.loads(output.read_text(encoding="utf-8"))
+    assert result["headers"] == dict.fromkeys(fields, "***")
+    assert result["credentials"] == [{"nested": ["***"]}]
+    assert (result["valid_token"], result["missing_token_rejected"]) == (200, 401)
+
+
+def test_sanitize_network_identity_with_terminal_dots() -> None:
+    from local_webpage_access.evidence_sanitization import sanitize_environment_text
+
+    text = "Host 192.168.20.76. 备份LabNode.LOCAL. 地址192.168.20.76. example.local.domain 10.0.0.1.9"
+    assert sanitize_environment_text(text) == (
+        "Host 192.0.2.1. 备份<redacted-host>.local. 地址192.0.2.1. example.local.domain 10.0.0.1.9"
+    )
+
+
+@pytest.mark.parametrize(("key", "change"), [
+    ("A01", lambda d: d.update(result="not_run")),
+    ("A18", lambda d: next(c for c in d["checks"] if c["name"] == "client-lan_to_tailscale_ip").update(http=200)),
+    ("A20", lambda d: d["ports"].update(rootB=d["ports"]["rootA"])),
+    ("A20", lambda d: d["markers"].update(rootB=d["markers"]["rootA"])),
+    ("A20", lambda d: d["ports"].update(backendA=65536)),
+    ("A24", lambda d: d["checks"][1].update(body=d["checks"][0]["body"], marker=d["checks"][0]["marker"])),
+    ("A24", lambda d: d["checks"][2].update(body=d["checks"][1]["body"])),
+    ("A32", lambda d: d.update(gateway_restart="failed")),
+    ("A32", lambda d: d.update(gateway_restart="off closed listeners; on restored 127.0.0.1:1 and local 200")),
+    ("X13", lambda d: d["post_fix_recheck"].update(result="failed")),
+    ("X13", lambda d: d["post_fix_recheck"].update(**{"client-lan_root_b": "200 W12_REAL_ROOT_A"})),
+])
+def test_reject_contradictory_environment_observations(key, change, tmp_path: Path) -> None:
+    entry = copy.deepcopy(SCENARIOS[key])
+    ref = entry["environment_evidence"][0]
+    raw = json.loads((ROOT / ref["path"]).read_text(encoding="utf-8"))
+    change(raw["details"])
+    target = tmp_path / "changed.json"
+    target.write_text(json.dumps(raw), encoding="utf-8")
+    ref.update(path=target.name, sha256=_sha256_path(target))
+    with pytest.raises(AssertionError, match=key) as exc:
+        _validate_environment_evidence(key, entry, tmp_path)
+    assert "继承" not in str(exc.value) and "版本过期" not in str(exc.value)

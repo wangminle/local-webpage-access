@@ -1802,3 +1802,95 @@ def test_round6_review_preflight_unreadable_static_dir_is_incomplete_not_pass(
         if public_dir.exists():
             public_dir.chmod(0o755)
         reg.close()
+
+
+def test_preview_blocks_unmatched_lan_cidr_and_unverified_tailscale_on_real_gateway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """跨子网不重叠 LAN CIDR 与未验证平台 Tailscale 须在 preview 阶段前置阻断并给出明确理由。"""
+    from local_webpage_access import visibility_routes, visibility_service
+    from local_webpage_access.visibility_gateway_adapter import StaticVisibilityGateway
+
+    ws, reg = _workspace(tmp_path)
+    try:
+        _seed(reg, ws, "demo", private=[])
+        cfg = _cfg()
+        gw = StaticVisibilityGateway(ws, cfg)
+
+        # 模拟宿主机只有 10.22.16.11/23 物理网卡
+        monkeypatch.setattr(
+            "local_webpage_access.lan_network.lan_candidates",
+            lambda: [_candidate("10.22.16.11", "enp1s0f1", "10.22.16.0/23")],
+        )
+        # 1) 仅传与本机网卡无重叠的远端路由子网 -> preview 前置阻断，不再等到 apply 回滚报通用错
+        prev_bad = visibility_service.preview_instance_policy(
+            reg,
+            "demo",
+            {"version": 1, "private": ["lan"], "lanNetworks": ["10.22.30.128/25"]},
+            config=cfg,
+            gateway=gw,
+        )
+        assert prev_bad["blocked"] is True
+        assert any("无重叠" in r and "10.22.16.0/23" in r for r in prev_bad["blocked_reasons"])
+        assert prev_bad["blockedReasons"] == prev_bad["blocked_reasons"]
+
+        with pytest.raises(visibility_service.VisibilityPolicyError) as exc_info:
+            visibility_service.apply_policy_change(
+                reg,
+                "demo",
+                {"version": 1, "private": ["lan"], "lanNetworks": ["10.22.30.128/25"]},
+                confirmation_digest=prev_bad["confirmationDigest"],
+                confirmed=True,
+                config=cfg,
+                gateway=gw,
+            )
+        assert exc_info.value.code == "blocked"
+        assert "无重叠" in str(exc_info.value)
+
+        # 2) 包含本机 /32 + 远端路由子网 -> 物理网卡重叠匹配，preview 不阻断
+        prev_ok = visibility_service.preview_instance_policy(
+            reg,
+            "demo",
+            {
+                "version": 1,
+                "private": ["lan"],
+                "lanNetworks": ["10.22.16.11/32", "10.22.30.128/25"],
+            },
+            config=cfg,
+            gateway=gw,
+        )
+        assert prev_ok["blocked"] is False
+
+        # 3) 未验证平台 Tailscale -> preview 前置阻断并带出平台原因
+        monkeypatch.setattr(
+            visibility_routes,
+            "_tailscale_route_state",
+            lambda snapshot=None: (
+                False,
+                [],
+                "当前 Linux 发行版 ubuntu 26.04 未取得 Tailscale 入站路径实测，拒绝对应入口",
+            ),
+        )
+        prev_ts = visibility_service.preview_instance_policy(
+            reg,
+            "demo",
+            {"version": 1, "private": ["tailscale"]},
+            config=cfg,
+            gateway=gw,
+        )
+        assert prev_ts["blocked"] is True
+        assert any("ubuntu 26.04" in r for r in prev_ts["blocked_reasons"])
+
+        # 4) 已有私网授权时仅撤回公网（不改私网）绝不被私网探测阻断
+        _seed(reg, ws, "demo-pub", private=["lan", "tailscale"])
+        monkeypatch.setattr("local_webpage_access.lan_network.lan_candidates", lambda: [])
+        prev_revoke_keep = visibility_service.preview_instance_policy(
+            reg,
+            "demo-pub",
+            {"version": 1, "private": ["lan", "tailscale"], "public": None},
+            config=cfg,
+            gateway=gw,
+        )
+        assert prev_revoke_keep["blocked"] is False
+    finally:
+        reg.close()

@@ -3637,6 +3637,38 @@ def _version_check_cache_path(ws: Workspace) -> Path:
     return ws.run / _VERSION_CHECK_CACHE
 
 
+def invalidate_version_check_cache(ws: Workspace) -> bool:
+    """删除 ``run/version-check.json`` 缓存（``lwa update`` 完成后调用，避免 doctor 短期命中旧缓存）。"""
+    path = _version_check_cache_path(ws)
+    try:
+        if path.is_file():
+            path.unlink()
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _current_repo_head(repo: Path | None) -> str | None:
+    if repo is None:
+        return None
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            cwd=repo,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    head = (res.stdout or "").strip()
+    return head or None
+
+
 def _parse_iso_to_ts(value: str | None) -> float | None:
     if not value:
         return None
@@ -3696,13 +3728,20 @@ def check_version_freshness(ws: Workspace) -> CheckResult:
 
     ts = _parse_iso_to_ts(cached.get("checkedAt")) if cached else None
     if cached is not None and ts is not None:
+        cached_head = str(cached.get("currentHead") or "").strip()
+        head_changed = False
+        if cached_head:
+            repo_for_head = locate_repo()
+            live_head = _current_repo_head(repo_for_head)
+            if live_head and live_head != cached_head:
+                head_changed = True
         status = str(cached.get("status") or "")
         ttl = (
             _VERSION_CHECK_UNAVAILABLE_TTL
             if status == "unavailable"
             else _VERSION_CHECK_CACHE_TTL
         )
-        if (time_mod.time() - ts) < ttl:
+        if not head_changed and (time_mod.time() - ts) < ttl:
             detail = f"（缓存命中，checkedAt={cached.get('checkedAt')}）"
             if status == "updateAvailable":
                 behind = int(cached.get("behindBy") or 0)
@@ -3771,6 +3810,7 @@ def check_version_freshness(ws: Workspace) -> CheckResult:
         slim = {
             "status": data["status"],
             "checkedAt": data["checkedAt"],
+            "currentHead": (data.get("current") or {}).get("oid") or _current_repo_head(repo),
             "relation": data.get("relation") or "",
             "aheadBy": data.get("aheadBy") or 0,
             "behindBy": data.get("behindBy") or 0,

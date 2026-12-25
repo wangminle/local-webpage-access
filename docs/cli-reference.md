@@ -204,7 +204,7 @@ lwa access recover-blocked --confirm --confirmed-by ops --reason "人工核对�
 - 目标参数在预览与确认两次调用中必须完全一致（包括 `--private`、`--lan-network`、`--mode`、`--listen-host`、`--listen-port`、`--family`、`--expected-revision`、`--alias`）；仅去掉 `--preview`、加上 `--preview-digest <digest>`（以及需要的 `--confirm`）。参数不同会返回 `stale_preview`。
 - `set <preset>`（`local` / `lan` / `tailscale` / `lan+tailscale`）是**整组替换**：选择 `local` 会撤销全部远程入口（预览列出并需要确认）。不带 preset 的 `--private ...` 是**局部私网编辑**：保留实例既有公网绑定，与管理 API 对缺省 public 的处理一致；仅修改私网集合，撤回公网请用 `access revoke`，改变公网方式请用 `public --mode ...`。
 - 公网发布必须显式 `--mode direct|loopback` 并提供 `--listen-host` / `--listen-port`（可选 `--family ipv4|ipv6`）；缺少方式或方式改变/扩大范围需重新预览并确认，旧预览摘要不可复用。
-- `--lan-network <CIDR>` 可重复，用于设置当前实例的 LAN 授权网段覆盖；可不带 preset/`--private` 单独更新，未提供的私网范围保持不变。省略时保留已有覆盖，公网撤回与普通私网变更不会误删该配置。网段变更同样纳入预览摘要；`private` 不含 `lan` 时不得携带该参数。
+- `--lan-network <CIDR>` 可重复，用于设置当前实例的 LAN 授权网段覆盖；可不带 preset/`--private` 单独更新，未提供的私网范围保持不变。省略时保留已有覆盖，公网撤回与普通私网变更不会误删该配置。网段变更同样纳入预览摘要；`private` 不含 `lan` 时不得携带该参数。在真实网关路径下，跨子网授权须同时包含本机物理网卡地址或所属网段（如 `<本机IP>/32`）以便确定绑定网卡；若授权网段与本机物理网卡无重叠，或目标平台 Tailscale 路径未通过验证，`--preview` 阶段即返回 `blocked: true` 及明确原因（不阻断公网撤回或缩减私网）。
 - `--expected-revision <N>` 将预览与确认绑定到预期实例策略修订，修订已变化时返回 `stale_preview`，防止覆盖其他标签页/进程的更新；`--alias <别名>` 只能引用已持久化的实例路径别名，不能在请求中临时新增。
 - `loopback` 只在明确回环地址监听供自有代理/隧道回源，不是互联网链接；`direct` 按明确非回环地址监听，实际协议为 `http`，不宣称公网必达或可信证书。
 - `revoke` 仅撤回公网授权并保留 LAN/Tailscale 私网与其他实例；切换 `local` 会撤销全部远程入口但保留本机回环。

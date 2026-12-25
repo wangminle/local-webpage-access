@@ -2706,3 +2706,137 @@ def test_x09_first_release_scope_deferrals_match_docs_and_matrix() -> None:
     acceptance = Path("docs/acceptance-checklist.md").read_text(encoding="utf-8")
     assert "first-release-scope.json" in release
     assert "first-release-scope.json" in acceptance
+
+
+def test_gate_runs_archive_check_with_pytest_options_and_filters(tmp_path: Path) -> None:
+    gate_text = Path("tests/gate.sh").read_text(encoding="utf-8")
+    ws = tmp_path / "repo"
+    (ws / "tests" / "scripts").mkdir(parents=True)
+    (ws / "tests" / "gate.sh").write_text(gate_text, encoding="utf-8")
+
+    fake_py = tmp_path / "fake-python"
+    log_path = tmp_path / "calls.jsonl"
+    archive_marker = tmp_path / "archive-ran"
+    archive_node = (
+        "tests/scripts/test_visibility_acceptance.py::"
+        "test_archived_acceptance_checkpoint_is_current_and_traceable"
+    )
+    fake_py.write_text(
+        "#!" + sys.executable + "\n"
+        "import json, os, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args and args[0] == '-c':\n"
+        "    code = args[1] if len(args) > 1 else ''\n"
+        "    if 'import xdist' in code:\n"
+        "        raise SystemExit(int(os.environ.get('NO_XDIST', '0')))\n"
+        "    if 'import playwright' in code:\n"
+        "        raise SystemExit(1)\n"
+        "    raise SystemExit(0)\n"
+        "with open(os.environ['FAKE_LOG'], 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps(args) + '\\n')\n"
+        "if args[:2] == ['-m', 'ruff']:\n"
+        "    raise SystemExit(0)\n"
+        "if '-m' in args and 'pytest' in args:\n"
+        f"    archive_node = {archive_node!r}\n"
+        "    for idx, arg in enumerate(args):\n"
+        "        if arg == archive_node and (idx == 0 or args[idx - 1] != '--deselect'):\n"
+        "            open(os.environ['ARCHIVE_MARKER'], 'w').write('ran')\n"
+        "            if os.environ.get('FAIL_ARCHIVE') == '1':\n"
+        "                raise SystemExit(1)\n"
+        "raise SystemExit(0)\n",
+        encoding="utf-8",
+    )
+    fake_py.chmod(0o755)
+
+    subprocess.run(["git", "init", "-q"], cwd=ws, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=ws, check=True)
+    subprocess.run(["git", "config", "user.name", "test"], cwd=ws, check=True)
+    subprocess.run(["git", "add", "tests/gate.sh"], cwd=ws, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=ws, check=True)
+
+    def run_case(
+        label: str,
+        extra_args: list[str],
+        *,
+        checkpoint: str | None,
+        fail_archive: bool,
+        jobs: str = "5",
+        no_xdist: bool = False,
+    ) -> tuple[subprocess.CompletedProcess[str], bool]:
+        log_path.write_text("", encoding="utf-8")
+        archive_marker.unlink(missing_ok=True)
+        env = dict(os.environ)
+        env.pop("LWA_W12_CHECKPOINT", None)
+        env.update(
+            {
+                "LWA_GATE_PYTHON": str(fake_py),
+                "LWA_GATE_JOBS": jobs,
+                "NO_XDIST": str(int(no_xdist)),
+                "LWA_GATE_REQUIRE_PLAYWRIGHT": "0",
+                "FAKE_LOG": str(log_path),
+                "ARCHIVE_MARKER": str(archive_marker),
+                "FAIL_ARCHIVE": "1" if fail_archive else "0",
+            }
+        )
+        if checkpoint is not None:
+            env["LWA_W12_CHECKPOINT"] = checkpoint
+        proc = subprocess.run(
+            ["bash", "tests/gate.sh", *extra_args],
+            cwd=ws,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+        parallel_ran = any("-n" in call for call in calls if "pytest" in call)
+        assert parallel_ran == (jobs not in ("0", "1") and not no_xdist), f"{label}: 并行阶段未执行: {proc.stdout}\n{proc.stderr}"
+        return proc, archive_marker.exists()
+
+    invalid_checkpoint = str(tmp_path / "missing-checkpoint")
+    proc, ran = run_case(
+        "pytest -q", ["-q"], checkpoint=invalid_checkpoint, fail_archive=True
+    )
+    assert ran and proc.returncode != 0
+
+    proc, ran = run_case(
+        "pytest -q valid", ["-q"], checkpoint=invalid_checkpoint, fail_archive=False
+    )
+    assert ran and proc.returncode == 0
+
+    proc, ran = run_case(
+        "filtered with checkpoint",
+        ["-k", "unrelated_name"],
+        checkpoint=invalid_checkpoint,
+        fail_archive=True,
+    )
+    assert ran and proc.returncode != 0
+
+    proc, ran = run_case(
+        "filtered without checkpoint",
+        ["-k", "unrelated_name"],
+        checkpoint=None,
+        fail_archive=True,
+    )
+    assert not ran and proc.returncode == 0
+
+    proc, ran = run_case(
+        "collect-only",
+        ["--collect-only"],
+        checkpoint=invalid_checkpoint,
+        fail_archive=True,
+    )
+    assert not ran and proc.returncode == 0
+
+    for jobs, no_xdist in (("0", False), ("1", False), ("5", True)):
+        proc, ran = run_case(
+            "serial filtered", ["-k", "unrelated_name", "-q"],
+            checkpoint=invalid_checkpoint, fail_archive=True, jobs=jobs, no_xdist=no_xdist,
+        )
+        assert ran and proc.returncode != 0
+        proc, ran = run_case(
+            "serial collect", ["--co"], checkpoint=invalid_checkpoint,
+            fail_archive=True, jobs=jobs, no_xdist=no_xdist,
+        )
+        assert not ran and proc.returncode == 0

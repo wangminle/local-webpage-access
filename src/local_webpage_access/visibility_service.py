@@ -814,6 +814,106 @@ def _route_target_block_reason(
     return issue
 
 
+def _is_real_visibility_gateway(gateway: Any) -> bool:
+    return (
+        gateway is not None
+        and bool(getattr(gateway, "requires_caddy_binary", False))
+        and getattr(gateway, "is_test_double", False) is not True
+    )
+
+
+def _private_scope_precheck_reasons(
+    gateway: Any,
+    config: Any | None,
+    *,
+    target_private: list[str],
+    current_private: list[str],
+    target_lan_networks: list[str],
+    lan_networks_changed: bool,
+    explicit_lan_networks: bool,
+) -> list[str]:
+    """真实网关路径的私网前置核查：在 preview 阶段给出明确阻断原因，
+    避免等到 apply 阶段才以通用「网关应用后核实失败，已回退路由」报错。
+
+    仅在新增私网范围或变更 LAN 网段时触发；绝不阻断公网撤回或缩减私网范围。
+    """
+    if not _is_real_visibility_gateway(gateway):
+        return []
+    reasons: list[str] = []
+    check_lan = "lan" in target_private and (
+        "lan" not in current_private or lan_networks_changed or explicit_lan_networks
+    )
+    check_tailscale = "tailscale" in target_private and "tailscale" not in current_private
+    if not check_lan and not check_tailscale:
+        return reasons
+
+    from local_webpage_access import visibility_sources
+    from local_webpage_access.visibility_routes import (
+        RouteConflictError,
+        _lan_route_addresses,
+        _tailscale_route_state,
+    )
+
+    if check_lan:
+        try:
+            from local_webpage_access.lan_network import lan_candidates
+
+            candidate_list = list(lan_candidates() or [])
+        except Exception:  # noqa: BLE001
+            candidate_list = []
+        effective_networks = list(target_lan_networks)
+        if not effective_networks:
+            try:
+                effective_networks = visibility_sources.trusted_lan_networks(candidate_list)
+            except Exception:  # noqa: BLE001
+                effective_networks = []
+        if not effective_networks:
+            reasons.append(
+                "LAN 私有入口缺少可信本机接口证据：未配置有效 LAN 网段且未发现可用物理 LAN 网卡（保持本机回环）"
+            )
+        else:
+            info = visibility_sources.source_interfaces_for_networks(
+                effective_networks, candidate_list
+            )
+            if not info["hasTrustedPath"]:
+                trusted = info.get("trustedNetworks") or []
+                if trusted:
+                    reasons.append(
+                        "LAN 私有入口缺少匹配的本机物理网卡：授权网段 "
+                        f"{', '.join(effective_networks)} 与本机可信物理网卡网段 "
+                        f"{', '.join(trusted)} 无重叠（跨子网访问需同时包含本机接口地址如 <本机IP>/32 或对应网段，以便确定绑定网卡）"
+                    )
+                else:
+                    reasons.append(
+                        "LAN 私有入口缺少可信本机接口证据：未发现可用物理 LAN 网卡（保持本机回环）"
+                    )
+            else:
+                try:
+                    addresses = _lan_route_addresses(
+                        effective_networks,
+                        candidate_list,
+                        selected_address=(
+                            str(getattr(config, "manualLanIp", "") or "")
+                            if getattr(config, "lanIpStrategy", "auto") == "manual"
+                            else None
+                        ),
+                    )
+                    if not addresses:
+                        reasons.append(
+                            "LAN 私有入口缺少可信本机接口证据：无法为授权网段确定绑定地址（保持本机回环）"
+                        )
+                except RouteConflictError as exc:
+                    reasons.append(str(exc))
+
+    if check_tailscale:
+        ok, addresses, tailscale_reason = _tailscale_route_state(None)
+        if not ok or not addresses:
+            reasons.append(
+                f"Tailscale 私有入口路径未核实：{tailscale_reason or '无可用地址'}"
+            )
+    return reasons
+
+
 def _force_update_operation(
     registry: Any,
     operation_id: str,
@@ -1118,6 +1218,18 @@ def preview_instance_policy(
     for net in lan_removed:
         removed.append({"kind": "lan_network", "network": net, "scope": net})
 
+    blocked_reasons.extend(
+        _private_scope_precheck_reasons(
+            gateway,
+            config,
+            target_private=target_private,
+            current_private=current_private,
+            target_lan_networks=target_lan_networks,
+            lan_networks_changed=bool(lan_added or lan_removed),
+            explicit_lan_networks=policy.lanNetworks is not None,
+        )
+    )
+
     public_changed = not _same_binding(current_public, new_public)
     if pending_public_retraction and new_public is not None:
         # 撤旧尚未核实关闭时，即使申请复用同一绑定也视作“先撤旧、再启用”，
@@ -1248,6 +1360,7 @@ def preview_instance_policy(
         "requires_confirmation": requires_confirmation,
         "blocked": bool(blocked_reasons),
         "blocked_reasons": blocked_reasons,
+        "blockedReasons": blocked_reasons,
         "confirmation_digest": digest,
         "confirmationDigest": digest,
         "previewDigest": digest,

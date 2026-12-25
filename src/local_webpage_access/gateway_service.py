@@ -620,6 +620,34 @@ def verify_tls_entries_report(
                     }
                 )
                 if not is_timeout_or_net_unreach:
+                    import http.client
+
+                    is_recoverable_conn = isinstance(
+                        reason,
+                        (
+                            ConnectionResetError,
+                            ConnectionAbortedError,
+                            BrokenPipeError,
+                            http.client.RemoteDisconnected,
+                        ),
+                    ) or (
+                        isinstance(reason, OSError)
+                        and getattr(reason, "errno", None)
+                        in {
+                            errno.ECONNRESET,
+                            errno.ECONNABORTED,
+                            errno.EPIPE,
+                        }
+                    )
+                    if is_recoverable_conn:
+                        # 瞬时连接重置/断开允许继续使用重试预算，但分类保持 "other"，
+                        # 严禁降级为 Tailscale IPv6 超时告警。
+                        if last_kind != "certificate":
+                            last_reason = reason
+                            last_kind = "other"
+                        if attempt < attempts - 1:
+                            time_mod.sleep(retry_delay)
+                        continue
                     return f"{label} TLS 核验失败（{reason}）", "other"
                 # 重试成功可解除启动期错误，但超时不能抹去已观测到的证书错误或拒绝。
                 if last_kind == "unreachable":
@@ -632,6 +660,8 @@ def verify_tls_entries_report(
                 "请检查 run/caddy-data 证书状态后重试 `lwa gateway on`",
                 "certificate",
             )
+        if last_kind == "other":
+            return f"{label} TLS 核验失败（{last_reason}）", "other"
         return f"{label} 不可达（{last_reason}）", last_kind
 
     def _run_http_local(target: dict) -> str | None:

@@ -7,8 +7,9 @@
 - [ ] `pyproject.toml` 的 `version` 已设为目标发布版本（如 `0.8.0` / `1.0.0`）；该值在 pip 安装时固化为包元数据，是 git 不可用时的版本来源。
 - [ ] 发布提交主题为 `V<x.y.z>-Build<NNNN>-<YYYYMMDD>` 格式：`resolve_version()`（version_info.py）在 git 检出内优先解析最新 commit 主题，其次包元数据，最后 `_FALLBACK_VERSION`；主题不带 `V` 版本前缀时 `lwa version` 与管理页将显示旧版本（DOC-120）。
 - [ ] `src/local_webpage_access/cli/` 包入口（`cli/__init__.py` 的 `version` 命令 / `version_info.py`）可正常解析版本；`python3 -m local_webpage_access` 与 `python3 -m local_webpage_access.cli` 均可调用。
-- [ ] V0.10.6～V0.10.13 发布记录已按版本拆分并逐版核对（见下方独立版本条目）；`README.md` 的特性、命令、路线图与实际实现一致（含可见范围新模型、逐实例私网/公网授权、内部 HTTPS/远程管理、迁移/恢复、管理页支持区与 Agent 只读通道）。
-- [ ] V0.10.13（2026-12-20 待发布）：实机补验缺陷收口（BUG-1508 路由标记覆盖渲染 `header >X-LWA-Route-Marker` 与单值探针守卫、BUG-1509 Tailscale IPv6 超时仅在同组有健康 HTTPS 入口时降级非阻断告警且连接拒绝/TLS/证书/唯一入口失败仍阻断、BUG-1510 撤回监听始终探测且混合公网路由按 `and` 聚合保持 fail-closed、BUG-1511 公网变更省略空 `lanNetworks` 覆盖保持久化网段、BUG-1512 已删除实例释放保留且新实例持 active grant 复用端口后不再误报残留）、明确首版支持范围与 18 项 `confirmed_deferred` 边界（47 项 = 19 整体通过 + 10 纯本地通过 + 18 确认延期；104 条自动化证据节点）、证据脱敏模块与全量用户/技能文档对齐。
+- [x] V0.10.6～V0.11.0 发布记录已按版本拆分并逐版核对（见下方独立版本条目）；`README.md` 的特性、命令、路线图与实际实现一致（含可见范围新模型、逐实例私网/公网授权、内部 HTTPS/远程管理、迁移/恢复、管理页支持区与 Agent 只读通道）。
+- [ ] V0.11.0（2026-12-25 待发布；**可见范围首版 W00～W12 G5 正式签收**）：在首版支持范围内正式完成 G5 签收（47 场景 = 19 整体通过 + 10 纯本地通过 + 18 经确认延期；本机 / 局域网测试机 / 云端测试机 三机完成 V0.10.13 升级验证，双机跨子网 LAN 放行/403 拒绝、管理面内部 HTTPS+CA+Token、公网 `loopback` 与 VPS 专用端口 `direct` 真实公网直连均实测通过）；修复三机实测发现的两项体验与缓存问题——① `access set --preview` 在真实网关路径前置核查跨子网不重叠 LAN 物理网卡与未验证平台 Tailscale 路径，预览即返回 `blocked: true` 与具体原因（不再等到 apply 才回滚报通用错；不阻断公网撤回或缩减私网）；② `lwa update` 执行运行期刷新时自动失效 `run/version-check.json` 缓存，且缓存记录 `currentHead`、仓库 HEAD 变更自动穿透重探，避免 `lwa doctor` 的 `version_freshness` 短期命中升级前滞后缓存。版本号统一升至 `0.11.0`（`pyproject.toml`、`version_info.py`、`cli/__init__.py`、`uv.lock`、`test_version_info.py`、`lwa-update-runtime` SKILL、Agent 指南、`docs/agent-guide.md`、`docs/https.md`、`docs/cli-reference.md`）。
+- [x] V0.10.13-Build9614（2026-12-21，`b7699a6`）：实机补验缺陷收口（BUG-1508 路由标记覆盖渲染 `header >X-LWA-Route-Marker` 与单值探针守卫、BUG-1509 Tailscale IPv6 超时仅在同组有健康 HTTPS 入口时降级非阻断告警且连接拒绝/TLS/证书/唯一入口失败仍阻断、BUG-1510 撤回监听始终探测且混合公网路由按 `and` 聚合保持 fail-closed、BUG-1511 公网变更省略空 `lanNetworks` 覆盖保持久化网段、BUG-1512 已删除实例释放保留且新实例持 active grant 复用端口后不再误报残留）、明确首版支持范围与 18 项 `confirmed_deferred` 边界（47 项 = 19 整体通过 + 10 纯本地通过 + 18 确认延期；104 条自动化证据节点）、证据脱敏模块与全量用户/技能文档对齐。
 - [x] V0.10.12-Build9515（2026-12-19，`c7fb138`）：可见范围验收矩阵收尾、rollback 路由重建与失败补偿 `fail-closed` 保留、只读诊断防建库与全链路脱敏、`compact_checkpoint.py` 输出护栏与 SHA256 备份、并行门禁与串行嵌套验收隔离、用户文档与台账全量对齐。
 - [ ] V0.10.6-Build7913（2026-12-17，`7e33bff`）：可见范围首版（policy/schema v9、新工作区默认新模型与回环监听、实例身份与 port/alias 保留、回滚联动、Caddy 推荐与已有系统服务保护、统一路由编译/核实/安全回滚、管理面与 Agent 本机隔离）。
 - [ ] V0.10.7-Build8200（2026-12-17，`c75d4cf`）：私网接入与公网生命周期收口（LAN 网段/Tailscale fail-closed、地址漂移与双栈入口、出口启用/停用与公网撤回优先级、受保护恢复与保留释放、preflight 与错误码）。
@@ -129,15 +130,15 @@ V0.10.1 已完成发布及Dell专项（2026-11-16按既有记录核对）：
 - [ ] **SQLite schema 已从 v8 升到 v9（可见范围新模型，V0.10.6+ 均包含）**：新库不能被 V0.10.5 及更早版本读取，旧版直接启动会出现缺表/版本错误。仅回滚代码而不回滚数据会损坏工作区；降级必须整套恢复升级前备份（或在维护窗口先停服务、按备份覆盖 `registry/`、恢复旧 `local-web.yml` 与旧生成配置），不得只 `git revert` 后直接启动新库。旧模型工作区（无 `visibility` 段、schema v8）不在此列。
 - [ ] 记录发布负责人与联系方式，便于线上问题响应。
 
-## 可见范围交付前检查
+## 可见范围交付前检查（G5 首版支持范围内已于 2026-12-25 签收）
 
-- [ ] **升级前提**：发布说明明确 SQLite schema v9 与旧模型工作区边界（旧工作区只读/迁移输入，不回退默认旧模板）；要求升级前备份 `registry/local-web.db`、`local-web.yml`、`apps/<id>/data/`、`run/`；确认无外部旧转发/自启混跑；新模型实例后端固定回环，不把 `instanceBindHost` 改回 `0.0.0.0`。
-- [ ] **整套切换步骤**：发布说明给出 `lwa workspace visibility-migrate-preview` 只读预览 → 维护窗口备份 → `lwa workspace visibility-migrate-apply` 停旧/重建或迁移/启新核验 → 失败重入或整套恢复的步骤；未完成切换不得让新版与旧进程共同接管同一部署。
-- [ ] **未支持分支**：发布说明列明 Windows 原生、builtin 远程/别名/HTTPS/公网、`direct+https`、管理面 public、安装包元数据声明 public、未授权 Tailscale/Windows/WSL 组合等均为不支持或未验，不得列为已支持；支持范围内的真实公网/跨设备矩阵与确认延期边界见下条与 `tests/fixtures/visibility_samples/first-release-scope.json`，支持范围必验项无失败/无未验且延期逐项写明理由后才可按该范围签收发布。
-- [ ] **首版支持范围与确认延期（2026-12-20）**：按 `tests/fixtures/visibility_samples/first-release-scope.json` 与 [已知限制](known-limitations.md#可见范围首版支持范围与确认延期2026-12-20) 签收——支持 macOS 14+、Ubuntu 24.04 LTS（Tailscale 平台路径）、管理面 local/lan/tailscale、私网 lan/tailscale、公网 loopback + 外部代理（含双域名/路径样本）；公网 direct 真实外部正向、Windows/WSL2、Tailscale user-space/容器与其他发行版、真实离线/地址漂移、双栈/IPv6、第三方隧道、跨盘/跨机迁移（IMP-042.b）、宿主机重启/冷启动/自动更新、干净安装器、第二独立 LAN 子网、网关重载失败浏览器提示、受控上传限速样本、旧工作区整体演练、真实回滚/长连接/缓存观察、跨平台实机报告等 18 项为 `confirmed_deferred`，发布说明不得列为已支持，不同平台与隧道不得互相代签；补证后同步更新 fixture、矩阵、用户文档与检查点。
-- [ ] **回滚条件**：重新部署旧代码前必须整套恢复升级前备份（registry、配置、生成配置），禁止只 `git revert` 后直接用旧版打开 v9 库；回滚不复活已撤销授权，测试发布/临时服务/预留资源逐项清理并核对无残留监听。
-- [ ] 运行 `pytest -q tests/scripts/test_visibility_*.py -ra` 与 `bash tests/gate.sh`，记录通过/跳过及跳过原因；无 Caddy 环境时真实隔离 Caddy 用例跳过不得记为已验。
-- [ ] 确认 `docs/` 用户文档只描述实际已实现并经本地测试验证的能力；未验平台/真实远程入口保留未验说明。
-- [ ] 核对管理面禁止 public、导入拒绝 public、公开发布显式方式+预览摘要+确认、撤回不复活、旧端口保留不串站。
-- [ ] 核对工作区 Caddy 隔离/归属检查与 `builtin` 受限提示；确认测试未触碰任何生产 Caddy、远程主机、DNS、防火墙或 Tailscale 策略。
-- [ ] 迁移/恢复演练后核对无临时服务、无残留监听/测试授权；工作树改动由用户确认后手动提交，发布版本/线上变更另行记录。
+- [x] **升级前提**：发布说明明确 SQLite schema v9 与旧模型工作区边界（旧工作区只读/迁移输入，不回退默认旧模板）；要求升级前备份 `registry/local-web.db`、`local-web.yml`、`apps/<id>/data/`、`run/`；确认无外部旧转发/自启混跑；新模型实例后端固定回环，不把 `instanceBindHost` 改回 `0.0.0.0`。
+- [x] **整套切换步骤**：发布说明给出 `lwa workspace visibility-migrate-preview` 只读预览 → 维护窗口备份 → `lwa workspace visibility-migrate-apply` 停旧/重建或迁移/启新核验 → 失败重入或整套恢复的步骤；未完成切换不得让新版与旧进程共同接管同一部署。
+- [x] **未支持分支**：发布说明列明 Windows 原生、builtin 远程/别名/HTTPS/公网、`direct+https`、管理面 public、安装包元数据声明 public、未授权 Tailscale/Windows/WSL 组合等均为不支持或未验，不得列为已支持；支持范围内的真实公网/跨设备矩阵与确认延期边界见下条与 `tests/fixtures/visibility_samples/first-release-scope.json`，支持范围必验项无失败/无未验且延期逐项写明理由后才可按该范围签收发布。
+- [x] **首版支持范围与确认延期（2026-12-20 边界；2026-12-25 签收）**：按 `tests/fixtures/visibility_samples/first-release-scope.json` 与 [已知限制](known-limitations.md#可见范围首版支持范围与确认延期2026-12-20) 签收——支持 macOS 14+、Ubuntu 24.04 LTS（Tailscale 平台路径）、管理面 local/lan/tailscale、私网 lan/tailscale、公网 loopback + 外部代理（含双域名/路径样本）；公网 direct 真实外部正向、Windows/WSL2、Tailscale user-space/容器与其他发行版、真实离线/地址漂移、双栈/IPv6、第三方隧道、跨盘/跨机迁移（IMP-042.b）、宿主机重启/冷启动/自动更新、干净安装器、第二独立 LAN 子网、网关重载失败浏览器提示、受控上传限速样本、旧工作区整体演练、真实回滚/长连接/缓存观察、跨平台实机报告等 18 项为 `confirmed_deferred`，发布说明不得列为已支持，不同平台与隧道不得互相代签；补证后同步更新 fixture、矩阵、用户文档与检查点。
+- [x] **回滚条件**：重新部署旧代码前必须整套恢复升级前备份（registry、配置、生成配置），禁止只 `git revert` 后直接用旧版打开 v9 库；回滚不复活已撤销授权，测试发布/临时服务/预留资源逐项清理并核对无残留监听。
+- [x] 运行 `pytest -q tests/scripts/test_visibility_*.py -ra` 与 `bash tests/gate.sh`，记录通过/跳过及跳过原因；无 Caddy 环境时真实隔离 Caddy 用例跳过不得记为已验。
+- [x] 确认 `docs/` 用户文档只描述实际已实现并经本地测试验证的能力；未验平台/真实远程入口保留未验说明。
+- [x] 核对管理面禁止 public、导入拒绝 public、公开发布显式方式+预览摘要+确认、撤回不复活、旧端口保留不串站。
+- [x] 核对工作区 Caddy 隔离/归属检查与 `builtin` 受限提示；确认测试未触碰任何生产 Caddy、远程主机、DNS、防火墙或 Tailscale 策略。
+- [x] 迁移/恢复演练后核对无临时服务、无残留监听/测试授权；工作树改动由用户确认后手动提交，发布版本/线上变更另行记录。

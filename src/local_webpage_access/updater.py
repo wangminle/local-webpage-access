@@ -1455,6 +1455,11 @@ def _run_runtime_phase(
         report.version_after = resolve_version()
         return
 
+    # 实际执行升级/刷新后立即失效旧的远端版本探测缓存，避免 doctor 短期命中升级前的滞后缓存。
+    from local_webpage_access.doctor import invalidate_version_check_cache
+
+    invalidate_version_check_cache(workspace)
+
     # ---- 3. 同步 skills ----
     if options.sync_skills:
         try:
