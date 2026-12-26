@@ -5272,7 +5272,7 @@ function nextResponse(path, opts) {{
       outlet: {{ enabled: false }},
       gateway: {{ restricted: true, restrictions: ["builtin 模式不支持专用公网入口"] }},
       instances: {{
-        demo: {{ instanceId: "demo", managed: true, statusLabel: "未公开/仅本机或私网", reason: "仅本机",
+        demo: {{ instanceId: "demo", instanceIdentity: "id-demo", managed: true, identityState: "active", statusLabel: "未公开/仅本机或私网", reason: "仅本机",
           authorized: {{ "private": ["lan"], public: null }}, possiblyPublic: false }},
         legacy: {{ instanceId: "legacy", managed: false, statusLabel: "状态未知", reason: "旧模型", authorized: null }},
       }},
@@ -5310,7 +5310,7 @@ async function run() {{
     outlet: {{ enabled: false }},
     gateway: {{ restricted: true, restrictions: ["builtin 模式不支持专用公网入口"] }},
     instances: {{
-      demo: {{ instanceId: "demo", managed: true, statusLabel: "未公开/仅本机或私网", reason: "仅本机",
+      demo: {{ instanceId: "demo", instanceIdentity: "id-demo", managed: true, identityState: "active", statusLabel: "未公开/仅本机或私网", reason: "仅本机",
         authorized: {{ "private": ["lan"], public: null }}, possiblyPublic: false }},
       legacy: {{ instanceId: "legacy", managed: false, statusLabel: "状态未知", reason: "旧模型", authorized: null }},
     }},
@@ -5325,6 +5325,16 @@ async function run() {{
   // 只允许受管实例出现在发布列表
   const list = root.methods.visibilityTargetInstances.call(state);
   assert.strictEqual(JSON.stringify(list.map(i => i.instanceId)), '["demo"]');
+  assert.ok(state.visibilityRowOptions("legacy").privateReason);
+  assert.ok(state.visibilityRowOptions("demo").publicReason);
+  assert.strictEqual(state.visibilityRowOptions("demo").privateReason, "");
+  state.visibilityDialog = {{ kind: "private", id: "demo", identity: "old" }};
+  const selected = () => root.computed.visibilityEditorTargets.call(state);
+  state.visibility.snapshot.instances.demo.instanceIdentity = "old";
+  assert.strictEqual(selected()[0].instanceId, "demo");
+  state.visibility.snapshot.instances.demo.instanceIdentity = "new";
+  assert.strictEqual(selected().length, 0);
+  state.visibilityDialog = null;
   await root.methods.loadVisibility.call(state);
   assert.strictEqual(calls.length, 2);
   assert.ok(calls.every(c => c.method === "GET"));
@@ -5532,7 +5542,7 @@ function baseSnapshot(overrides) {
     },
     instances: {
       demo: {
-        instanceId: "demo", managed: true, statusLabel: "已生效", reason: "", policyRevision: 3,
+        instanceId: "demo", instanceIdentity: "id-demo", managed: true, identityState: "active", statusLabel: "已生效", reason: "", policyRevision: 3,
         authorized: { "private": ["lan"], public: { mode: "loopback", addressFamily: "ipv4", listenHost: "127.0.0.1", listenPort: 42000 } },
         lanNetworks: ["192.168.1.0/24"], availableAliases: ["demo"],
         recommendedUrls: [{ kind: "private-lan", url: "http://192.168.1.10:8080/demo/", note: "only alias" }],
@@ -6010,6 +6020,9 @@ def test_real_browser_visibility_panel_preview_confirm_refresh(tmp_path, monkeyp
                     f"http://127.0.0.1:{port}/?token={token}",
                     wait_until="domcontentloaded",
                 )
+                page.wait_for_selector('[data-gateway-banner]', timeout=10000)
+                assert not page.locator('[data-visibility-panel]').is_visible()
+                page.locator('.topbar [data-network-settings]').click()
                 page.wait_for_selector('[data-visibility-panel]', timeout=15000)
                 panel = page.locator('[data-visibility-panel]')
                 assert "网络可见范围" in panel.inner_text()
@@ -6017,10 +6030,10 @@ def test_real_browser_visibility_panel_preview_confirm_refresh(tmp_path, monkeyp
                     "management",
                     "defaults",
                     "outlet",
-                    "instance-private",
-                    "instance-public",
                 ):
                     assert page.locator(f'[data-section="{section}"]').is_visible(), section
+                page.locator(".visibility-support summary").click()
+                assert page.locator('[data-section="support"]').is_visible()
                 # builtin 受限：横幅显示实际网关与原因，补装/切换步骤仅在独立列表中展示一次
                 page.wait_for_selector('[data-gateway-banner]', timeout=10000)
                 banner = page.locator('[data-gateway-banner]').inner_text()
@@ -6045,19 +6058,16 @@ def test_real_browser_visibility_panel_preview_confirm_refresh(tmp_path, monkeyp
                     assert box.is_disabled()
                 assert page.locator('[data-section="defaults"] button').first.is_disabled()
                 assert page.locator('[data-section="outlet"] button').first.is_disabled()
+                page.keyboard.press("Escape")
+                assert page.locator('[data-op="network-public"][data-id="demo"]').is_disabled()
+                page.locator('[data-op="network-private"][data-id="demo"]').click()
                 private = page.locator('[data-section="instance-private"] [data-instance-id="demo"]')
                 for box in private.locator('input[type="checkbox"]').all():
                     assert box.is_disabled()
                 assert private.locator('input[type="text"]').is_disabled()
                 for btn in private.locator("button").all():
                     assert btn.is_disabled()
-                public = page.locator('[data-section="instance-public"] [data-instance-id="demo"]')
-                assert public.locator("select").first.is_disabled()
-                # 未选择接入方式时不渲染地址/端口字段（选择器本身被禁用）
-                assert public.locator('input[type="text"]').count() == 0
-                assert public.locator('input[type="number"]').count() == 0
-                for btn in public.locator("button").all():
-                    assert btn.is_disabled()
+                assert not page.locator('[data-section="instance-public"]').count()
                 # 只读加载不产生自动写请求
                 assert not any(
                     method == "POST" and "/api/visibility" in url for method, url in requests
@@ -6204,6 +6214,51 @@ def test_real_browser_visibility_non_restricted_preview_confirm_refresh(tmp_path
                     f"http://127.0.0.1:{port}/?token={token}",
                     wait_until="domcontentloaded",
                 )
+                settings = page.locator(".topbar [data-network-settings]")
+                demo_public = page.locator('[data-op="network-public"][data-id="demo"]')
+                demo_private = page.locator('[data-op="network-private"][data-id="demo"]')
+                other_publish = page.locator('[data-op="network-public"][data-id="other"]')
+                page.wait_for_selector('[data-op="network-private"][data-id="demo"]:enabled')
+                assert not page.locator("[data-visibility-panel]").is_visible()
+                assert demo_public.is_disabled() and other_publish.is_disabled()
+                assert "工作区公网出口" in demo_public.get_attribute("title")
+                assert demo_public.bounding_box()["x"] < 1280
+                assert page.locator(".cell-net .network-ops").count() == 2
+                assert page.locator(".cell-name .network-ops").count() == 0
+                assert page.locator(".th-address .address-modes").is_visible()
+                assert page.locator('.th-address input[value="lan"]').is_checked()
+                assert page.locator('.th-address input[value="public"]').count() == 1
+                assert page.locator(".th-address .address-mode-explain").count() == 0
+                assert page.locator(".table-wrap > .address-picker").count() == 0
+
+                # 出口已停用，模拟仍有待核实的公网入口。只保留撤回路径。
+                def _residual_risk(route) -> None:
+                    resp = route.fetch()
+                    data = resp.json()
+                    data["instances"]["demo"]["possiblyPublic"] = True
+                    route.fulfill(response=resp, json=data)
+
+                page.route("**/api/visibility", _residual_risk)
+                page.reload(wait_until="domcontentloaded")
+                revoke = page.locator('[data-op="network-revoke"][data-id="demo"]')
+                revoke.wait_for(timeout=10000)
+                assert demo_public.is_disabled()
+                assert not page.locator('[data-op="network-revoke"][data-id="other"]').count()
+                revoke.click()
+                public = page.locator('[data-instance-section="public"][data-instance-id="demo"]')
+                assert public.get_by_role("button", name="重试/重新预览撤回公网").is_enabled()
+                assert public.locator("select").count() == 0
+                assert public.get_by_role("button", name="确认应用公网发布").count() == 0
+                public.get_by_role("button", name="重试/重新预览撤回公网").click()
+                public.locator("[data-revoke-preview]").wait_for(timeout=10000)
+                assert public.get_by_role("button", name="确认只撤回公网").is_disabled()
+                page.unroute("**/api/visibility", _residual_risk)
+                page.reload(wait_until="domcontentloaded")
+                page.wait_for_selector('[data-op="network-private"][data-id="demo"]:enabled')
+                assert not revoke.count()
+
+                settings.click()
+                assert page.locator('[data-instance-section]').count() == 0
                 page.wait_for_selector('[data-visibility-panel]', timeout=15000)
                 page.wait_for_selector('[data-gateway-status]', timeout=10000)
                 assert page.locator('[data-gateway-banner]').count() == 0
@@ -6239,8 +6294,25 @@ def test_real_browser_visibility_non_restricted_preview_confirm_refresh(tmp_path
                 outlet.get_by_role("button", name="预览激活出口").click()
                 outlet.locator(".visibility-preview .visibility-digest").wait_for(timeout=10000)
                 assert not any(url.endswith("/api/visibility/outlet/apply") for _m, url, _ in requests)
-                outlet.get_by_role("button", name="取消预览").click()
+                assert demo_public.is_disabled() and other_publish.is_disabled()
+                outlet.get_by_role("button", name="确认激活出口").click()
+                deadline = time.time() + 10
+                while time.time() < deadline:
+                    if load_config(ws).visibility.outlet.enabled:
+                        break
+                    time.sleep(0.1)
+                else:
+                    pytest.fail("出口未激活")
+                page.wait_for_function(
+                    "() => document.querySelector('[data-section=\"outlet\"]').innerText.includes('已激活')",
+                    timeout=10000,
+                )
 
+                assert not demo_public.is_disabled() and not other_publish.is_disabled()
+                page.get_by_role("button", name="关闭网络设置").click()
+                demo_public.click()
+                assert page.locator("[data-instance-section]").count() == 1
+                assert page.locator('[data-section="management"]').count() == 0
                 # 公网：未选方式时预览被本地校验拦截，错误 alert 获得焦点且 aria-invalid
                 public = page.locator(
                     '[data-section="instance-public"] [data-instance-id="demo"]'
@@ -6279,17 +6351,41 @@ def test_real_browser_visibility_non_restricted_preview_confirm_refresh(tmp_path
                 assert "private" not in body.get("requested", {})
                 public.get_by_role("button", name="取消预览").click()
 
+                page.keyboard.press("Escape")
+                demo_private.click()
+                assert page.locator('[data-instance-section]').count() == 1
                 # 实例私网：预览→确认应用；公网授权保持为空；刷新后不再 POST
                 private = page.locator(
                     '[data-section="instance-private"] [data-instance-id="demo"]'
                 )
+                # 此工作区默认仅本机，已有实例保留 LAN。套用默认只更新草稿，关闭后恢复。
+                assert private.get_by_label("LAN", exact=True).is_checked()
+                private.get_by_role("button", name="使用工作区默认值").click()
+                assert not private.get_by_label("LAN", exact=True).is_checked()
+                page.keyboard.press("Escape")
+                demo_private.click()
+                assert private.get_by_label("LAN", exact=True).is_checked()
                 private.locator('input[type="checkbox"]').nth(1).check()
                 private.get_by_role("button", name="预览私网变更").click()
                 private.locator(".visibility-preview").wait_for(timeout=10000)
                 assert not any(
                     url.endswith("/api/visibility/instances/demo/apply") for _m, url, _ in requests
                 )
-                private.get_by_role("button", name="确认应用私网变更").click()
+                # 挂起确认请求，验证真实 dialog 的关闭按钮和 Esc 均不能切走。
+                pending_apply = []
+                apply_path = "**/api/visibility/instances/demo/apply"
+                page.route(apply_path, lambda route: pending_apply.append(route), times=1)
+                with page.expect_request(apply_path):
+                    private.get_by_role("button", name="确认应用私网变更").click()
+                panel = page.locator("[data-visibility-panel]")
+                panel.get_by_text("正在提交，请稍候…").wait_for(timeout=5000)
+                assert panel.get_by_role("button", name="关闭网络设置").is_disabled()
+                page.keyboard.press("Escape")
+                assert private.is_visible()
+                assert len(pending_apply) == 1
+                pending_apply[0].continue_()
+                panel.get_by_text("正在提交，请稍候…").wait_for(state="hidden", timeout=10000)
+                assert panel.get_by_role("button", name="关闭网络设置").is_enabled()
                 deadline = time.time() + 10
                 state = None
                 while time.time() < deadline:
@@ -6307,6 +6403,7 @@ def test_real_browser_visibility_non_restricted_preview_confirm_refresh(tmp_path
                 assert state.get("public_mode") is None
                 requests.clear()
                 page.reload(wait_until="domcontentloaded")
+                demo_private.click()
                 page.wait_for_selector('[data-visibility-panel]', timeout=15000)
                 page.wait_for_function(
                     "() => document.body.innerText.includes('已授权私网：lan, tailscale')",
@@ -6317,23 +6414,9 @@ def test_real_browser_visibility_non_restricted_preview_confirm_refresh(tmp_path
                     for method, url, _ in requests
                 )
 
-                # 公网发布/切换：激活出口 → 发布 demo loopback → 切换 direct → 发布 other
-                outlet = page.locator('[data-section="outlet"]')
-                outlet.get_by_role("button", name="预览激活出口").click()
-                outlet.locator(".visibility-preview .visibility-digest").wait_for(timeout=10000)
-                outlet.get_by_role("button", name="确认激活出口").click()
-                deadline = time.time() + 10
-                while time.time() < deadline:
-                    if load_config(ws).visibility.outlet.enabled:
-                        break
-                    time.sleep(0.1)
-                else:
-                    pytest.fail("出口未激活")
-                page.wait_for_function(
-                    "() => document.querySelector('[data-section=\"outlet\"]').innerText.includes('已激活')",
-                    timeout=10000,
-                )
-
+                # 公网发布/切换：发布 demo loopback → 切换 direct → 发布 other
+                page.keyboard.press("Escape")
+                demo_public.click()
                 public = page.locator(
                     '[data-section="instance-public"] [data-instance-id="demo"]'
                 )
@@ -6363,6 +6446,9 @@ def test_real_browser_visibility_non_restricted_preview_confirm_refresh(tmp_path
                     timeout=10000,
                 )
 
+                page.keyboard.press("Escape")
+                other_publish.click()
+                assert public.count() == 0
                 other_public = page.locator(
                     '[data-section="instance-public"] [data-instance-id="other"]'
                 )
@@ -6380,16 +6466,14 @@ def test_real_browser_visibility_non_restricted_preview_confirm_refresh(tmp_path
                 )
 
                 # 两个公开实例只撤回 demo 一个，other 公网授权保持
+                page.keyboard.press("Escape")
+                demo_public.click()
                 public.get_by_role("button", name="重试/重新预览撤回公网").click()
                 public.locator('[data-revoke-preview]').wait_for(timeout=10000)
                 assert other_public.locator('[data-revoke-preview]').count() == 0
                 public.get_by_role("button", name="确认只撤回公网").click()
                 _wait_public_mode("demo", None)
                 _wait_public_mode("other", "loopback")
-                page.wait_for_function(
-                    "() => document.querySelector('[data-section=\"instance-public\"] [data-instance-id=\"other\"]').innerText.includes('loopback')",
-                    timeout=10000,
-                )
                 page.wait_for_function(
                     "() => document.querySelector('[data-section=\"instance-public\"] [data-instance-id=\"demo\"] [data-public-authorized]').innerText.includes('无')",
                     timeout=10000,
@@ -6401,7 +6485,10 @@ def test_real_browser_visibility_non_restricted_preview_confirm_refresh(tmp_path
                     f"http://127.0.0.1:{port}/?token={token}",
                     wait_until="domcontentloaded",
                 )
-                page2.wait_for_selector('[data-visibility-panel]', timeout=15000)
+                page.keyboard.press("Escape")
+                for tab in (page, page2):
+                    tab.locator('[data-op="network-private"][data-id="other"]').click()
+                    assert tab.locator('[data-instance-section]').count() == 1
                 priv_other_1 = page.locator(
                     '[data-section="instance-private"] [data-instance-id="other"]'
                 )
@@ -6451,6 +6538,9 @@ def test_real_browser_visibility_non_restricted_preview_confirm_refresh(tmp_path
                         return
                     route.continue_()
 
+                page.keyboard.press("Escape")
+                other_publish.click()
+                assert "loopback" in other_public.locator("[data-public-authorized]").inner_text()
                 page.route("**/api/visibility/instances/other/revoke", _fail_revoke_once)
                 other_public.get_by_role("button", name="重试/重新预览撤回公网").click()
                 other_public.locator("[data-revoke-preview]").wait_for(timeout=10000)
@@ -6469,10 +6559,13 @@ def test_real_browser_visibility_non_restricted_preview_confirm_refresh(tmp_path
                 def _abort_visibility(route) -> None:
                     route.abort("failed")
 
+                page.keyboard.press("Escape")
+                settings.click()
                 page.route("**/api/visibility", _abort_visibility)
                 page.locator('[data-visibility-panel]').get_by_role("button", name="刷新状态").click()
                 page.locator('[data-visibility-panel] .remove-dialog-error').wait_for(timeout=10000)
                 assert page.locator('[data-section="outlet"] button').first.is_disabled()
+                assert demo_public.is_disabled() and demo_private.is_disabled()
                 page.unroute("**/api/visibility", _abort_visibility)
                 page.locator('[data-visibility-panel]').get_by_role("button", name="刷新状态").click()
                 page.wait_for_function(
@@ -6493,12 +6586,22 @@ def test_real_browser_visibility_non_restricted_preview_confirm_refresh(tmp_path
                     "() => document.querySelector('[data-visibility-panel]').innerText.includes('999') && document.querySelector('[data-section=\"outlet\"] button').disabled",
                     timeout=10000,
                 )
+                assert demo_public.is_disabled() and demo_private.is_disabled()
                 page.unroute("**/api/visibility", _bad_api_version)
                 page.locator('[data-visibility-panel]').get_by_role("button", name="刷新状态").click()
                 page.wait_for_function(
                     "() => !document.querySelector('[data-section=\"outlet\"] button').disabled",
                     timeout=10000,
                 )
+
+                # 停用预览不改变可用性。提交并刷新后，两个公网按钮一起置灰。
+                outlet.get_by_role("button", name="预览停用出口").click()
+                outlet.get_by_role("checkbox").check()
+                assert not demo_public.is_disabled()
+                outlet.get_by_role("button", name="确认停用出口").click()
+                outlet.get_by_role("button", name="预览激活出口").wait_for()
+                assert demo_public.is_disabled() and other_publish.is_disabled()
+                assert not demo_private.is_disabled()
 
                 # 窄屏：可见范围输入不超出面板
                 page.set_viewport_size({"width": 390, "height": 844})
@@ -6510,6 +6613,17 @@ def test_real_browser_visibility_non_restricted_preview_confirm_refresh(tmp_path
                     }"""
                 )
                 assert overflow is False
+                page.keyboard.press("Escape")
+                page.wait_for_selector(".address-picker-narrow", timeout=5000)
+                page.wait_for_selector(".cell-name .network-ops", timeout=5000)
+                assert page.locator(".th-address").count() == 0
+                assert page.locator('.address-picker-narrow input[value="lan"]').is_checked()
+                assert page.locator(".cell-name .network-ops").count() == 2
+                assert page.locator(".cell-net").count() == 0
+                assert demo_public.bounding_box()["x"] + demo_public.bounding_box()["width"] <= 390
+                demo_private.click()
+                assert private.evaluate("(el) => el.scrollWidth <= el.clientWidth")
+
     finally:
         if browser is not None:
             try:
@@ -6596,7 +6710,7 @@ function baseSnapshot(overrides) {
     reservations: [],
     instances: {
       demo: {
-        instanceId: "demo", managed: true, orphan: false, writable: true, identityState: "active",
+        instanceId: "demo", instanceIdentity: "id-demo", managed: true, orphan: false, writable: true, identityState: "active",
         statusLabel: "已生效", reason: "", policyRevision: 3,
         privateScopeSource: "default", privateScopeSourceLabel: "应用默认值",
         authorized: { "private": ["lan"], public: { mode: "loopback", addressFamily: "ipv4", listenHost: "127.0.0.1", listenPort: 42000 } },
@@ -6605,7 +6719,7 @@ function baseSnapshot(overrides) {
         runtimeConfig: { status: "matched", detail: "ok" }, listeners: { status: "ok" },
       },
       blog: {
-        instanceId: "blog", managed: true, orphan: false, writable: true, identityState: "active",
+        instanceId: "blog", instanceIdentity: "id-blog", managed: true, orphan: false, writable: true, identityState: "active",
         statusLabel: "未公开/仅本机或私网", reason: "", policyRevision: 1,
         privateScopeSource: "import", privateScopeSourceLabel: "导入参数",
         authorized: { "private": ["lan", "tailscale"], public: null },
@@ -6820,7 +6934,7 @@ async function run() {
   currentSnapshot = baseSnapshot({
     instances: {
       "constructor": {
-        instanceId: "constructor", managed: true, orphan: false, writable: true,
+        instanceId: "constructor", instanceIdentity: "id-constructor", managed: true, orphan: false, writable: true,
         identityState: "active", statusLabel: "已生效", reason: "", policyRevision: 2,
         authorized: { "private": ["lan"], public: { mode: "loopback", addressFamily: "ipv4", listenHost: "127.0.0.1", listenPort: 42111 } },
         lanNetworks: [], availableAliases: [], recommendedUrls: [], addressWarnings: [],
@@ -6838,7 +6952,7 @@ async function run() {
         authorized: { "private": [], public: null }, recommendedUrls: [], addressWarnings: [],
       },
       "demo": {
-        instanceId: "demo", managed: true, orphan: false, writable: true, identityState: "active",
+        instanceId: "demo", instanceIdentity: "id-demo", managed: true, orphan: false, writable: true, identityState: "active",
         statusLabel: "已生效", reason: "", policyRevision: 3,
         authorized: { "private": ["lan"], public: { mode: "loopback", addressFamily: "ipv4", listenHost: "127.0.0.1", listenPort: 42000 } },
         lanNetworks: [], availableAliases: [], recommendedUrls: [], addressWarnings: [],
@@ -7022,7 +7136,7 @@ async function run() {
     }],
     instances: Object.assign({}, baseSnapshot().instances, {
       reviewme: {
-        instanceId: "reviewme", managed: true, orphan: false, writable: true,
+        instanceId: "reviewme", instanceIdentity: "id-reviewme", managed: true, orphan: false, writable: true,
         identityState: "active", operationStage: "review_required", reviewRequired: true,
         statusLabel: "已保存但未生效", reason: "需要复核", policyRevision: 1,
         authorized: { "private": ["lan"], public: null },
@@ -7898,3 +8012,525 @@ def test_https_probe_retries_transient_connection_reset_and_never_downgrades_to_
     assert report["application"]["status"] == "fail"
     assert report["gateErrors"]
     assert not any("Tailscale IPv6" in w for w in report["warnings"])
+
+
+def test_real_browser_address_views_badges_and_container_layout() -> None:
+    """P0/P1 真实浏览器矩阵：地址视图只改前端、授权徽章、容器宽度布局与三类宿主提示。"""
+    import functools
+    import http.server
+    import threading
+    import urllib.parse
+
+    from tests.scripts._browser import launch_chrome, require_playwright_sync
+
+    sync_api = require_playwright_sync()
+    static_dir = (
+        Path(__file__).resolve().parents[2]
+        / "src"
+        / "local_webpage_access"
+        / "manager_static"
+    )
+
+    class QuietHandler(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, fmt, *args):  # noqa: D401
+            return
+
+    handler = functools.partial(QuietHandler, directory=str(static_dir))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def mk_row(iid, name, scopes, urls, host_port, route_host="", **extra):
+        row = {
+            "id": iid,
+            "name": name,
+            "status": "running",
+            "desiredState": "running",
+            "kind": "static",
+            "runtime": "shared-static",
+            "servingMode": "shared-static",
+            "stack": [],
+            "redundant": False,
+            "updatedAt": "2026-12-25T10:00:00+08:00",
+            "hostPort": host_port,
+            "routeHost": route_host,
+            "localhostUrl": f"http://127.0.0.1:{host_port}/",
+            "visibilityPrivateScopes": scopes,
+            "visibilityPrivateUrls": urls,
+            "lanUrl": "http://192.168.1.10:9999/legacy-bogus/",
+            "routeUrl": "http://192.168.1.10:9999/legacy-bogus/",
+        }
+        row.update(extra)
+        return row
+
+    def mk_inst(iid, scopes, rec_urls, public=None, **extra):
+        inst = {
+            "instanceId": iid,
+            "managed": True,
+            "orphan": False,
+            "writable": True,
+            "identityState": "active",
+            "status": "effective",
+            "statusLabel": "已生效",
+            "reason": "",
+            "policyRevision": 1,
+            "privateScopeSource": "manual",
+            "privateScopeSourceLabel": "手动配置",
+            "authorized": {"private": scopes, "public": public},
+            "recommendedUrls": rec_urls,
+            "lanNetworks": ["192.168.1.0/24"] if "lan" in scopes else [],
+            "availableAliases": [],
+            "addressWarnings": [],
+            "noRouteReason": "",
+            "possiblyPublic": False,
+            "instanceIdentity": "id-" + iid,
+        }
+        inst.update(extra)
+        return inst
+
+    album_url = "http://192.168.1.10:18000/album/"
+    notes_url = "http://100.64.0.2:9443/notes/"
+    books_lan = "https://192.168.1.10:8443/books/"
+    books_ts = "http://100.64.0.3:9443/books/"
+    rows = [
+        mk_row("album", "相册", ["lan"], {"lan": album_url}, 18000, "album"),
+        mk_row("notes", "读书笔记", ["tailscale"], {"tailscale": notes_url}, 18001, "notes"),
+        mk_row("books", "资料库", ["lan", "tailscale"], {"lan": books_lan, "tailscale": books_ts}, 18002, "books"),
+        mk_row("draft", "本地草稿", [], {}, 18003),
+        mk_row("showcase", "展示站", [], {}, 18004, localhostUrl=""),
+        mk_row(
+            "loop",
+            "回环站",
+            [],
+            {},
+            18005,
+            localhostUrl="",
+        ),
+    ]
+    snapshot = {
+        "ok": True,
+        "model": "visibility-v1",
+        "readOnly": True,
+        "workspaceRevision": 1,
+        "management": {"scope": "local", "networks": []},
+        "applicationDefault": {"private": ["lan"]},
+        "outlet": {"enabled": True, "dependencies": [], "empty": False},
+        "gateway": {
+            "restricted": False,
+            "actualGateway": "caddy",
+            "expectedGateway": "caddy",
+            "reasons": [],
+            "restrictions": [],
+            "steps": [],
+        },
+        "applyState": {"status": "ok", "stage": "applied", "blockReuse": False},
+        "reservations": [],
+        "instances": {
+            "album": mk_inst("album", ["lan"], [{"kind": "private-lan", "url": album_url}]),
+            "notes": mk_inst(
+                "notes", ["tailscale"], [{"kind": "private-tailscale", "url": notes_url}]
+            ),
+            "books": mk_inst(
+                "books",
+                ["lan", "tailscale"],
+                [
+                    {"kind": "private-lan", "url": books_lan},
+                    {"kind": "private-tailscale", "url": books_ts},
+                ],
+            ),
+            "draft": mk_inst("draft", [], []),
+            "showcase": mk_inst(
+                "showcase",
+                [],
+                [{"kind": "public-direct", "url": "http://203.0.113.1:8080/"}],
+                public={"mode": "direct", "listenHost": "203.0.113.1", "listenPort": 8080},
+            ),
+            "loop": mk_inst(
+                "loop",
+                [],
+                [{"kind": "public-loopback", "url": "http://127.0.0.1:42000/"}],
+                public={"mode": "loopback", "listenHost": "127.0.0.1", "listenPort": 42000},
+            ),
+        },
+    }
+    health = {
+        "ok": True,
+        "version": "test",
+        "apiVersion": "1",
+        "profile": "full",
+        "overall": "ready",
+        "capabilities": {},
+    }
+    network_ctx = {"available": True, "selectedIp": "100.64.0.1", "validForSeconds": 60}
+    network_abort = False
+
+    def api_handler(route) -> None:
+        path = urllib.parse.urlsplit(route.request.url).path
+        headers = {"X-LWA-API-Version": "1"} if path.startswith("/api/visibility") else {}
+        if path == "/api/instances":
+            payload = {"ok": True, "instances": rows}
+        elif path.startswith("/api/instances/"):
+            iid = urllib.parse.unquote(path.rsplit("/", 1)[-1])
+            matched = next((r for r in rows if r["id"] == iid), None)
+            payload = {"ok": True, "instance": matched or {}, "manifest": {}}
+        elif path == "/api/visibility":
+            payload = snapshot
+        elif path == "/api/network-context":
+            if network_abort:
+                route.abort()
+                return
+            payload = network_ctx
+        elif path == "/api/health":
+            payload = health
+        elif path == "/api/stats":
+            payload = {
+                "counts": {"total": len(rows), "running": len(rows)},
+                "typeDistribution": {},
+                "databaseCount": 0,
+                "portPool": {"allocated": 0, "total": 0, "start": 0, "end": 0},
+                "host": {},
+            }
+        elif path == "/api/pageviews":
+            payload = {"ok": True, "instances": {}}
+        elif path == "/api/build-proxy":
+            payload = {"ok": True, "enabled": False, "url": "", "network": ""}
+        else:
+            payload = {"ok": True}
+        route.fulfill(status=200, json=payload, headers=headers)
+
+    browser = None
+    try:
+        with sync_api.sync_playwright() as pw:
+            browser = launch_chrome(pw)
+            page = browser.new_page(viewport={"width": 1280, "height": 900})
+            errors: list[str] = []
+            page.on("pageerror", lambda exc: errors.append(str(exc)))
+            requests: list[tuple[str, str]] = []
+            page.on(
+                "request",
+                lambda req: requests.append((req.method, req.url)),
+            )
+            page.route("**/api/**", api_handler)
+
+            def open_page() -> None:
+                page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                page.wait_for_selector(
+                    'tr:has([data-detail="album"]) .network-badges .network-badge',
+                    timeout=10000,
+                )
+
+            def row(iid: str):
+                return page.locator(f'tr:has([data-detail="{iid}"])')
+
+            def click_label(mode: str) -> None:
+                picker = (
+                    page.locator(".th-address .address-modes")
+                    if page.locator(".th-address .address-modes").count()
+                    else page.locator(".address-picker-narrow .address-modes")
+                )
+                idx = {"lan": 0, "tailscale": 1, "public": 2}[mode]
+                picker.locator("label").nth(idx).click()
+
+            def click_mode(mode: str) -> None:
+                click_label(mode)
+                page.wait_for_function(
+                    "(m) => { const el = document.querySelector('input[name=address-mode][value=' + m + ']'); return el && el.checked; }",
+                    arg=mode,
+                )
+
+            open_page()
+
+            # 桌面宽屏：独立「网络范围」列，徽章与同一组按钮；地址选择器在表头
+            assert page.locator(".cell-net .network-ops").count() == len(rows)
+            assert page.locator(".cell-name .network-ops").count() == 0
+            assert page.locator(".th-address .address-modes").is_visible()
+            assert page.get_by_role("radiogroup", name="显示哪种访问地址").count() == 1
+            assert page.locator('.th-address input[value="lan"]').is_checked()
+            assert page.locator('.th-address input[value="public"]').count() == 1
+            assert page.locator(".th-address .address-mode-explain").count() == 0
+            table_width = page.locator(".table-wrap").evaluate("el => el.getBoundingClientRect().width")
+            assert table_width >= 900
+            head_metrics = page.locator(".th-address").evaluate(
+                """el => {
+                    const r = el.getBoundingClientRect();
+                    return {height: r.height, width: r.width};
+                }"""
+            )
+            assert head_metrics["height"] <= 56, head_metrics
+
+            # 桌面端顶部冻结 + 表体在视口内独立滚动（横向滚动条直接在视口底部可见）
+            page.set_viewport_size({"width": 1280, "height": 580})
+            freeze_metrics = page.evaluate(
+                """() => {
+                    const wrap = document.querySelector('.table-wrap');
+                    const stats = document.querySelector('.stats');
+                    const head = document.querySelector('.panel > .panel-head');
+                    const th = document.querySelector('table.instances thead th');
+                    const before = {
+                        statsTop: stats.getBoundingClientRect().top,
+                        headTop: head.getBoundingClientRect().top,
+                        thTop: th.getBoundingClientRect().top,
+                        wrapBottom: wrap.getBoundingClientRect().bottom,
+                        innerHeight: window.innerHeight,
+                        scrollHeight: wrap.scrollHeight,
+                        clientHeight: wrap.clientHeight,
+                    };
+                    wrap.scrollTop = 120;
+                    const after = {
+                        windowScrollY: window.scrollY,
+                        wrapScrollTop: wrap.scrollTop,
+                        statsTop: stats.getBoundingClientRect().top,
+                        headTop: head.getBoundingClientRect().top,
+                        thTop: th.getBoundingClientRect().top,
+                    };
+                    wrap.scrollTop = 0;
+                    return {before, after};
+                }"""
+            )
+            assert freeze_metrics["before"]["wrapBottom"] <= freeze_metrics["before"]["innerHeight"] + 1, freeze_metrics
+            assert freeze_metrics["before"]["scrollHeight"] > freeze_metrics["before"]["clientHeight"], freeze_metrics
+            assert freeze_metrics["after"]["wrapScrollTop"] > 0, freeze_metrics
+            assert freeze_metrics["after"]["windowScrollY"] == 0, freeze_metrics
+            assert abs(freeze_metrics["after"]["statsTop"] - freeze_metrics["before"]["statsTop"]) <= 1, freeze_metrics
+            assert abs(freeze_metrics["after"]["headTop"] - freeze_metrics["before"]["headTop"]) <= 1, freeze_metrics
+            assert abs(freeze_metrics["after"]["thTop"] - freeze_metrics["before"]["thTop"]) <= 1, freeze_metrics
+            page.set_viewport_size({"width": 1280, "height": 900})
+
+            # 鼠标悬停访问地址表头 3 秒以上弹出 Toast，移开即消失
+            page.locator(".th-address").hover()
+            page.wait_for_selector(".network-toast:not([hidden])", timeout=5000)
+            assert "不修改实例访问权限" in page.locator(".network-toast").inner_text()
+            page.locator("header.topbar").hover()
+            page.wait_for_selector(".network-toast", state="hidden", timeout=3000)
+
+            # 徽章：LAN / Tailscale / 公网直连 / 回环回源 / 仅本机
+            assert "LAN" in row("album").locator(".network-badges").inner_text()
+            assert "Tailscale" in row("notes").locator(".network-badges").inner_text()
+            books_badges = row("books").locator(".network-badges").inner_text()
+            assert "LAN" in books_badges and "Tailscale" in books_badges
+            assert "仅本机" in row("draft").locator(".network-badges").inner_text()
+            assert "公网直连" in row("showcase").locator(".network-badges").inner_text()
+            assert "回环回源" in row("loop").locator(".network-badges").inner_text()
+            assert page.locator('[data-op="network-public"]').count() == len(rows)
+            assert page.locator('[data-op="network-revoke"]').count() == 0
+
+            # 局域网视图：本机链接 + 已核实私网入口；未授权显示灰字
+            assert row("album").locator(".cell-url a").count() == 2
+            assert row("album").locator(f'.cell-url a[href="{album_url}"]').count() == 1
+            assert row("album").locator(".cell-url a", has_text="本机").count() == 1
+            assert "未授权局域网" in row("notes").locator(".cell-url").inner_text()
+            assert row("notes").locator(".cell-url a").count() == 1  # 仅本机
+            assert "未授权局域网" in row("draft").locator(".cell-url").inner_text()
+            assert row("books").locator(f'.cell-url a[href="{books_lan}"]').count() == 1
+            assert "端口 8443" in row("books").locator(".cell-url").inner_text()
+            assert row("books").locator(".cell-url").inner_text().find("/books/") >= 0
+
+            # 公网视图：展示公网直连链接、回环回源非链接说明与未授权公网
+            click_mode("public")
+            assert row("showcase").locator('.cell-url a[href="http://203.0.113.1:8080/"]').count() == 1
+            assert "回环回源" in row("loop").locator(".cell-url").inner_text()
+            assert row("loop").locator(".cell-url a").count() == 0
+            assert "未授权公网" in row("album").locator(".cell-url").inner_text()
+            click_mode("lan")
+
+            # 原生单选组键盘切换：方向键移动选中项
+            page.locator('.th-address input[value="lan"]').focus()
+            page.keyboard.press("ArrowRight")
+            page.wait_for_function(
+                "() => document.querySelector('input[name=address-mode][value=tailscale]').checked"
+            )
+            page.keyboard.press("ArrowLeft")
+            page.wait_for_function(
+                "() => document.querySelector('input[name=address-mode][value=lan]').checked"
+            )
+
+            # 详情抽屉与列表共用同一判断，不展示原始陈旧地址
+            page.locator('[data-detail="books"]').click()
+            page.wait_for_selector(".drawer:not([hidden])", timeout=5000)
+            assert page.locator('.drawer-body a[href="https://192.168.1.10:8443/books/"]').count() >= 1
+            assert page.locator(".drawer-body a").evaluate_all(
+                "els => els.every(e => ['https://192.168.1.10:8443/books/', 'http://127.0.0.1:18002/'].includes(e.getAttribute('href')))"
+            )
+            assert "legacy-bogus" not in page.locator(".drawer-body").inner_html()
+            page.locator('.drawer-head button[aria-label="关闭详情"]').click()
+
+            # 弹窗目标在布局宽窄切换时保留，关闭后按实例与操作恢复焦点
+            page.locator('[data-op="network-private"][data-id="album"]').click()
+            page.wait_for_selector("[data-visibility-panel]", timeout=5000)
+            page.set_viewport_size({"width": 800, "height": 900})
+            page.wait_for_selector(".address-picker-narrow", timeout=5000)
+            assert page.locator('[data-instance-section="private"][data-instance-id="album"]').is_visible()
+            page.set_viewport_size({"width": 1280, "height": 900})
+            page.wait_for_selector(".cell-net .network-ops", timeout=5000)
+            page.keyboard.press("Escape")
+            page.wait_for_function(
+                "() => { const a = document.activeElement; return a && a.getAttribute('data-op') === 'network-private' && a.getAttribute('data-id') === 'album'; }",
+                timeout=5000,
+            )
+
+            lan_hrefs = page.locator(".cell-url a").evaluate_all(
+                "els => els.map(e => e.getAttribute('href'))"
+            )
+            private_state = page.locator('[data-op="network-private"]').evaluate_all(
+                "els => els.map(e => e.disabled)"
+            )
+            api_before = [r for r in requests if "/api/visibility" in r[1] or "/api/network-context" in r[1]]
+
+            # 看 Tailscale：只切换前端地址，不发起探测/刷新/写入
+            click_mode("tailscale")
+            page.wait_for_timeout(300)
+            api_after = [r for r in requests if "/api/visibility" in r[1] or "/api/network-context" in r[1]]
+            assert api_after == api_before
+            assert not any(method != "GET" for method, _ in requests)
+            assert "未授权 Tailscale" in row("album").locator(".cell-url").inner_text()
+            assert row("album").locator(".cell-url a").count() == 0
+            assert row("notes").locator(f'.cell-url a[href="{notes_url}"]').count() == 1
+            assert row("books").locator(f'.cell-url a[href="{books_ts}"]').count() == 1
+            assert "端口 9443" in row("books").locator(".cell-url").inner_text()
+            assert "192.168.1.10" not in row("books").locator(".cell-url").inner_text()
+            assert "未授权 Tailscale" in row("draft").locator(".cell-url").inner_text()
+            assert page.locator(".cell-url", has_text="本机").count() == 0
+            assert page.locator('[data-op="network-private"]').evaluate_all(
+                "els => els.map(e => e.disabled)"
+            ) == private_state
+            # 搜索条件与行顺序在切换后保持
+            page.locator(".filter-input").fill("相册")
+            assert page.locator("tbody tr").count() == 1
+            click_mode("lan")
+            assert page.locator("tbody tr").count() == 1
+            assert page.locator(".filter-input").input_value() == "相册"
+            page.locator(".filter-input").fill("")
+            assert page.locator("tbody tr").count() == len(rows)
+            # 切回 LAN 后原 URL 逐字一致
+            assert (
+                page.locator(".cell-url a").evaluate_all(
+                    "els => els.map(e => e.getAttribute('href'))"
+                )
+                == lan_hrefs
+            )
+
+            # 宿主明确未连接：保持在局域网，提示 3 秒固定文案
+            network_ctx = {
+                "available": False,
+                "state": "Stopped",
+                "reason": "not_connected",
+                "validForSeconds": 60,
+            }
+            open_page()
+            click_label("tailscale")
+            page.wait_for_selector(".network-toast:not([hidden])", timeout=5000)
+            assert page.locator(".network-toast").inner_text() == "当前主机没有可用的 Tailscale 地址"
+            assert page.locator(".network-toast").get_attribute("role") == "status"
+            assert page.locator(".network-toast").get_attribute("aria-live") == "polite"
+            assert page.locator(".th-address input[value='lan']").is_checked()
+            assert not page.locator(".th-address input[value='tailscale']").is_checked()
+            assert row("album").locator(f'.cell-url a[href="{album_url}"]').count() == 1
+
+            # 状态过期/未知：提示待核实，不宣称断网，仍在局域网
+            network_ctx = {"available": False, "state": "stale", "validForSeconds": 0}
+            open_page()
+            click_label("tailscale")
+            page.wait_for_selector(".network-toast:not([hidden])", timeout=5000)
+            assert page.locator(".network-toast").inner_text() == "Tailscale 状态待核实"
+            assert page.locator(".th-address input[value='lan']").is_checked()
+            assert not page.locator(".th-address input[value='tailscale']").is_checked()
+
+            # 容器宽度响应布局：窄屏把徽章/按钮收回名称下方，选择器移到表格上方
+            network_ctx = {"available": True, "selectedIp": "100.64.0.1", "validForSeconds": 60}
+            open_page()
+            for width in (899, 900):
+                page.set_viewport_size({"width": width, "height": 900})
+                table_width = page.locator(".table-wrap").evaluate(
+                    "el => el.getBoundingClientRect().width"
+                )
+                expected_compact = table_width < 900
+                if expected_compact:
+                    page.wait_for_selector(".address-picker-narrow", timeout=5000)
+                else:
+                    page.wait_for_selector(".th-address .address-modes", timeout=5000)
+                assert page.locator(".address-picker-narrow").count() == (1 if expected_compact else 0)
+                assert page.locator(".cell-net").count() == (0 if expected_compact else len(rows))
+                assert page.locator(".cell-name .network-ops").count() == (len(rows) if expected_compact else 0)
+                assert page.get_by_role("radiogroup", name="显示哪种访问地址").count() == 1
+                assert page.locator('.address-picker input[value="lan"]').is_checked()
+            page.set_viewport_size({"width": 800, "height": 900})
+            page.wait_for_selector(".address-picker-narrow", timeout=5000)
+            page.wait_for_selector(".cell-name .network-ops", timeout=5000)
+            assert page.locator(".cell-net").count() == 0
+            click_mode("tailscale")
+            assert "未授权 Tailscale" in row("album").locator(".cell-url").inner_text()
+            assert row("notes").locator(f'.cell-url a[href="{notes_url}"]').count() == 1
+
+            # command_failed 是探测不确定，不得误报无 Tailscale 地址并切回局域网
+            network_ctx = {
+                "available": False,
+                "state": "unavailable",
+                "reason": "command_failed",
+                "validForSeconds": 60,
+            }
+            page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+            page.wait_for_function(
+                "() => document.querySelector('.network-toast:not([hidden])')?.textContent.trim() === 'Tailscale 状态待核实'",
+                timeout=5000,
+            )
+            assert page.locator('.address-picker input[value="tailscale"]').is_checked()
+            assert row("notes").locator(f'.cell-url a[href="{notes_url}"]').count() == 0
+            assert "地址待核实" in row("notes").locator(".cell-url").inner_text()
+
+            # 缓存仍新鲜时最新请求失败，也要暂停旧链接；恢复后不抢占手动选择
+            network_ctx = {"available": True, "selectedIp": "100.64.0.1", "validForSeconds": 60}
+            page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+            page.wait_for_selector(f'.cell-url a[href="{notes_url}"]', timeout=5000)
+            network_abort = True
+            page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+            page.wait_for_function(
+                "(href) => !Array.from(document.querySelectorAll('.cell-url a')).some(a => a.getAttribute('href') === href)",
+                arg=notes_url,
+                timeout=5000,
+            )
+            assert page.locator('.address-picker input[value="tailscale"]').is_checked()
+
+            network_abort = False
+            network_ctx = {
+                "available": False,
+                "state": "Stopped",
+                "reason": "not_connected",
+                "validForSeconds": 60,
+            }
+            page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+            page.wait_for_function(
+                "() => document.querySelector('.network-toast:not([hidden])')?.textContent.trim() === '当前主机没有可用的 Tailscale 地址'",
+                timeout=5000,
+            )
+            assert page.locator('.address-picker input[value="lan"]').is_checked()
+
+            # 390px 窄屏：地址选择器与名称下方的两项设置在零横向滚动时可见
+            page.set_viewport_size({"width": 390, "height": 900})
+            page.wait_for_selector(".address-picker-narrow", timeout=5000)
+            assert page.locator(".address-mode-explain").count() == 0
+            narrow_metrics = page.evaluate(
+                """() => {
+                    const wrap = document.querySelector('.table-wrap');
+                    const picker = document.querySelector('.address-picker-narrow');
+                    const cell = document.querySelector('tbody tr .cell-name');
+                    const w = wrap.getBoundingClientRect();
+                    const p = picker.getBoundingClientRect();
+                    const c = cell.getBoundingClientRect();
+                    return {wrapLeft: w.left, wrapWidth: w.width, pickerLeft: p.left,
+                        pickerRight: p.right, cellRight: c.right, viewport: window.innerWidth,
+                        scrollX: window.scrollX};
+                }"""
+            )
+            assert narrow_metrics["pickerLeft"] >= narrow_metrics["wrapLeft"] - 1
+            assert narrow_metrics["pickerRight"] <= narrow_metrics["wrapLeft"] + narrow_metrics["wrapWidth"] + 1
+            assert narrow_metrics["cellRight"] <= narrow_metrics["viewport"]
+            assert narrow_metrics["scrollX"] == 0
+            assert not errors, errors
+    finally:
+        if browser is not None:
+            try:
+                browser.close()
+            except Exception:  # noqa: BLE001
+                pass
+        server.shutdown()
+        server.server_close()

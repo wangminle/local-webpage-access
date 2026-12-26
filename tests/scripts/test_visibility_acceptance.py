@@ -2984,8 +2984,13 @@ def test_new_workspace_template_and_manager_ui_order_match_docs() -> None:
     assert "instanceBindHost: 127.0.0.1" in runtime_doc
     assert "应用默认私有范围为 `[]`" in runtime_doc
 
-    step = re.search(r"^5\. \*\*实例公网发布\*\*：(.+)$", manager_doc, re.M)
-    assert step, "docs/manager-page.md 缺少第 5 步实例公网发布说明"
+    assert "右上角的 **网络设置**" in manager_doc
+    assert "该实例的 **私网设置** 或 **公网发布**" in manager_doc
+    assert "局域网 ⎮ Tailscale ⎮ 公网" in manager_doc
+    assert "悬停 3 秒" in manager_doc
+    step = re.search(r"^- \*\*公网发布\*\*(.+)$", manager_doc, re.M)
+    assert step, "docs/manager-page.md 缺少逐实例公网发布说明"
+    assert "工作区公网出口关闭时置灰" in step.group(1)
     body = step.group(1)
     # 实际界面要求先选择接入方式，自检才被允许；切换后清空旧自检与旧预览。
     assert min(body.index("loopback"), body.index("direct")) < body.index("公开前自检") < body.index(

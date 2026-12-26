@@ -1538,6 +1538,20 @@
 | BUG-1522 | 修复 | 19 个已提升场景仅少数校验结构化实测值，明确失败结果可重算指纹后放行 | 2026-12-25 15:30 | 2026-12-25 15:30 | 已修复 | test_visibility_acceptance.py 为全部 19 个整体通过场景执行必需观察项与具体正反结果校验；A01 原始复现反例及新增 19 场景逐一篡改测试全部拒绝。 |
 | BUG-1523 | 修复 | gate.sh 在 xdist 下使用 -q 等普通 pytest 参数时跳过显式指定归档检查 | 2026-12-25 15:30 | 2026-12-25 15:30 | 已修复 | tests/gate.sh 区分测试过滤参数与普通参数，非测试过滤时保留完整串行补跑，过滤或收集参数结合显式 LWA_W12_CHECKPOINT 保留归档检查；临时 fake-python 脚本行为测试通过。 |
 | BUG-1524 | 修复 | V0.10.12 历史实机证据版本白名单对任意后续版本继续生效 | 2026-12-25 15:30 | 2026-12-25 15:30 | 已修复 | test_visibility_acceptance.py 以目标发布版本映射允许继承基线，仅 0.10.13 继承 0.10.12；模拟 0.11.0 时旧证据拒绝，提交前已补充正向与反向测试。 |
+| BUG-1525 | 修复 | 合并方案 P0/A05：command_failed 被前端误判为明确无 Tailscale 并切回局域网 | 2026-12-25 19:57 | 2026-12-25 19:57 | 已修复 | app.js tailnetUnavailableText 移除 command_failed（与后端 UNCERTAIN_PROBE_REASONS 对齐），仅 not_installed/not_connected/no_address 显示无可用地址并回 LAN；命令失败保持选中并提示 Tailscale 状态待核实。Node 与真实 Chrome 故障注入回归通过。 |
+| BUG-1526 | 修复 | 合并方案 P0/A05：缓存未到期时 network-context 请求失败仍继续展示旧地址 | 2026-12-25 19:57 | 2026-12-25 19:57 | 已修复 | app.js loadNetworkContext 最新请求 catch 不再受上一轮 networkAvailable() 限制，统一 acceptNetworkContext(stale)，保持 Tailscale 选择但暂停旧链接；补迟到旧请求不覆盖新请求与真实 Chrome route.abort 用例。 |
+| BUG-1527 | 修复 | 合并方案表头样式：14 列挤压下访问地址表头折成三行达 96px | 2026-12-25 19:57 | 2026-12-25 19:57 | 已修复 | style.css 将 .th-address 选择器排为两行 max-content/auto grid，说明行跨两列并收敛垂直内边距；真实 Chrome 断言表头 <=72px、说明 ID 唯一，补 390px 零横向滚动下选择器与首列设置按钮可见断言。 |
+| BUG-1528 | 修复 | 评审 P2：详情抽屉可能保留失效的访问地址（refreshDetailAddressMode 仅在详情缺字段时才合并列表行） | 2026-12-26 15:36 | 2026-12-26 15:36 | 已修复 | app.js refreshDetailAddressMode 始终以当前列表行与同一可见范围快照核实入口，并把该行传给 renderDetailHtml 渲染；列表与详情私网字段不一致时返回未知状态隐藏链接等待刷新，refresh 更新列表行后立即同步详情。补 Node VM 详情/列表失效地址与冲突隐藏回归。；复验补修：新模型中列表缺行也隐藏远程地址。已验证列表删除、详情接口 404 时旧快照不会让链接重新出现。 |
+| BUG-1529 | 修复 | 评审 P2：实例身份待核实时仍可进入私网/公网授权编辑器，徽章与按钮门槛不一致 | 2026-12-26 15:36 | 2026-12-26 15:36 | 已修复 | app.js visibilityIsWritableInstance 要求 identityState === active（字段缺失同样不可写），与徽章及地址判定统一；openVisibilityDialog 沿用同一门槛拦截 private/public/revoke。补身份缺失/待核实禁用写入口与 active 正常进入回归，同步旧测试夹具。；复验补修：仅 active 且 instanceIdentity 为非空、非纯空白字符串时才允许授权编辑。徽章、远程链接和已打开的编辑器同步核实。 |
+| BUG-1530 | 修复 | 评审 P2：关闭网络设置弹窗会清除管理面失联告警与本机恢复提示 | 2026-12-26 15:36 | 2026-12-26 15:36 | 已修复 | app.js visibilityCancelManagement 不再重置 management.lost/recoveryNotice；仅在可见范围快照成功加载或成功应用后解除，关闭弹窗只取消预览和草稿。补关闭保告警与成功加载后解除回归。；复验补修：失联或回滚未确认时作废旧加载序号，迟到的旧快照不能消除告警。重新核实成功后恢复先前暂停的轮询，避免重复定时器。 |
+| BUG-1531 | 修复 | 评审 P2：详情抽屉丢失 CPU/内存实际用量（主表移除资源列后未在详情保留） | 2026-12-26 15:36 | 2026-12-26 15:36 | 已修复 | app.js renderDetailHtml 基本信息区恢复 LWA.resourceHtml(inst) 资源占用行（最近采样内存与 CPU 用量）；补详情含 128.0MiB / 12.5% 回归并同步 docs/manager-page.md。 |
+| BUG-1532 | 修复 | 评审 P2：已核实入口丢失别名「推荐」标记与端口直达白屏提示 | 2026-12-26 15:36 | 2026-12-26 15:36 | 已修复 | helpers.js verifiedAddressHtml 按 routeHost 识别别名入口：别名链接保留 alias-preferred 推荐与推荐 title，端口直达主链接及「本机」链接保留按别名构建会白屏的提示；未配置别名不提示。补别名根路径/未配置别名回归，docs 同步。 |
+| BUG-1533 | 修复 | 评审 P3：Tailscale 离线缓存过期后仍被当作有效离线状态，可能提示断网或自动切回局域网 | 2026-12-26 15:36 | 2026-12-26 15:36 | 已修复 | app.js acceptNetworkContext 过期响应（耗时超过 TTL 或 TTL 为 0）归一为 stale/待核实上下文并清空 selectedIp 与旧 reason；离线缓存同样安排到期定时器，tailnetUnavailableText 校验缓存有效期；仅未过期的新离线缓存提示固定离线文案并回 LAN。补耗时过期、TTL=0、离线定时到期与待核实提示回归。 |
+| BUG-1534 | 修复 | 公网授权已撤销但监听可能残留时显示未授权公网 | 2026-12-26 15:55 | 2026-12-26 15:55 | 已修复 | 关联 [[DEV-182]]。helpers.js 在没有活动授权且 possiblyPublic 为真时优先返回待核实的残留状态，列表和详情均提示可能仍公开，按出口状态、网关和写权限引导撤回或核实，旧地址不可点击。 |
+| BUG-1535 | 修复 | 网络设置确认提交期间切换实例导致另一实例草稿被旧请求清空 | 2026-12-26 15:55 | 2026-12-26 15:55 | 已修复 | app.js 复用管理面、默认值、出口、逐实例和风险处理提交状态，提交期间禁止切换、关闭、Esc 和弹窗刷新，保留令牌登录接管。Node VM 覆盖失败后保留草稿，真实 Chrome 挂起请求验证关闭保护和解锁。 |
+| BUG-1536 | 修复 | 首次可见范围请求失败时徽章和顶栏说明仍显示读取中 | 2026-12-26 15:55 | 2026-12-26 15:55 | 已修复 | app.js 统一地址、徽章和顶栏悬停说明的首次加载判断。无快照且请求结束或失败时提示待核实与刷新，禁用写入口。 |
+| BUG-1537 | 修复 | 根路径和其他非别名入口显示了别名守卫结果 | 2026-12-26 15:55 | 2026-12-26 15:55 | 已修复 | helpers.js 只在核实后的入口匹配当前别名时显示守卫徽章，保留端口直达提示。覆盖局域网和 Tailscale 的根路径、相似名称、别名及子路径。 |
+| BUG-1538 | 修复 | 修复管理页深色模式 .network-toast 硬编码白底、打开弹窗未抑制表头悬停 Toast 及详情抽屉 loopback 路径入口缺回源地址 | 2026-12-26 16:01 | 2026-12-26 16:01 | 已修复 | style.css .network-toast 改用 var(--panel)/var(--border-strong)/var(--text)/var(--shadow-lg)；app.js 在 onAddressHeaderEnter 回调跳过已开弹窗/登录框，openVisibilityDialog 与 selectAddressMode 清理悬停计时与 Toast，renderDetailHtml 对 loopback 路径入口展示非链接回源地址；同步 docs/manager-page.md 与 docs/release-checklist.md（勾选 V0.11.0 已发布并补全 V0.11.1 变更）。 |
 
 ## 调整事项
 
@@ -1602,6 +1616,11 @@
 | ADJ-057 | 调整 | 管理页地址toggle按局域网绿色与Tailscale蓝色区分选中态 | 2026-10-30 09:57 | 2026-10-30 09:57 | 已完成 | 按用户截图要求修改manager_static/style.css；LAN使用现有green-bg/green，Tailscale使用blue-bg/primary，轨道跟随文字色，悬停保持状态底色。真实127.0.0.1管理页Chrome验证浅色/深色主题两种状态的computed背景及文字色与现有token完全一致，悬停和双向切换通过，git diff --check通过。需求补记至design/3-plans/lwa-新增功能表-2609期.md §9.1；关联[[DEV-173]]。纯CSS调整，无需重启管理服务，刷新页面生效。 |
 | ADJ-058 | 调整 | 地址模式开关固定85px宽及文字左对齐，并复核切回LAN的实际链接 | 2026-10-30 10:01 | 2026-10-30 10:05 | 已完成 | style.css固定button宽度和box-sizing/轨道不收缩，app.js独立label左对齐；两种状态文字偏移均34px，按钮均85px。真实本机管理页4轮LAN→Tailscale→LAN往返及每轮15秒轮询后，全部39个LAN链接（端口/本机/别名）与初始href完全一致，Tailscale全部href使用当前组网IP；当前API、出口路由及用户截图的10.180地址均属LAN，本机Tailscale为100.85地址，未复现LAN链接未恢复，不臆造地址逻辑修复。管理页前端38项测试通过，node语法与git diff --check通过。需求记录更新至月度表§9.1；关联[[ADJ-057]] [[DEV-173]]。刷新页面生效，无需重启。 |
 | ADJ-059 | 调整 | 地址toggle整体按自身宽度20%向右移动17px | 2026-10-30 10:08 | 2026-10-30 10:08 | 已完成 | 按85px开关自身宽度20%计算为17px；style.css左边距从5px增至22px。真实管理页Chrome验证LAN和Tailscale均宽85px、左边距22px、label左对齐，切换正常；git diff --check通过。关联[[ADJ-058]]，刷新页面生效。 |
+| ADJ-060 | 优化 | 管理页网络设置移入右上角，私网设置和公网发布改为逐实例弹窗，公网出口关闭时禁用发布 | 2026-12-25 18:48 | 2026-12-25 18:48 | 已完成 | 保留新实例继承、已有实例显式套用私网默认值和异常残留单独撤回。同步管理页说明及回归测试。管理页和可见范围 746 项通过，另用 Chrome 验证 17 个模拟实例筛选、置灰与窄屏。检查点 design/5-checkpoints/20261225-manager-network-dialogs/。仅本地验证，未部署。 |
+| ADJ-061 | 调整 | 管理页实例表恢复「技术方案→网络访问→操作」列序，移除「期望」「资源」列，并在「访问地址」与「端口」间放置「网络范围」列 | 2026-12-26 12:13 | 2026-12-26 12:13 | 已完成 | 按 V0.10.4 阅读顺序调整：宽屏 12 列（名称·状态·形态·族·运行层·技术栈·访问地址·网络范围·端口·浏览量·更新时间·操作），窄屏 11 列（网络范围徽章与按钮收回到名称下方）；主表移除期望与资源两列（详情抽屉仍保留）。更新 helpers.js、app.js、docs/manager-page.md、合并方案 §3 与 test_manager_static_app.py；验证 test_manager_static_app.py 47 passed、Playwright 真实 Chrome 3/3 passed、test_tailscale_network.py 22 passed、test_visibility_acceptance.py 相关用例及 node --check / git diff --check 均通过。关联 [[DEV-182]] [[ADJ-060]]。 |
+| ADJ-062 | 调整 | 管理页表头改为「局域网/Tailscale/公网」三态切换与悬停3秒Toast，状态与访问地址附加项改排第二行并优化未授权文案 | 2026-12-26 15:39 | 2026-12-26 15:39 | 已完成 | 1. 状态列附加徽章（最近一次部署失败/验证有警告）与访问地址列附加项（端口备注/推荐/别名守卫）统一排到第二行（.status-line-sub/.url-line-meta），收窄列宽；2. 访问地址表头去掉「看」字与常驻说明行，改为局域网/Tailscale/公网三态单选组，新增公网视图判定（publicAddressState：direct 可点、loopback 仅回源非链接、未授权置灰），表头悬停3秒自动弹 Toast、移开立即隐藏；3. 未授权行文案从「未开…」改为「未授权局域网/未授权 Tailscale/未授权公网」，避免与本机客户端开关混淆。更新 helpers.js、app.js、style.css、docs/manager-page.md 及测试；验证 test_manager_static_app.py + test_tailscale_network.py 70 passed、test_visibility_acceptance.py 2 passed、Playwright 真实 Chrome 3/3 passed、node --check 与 git diff --check 通过。关联 [[ADJ-061]] [[DEV-182]]。 |
+| ADJ-063 | 调整 | 管理页桌面端冻结顶栏、统计区、工具栏与表头，实例表格独立双向滚动并常驻视口底部横向滚动条 | 2026-12-26 15:54 | 2026-12-26 15:54 | 已完成 | style.css 在桌面视口（min-width:721px 且 min-height:540px）将 #app 设为 100dvh 纵向 Flex，冻结 topbar/横幅/stats/panel-head/窄屏地址条与 sticky 表头（z-index:2），.table-wrap 占满剩余视口高度做独立双向滚动并补充克制自定义滚动条，横向滚动条直接在视口底边提前可见；app.js 将 .address-picker-narrow 移至 .table-wrap 上方避免遮挡表头；test_visibility_status.py 新增真实 Chrome 冻结与视口滚区回归断言。验证 test_manager_static_app.py 53 passed、Playwright 真实 Chrome 3/3 passed、node --check 与 git diff --check 通过。关联 [[ADJ-062]] [[ADJ-061]]。 |
+| ADJ-064 | 调整 | 更新时间列时区括号 (UTC+8) 折到第二行，将省出宽度让渡给操作列加宽至 360px | 2026-12-26 15:56 | 2026-12-26 15:56 | 已完成 | helpers.js 新增 updatedAtHtml 将 formatLocalDateTime 输出末尾 (UTC...) 拆到第二行（.updated-tz），保持 formatLocalDateTime 原字符串不变；style.css 将 .col-ops min-width 从 300px 加宽至 360px，并新增 .updated-lines/.updated-tz；更新 test_manager_static_app.py 断言并通过全部 53 项测试与 node --check / git diff --check。关联 [[ADJ-063]]。 |
 
 ## 检查事项
 
@@ -2237,6 +2256,9 @@
 | CHK-629 | 检查 | V0.10.13 可见范围首版开发完成度核对（讨论稿、技术契约、WBS 与实际代码） | 2026-12-25 14:11 | 2026-12-25 14:11 | 已完成 | 基线 b7699a6，首版主要功能已实现。可见范围专项 660 项通过，47 场景与 104 节点核对一致，19 项沿用 V0.10.12 环境证据、10 项纯本地、18 项确认延期。原检查点指纹有效但版本不同，本轮单独留存 design/5-checkpoints/2026-12-25-visibility-check-b7699a6/REPORT.md。未重做外网与跨平台实测，CHK-621、CHK-622 保留原状态，不代签 G5。 |
 | CHK-630 | 检查 | BUG-1515～1524 独立复验及 0.11.0 版本切换模拟 | 2026-12-25 15:37 | 2026-12-25 15:37 | 已完成 | 原回归通过。扩展验收 5 项通过，BUG-1515、1516、1520、1522、1523 仍有反例，见 design/5-checkpoints/2026-12-25-accept-ten-1533/REPORT.md。同步台账前全量 5959+3 通过、21 项真实 Docker 跳过。模拟 0.11.0 时 19 份 V0.10.12 证据均被拒。未重做实机或代签新版本。 |
 | CHK-631 | 检查 | CHK-630 五项反例复验与提交前 V0.11.0 安装包验收 | 2026-12-25 15:52 | 2026-12-25 15:52 | 已完成 | 安装包 104 个证据节点及 9 项补测通过，另跑证据与门禁专项 78 项通过。19 项历史证据逐一变更并重算指纹均被拒绝，未登记版本拒绝继承。空消息 TimeoutError 和 OperationalError 复验通过。源码串行 5979、五进程 5976+3 均通过，各跳过 21 项真实 Docker 集成。未重跑跨机、公网或真实 Docker，未提交。检查点见 design/5-checkpoints/2026-12-25-w12-0110/REPORT.md。 |
+| CHK-632 | 检查 | 管理页网络可见范围与地址切换修复本机只读复验 | 2026-12-25 20:59 | 2026-12-25 20:59 | 已完成 | 关联 [[DEV-182]]、[[ADJ-060]]。127.0.0.1:17800 三份前端资源与工作区一致。Chrome 宽窄屏实测 17 个实例均仅授权 LAN，切至 Tailscale 均置灰无链接，切回恢复 34 个链接，切换无请求。出口关闭时 17 个公网发布按钮均禁用。定向测试 73 项通过，JS 语法及 diff 检查通过。未改授权，未跑全量门禁。证据见 design/5-checkpoints/network-recheck-20261225-2057/。 |
+| CHK-633 | 检查 | 管理页 6 项评审修复补测及复验 | 2026-12-26 15:47 | 2026-12-26 15:47 | 已完成 | 关联 [[BUG-1528]]、[[BUG-1529]]、[[BUG-1530]]、[[BUG-1531]]、[[BUG-1532]]、[[BUG-1533]]。3 个反例先失败后通过。管理页、Tailscale 及可见范围专项 1002 项通过，另 3 项因工作树指纹变化中断，稳定后重跑全部通过。Chrome 使用本机页面和模拟接口验证缺行、缺身份、资源采样、别名提示及离线到期。本机 17 个实例身份均有效，未改授权。JS、Ruff、diff 检查通过。证据见 design/5-checkpoints/network-fixes-20261226-1543/。 |
+| CHK-634 | 检查 | 管理页残留公网、弹窗切换、加载失败与别名守卫复验 | 2026-12-26 15:56 | 2026-12-26 15:56 | 已完成 | 关联 [[BUG-1534]]、[[BUG-1535]]、[[BUG-1536]]、[[BUG-1537]]、[[DOC-280]] 和 [[DEV-182]]。4 个反例先失败后通过。专项 788 项通过，补齐顶栏说明后复验前端、版本和 Chrome 65 项通过（含重复用例）。本机静态文件一致，Chrome 模拟接口验证两种出口撤回指引和初次加载失败，隔离服务挂起提交验证 Esc 保护。JS、Ruff、uv 锁、Git 差异和文档口径检查通过。证据见 design/5-checkpoints/network-review-20261226-1550/。 |
 
 ## 测试数据
 
@@ -2545,6 +2567,7 @@
 | DOC-277 | 文档 | 更正 W12 首版确认延期口径和验证入口，同步 WBS、技术契约、计划索引与发布及验收清单 | 2026-12-21 00:05 | 2026-12-21 00:05 | 已完成 | X09 仅清单核对通过，跨平台报告仍延期。47 项分为 19 项整体通过、10 项纯本地通过、18 项确认延期。登记可随仓库检出的脱敏环境证据及严格检查点路径。 |
 | DOC-278 | 文档 | 版本号提升到 0.10.13：pyproject、uv.lock 本项目包、version_info fallback/docstring、CLI version docstring、lwa-update-runtime SKILL、Agent 指南与 https/agent-guide 版本行 | 2026-12-21 01:38 | 2026-12-21 01:38 | 已完成 | 仅升级本项目版本号，未改动第三方依赖版本及历史功能/基线版本标注。uv lock --check --offline 通过；test_version_info/test_update_source 通过。未执行 git add/commit；在用户提交 V0.10.13 主题前 lwa version 仍按 Git 主题优先显示 V0.10.12。 |
 | DOC-279 | 文档 | G5 签收材料脱敏与 V0.11.0 证据继承边界说明 | 2026-12-25 15:52 | 2026-12-25 15:52 | 已完成 | 支持范围 §6～7、计划索引、WBS、发布清单、相关台账同步。以角色代替主机标识，去除公网地址和服务路径，私网预检样例改用合成网段。保留 V0.10.13 实机升级与原签收事实，18 项延期不变。 |
+| DOC-280 | 文档 | 同步管理页三视图、悬停说明及 12/11 列布局的验收口径 | 2026-12-26 15:55 | 2026-12-26 15:55 | 已完成 | 更新合并方案、离线交互示意、docs/manager-page.md 和 [[DEV-182]]，补充公网残留、首次加载失败、提交保护和别名守卫的 A13 至 A16 验收条件。 |
 
 ## 功能开发
 
@@ -2731,6 +2754,7 @@
 | DEV-179 | 开发 | 补齐 IMP-066 管理页开发服务器 fallback 显著告警 | 2026-12-14 19:47 | 2026-12-14 19:47 | 已完成 | 详情API按容器manifest entry.start调用scanner.dev_server_fallback_warning，与doctor/扫描同源；返回devServerWarning，详情抽屉顶部以role=alert展示并转义。新增API、XSS转义与正反向测试；真实双Flask入口样本经CLI导入/更新触发fallback，内置浏览器确认可见警告。文档与26Q4计划同步。 |
 | DEV-180 | 开发 | 网络可见范围 v1：实现 W01–W11（策略/schema v9、路由编译与隔离 Caddy 应用、管理面守卫、LAN/Tailscale 证据、公网出口 direct/loopback、状态诊断、旧工作区迁移、CLI/API/Agent/管理页五处配置） | 2026-12-16 23:00 | 2026-12-16 23:30 | 已完成 | 新增 visibility_policy/store/service/routes/apply/gateway_adapter/manager/sources/publish/status/migration/agent/manager_visibility_routes 与管理页五处配置面板；CLI 新增 manager visibility、access show/status/outlet/set/revoke、workspace visibility-migrate-*、init/import 可见范围参数。默认回环、管理面/默认拒绝 public、公网显式 direct\|loopback+预览确认、撤回保留私网与端口保留。W12 真实多设备/公网矩阵尚未执行，仅本地实现与测试完成。 |
 | DEV-181 | 开发 | 验收矩阵支持 confirmed_deferred 与首版支持范围一致性校验（support_scope/deferral fixture/TSV/summary；X09 文档与矩阵一致性测试） | 2026-12-20 08:34 | 2026-12-20 08:35 | 已完成 | test_visibility_acceptance.py 新增 support_scope 校验、延期理由/复验条件必填、ENV 证据与 summary/TSV 字段；test_visibility_w12_evidence.py 新增 test_x09_first_release_scope_deferrals_match_docs_and_matrix；未提交。；校验延期理由/复验条件改为逐字段比较并输出差异；严格 Playwright 现场重跑通过。 |
+| DEV-182 | 开发 | 管理页网络可见范围与地址切换合并方案 P0+P1 实施（地址视图单选组、三步地址判定、授权徽章与宽窄布局、顶栏风险摘要） | 2026-12-25 19:33 | 2026-12-25 19:33 | 已完成 | 按 design/3-plans/2026-12-25-管理页网络可见范围与地址切换-合并方案.md §5.2 完成 P0/P1 与回归说明：helpers.js 新增 privateAddressState/privateAddressLabel/verifiedAddressHtml/networkBadgesHtml 并让 rowHtml 共用状态；app.js 地址切换改为显式单选组（局域网/Tailscale/公网，悬停 3 秒提示，三类宿主提示、失败保持选中并通过 aria-live 播报），列表与已打开详情共用同源可见范围快照并随快照/宿主/模式变化同步；visibilityRowOptions 扩展徽章/地址状态/紧凑布局；宽屏>=900px 容器宽度 12 列（网络范围在访问地址右侧，期望与资源占用移至详情），窄屏 11 列（徽章与同一组操作收回名称下方），表头/空表/无匹配/加载失败列数一致；顶栏显示网络设置/网络设置·出口已开/网络设置·待核实与风险红点及读屏文本，首页横幅与风险区联动并支持直达展开聚焦。同步 style.css、docs/manager-page.md、test_visibility_acceptance.py、计划与索引。新增 Node VM 用例（A01-A07 地址矩阵、徽章/布局/顶栏、详情同步）与真实 Chrome 浏览器矩阵（地址视图、键盘、焦点恢复、三类提示、900px 容器布局）。初版历史验证：test_manager_static_app.py + test_tailscale_network.py + test_visibility_*.py 共 772 passed；test_visibility_acceptance.py 58 passed；test_agent_api.py 与 test_lifecycle.py::test_browser_redundant_policy 通过；node --check 与 git diff --check 通过。仅本地验证，未部署、未提交。 |
 
 ## 配置运维
 
@@ -2981,6 +3005,9 @@
 | OPS-244 | 修复 | 独立审查 P2：uv.lock 被本机阿里云镜像源污染，git checkout 还原为 pypi.org 源 | 2026-12-16 20:32 | 2026-12-16 20:32 | 已完成 | uv.lock |
 | OPS-245 | 运维 | 本机、局域网测试机、云端测试机 三机生产环境升级至 V0.10.13（b7699a6）并完成跨机/公网 direct 隔离实测 | 2026-12-25 14:20 | 2026-12-25 14:46 | 已完成 | 三机生产均按官方 lwa update 通道完成升级，业务容器零中断、旧工作区按设计保留 legacy 模式运行：① 本机（runtime/，17 实例）经 --no-pull 刷新 pip 元数据 0.10.4→0.10.13、更新 9 份 skills、launchd 三服务重启；② 局域网测试机（Ubuntu 26.04.1 LTS，4 实例）备份后快进 V0.10.4→V0.10.13、systemd 三单元重启、accessReview OK；③ 云端测试机（Debian 13，2 实例）备份后快进 V0.10.4→V0.10.13、两个应用均通过双外网客户端验证、管理入口仅 Tailscale 可达。隔离临时工作区实测：双机跨子网 LAN 双向放行 200/收窄 403、管理面内部 HTTPS+CA+Token 200/无 Token 401、公网 loopback 发布/隔离/撤回/释放保留、Ubuntu 26.04 Tailscale fail-closed、以及 VPS 专用端口 direct 模式双外部客户端（本机/局域网测试机）公网直连 200 与 direct→loopback 切换全部通过，临时环境已彻底清理。 |
 | OPS-246 | 运维 | 版本号升级至 0.11.0（可见范围首版 G5 正式签收批次）与全量用户文档、发布清单、技能及规划文档核对同步 | 2026-12-25 14:50 | 2026-12-25 14:56 | 已完成 | 版本落点统一 0.10.13→0.11.0：pyproject.toml、src/local_webpage_access/version_info.py（_FALLBACK_VERSION 与 4 处 docstring）、cli/__init__.py docstring、uv.lock（uv lock --offline --check 通过，仅根包版本变动）、tests/scripts/test_version_info.py、src/local_webpage_access/skills/lwa-update-runtime/SKILL.md、agent/guides/{deploy,troubleshooting}.md、docs/agent-guide.md、docs/https.md。文档同步：docs/cli-reference.md 补跨子网 LAN 网卡重叠与 Tailscale preview 阻断说明；docs/release-checklist.md 标记 V0.10.13 已发布、新增 V0.11.0 条目并勾选可见范围交付前检查项；design/3-plans/{README,WBS,首版支持范围与确认延期}.md 同步 2026-12-25 G5 正式签收记录；核查其余 docs/ 与 skills/ 无陈旧口径。按约定未执行 git commit/push，发布提交主题建议 V0.11.0-Build<NNNN>-20261225。 |
+| OPS-247 | 运维 | 本机 runtime 生产部署升级至 V0.11.0（b14e34c，Build9675） | 2026-12-25 16:50 | 2026-12-25 16:51 | 已完成 | 仓库与 origin/main 已同步在 V0.11.0（lwa update --check 显示 equal），但已部署服务仍绑定 V0.10.13 且此前后台检查因 tracked 文件本地修改被阻断。执行官方 lwa update：sourceUpdate 已是最新、pip 刷新 local-webpage-access 0.11.0、syncSkills 更新 1 份、launchd 重启 manager/daemon/gateway（manager.json bind_version=V0.11.0 / bind_revision=b14e34cceea4）、accessRefresh 17 实例 0 漂移、accessReview/doctor 完成。验证：lwa version V0.11.0、manager :17800 HTTP 200、实例全部运行、自有服务由 launchd 监管。doctor 遗留 3 条旧工作区告警（registry schema 8 期望 9、gateway_tls 提示、9 个 folder 源源码不一致），其中 schema v8→v9 属旧工作区可见范围迁移，按设计不自动执行，保持 legacy 模式运行。 |
+| OPS-248 | 运维 | 本机 runtime 旧工作区可见范围迁移 v8→v9（visibility v1）整套切换 | 2026-12-25 17:28 | 2026-12-25 18:10 | 已完成 | 备份：runtime/backups/pre-visibility-migration-20261225-172933.tar.gz（199M，config/registry/run/static-gateway/app data）。过程：停 manager/daemon 清 WAL→preview→apply，过程中修复并重入 8 次：①自启卸载因 gateway 已停失败（autostart uninstall 后重试）；②runtime 旧站点模板缺 {bind_directive}，更新为包内新模板（旧模板留 .bak）；③迁移中拉起的 loopback Caddy 占用旧端口，停掉后重入；④funasr/patent/prd 旧容器被停旧删除缺 .env-good，用原 compose+旧镜像 create 后 lwa env record 补记（逐键一致）；⑤funasr 构建 apt libllvm19 10+MB 下行超时，local-web.yml 调 aptTimeout 120/aptRetries 3/aptBudget 900；⑥patent 拉 node:24.22.1-alpine 超时，按用户要求启用 buildProxy http://127.0.0.1:10808；⑦funasr 重建后运行持续写 app.sqlite（alembic 版本与 worker_heartbeats），完整性校验与摘要漂移：保留实时库副本到 run/visibility-migration-preserved/live-funasr-*，临时停实例并把 journal desiredStates 置 false 完成 verify 后再 lwa start 恢复，数据行级核对仅 alembic_version/worker_heartbeats 变化；⑧完成迁移（journal completed，autostart 重装 daemon/manager/gateway）。后置：17 实例逐一 lwa access set --private lan 恢复 LAN 私网授权（保留原别名），17 个别名 HTTPS 入口全部 GET 200；manager 管理面按新模型默认仅 127.0.0.1；doctor registry v9 OK，遗留 state_consistency（新模型 Caddyfile 不再 import 旧片段）/gateway_tls/source_freshness 三条 WARN。快照 1.0G 与保留副本 182M 留在 runtime/run/visibility-migration-*。 |
+| OPS-249 | 运维 | 版本号统一升级至 0.11.1 并同步版本文案、锁文件与发布清单 | 2026-12-26 15:44 | 2026-12-26 15:44 | 已完成 | 版本落点 0.11.0→0.11.1：pyproject.toml、uv.lock 根包版本（uv lock --offline --check 通过）、version_info.py（_FALLBACK_VERSION 与示例/docstring）、cli/__init__.py docstring、test_version_info.py 回退版本断言、lwa-update-runtime SKILL.md、agent/guides/{deploy,troubleshooting}.md、docs/agent-guide.md、docs/https.md；docs/release-checklist.md 新增 V0.11.1 待发布条目，design/3-plans/README.md 工作树版本同步。test_version_info.py 9 项与文档校验 2 项通过，git diff --check 通过。按约定未执行 git commit/push；提交主题建议 V0.11.1-Build<NNNN>-20261226。 |
 
 ## 规划事项
 
@@ -3049,17 +3076,18 @@
 | PLN-061 | 规划 | 前置 Caddy 默认推荐安装与 builtin 受限备用的实施和验收任务 | 2026-12-16 19:54 | 2026-12-16 19:54 | 已完成 | 承接 [[CHK-585]]、[[PLN-060]]。W00.07 核对安装基线，W03.06、W03.07 先于 W03.01 实施推荐安装、受限预览与补装指引，X11 覆盖交互、非交互、安装失败、复检与现有服务保护。同步 WBS 与索引，校验 13 包 76 项、29 个有效场景和 11 个补充验证。仅更新计划，未改安装程序或执行实装。 |
 | PLN-062 | 规划 | 复核公网反代职责拆分，补齐两层网关隔离与旧回源目标保留验收 | 2026-12-16 20:02 | 2026-12-16 20:02 | 已完成 | 承接 [[PLN-061]]。W04.07、X12 验证两层 Caddy 互不接管，X13 覆盖旧映射未解除时禁止复用。同步端口校验、接口、升级、文档与计划索引。核对讨论稿指纹、本地链接、13 包 77 项、29 个有效场景及 13 个补充验证。仅完成文档核对，未执行网关联调或实机验收。 |
 | PLN-063 | 规划 | 同步 D03 双模式公网接入与无代理验收 | 2026-12-16 20:13 | 2026-12-16 20:13 | 已完成 | 承接 [[PLN-062]]。同步策略、监听、CLI、管理页和验收分解。新增 W07.09、A31～A33、X14～X15，已核验讨论稿指纹、13 包 78 项、32 个场景和 15 个补充验证。只更新文档和索引，未实施或开放公网监听。 |
+| PLN-064 | 规划 | 合并管理页网络可见范围与地址切换方案，明确宿主能力、逐实例授权与入口核实的显示规则 | 2026-12-25 19:04 | 2026-12-25 19:04 | 已完成 | 基于 [[ADJ-060]] 和并行设计稿，新增 design/3-plans/2026-12-25-管理页网络可见范围与地址切换-合并方案.md 及离线交互示意，更新计划索引。含 12 项实施验收场景。Chrome 示意验证 21 项通过，检查点 20261225-network-plan-preview。仅方案与原型完成，增量产品代码、回归及部署待实施。 |
 
 ## 统计摘要
 
 | 分类 | 总数 | 已完成 | 待开发/待修复 | 完成率 |
 | --- | --- | --- | --- | --- |
-| 代码 Bug | 1523 | 1523 | 0 | 100% |
-| 调整事项 | 59 | 59 | 0 | 100% |
-| 检查事项 | 630 | 628 | 2 | 99.7% |
+| 代码 Bug | 1537 | 1537 | 0 | 100% |
+| 调整事项 | 64 | 64 | 0 | 100% |
+| 检查事项 | 633 | 631 | 2 | 99.7% |
 | 测试数据 | 20 | 20 | 0 | 100% |
-| 文档维护 | 278 | 278 | 0 | 100% |
-| 功能开发 | 181 | 181 | 0 | 100% |
-| 配置运维 | 245 | 245 | 0 | 100% |
-| 规划事项 | 63 | 58 | 5 | 92.1% |
-| **总计** | 2999 | 2992 | 7 | 99.8% |
+| 文档维护 | 279 | 279 | 0 | 100% |
+| 功能开发 | 182 | 182 | 0 | 100% |
+| 配置运维 | 248 | 248 | 0 | 100% |
+| 规划事项 | 64 | 59 | 5 | 92.2% |
+| **总计** | 3027 | 3020 | 7 | 99.8% |

@@ -220,7 +220,418 @@
     return typeof value === "string" && /^https?:\/\//i.test(value) ? value : "";
   };
 
-  LWA.urlHtml = function (i, mode, tailscaleIp) {
+  // 三步判定的纯函数入口（宿主能力 → 实例授权快照 → 入口核实）。
+  // 调用方先确认快照有效、实例归属与模型；旧模型/本机回环链接单独处理。
+  // 返回状态码供列表与详情统一翻译：
+  //   unknown     权限待核实（快照缺失/失效/身份不可确认/字段不兼容）
+  //   not_granted 快照明确未授权当前范围
+  //   pending     已授权但地址待核实（reason: host_stale / mismatch / unverified）
+  //   ready       已授权且列表入口与快照推荐入口逐字一致
+  LWA.privateAddressState = function (row, inst, mode, tailnetReady) {
+    var scope = mode === "tailscale" ? "tailscale" : "lan";
+    var scopes = inst && inst.authorized && inst.authorized.private;
+    if (
+      !row ||
+      !inst ||
+      !inst.managed ||
+      inst.orphan ||
+      inst.instanceId !== row.id ||
+      inst.identityState !== "active" ||
+      !Array.isArray(scopes)
+    ) {
+      return { state: "unknown" };
+    }
+    if (scopes.indexOf(scope) < 0) return { state: "not_granted" };
+    if (scope === "tailscale" && !tailnetReady) {
+      return { state: "pending", reason: "host_stale" };
+    }
+    var url = LWA.privateEntryUrl(row, scope);
+    if (!url) return { state: "pending", reason: "unverified" };
+    var matches =
+      Array.isArray(inst.recommendedUrls) &&
+      inst.recommendedUrls.some(function (item) {
+        return item && item.kind === "private-" + scope && item.url === url;
+      });
+    if (!matches) return { state: "pending", reason: "mismatch" };
+    return { state: "ready", url: url };
+  };
+
+  LWA.publicAddressState = function (row, inst, outletEnabled) {
+    if (
+      !row ||
+      !inst ||
+      !inst.managed ||
+      inst.orphan ||
+      inst.instanceId !== row.id ||
+      inst.identityState !== "active"
+    ) {
+      return { state: "unknown" };
+    }
+    var pub = inst.authorized && inst.authorized.public;
+    if (!pub || typeof pub !== "object") {
+      // 撤销授权和确认旧监听已清理是两个阶段。残留期间不复用旧链接。
+      if (inst.possiblyPublic) {
+        return { state: "pending", reason: "residual_public", outletEnabled: !!outletEnabled };
+      }
+      return { state: "not_granted", outletEnabled: !!outletEnabled };
+    }
+    var rec = Array.isArray(inst.recommendedUrls) ? inst.recommendedUrls : [];
+    if (pub.mode === "loopback") {
+      var loopItem = null;
+      for (var i = 0; i < rec.length; i++) {
+        if (rec[i] && rec[i].kind === "public-loopback" && typeof rec[i].url === "string") {
+          loopItem = rec[i];
+          break;
+        }
+      }
+      var lHost = pub.listenHost || pub.listen_host || "127.0.0.1";
+      var lPort = pub.listenPort || pub.listen_port;
+      var origin = loopItem
+        ? loopItem.url
+        : lPort
+          ? "http://" + (String(lHost).indexOf(":") >= 0 ? "[" + lHost + "]" : lHost) + ":" + lPort
+          : "";
+      return {
+        state: "loopback",
+        mode: "loopback",
+        origin: origin,
+        note: (loopItem && loopItem.note) || "仅回环回源地址，供自有代理/隧道使用；不是互联网链接",
+      };
+    }
+    if (pub.mode === "direct") {
+      if (!outletEnabled) {
+        return { state: "pending", reason: "outlet_disabled", mode: "direct" };
+      }
+      var dirItem = null;
+      for (var j = 0; j < rec.length; j++) {
+        if (
+          rec[j] &&
+          rec[j].kind === "public-direct" &&
+          typeof rec[j].url === "string" &&
+          /^https?:\/\//i.test(rec[j].url)
+        ) {
+          dirItem = rec[j];
+          break;
+        }
+      }
+      if (dirItem) {
+        return {
+          state: "ready",
+          url: dirItem.url,
+          mode: "direct",
+          note: dirItem.note || "直接监听地址；不保证外部网络可达，实际协议 http",
+        };
+      }
+      return { state: "pending", reason: "unverified", mode: "direct" };
+    }
+    return { state: "pending", reason: "unverified" };
+  };
+
+  // 状态码 → 用户文案（列表地址单元格与详情共用）。
+  LWA.privateAddressLabel = function (address, mode, opts) {
+    opts = opts || {};
+    var state = address && address.state;
+    if (state === "legacy_no_public") {
+      return {
+        text: "旧版不支持公网",
+        title: "旧工作区未启用可见范围新模型，不支持逐实例公网发布",
+      };
+    }
+    if (!address || state === "unknown") {
+      if (address && address.loading) {
+        return { text: "读取中", title: "正在读取可见范围" };
+      }
+      return {
+        text: "权限待核实",
+        title: "可见范围状态待核实；请在右上角「网络设置」中刷新状态",
+      };
+    }
+    if (state === "loopback") {
+      return {
+        text: "回环回源",
+        title: address.note || "仅回环回源地址，供自有代理/隧道使用；不是互联网链接",
+      };
+    }
+    if (state === "not_granted") {
+      if (mode === "public") {
+        var pubTitle = opts.readOnly
+          ? "当前实例只读，请在右上角「网络设置」中查看权限"
+          : address.outletEnabled
+            ? "该实例未开启公网发布，可在本行「公网发布」中配置"
+            : "工作区公网出口未开启；请先在右上角「网络设置」激活出口后再于本行「公网发布」授权";
+        return { text: "未授权公网", title: pubTitle };
+      }
+      if (mode === "tailscale") {
+        return {
+          text: "未授权 Tailscale",
+          title: opts.readOnly
+            ? "当前实例只读，请在右上角「网络设置」中查看权限"
+            : "该实例未开启 Tailscale 访问授权，可在本行「私网设置」中勾选 Tailscale",
+        };
+      }
+      return {
+        text: "未授权局域网",
+        title: opts.readOnly
+          ? "当前实例只读，请在右上角「网络设置」中查看权限"
+          : "该实例未开启局域网访问授权，可在本行「私网设置」中勾选 LAN",
+      };
+    }
+    if (state === "pending") {
+      if (address.reason === "residual_public") {
+        return {
+          text: "可能仍公开",
+          title: opts.readOnly
+            ? "旧公网入口尚未确认清理，请在「网络设置」的「风险与恢复」中核实"
+            : address.outletEnabled
+              ? "旧公网入口尚未确认清理，请在本行「公网发布」中预览撤回公网"
+              : "旧公网入口尚未确认清理，请使用本行「撤回公网」",
+        };
+      }
+      if (address.reason === "outlet_disabled") {
+        return {
+          text: "出口已停用，待核实",
+          title: "工作区公网出口已关闭但仍存在绑定，请在本行核实或撤回公网",
+        };
+      }
+      if (address.reason === "host_stale") {
+        return { text: "地址待核实", title: "Tailscale 状态待核实，暂不显示旧地址" };
+      }
+      if (address.reason === "mismatch") {
+        return {
+          text: "地址待核实",
+          title: "列表与可见范围快照的入口不一致，等待刷新核实",
+        };
+      }
+      return {
+        text: "已授权，地址待核实",
+        title: opts.titleReason || (
+          mode === "public"
+            ? "公网入口尚未核实或服务已停止；可在本行「公网发布」中查看状态"
+            : "服务可能已停止或入口尚未核实；可在本行「私网设置」中查看地址说明"
+        ),
+      };
+    }
+    return null;
+  };
+
+  function aliasGuardBadgeHtml(i) {
+    if (!i.aliasGuardResult) return "";
+    var g = String(i.aliasGuardResult);
+    var gCls =
+      g.indexOf("failed") === 0
+        ? "alias-guard-badge alias-guard-failed"
+        : g.indexOf("passed") === 0
+          ? "alias-guard-badge alias-guard-passed"
+          : "alias-guard-badge alias-guard-skipped";
+    var gTitle =
+      "别名守卫：" +
+      g +
+      (i.aliasGuardError ? " — " + i.aliasGuardError : "") +
+      (i.aliasProbeCoverage
+        ? "（采样 " +
+          (i.aliasProbeCoverage.checked || 0) +
+          "/" +
+          (i.aliasProbeCoverage.found || 0) +
+          "）"
+        : "");
+    return (
+      ' <em class="' +
+      gCls +
+      '" title="' +
+      LWA.esc(gTitle) +
+      '">' +
+      LWA.esc(g) +
+      "</em>"
+    );
+  }
+
+  // 路径别名提示：新模型已核实入口也要保留「推荐」标记与端口直达白屏提示。
+  function aliasPathMeta(i) {
+    var host = i && typeof i.routeHost === "string"
+      ? i.routeHost.replace(/^\/+|\/+$/g, "")
+      : "";
+    if (!host) return { hasAlias: false, prefix: "", hint: "" };
+    return {
+      hasAlias: true,
+      prefix: "/" + host + "/",
+      hint: "；若应用按别名 /" + host + "/ 构建，端口直达会白屏，请改用别名入口",
+    };
+  }
+
+  function urlIsAliasPath(url, meta) {
+    if (!meta || !meta.hasAlias) return false;
+    try {
+      var path = new URL(url).pathname || "/";
+      // routeHost 已去掉首尾斜杠；前缀包含子路径，均视为按别名构建的入口。
+      return path === meta.prefix.slice(0, -1) || path.indexOf(meta.prefix) === 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // 新模型已核实入口的地址单元格：列表与详情共用同一判断。
+  // 局域网视图允许并列本机回环链接；Tailscale 视图隐藏本机与其它范围别名；
+  // 公网视图仅展示已核实 direct 链接，loopback 仅展示非链接回源说明。
+  // 端口/推荐/别名守卫等附加信息统一排到第二行，避免横向拉宽地址列。
+  LWA.verifiedAddressHtml = function (i, mode, address) {
+    var scope = mode === "tailscale" ? "tailscale" : (mode === "public" ? "public" : "lan");
+    if (scope === "public") {
+      if (address && address.state === "loopback") {
+        var loopNote = address.note || "仅回环回源地址，供自有代理/隧道使用；不是互联网链接";
+        var loopLines = [
+          '<span class="url-line"><span class="cell-muted address-note" title="' +
+            LWA.esc(loopNote) +
+            '">回环回源</span></span>',
+        ];
+        if (address.origin) {
+          loopLines.push(
+            '<span class="url-line url-line-meta"><span class="cell-muted" title="' +
+              LWA.esc(loopNote) +
+              '">' +
+              LWA.esc(address.origin) +
+              "（仅本机代理）</span></span>"
+          );
+        }
+        return '<span class="url-lines">' + loopLines.join("") + "</span>";
+      }
+      if (
+        address &&
+        address.state === "ready" &&
+        typeof address.url === "string" &&
+        /^https?:\/\//i.test(address.url)
+      ) {
+        var pubLabel = address.url;
+        var pubMeta = "公网直连";
+        try {
+          var pubParsed = new URL(address.url);
+          var pubPath = pubParsed.pathname && pubParsed.pathname !== "/" ? pubParsed.pathname : "";
+          pubLabel = pubParsed.host + pubPath;
+          pubMeta = "公网直连 · " + pubParsed.protocol.replace(":", "");
+        } catch (_) {}
+        return (
+          '<span class="url-lines">' +
+          '<span class="url-line"><a href="' +
+          LWA.esc(address.url) +
+          '" target="_blank" rel="noopener" title="' +
+          LWA.esc(address.note || "公网直接监听地址；不保证外部网络可达") +
+          '">' +
+          LWA.esc(pubLabel) +
+          "</a></span>" +
+          '<span class="url-line url-line-meta"><span class="cell-muted">' +
+          LWA.esc(pubMeta) +
+          "</span></span></span>"
+        );
+      }
+      var pubLab = LWA.privateAddressLabel(address || { state: "unknown" }, "public", address || {});
+      return (
+        '<span class="url-lines"><span class="url-line">' +
+        '<span class="cell-muted address-note" title="' +
+        LWA.esc(pubLab.title) +
+        '">' +
+        LWA.esc(pubLab.text) +
+        "</span></span></span>"
+      );
+    }
+
+    var alias = aliasPathMeta(i);
+    var mainLinkHtml = "";
+    var metaHtml = "";
+    var ready =
+      address &&
+      address.state === "ready" &&
+      typeof address.url === "string" &&
+      /^https?:\/\//i.test(address.url);
+    if (ready) {
+      var label = "私网入口";
+      var title = "私网入口（已核实）";
+      var portText = "";
+      var isAliasUrl = urlIsAliasPath(address.url, alias);
+      var guardBadge = isAliasUrl ? aliasGuardBadgeHtml(i).trim() : "";
+      try {
+        var parsed = new URL(address.url);
+        var path = parsed.pathname || "/";
+        if (isAliasUrl) {
+          label = path;
+          title = "路径别名入口（推荐：按别名构建的应用只有此入口可用；已核实）";
+        } else if (path && path !== "/") {
+          label = path;
+          title = (scope === "tailscale" ? "Tailscale 入口" : "局域网入口") + "（已核实）";
+        } else {
+          label = "私网入口";
+          title = "私网专用入口（独立网关端口，非路径别名）";
+        }
+        if (!isAliasUrl && alias.hasAlias) {
+          title += alias.hint;
+        }
+        var port = parsed.port;
+        if (
+          port &&
+          !(
+            (parsed.protocol === "http:" && port === "80") ||
+            (parsed.protocol === "https:" && port === "443")
+          )
+        ) {
+          portText = '<span class="cell-muted">端口 ' + LWA.esc(port) + "</span>";
+        }
+      } catch (_) {
+        label = "私网入口";
+        title = "私网入口（已核实）";
+      }
+      var preferred = isAliasUrl
+        ? '<em class="alias-preferred" title="按别名构建的应用端口直达会白屏，请优先使用此入口">推荐</em>'
+        : "";
+      mainLinkHtml =
+        '<a href="' +
+        LWA.esc(address.url) +
+        '" target="_blank" rel="noopener" title="' +
+        LWA.esc(title) +
+        '">' +
+        LWA.esc(label) +
+        "</a>";
+      var metaParts = [];
+      if (portText) metaParts.push(portText);
+      if (preferred) metaParts.push(preferred);
+      if (guardBadge) metaParts.push(guardBadge);
+      if (metaParts.length) {
+        metaHtml = '<span class="url-line url-line-meta">' + metaParts.join(" ") + "</span>";
+      }
+    } else {
+      var lab = LWA.privateAddressLabel(address || { state: "unknown" }, scope, address || {});
+      mainLinkHtml =
+        '<span class="cell-muted address-note" title="' +
+        LWA.esc(lab.title) +
+        '">' +
+        LWA.esc(lab.text) +
+        "</span>";
+    }
+    var firstParts = [];
+    if (
+      scope === "lan" &&
+      typeof i.localhostUrl === "string" &&
+      /^https?:\/\//i.test(i.localhostUrl)
+    ) {
+      firstParts.push(
+        '<a href="' +
+          LWA.esc(i.localhostUrl) +
+          '" target="_blank" rel="noopener" title="' +
+          LWA.esc("本机回环访问（127.0.0.1，LAN IP 漂移时兜底）" + alias.hint) +
+          '">本机</a>'
+      );
+    }
+    firstParts.push(mainLinkHtml);
+    return (
+      '<span class="url-lines"><span class="url-line">' +
+      firstParts.join('<span class="cell-muted"> · </span>') +
+      "</span>" +
+      metaHtml +
+      "</span>"
+    );
+  };
+
+  LWA.urlHtml = function (i, mode, tailscaleIp, address) {
+    if (address && address.state && address.state !== "legacy") {
+      return LWA.verifiedAddressHtml(i, mode, address);
+    }
     if (Array.isArray(i.visibilityPrivateScopes)) {
       var verified = LWA.privateEntryUrl(i, mode);
       i = Object.assign({}, i, {
@@ -304,23 +715,7 @@
     var privateEntryHtml = "";
     if (i.routeUrl) {
       // S2-05：别名守卫状态徽标（passed/failed/skipped + 原因），失败原因悬浮可见。
-      var guardBadge = "";
-      if (i.aliasGuardResult) {
-        var g = String(i.aliasGuardResult);
-        var gCls = g.indexOf("failed") === 0
-          ? "alias-guard-badge alias-guard-failed"
-          : g.indexOf("passed") === 0
-            ? "alias-guard-badge alias-guard-passed"
-            : "alias-guard-badge alias-guard-skipped";
-        var gTitle = "别名守卫：" + g +
-          (i.aliasGuardError ? " — " + i.aliasGuardError : "") +
-          (i.aliasProbeCoverage
-            ? "（采样 " + (i.aliasProbeCoverage.checked || 0) + "/" +
-              (i.aliasProbeCoverage.found || 0) + "）"
-            : "");
-        guardBadge = ' <em class="' + gCls + '" title="' + LWA.esc(gTitle) + '">' +
-          LWA.esc(g) + "</em>";
-      }
+      var guardBadge = aliasGuardBadgeHtml(i);
       if (hasAlias) {
         aliasHtml =
           '<a href="' +
@@ -568,7 +963,48 @@
 
   // ---- 整行 HTML（Vue 组件用 v-html 渲染，保证与原生版本输出一致）----
 
-  LWA.rowHtml = function (i, pageviewMap, addressMode, tailscaleIp) {
+  LWA.networkBadgesHtml = function (badges) {
+    if (!Array.isArray(badges) || !badges.length) return "";
+    return (
+      '<span class="network-badges">' +
+      badges
+        .map(function (b) {
+          if (!b || !b.label) return "";
+          var cls = "network-badge" + (b.tone ? " network-badge-" + b.tone : "");
+          return (
+            '<span class="' +
+            LWA.esc(cls) +
+            '"' +
+            (b.title ? ' title="' + LWA.esc(b.title) + '"' : "") +
+            ">" +
+            LWA.esc(b.label) +
+            "</span>"
+          );
+        })
+        .join(" ") +
+      "</span>"
+    );
+  };
+
+  // network 由 app.js 的 visibilityRowOptions 生成：共用一份状态和一组
+  // network-private / network-public / network-revoke 按钮。
+  //   { privateReason, publicReason, revokeOnly, compact, badges, address }
+  // 列序遵循「基础与技术方案 → 网络访问 → 操作」，不显示「期望」与「资源」列（详情抽屉保留）：
+  // compact=true：徽章与按钮在名称下方，共 11 列（名称·状态·形态·族·运行层·技术栈·访问地址·端口·浏览量·更新时间·操作）。
+  // compact=false：在「访问地址」与「端口」间增加独立「网络范围」列，共 12 列。
+  LWA.updatedAtHtml = function (value) {
+    var text = LWA.formatLocalDateTime(value);
+    var m = /^(.+?)(\(UTC[^)]*\))$/.exec(text);
+    if (!m) return LWA.esc(text);
+    return (
+      '<span class="updated-lines">' +
+      '<span class="updated-main">' + LWA.esc(m[1].trim()) + "</span>" +
+      '<span class="updated-tz">' + LWA.esc(m[2]) + "</span>" +
+      "</span>"
+    );
+  };
+
+  LWA.rowHtml = function (i, pageviewMap, addressMode, tailscaleIp, network) {
     var classes = [];
     if (i.status === "failed") classes.push("row-failed");
     else if (i.status === "pending") classes.push("row-pending");
@@ -577,33 +1013,65 @@
     if (i.redundant) classes.push("row-redundant");
     var rowClass = classes.join(" ");
     var displayName = LWA.esc(i.name || i.id);
+    var compact = network ? !!network.compact : true;
+    var mode = addressMode === "tailscale"
+      ? "tailscale"
+      : (addressMode === "public" ? "public" : "lan");
+    var addressState =
+      network && network.address ? network.address[mode] || null : null;
+    var badgesHtml = network ? LWA.networkBadgesHtml(network.badges) : "";
+    var networkButtons = "";
+    if (network) {
+      var id = LWA.esc(i.id);
+      networkButtons = '<span class="network-ops">' +
+        LWA.opBtn(id, "network-private", "私网设置", !!network.privateReason,
+          "实例私网设置 · " + (network.privateReason || i.id)) +
+        LWA.opBtn(id, "network-public", "公网发布", !!network.publicReason,
+          "实例公网发布 · " + (network.publicReason || i.id)) +
+        (network.revokeOnly ? LWA.opBtn(id, "network-revoke", "撤回公网", false,
+          "撤回公网 · " + i.id) : "") +
+        "</span>";
+    }
+    var networkBlock = network
+      ? (badgesHtml ? '<div class="network-badges-row">' + badgesHtml + "</div>" : "") +
+        networkButtons
+      : "";
     var nameCell =
       '<td class="cell-name">' +
       '<button type="button" class="cell-name-btn" data-detail="' +
       LWA.esc(i.id) +
       '" aria-label="查看 ' +
       displayName +
-      ' 详情">' +
+      ' 详情" title="' +
+      displayName +
+      '">' +
       displayName +
       (i.redundant
         ? ' <span class="redundant-badge" title="冗余：与同源 zip 的更早实例重复（每组保留最早导入者）。如两份是有意部署（不同别名各服务一份），忽略即可；否则可用「批量删除冗余」清理，携带独立配置（别名 / buildEnv）的实例会自动跳过">冗余</span>'
         : "") +
-      "</button></td>";
-    return (
-      '<tr class="' + rowClass + '">' +
-      nameCell +
-      "<td>" + LWA.badgeHtml(i.status) + LWA.verificationChipHtml(i) + LWA.operationChipHtml(i) + "</td>" +
-      '<td class="cell-muted">' + LWA.esc(i.desiredState || "—") + "</td>" +
+      "</button>" + (compact ? networkBlock : "") + "</td>";
+    var subChips = (LWA.verificationChipHtml(i).trim() + " " + LWA.operationChipHtml(i).trim()).trim();
+    var statusCell =
+      '<td class="cell-status"><div class="status-lines"><span class="status-line">' +
+      LWA.badgeHtml(i.status) +
+      "</span>" +
+      (subChips ? '<span class="status-line status-line-sub">' + subChips + "</span>" : "") +
+      "</div></td>";
+    var techCells =
       '<td class="cell-muted">' + LWA.esc(i.servingMode || "—") + "</td>" +
       "<td>" + LWA.esc(i.kind || "—") + "</td>" +
       '<td class="cell-muted">' + LWA.esc(i.runtime || "—") + "</td>" +
-      "<td>" + LWA.stackHtml(i.stack, i.database) + "</td>" +
-      '<td class="cell-url">' + LWA.urlHtml(i, addressMode, tailscaleIp) + "</td>" +
+      "<td>" + LWA.stackHtml(i.stack, i.database) + "</td>";
+    var addressCell = '<td class="cell-url">' + LWA.urlHtml(i, addressMode, tailscaleIp, addressState) + "</td>";
+    var networkCell = compact ? "" : '<td class="cell-net">' + networkBlock + "</td>";
+    var tailCells =
       "<td>" + LWA.portHtml(i) + "</td>" +
-      '<td class="cell-muted">' + LWA.resourceHtml(i) + "</td>" +
       "<td>" + LWA.pageviewHtml(i, pageviewMap) + "</td>" +
-      '<td class="cell-muted">' + LWA.esc(LWA.formatLocalDateTime(i.updatedAt)) + "</td>" +
-      '<td class="col-ops"><div class="ops">' + LWA.opsHtml(i) + "</div></td>" +
+      '<td class="cell-muted cell-updated">' + LWA.updatedAtHtml(i.updatedAt) + "</td>" +
+      '<td class="col-ops"><div class="ops">' + LWA.opsHtml(i) + "</div></td>";
+    return (
+      '<tr class="' + rowClass + '">' +
+      nameCell + statusCell + techCells + addressCell + networkCell + tailCells +
       "</tr>"
     );
   };
@@ -754,12 +1222,18 @@
     window.LWA = LWA;
     if (window.__LWA_TEST_HOOKS__) {
       window.__LWA_TEST_HOOKS__.formatLocalDateTime = LWA.formatLocalDateTime;
+      window.__LWA_TEST_HOOKS__.updatedAtHtml = LWA.updatedAtHtml;
       window.__LWA_TEST_HOOKS__.statusLabel = LWA.statusLabel;
       window.__LWA_TEST_HOOKS__.badgeHtml = LWA.badgeHtml;
       window.__LWA_TEST_HOOKS__.isActionableStatus = LWA.isActionableStatus;
       window.__LWA_TEST_HOOKS__.applyFilters = LWA.applyFilters;
       window.__LWA_TEST_HOOKS__.opsHtml = LWA.opsHtml;
       window.__LWA_TEST_HOOKS__.urlHtml = LWA.urlHtml;
+      window.__LWA_TEST_HOOKS__.privateEntryUrl = LWA.privateEntryUrl;
+      window.__LWA_TEST_HOOKS__.privateAddressState = LWA.privateAddressState;
+      window.__LWA_TEST_HOOKS__.publicAddressState = LWA.publicAddressState;
+      window.__LWA_TEST_HOOKS__.privateAddressLabel = LWA.privateAddressLabel;
+      window.__LWA_TEST_HOOKS__.networkBadgesHtml = LWA.networkBadgesHtml;
       window.__LWA_TEST_HOOKS__.rowHtml = LWA.rowHtml;
       window.__LWA_TEST_HOOKS__.pageviewHtml = LWA.pageviewHtml;
       window.__LWA_TEST_HOOKS__.sourceLabel = LWA.sourceLabel;

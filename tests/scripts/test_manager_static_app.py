@@ -137,8 +137,8 @@ def test_instance_table_matches_v069_layout_except_two_line_name_clamp() -> None
     assert any(
         line.startswith("min-width: 200px") for line in name_cell_declarations
     )
-    # ADJ-050：操作列 200→300px（9 按钮两行收纳；技术栈网格 3→2 列让渡宽度）
-    assert "min-width: 300px" in ops_column_rule
+    # ADJ-050 → ADJ-064：更新时间 (UTC+8) 折到第二行，省出的宽度让渡给操作列（300→360px）
+    assert "min-width: 360px" in ops_column_rule
     assert "width: 240px" not in ops_column_rule
     assert "display: -webkit-box" in name_button_rule
     assert "max-width: 100%" in name_button_rule
@@ -169,6 +169,11 @@ assert.strictEqual(f("2026-07-15T02:00:00Z"), "2026-07-15 10:00:00(UTC+8)");
 assert.strictEqual(f("2026-07-07T10:08:00+08:00"), "2026-07-07 10:08:00(UTC+8)");
 // 源时区非本地需换算：02:38+05:30 == 05:08+08:00
 assert.strictEqual(f("2026-07-07T02:38:00+05:30"), "2026-07-07 05:08:00(UTC+8)");
+const uh = context.window.__LWA_TEST_HOOKS__.updatedAtHtml;
+const uhHtml = uh("2026-07-15T02:00:00+00:00");
+assert.ok(uhHtml.includes('<span class="updated-main">2026-07-15 10:00:00</span>'), uhHtml);
+assert.ok(uhHtml.includes('<span class="updated-tz">(UTC+8)</span>'), uhHtml);
+assert.strictEqual(uh(""), "—");
 assert.strictEqual(f(""), "—");
 """,
         env={"TZ": "Asia/Shanghai"},
@@ -594,7 +599,10 @@ const tbodyCtx = {{
   filteredInstances: [{{ id: "a", name: "A", status: "running", runtime: "shared-static", servingMode: "shared-static", stack: [], redundant: false }}],
   pageviewMap: {{ a: {{ hits: 5 }} }},
 }};
+Object.assign(tbodyCtx, capturedRoot.methods, {{ visibility: capturedRoot.data().visibility }});
 const html = capturedRoot.computed.tbodyHtml.call(tbodyCtx);
+assert.match(html, /data-op="network-public"[^>]*disabled/);
+assert.match(html, /data-op="network-private"[^>]*disabled/);
 assert.ok(html.indexOf("pageview-btn") !== -1, html);
 assert.ok(html.indexOf("data-op=\\"pageview\\"") !== -1, html);
 """
@@ -1496,30 +1504,83 @@ context.window.LWA.createManagerApp({{createApp: r => {{root=r;return {{}};}}}},
 }});
 const state=root.data(); Object.assign(state, root.methods);
 assert.equal(state.addressMode, 'lan');
-state.toggleAddressMode({{detail:1,clientX:200,clientY:300}});
+// 初次加载/状态未知：不宣称断网，提示待核实并保持局域网
+state.selectAddressMode('tailscale', {{detail:1,clientX:200,clientY:300}});
 assert.equal(state.addressMode, 'lan');
-assert.equal(state.networkToast.msg, 'lwa的运行环境中未发现tailscale组网');
+assert.equal(state.networkToast.msg, 'Tailscale 状态待核实');
 assert.equal(state.networkToast.x,200);
 assert.ok(state.networkToast.y < 300);
 assert.ok([...timers.values()].some(t => t.delay === 3000));
+// 宿主明确未安装/未连接：给出固定的无可用地址提示，仍在局域网
+state.acceptNetworkContext({{available:false,state:'Stopped',reason:'not_connected',validForSeconds:60}});
+state.selectAddressMode('tailscale', {{detail:1,clientX:200,clientY:300}});
+assert.equal(state.addressMode, 'lan');
+assert.equal(state.networkToast.msg, '当前主机没有可用的 Tailscale 地址');
+// 缓存可用后显式选择；已选项不翻转
 state.acceptNetworkContext({{available:true,selectedIp:'100.1.1.1',validForSeconds:60}});
-state.toggleAddressMode({{detail:1,clientX:200,clientY:300}});
+state.selectAddressMode('tailscale', {{detail:1,clientX:200,clientY:300}});
 assert.equal(state.addressMode,'tailscale');
-state.toggleAddressMode(); assert.equal(state.addressMode,'lan');
-state.toggleAddressMode(); assert.equal(state.addressMode,'tailscale');
-state.acceptNetworkContext({{available:false,validForSeconds:60}});
+state.selectAddressMode('tailscale'); assert.equal(state.addressMode,'tailscale');
+state.selectAddressMode('lan'); assert.equal(state.addressMode,'lan');
+state.selectAddressMode('tailscale'); assert.equal(state.addressMode,'tailscale');
+// 明确离线：回到局域网
+state.acceptNetworkContext({{available:false,state:'Stopped',reason:'not_connected',validForSeconds:60}});
 assert.equal(state.addressMode,'lan');
+assert.equal(state.networkToast.msg, '当前主机没有可用的 Tailscale 地址');
+// 手动选择不因快照恢复被抢占
 state.acceptNetworkContext({{available:true,selectedIp:'100.1.1.2',validForSeconds:1}});
 assert.equal(state.addressMode,'lan'); // 手动选择不因快照恢复被抢占
-state.toggleAddressMode(); assert.equal(state.addressMode,'tailscale');
+state.selectAddressMode('tailscale'); assert.equal(state.addressMode,'tailscale');
+// 缓存过期：保持选择并暂停旧链接，提示待核实
 [...timers.values()].find(t=>t.delay===1000).fn();
 assert.equal(state.addressMode,'tailscale');
 assert.equal(state.networkContext.available,false);
-assert.equal(state.networkToast.show,false);
+assert.equal(state.networkToast.show,true);
+assert.equal(state.networkToast.msg, 'Tailscale 状态待核实');
 state.acceptNetworkContext({{available:true,selectedIp:'100.1.1.2',validForSeconds:60}});
 assert.equal(state.addressMode,'tailscale');
 assert.equal(state.networkContext.available,true);
-assert.ok(root.template.includes('role="switch"'));
+// 离线缓存过期（耗时超过 TTL 或 TTL 为 0）：不沿用旧离线结论，保持 Tailscale 并提示待核实
+state.acceptNetworkContext({{available:false,state:'Stopped',reason:'not_connected',validForSeconds:1}}, 1500);
+assert.equal(state.addressMode,'tailscale');
+assert.equal(state.networkToast.show,true);
+assert.equal(state.networkToast.msg,'Tailscale 状态待核实');
+assert.equal(state.networkContext.state,'stale');
+assert.equal(state.networkContext.selectedIp,null);
+assert.equal(state.networkAvailable(),false);
+// 可用缓存的响应耗时已超过 TTL：同样按待核实处理，不当作可用
+state.acceptNetworkContext({{available:true,selectedIp:'100.1.1.10',validForSeconds:1}}, 1500);
+assert.equal(state.addressMode,'tailscale');
+assert.equal(state.networkContext.available,false);
+assert.equal(state.networkContext.state,'stale');
+assert.equal(state.networkContext.selectedIp,null);
+assert.equal(state.networkToast.msg,'Tailscale 状态待核实');
+// 明确离线的新缓存（未过期）仍自动回到局域网并提示固定离线文案，并安排到期定时器
+state.acceptNetworkContext({{available:false,state:'Stopped',reason:'not_connected',validForSeconds:60}});
+assert.equal(state.addressMode,'lan');
+assert.equal(state.networkToast.msg,'当前主机没有可用的 Tailscale 地址');
+const offlineExpiry = [...timers.values()].find(t => t.delay === 60000);
+assert.ok(offlineExpiry, '离线缓存也应安排到期定时器');
+offlineExpiry.fn();
+assert.equal(state.networkContext.state,'stale');
+assert.equal(state.networkContext.reason,'');
+assert.equal(state.networkContext.selectedIp,null);
+state.selectAddressMode('tailscale', {{detail:1,clientX:200,clientY:300}});
+assert.equal(state.addressMode,'lan');
+assert.equal(state.networkToast.msg,'Tailscale 状态待核实');
+// 模板使用原生三态单选组（局域网 / Tailscale / 公网），去掉表头下方常驻说明小字，改为悬停 3 秒 Toast
+assert.ok(root.template.includes('role="radiogroup"'));
+assert.ok(root.template.includes('name="address-mode"'));
+assert.ok(root.template.includes('>局域网</span>'));
+assert.ok(root.template.includes('>Tailscale</span>'));
+assert.ok(root.template.includes('>公网</span>'));
+assert.ok(!root.template.includes('看局域网'));
+assert.ok(!root.template.includes('看 Tailscale'));
+assert.ok(!root.template.includes('address-mode-explain'));
+assert.ok(root.template.includes('onAddressHeaderEnter'));
+assert.ok(root.template.includes('onAddressHeaderLeave'));
+assert.ok(!root.template.includes('role="switch"'));
+assert.ok(!root.template.includes('address-toggle'));
 """)
 
 
@@ -1542,8 +1603,10 @@ async function run() {{
   await second;
   pending[0](reply({{available:false}})); await first;
   assert.equal(s.networkContext.selectedIp,'100.1.1.2');
-  s.toggleAddressMode(); assert.equal(s.addressMode,'tailscale');
-  s.toggleAddressMode(); s.toggleAddressMode();
+  s.selectAddressMode('tailscale'); assert.equal(s.addressMode,'tailscale');
+  s.selectAddressMode('tailscale'); s.selectAddressMode('lan');
+  assert.equal(s.addressMode,'lan');
+  s.selectAddressMode('tailscale');
   assert.equal(requests,2);
   now=60001;
   const visible=s.onNetworkVisibility();
@@ -1557,12 +1620,76 @@ async function run() {{
   assert.equal(s.networkToast.show,false);
   now=120002;
   const unavailable=s.onNetworkVisibility();
-  pending[3](reply({{available:false,state:'not_running',validForSeconds:60}}));
+  pending[3](reply({{available:false,state:'Stopped',reason:'not_connected',validForSeconds:60}}));
   await unavailable;
   assert.equal(s.addressMode,'lan');
   assert.equal(s.networkToast.show,true);
+  assert.equal(s.networkToast.msg,'当前主机没有可用的 Tailscale 地址');
 }}
 run().catch(e=>{{console.error(e);process.exitCode=1;}});
+""")
+
+
+def test_network_context_a05_command_failure_and_refresh_failure_stay_uncertain():
+    _run(f"""
+const assert = require('node:assert/strict');
+const context = {{window: {{}}, URL, console}};
+vm.runInNewContext({_load_helpers_body()}, context);
+vm.runInNewContext({_load_app_body()}, context);
+let root, timers = new Map(), nextTimer = 0, pending = [];
+context.window.LWA.createManagerApp({{createApp: r => {{root=r;return {{}};}}}}, {{
+  setTimeout: (fn, delay) => {{timers.set(++nextTimer, {{fn,delay}});return nextTimer;}},
+  clearTimeout: id => timers.delete(id),
+  document: {{documentElement: {{clientWidth:800,clientHeight:600}}}},
+  fetch: () => new Promise((resolve, reject) => pending.push({{resolve, reject}})),
+}});
+const s = root.data(); Object.assign(s, root.methods);
+const reply = data => ({{ok:true,json:()=>Promise.resolve(data)}});
+async function settle(p) {{ await p; }}
+async function run() {{
+  s.acceptNetworkContext({{available:true,selectedIp:'100.1.1.1',validForSeconds:60}});
+  s.selectAddressMode('tailscale');
+  assert.equal(s.addressMode, 'tailscale');
+
+  // 上一轮缓存仍在有效期内，但最新轮询请求失败：保持 Tailscale 选中、暂停旧链接并提示待核实。
+  const refreshFailed = s.loadNetworkContext();
+  pending.shift().reject(new Error('network down'));
+  await settle(refreshFailed);
+  assert.equal(s.addressMode, 'tailscale');
+  assert.equal(s.networkAvailable(), false);
+  assert.equal(s.networkToast.show, true);
+  assert.equal(s.networkToast.msg, 'Tailscale 状态待核实');
+
+  // command_failed 在后端 UNCERTAIN_PROBE_REASONS 中，不能当成明确离线切回局域网。
+  s.acceptNetworkContext({{available:false,state:'unavailable',reason:'command_failed',validForSeconds:60}});
+  assert.equal(s.addressMode, 'tailscale');
+  assert.equal(s.networkToast.msg, 'Tailscale 状态待核实');
+  s.selectAddressMode('lan');
+  s.selectAddressMode('tailscale');
+  assert.equal(s.addressMode, 'lan');
+  assert.equal(s.networkToast.msg, 'Tailscale 状态待核实');
+
+  // 旧请求的迟到失败不得覆盖新请求已经确认的可用状态。
+  s.acceptNetworkContext({{available:true,selectedIp:'100.1.1.2',validForSeconds:60}});
+  s.selectAddressMode('tailscale');
+  const older = s.loadNetworkContext(), newer = s.loadNetworkContext();
+  const oldReq = pending.shift(), newReq = pending.shift();
+  newReq.resolve(reply({{available:true,selectedIp:'100.1.1.3',validForSeconds:60}}));
+  await settle(newer);
+  oldReq.reject(new Error('late failure'));
+  await settle(older);
+  assert.equal(s.networkAvailable(), true);
+  assert.equal(s.networkContext.selectedIp, '100.1.1.3');
+  assert.equal(s.addressMode, 'tailscale');
+
+  // 明确未安装/无地址才显示固定离线文案并回到局域网。
+  for (const reason of ['not_installed', 'no_address']) {{
+    s.acceptNetworkContext({{available:false,state:'Stopped',reason,validForSeconds:60}});
+    assert.equal(s.addressMode, 'lan');
+    assert.equal(s.networkToast.msg, '当前主机没有可用的 Tailscale 地址');
+  }}
+}}
+run().catch(e => {{console.error(e);process.exitCode=1;}});
 """)
 
 
@@ -1580,19 +1707,22 @@ context.window.LWA.createManagerApp({{createApp: r => {{root=r;return {{}};}}}},
   fetch:()=>{{requests++;return Promise.resolve({{ok:true,json:()=>Promise.resolve(detail)}});}}
 }});
 const s=root.data(); Object.assign(s,root.methods);
+// 旧模型需由可见范围快照明确声明为 legacy 才走兼容的主机名替换。
+s.visibility.snapshot = {{ model: "legacy" }};
+s.visibility.stale = false;
 async function run() {{
   s.acceptNetworkContext({{available:true,selectedIp:'100.101.102.103',validForSeconds:60}});
   s.openDetail('demo');
   await new Promise(resolve=>setImmediate(resolve));
   assert.ok(s.drawer.body.includes('href="https://192.168.1.10:8443/books/?q=2"'));
-  s.toggleAddressMode();
+  s.selectAddressMode('tailscale');
   assert.ok(s.drawer.body.includes('href="https://100.101.102.103:8443/books/?q=2"'));
   assert.ok(!s.drawer.body.includes('href="https://192.168.1.10:8443/books/?q=2"'));
   assert.equal(requests,1);
   s.acceptNetworkContext({{available:true,selectedIp:'fd7a:115c:a1e0::1',validForSeconds:60}});
   assert.ok(s.drawer.body.includes('href="https://[fd7a:115c:a1e0::1]:8443/books/?q=2"'));
   assert.equal(requests,1);
-  s.toggleAddressMode();
+  s.selectAddressMode('lan');
   assert.ok(s.drawer.body.includes('href="https://192.168.1.10:8443/books/?q=2"'));
   assert.equal(requests,1);
 }}
@@ -1678,3 +1808,983 @@ def test_w11_style_toast_kinds_dark_tokens_overflow_and_mobile() -> None:
     assert "max-width: 100%" in mobile
     assert "width: 100%" in mobile
     assert "box-sizing: border-box" in mobile
+
+
+def test_private_address_state_matrix_a01_to_a07() -> None:
+    """P0 地址判定：宿主→授权快照→入口核实三层、状态文案与入口安全渲染。"""
+    _run(f"""
+const assert = require("node:assert");
+const context = {{ window: {{ __LWA_TEST_HOOKS__: {{}} }}, console, URL }};
+vm.runInNewContext({_load_helpers_body()}, context);
+const h = context.window.__LWA_TEST_HOOKS__;
+function inst(over) {{
+  return Object.assign({{
+    instanceId: "demo", managed: true, orphan: false, identityState: "active",
+    status: "effective", authorized: {{ private: ["lan"], public: null }},
+    recommendedUrls: [{{ kind: "private-lan", url: "http://192.168.1.10:18000/demo/" }}],
+    lanNetworks: [], reason: "", addressWarnings: [], noRouteReason: "", possiblyPublic: false
+  }}, over || {{}});
+}}
+function row(over) {{
+  return Object.assign({{
+    id: "demo", status: "running", routeHost: "demo",
+    visibilityPrivateScopes: ["lan"],
+    visibilityPrivateUrls: {{ lan: "http://192.168.1.10:18000/demo/" }},
+    localhostUrl: "http://127.0.0.1:18000/"
+  }}, over || {{}});
+}}
+
+// A01：宿主可用，17 行都只有 LAN → Tailscale 视图全部「未授权 Tailscale」且无链接
+const lanInst = inst({{}});
+const lanRow = row({{}});
+const lanTs = h.privateAddressState(lanRow, lanInst, "tailscale", true);
+assert.strictEqual(lanTs.state, "not_granted");
+for (let i = 0; i < 17; i++) {{
+  const tsHtml = h.urlHtml(lanRow, "tailscale", "100.64.0.1", lanTs);
+  assert.ok(tsHtml.includes("未授权 Tailscale"), tsHtml);
+  assert.ok(!tsHtml.includes("href="), tsHtml);
+  assert.ok(!tsHtml.includes("本机"), tsHtml);
+}}
+const lanLan = h.privateAddressState(lanRow, lanInst, "lan", true);
+assert.strictEqual(lanLan.state, "ready");
+const lanHtml = h.urlHtml(lanRow, "lan", null, lanLan);
+assert.ok(lanHtml.includes('href="http://192.168.1.10:18000/demo/"'), lanHtml);
+assert.ok(lanHtml.includes("本机"), lanHtml);
+// 附加元信息（端口/推荐/别名守卫）排在第二行（.url-line-meta），不挤占第一排宽度
+const guardedRow = row({{ aliasGuardResult: "failed(transient)" }});
+const guardedHtml = h.urlHtml(guardedRow, "lan", null, lanLan);
+assert.ok(guardedHtml.includes('class="url-line url-line-meta"'), guardedHtml);
+const [firstUrlPart, metaUrlPart] = guardedHtml.split('class="url-line url-line-meta"');
+assert.ok(!firstUrlPart.includes("failed(transient)"), guardedHtml);
+assert.ok(metaUrlPart.includes("failed(transient)") && metaUrlPart.includes("端口 18000"), guardedHtml);
+
+// A02：同一列混合 LAN / Tailscale / 双授权 / 仅本机 / 公网直连 / 回环回源
+const cases = {{
+  album: {{
+    row: row({{ id: "album", routeHost: "album", visibilityPrivateScopes: ["lan"],
+      visibilityPrivateUrls: {{ lan: "http://192.168.1.10:18000/album/" }} }}),
+    inst: inst({{ instanceId: "album", recommendedUrls: [{{ kind: "private-lan", url: "http://192.168.1.10:18000/album/" }}] }}),
+    lanText: "/album/", tsText: "未授权 Tailscale"
+  }},
+  notes: {{
+    row: row({{ id: "notes", routeHost: "notes", visibilityPrivateScopes: ["tailscale"],
+      visibilityPrivateUrls: {{ tailscale: "http://100.64.0.2:9443/notes/" }} }}),
+    inst: inst({{ instanceId: "notes", authorized: {{ private: ["tailscale"], public: null }},
+      recommendedUrls: [{{ kind: "private-tailscale", url: "http://100.64.0.2:9443/notes/" }}] }}),
+    lanText: "未授权局域网", tsText: "/notes/"
+  }},
+  books: {{
+    row: row({{ id: "books", routeHost: "books", visibilityPrivateScopes: ["lan", "tailscale"],
+      visibilityPrivateUrls: {{ lan: "https://192.168.1.10:8443/books/", tailscale: "http://100.64.0.3:9443/books/" }} }}),
+    inst: inst({{ instanceId: "books", authorized: {{ private: ["lan", "tailscale"], public: null }},
+      recommendedUrls: [{{ kind: "private-lan", url: "https://192.168.1.10:8443/books/" }},
+        {{ kind: "private-tailscale", url: "http://100.64.0.3:9443/books/" }}] }}),
+    lanText: "/books/", lanPort: "8443", tsText: "/books/", tsPort: "9443"
+  }},
+  draft: {{
+    row: row({{ id: "draft", visibilityPrivateScopes: [], visibilityPrivateUrls: {{}} }}),
+    inst: inst({{ instanceId: "draft", authorized: {{ private: [], public: null }}, recommendedUrls: [] }}),
+    lanText: "未授权局域网", tsText: "未授权 Tailscale"
+  }}
+}};
+for (const key of Object.keys(cases)) {{
+  const c = cases[key];
+  const lan = h.privateAddressState(c.row, c.inst, "lan", true);
+  const ts = h.privateAddressState(c.row, c.inst, "tailscale", true);
+  const lanHtml2 = h.urlHtml(c.row, "lan", "100.64.0.9", lan);
+  const tsHtml2 = h.urlHtml(c.row, "tailscale", "100.64.0.9", ts);
+  assert.ok(lanHtml2.includes(c.lanText), key + " LAN: " + lanHtml2);
+  assert.ok(tsHtml2.includes(c.tsText), key + " TS: " + tsHtml2);
+  if (c.lanPort) assert.ok(lanHtml2.includes("端口 " + c.lanPort), key + " LAN port: " + lanHtml2);
+  if (c.tsPort) assert.ok(tsHtml2.includes("端口 " + c.tsPort), key + " TS port: " + tsHtml2);
+  assert.ok(tsHtml2.indexOf("本机") === -1, key + " TS 不得显示本机: " + tsHtml2);
+  assert.strictEqual(h.urlHtml(c.row, "lan", "100.64.0.9", lan), lanHtml2, key + " 切回 LAN 逐字一致");
+}}
+// 根路径不生成 // 伪别名
+const rootOnly = cases.draft;
+assert.ok(!h.urlHtml(rootOnly.row, "lan", null, h.privateAddressState(rootOnly.row, rootOnly.inst, "lan", true)).includes("//</a>"));
+
+// A03：Tailscale 已授权但服务停止、列表 scopes 为空 → 仍为已授权待核实
+const stoppedInst = inst({{ authorized: {{ private: ["tailscale"], public: null }}, recommendedUrls: [],
+  status: "stopped", reason: "后端未监听" }});
+const stoppedRow = row({{ visibilityPrivateScopes: [], visibilityPrivateUrls: {{}} }});
+const stoppedState = h.privateAddressState(stoppedRow, stoppedInst, "tailscale", true);
+assert.strictEqual(stoppedState.state, "pending");
+assert.strictEqual(stoppedState.reason, "unverified");
+const stoppedHtml = h.urlHtml(stoppedRow, "tailscale", "100.64.0.1", stoppedState);
+assert.ok(stoppedHtml.includes("已授权，地址待核实"), stoppedHtml);
+assert.ok(!stoppedHtml.includes("未授权 Tailscale"), stoppedHtml);
+assert.ok(!stoppedHtml.includes("href="), stoppedHtml);
+// 宿主缓存失效 → 地址待核实，不显示上轮链接
+const staleHost = h.privateAddressState(row({{ visibilityPrivateScopes: ["tailscale"],
+  visibilityPrivateUrls: {{ tailscale: "http://100.64.0.2:9443/notes/" }} }}),
+  inst({{ authorized: {{ private: ["tailscale"], public: null }},
+    recommendedUrls: [{{ kind: "private-tailscale", url: "http://100.64.0.2:9443/notes/" }}] }}), "tailscale", false);
+assert.strictEqual(staleHost.state, "pending");
+assert.strictEqual(staleHost.reason, "host_stale");
+assert.ok(h.urlHtml(cases.notes.row, "tailscale", null, staleHost).includes("地址待核实"));
+// 列表与快照入口不一致 → 地址待核实
+const mismatch = h.privateAddressState(lanRow,
+  inst({{ recommendedUrls: [{{ kind: "private-lan", url: "http://192.168.1.10:18000/other/" }}] }}), "lan", true);
+assert.strictEqual(mismatch.state, "pending");
+assert.strictEqual(mismatch.reason, "mismatch");
+
+// A04：两种入口协议/端口/别名不同、含根路径与 IPv6，无伪别名/跨范围借址
+const dualInst = inst({{ instanceId: "books", authorized: {{ private: ["lan", "tailscale"], public: null }},
+  recommendedUrls: [{{ kind: "private-lan", url: "https://192.168.1.10:8443/books/" }},
+    {{ kind: "private-tailscale", url: "http://[fd7a:115c:a1e0::1]:9443/" }}] }});
+const dualRow = row({{ id: "books", routeHost: "books", visibilityPrivateScopes: ["lan", "tailscale"],
+  visibilityPrivateUrls: {{ lan: "https://192.168.1.10:8443/books/", tailscale: "http://[fd7a:115c:a1e0::1]:9443/" }} }});
+const dualLan = h.urlHtml(dualRow, "lan", null, h.privateAddressState(dualRow, dualInst, "lan", true));
+assert.ok(dualLan.includes('href="https://192.168.1.10:8443/books/"'), dualLan);
+assert.ok(dualLan.includes(">/books/</a>"), dualLan);
+assert.ok(dualLan.includes("端口 8443"), dualLan);
+assert.ok(!dualLan.includes("fd7a"), dualLan);
+// 别名入口保留「推荐」标记；本机端口直达链接保留白屏提示
+assert.ok(dualLan.includes("alias-preferred"), dualLan);
+assert.ok(dualLan.includes("推荐"), dualLan);
+assert.ok(dualLan.includes("端口直达会白屏"), dualLan);
+const dualTs = h.urlHtml(dualRow, "tailscale", null, h.privateAddressState(dualRow, dualInst, "tailscale", true));
+assert.ok(dualTs.includes('href="http://[fd7a:115c:a1e0::1]:9443/"'), dualTs);
+assert.ok(dualTs.includes(">私网入口</a>"), dualTs);
+assert.ok(!dualTs.includes(">/books/</a>"), dualTs);
+assert.ok(!dualTs.includes("192.168.1.10"), dualTs);
+assert.ok(!dualTs.includes("//</a>"), dualTs);
+// Tailscale 根路径端口直达在别名应用中也要提示白屏风险（不生成别名链接或推荐标记）
+assert.ok(dualTs.includes("端口直达会白屏"), dualTs);
+assert.ok(!dualTs.includes("alias-preferred"), dualTs);
+// 别名构建的根路径端口直达主链接也提示白屏，不误标「推荐」
+const aliasRootRow = row({{ id: "books", routeHost: "books", visibilityPrivateScopes: ["lan"],
+  visibilityPrivateUrls: {{ lan: "http://192.168.1.10:18000/" }} }});
+const aliasRootInst = inst({{ instanceId: "books",
+  authorized: {{ private: ["lan"], public: null }},
+  recommendedUrls: [{{ kind: "private-lan", url: "http://192.168.1.10:18000/" }}] }});
+const aliasRootState = h.privateAddressState(aliasRootRow, aliasRootInst, "lan", true);
+assert.strictEqual(aliasRootState.state, "ready");
+const aliasRootHtml = h.urlHtml(aliasRootRow, "lan", null, aliasRootState);
+assert.ok(aliasRootHtml.includes('href="http://192.168.1.10:18000/"'), aliasRootHtml);
+assert.ok(aliasRootHtml.includes("端口直达会白屏"), aliasRootHtml);
+assert.ok(!aliasRootHtml.includes("alias-preferred"), aliasRootHtml);
+// 未配置路径别名的应用不显示推荐/白屏提示
+const noAliasRow = row({{ id: "plain", routeHost: "", visibilityPrivateScopes: ["lan"],
+  visibilityPrivateUrls: {{ lan: "http://192.168.1.10:18000/plain/" }} }});
+const noAliasInst = inst({{ instanceId: "plain",
+  recommendedUrls: [{{ kind: "private-lan", url: "http://192.168.1.10:18000/plain/" }}] }});
+const noAliasHtml = h.urlHtml(noAliasRow, "lan", null, h.privateAddressState(noAliasRow, noAliasInst, "lan", true));
+assert.ok(!noAliasHtml.includes("alias-preferred"), noAliasHtml);
+assert.ok(!noAliasHtml.includes("白屏"), noAliasHtml);
+// 非 http(s) 入口不得渲染为链接
+const badRow = row({{ visibilityPrivateScopes: ["tailscale"], visibilityPrivateUrls: {{ tailscale: "javascript:alert(1)" }} }});
+const badState = h.privateAddressState(badRow,
+  inst({{ authorized: {{ private: ["tailscale"], public: null }},
+    recommendedUrls: [{{ kind: "private-tailscale", url: "javascript:alert(1)" }}] }}), "tailscale", true);
+assert.strictEqual(badState.state, "pending");
+assert.ok(!h.urlHtml(badRow, "tailscale", null, badState).includes("href="));
+
+// A06：未知不误报；仅明确 legacy 走兼容逻辑
+for (const broken of [inst({{ managed: false }}), inst({{ orphan: true }}), inst({{ instanceId: "other" }}),
+  inst({{ identityState: "recovery_required" }}), inst({{ identityState: "deleted" }}),
+  inst({{ authorized: null }}), null]) {{
+  assert.strictEqual(h.privateAddressState(lanRow, broken, "lan", true).state, "unknown");
+}}
+const unknownHtml = h.urlHtml(lanRow, "lan", null, {{ state: "unknown" }});
+assert.ok(unknownHtml.includes("权限待核实"), unknownHtml);
+assert.ok(!unknownHtml.includes("仅本机"), unknownHtml);
+assert.ok(!unknownHtml.includes("192.168.1.10"), unknownHtml);
+assert.ok(h.urlHtml(lanRow, "lan", null, {{ state: "unknown", loading: true }}).includes("读取中"));
+const oldRow = {{ lanUrl: "http://192.168.1.10:18000/", localhostUrl: "http://127.0.0.1:18000/" }};
+assert.ok(h.urlHtml(oldRow, "lan", null, {{ state: "legacy" }}).includes("192.168.1.10"));
+assert.ok(h.urlHtml(oldRow, "tailscale", "100.64.0.1", {{ state: "legacy" }}).includes("100.64.0.1"));
+
+// A07：授权撤销后旧链接立即不可用；身份未知不开放写入口
+const revokedInst = inst({{ instanceId: "notes", authorized: {{ private: [], public: null }},
+  recommendedUrls: [{{ kind: "private-tailscale", url: "http://100.64.0.2:9443/notes/" }}] }});
+const revoked = h.privateAddressState(cases.notes.row, revokedInst, "tailscale", true);
+assert.strictEqual(revoked.state, "not_granted");
+assert.ok(!h.urlHtml(cases.notes.row, "tailscale", null, revoked).includes("href="));
+assert.strictEqual(h.urlHtml(cases.notes.row, "tailscale", null, revoked).includes("未授权 Tailscale"), true);
+
+// 公网视图：未授权、公网直连（已核实/未核实）、回环回源（绝不渲染为互联网链接）
+const pubNone = h.publicAddressState(lanRow, lanInst, false);
+assert.strictEqual(pubNone.state, "not_granted");
+assert.ok(h.urlHtml(lanRow, "public", null, pubNone).includes("未授权公网"));
+const pubDirectInst = inst({{ instanceId: "showcase", authorized: {{ private: [], public: {{ mode: "direct", listenHost: "203.0.113.1", listenPort: 8080 }} }},
+  recommendedUrls: [{{ kind: "public-direct", url: "http://203.0.113.1:8080/" }}] }});
+const pubDirectRow = row({{ id: "showcase", visibilityPrivateScopes: [], visibilityPrivateUrls: {{}} }});
+const pubDirect = h.publicAddressState(pubDirectRow, pubDirectInst, true);
+assert.strictEqual(pubDirect.state, "ready");
+const pubDirectHtml = h.urlHtml(pubDirectRow, "public", null, pubDirect);
+assert.ok(pubDirectHtml.includes('href="http://203.0.113.1:8080/"'), pubDirectHtml);
+assert.ok(pubDirectHtml.includes("公网直连"), pubDirectHtml);
+const pubLoopInst = inst({{ instanceId: "loop", authorized: {{ private: [], public: {{ mode: "loopback", listenHost: "127.0.0.1", listenPort: 42000 }} }},
+  recommendedUrls: [{{ kind: "public-loopback", url: "http://127.0.0.1:42000/" }}] }});
+const pubLoopRow = row({{ id: "loop", visibilityPrivateScopes: [], visibilityPrivateUrls: {{}} }});
+const pubLoop = h.publicAddressState(pubLoopRow, pubLoopInst, true);
+assert.strictEqual(pubLoop.state, "loopback");
+const pubLoopHtml = h.urlHtml(pubLoopRow, "public", null, pubLoop);
+assert.ok(pubLoopHtml.includes("回环回源"), pubLoopHtml);
+assert.ok(pubLoopHtml.includes("127.0.0.1:42000"), pubLoopHtml);
+assert.ok(!pubLoopHtml.includes("href="), pubLoopHtml);
+""")
+
+
+def test_visibility_badges_layout_topbar_and_empty_row_counts() -> None:
+    """P1 授权徽章、宽窄布局、同一组操作与顶栏摘要；空态列数与表头一致。"""
+    _run(f"""
+const assert = require("node:assert");
+const context = {{ window: {{ __LWA_TEST_HOOKS__: {{}} }}, console, URL }};
+vm.runInNewContext({_load_helpers_body()}, context);
+vm.runInNewContext({_load_app_body()}, context);
+let root;
+context.window.LWA.createManagerApp({{createApp: r => {{ root = r; return {{}}; }}}}, {{
+  document: null,
+  fetch: () => Promise.resolve({{ok: true, json: () => Promise.resolve({{}})}}),
+  now: () => 1000,
+}});
+const s = root.data(); Object.assign(s, root.methods);
+const LWA = context.window.LWA;
+
+function mk(id, over) {{
+  return Object.assign({{
+    instanceId: id, managed: true, orphan: false, writable: true, identityState: "active",
+    status: "effective", statusLabel: "已生效", reason: "", policyRevision: 1,
+    privateScopeSource: "default", privateScopeSourceLabel: "应用默认值",
+    authorized: {{ private: [], public: null }},
+    recommendedUrls: [], addressWarnings: [], noRouteReason: "", lanNetworks: [],
+    possiblyPublic: false, reviewRequired: false, recoverRequired: false,
+    instanceIdentity: "id-" + id
+  }}, over || {{}});
+}}
+function rw(id, scopes, urls, over) {{
+  return Object.assign({{
+    id: id, name: id, status: "running", runtime: "shared-static", servingMode: "shared-static",
+    stack: [], redundant: false, visibilityPrivateScopes: scopes || [],
+    visibilityPrivateUrls: urls || {{}}, localhostUrl: "http://127.0.0.1:18000/" + id + "/",
+    routeHost: ""
+  }}, over || {{}});
+}}
+function baseVisibility() {{
+  return {{
+    loading: false, error: "", stale: false, apiVersionError: "", apiContractError: "", refreshingDrafts: false,
+    outletEnabled: true,
+    management: {{ scope: "local", networksText: "", preview: null, error: "", submitting: false, lost: false, recoveryNotice: "" }},
+    defaults: {{ "private": ["lan"], preview: null, error: "", submitting: false }},
+    outletPreview: null, outletError: "", outletSubmitting: false, outletConfirmStop: false,
+    instancePrivate: {{}}, instanceLanNetworks: {{}}, instanceMode: {{}}, instanceHost: {{}}, instancePort: {{}},
+    instanceAddressFamily: {{}}, instancePreview: {{}}, instancePrivatePreview: {{}}, instanceError: {{}},
+    instancePrivateError: {{}}, instancePrivateSubmitting: {{}}, instancePublicSubmitting: {{}},
+    instanceRevokeSubmitting: {{}}, instanceAppliedLoopback: {{}}, revokePreview: {{}}, preflight: {{}},
+    support: {{ operator: "", reason: "", recoverConfirmed: false, releaseConfirmed: {{}}, submitting: {{}}, error: "" }},
+    snapshot: null
+  }};
+}}
+function setup(outletEnabled) {{
+  s.visibility = baseVisibility();
+  s.visibility.outletEnabled = outletEnabled !== false;
+  s.visibility.snapshot = {{
+    model: "visibility-v1",
+    management: {{ scope: "local", networks: [] }},
+    applicationDefault: {{ "private": ["lan"] }},
+    outlet: {{ enabled: outletEnabled !== false }},
+    gateway: {{ restricted: false }},
+    instances: {{
+      album: mk("album", {{ authorized: {{ private: ["lan"], public: null }},
+        recommendedUrls: [{{ kind: "private-lan", url: "http://192.168.1.10:18000/album/" }}],
+        lanNetworks: ["192.168.1.0/24"] }}),
+      notes: mk("notes", {{ authorized: {{ private: ["tailscale"], public: null }},
+        recommendedUrls: [{{ kind: "private-tailscale", url: "http://100.64.0.1:9443/notes/" }}] }}),
+      books: mk("books", {{ authorized: {{ private: ["lan", "tailscale"], public: null }},
+        recommendedUrls: [{{ kind: "private-lan", url: "https://192.168.1.10:8443/books/" }},
+          {{ kind: "private-tailscale", url: "http://100.64.0.1:9443/books/" }}] }}),
+      draft: mk("draft", {{}}),
+      showcase: mk("showcase", {{ authorized: {{ private: [], public: {{ mode: "direct", listenHost: "203.0.113.1", listenPort: 8080 }} }} }}),
+      loop: mk("loop", {{ authorized: {{ private: [], public: {{ mode: "loopback", listenHost: "127.0.0.1", listenPort: 42000 }} }} }}),
+      residual: mk("residual", {{ authorized: {{ private: ["lan"], public: {{ mode: "loopback", listenHost: "127.0.0.1", listenPort: 42001 }} }},
+        recommendedUrls: [{{ kind: "private-lan", url: "http://192.168.1.10:18000/residual/" }}], possiblyPublic: true }}),
+      stopped: mk("stopped", {{ status: "stopped", reason: "后端未监听",
+        authorized: {{ private: ["tailscale"], public: null }}, recommendedUrls: [] }}),
+      review: mk("review", {{ status: "pending", reviewRequired: true, possiblyPublic: true,
+        authorized: {{ private: ["lan"], public: {{ mode: "loopback", listenHost: "127.0.0.1", listenPort: 42002 }} }},
+        recommendedUrls: [{{ kind: "private-lan", url: "http://192.168.1.10:18000/review/" }}] }}),
+      recovery: mk("recovery", {{ recoverRequired: true, identityState: "recovery_required",
+        authorized: {{ private: ["lan"], public: null }} }})
+    }}
+  }};
+  s.instances = [
+    rw("album", ["lan"], {{ lan: "http://192.168.1.10:18000/album/" }}),
+    rw("notes", ["tailscale"], {{ tailscale: "http://100.64.0.1:9443/notes/" }}),
+    rw("books", ["lan", "tailscale"], {{ lan: "https://192.168.1.10:8443/books/", tailscale: "http://100.64.0.1:9443/books/" }}, {{ routeHost: "books" }}),
+    rw("draft", [], {{}}),
+    rw("showcase", [], {{}}),
+    rw("loop", [], {{}}),
+    rw("residual", ["lan"], {{ lan: "http://192.168.1.10:18000/residual/" }}),
+    rw("stopped", [], {{}}, {{ status: "stopped" }}),
+    rw("review", ["lan"], {{ lan: "http://192.168.1.10:18000/review/" }}),
+    rw("recovery", ["lan"], {{ lan: "http://192.168.1.10:18000/recovery/" }})
+  ];
+  s.pageviewMap = {{}};
+  s.filters = {{ search: "", status: "", form: "", pending: false, redundant: false }};
+  s.networkContext = {{ available: true, selectedIp: "100.64.0.1" }};
+  s.networkExpiresAt = 1e9;
+}}
+function labels(options) {{ return options.badges.map(b => b.label); }}
+
+setup(true);
+// 徽章：私网/公网/仅本机/风险
+assert.strictEqual(JSON.stringify(labels(s.visibilityRowOptions("album"))), JSON.stringify(["LAN"]));
+assert.ok(s.visibilityRowOptions("album").badges[0].title.includes("应用默认值"));
+assert.ok(s.visibilityRowOptions("album").badges[0].title.includes("192.168.1.0/24"));
+assert.strictEqual(JSON.stringify(labels(s.visibilityRowOptions("showcase"))), JSON.stringify(["公网直连"]));
+assert.strictEqual(JSON.stringify(labels(s.visibilityRowOptions("loop"))), JSON.stringify(["回环回源"]));
+assert.strictEqual(JSON.stringify(labels(s.visibilityRowOptions("draft"))), JSON.stringify(["仅本机"]));
+assert.ok(s.visibilityRowOptions("draft").badges[0].title.includes("不保证服务正在运行"));
+// 正常生效的公网绑定不误报为残留
+assert.strictEqual(JSON.stringify(labels(s.visibilityRowOptions("residual"))), JSON.stringify(["LAN", "回环回源"]));
+// 风险文字优先并与已有授权并列
+const reviewLabels = labels(s.visibilityRowOptions("review"));
+assert.ok(reviewLabels.indexOf("待复核") >= 0 && reviewLabels.indexOf("可能仍公开") >= 0, reviewLabels.join(","));
+assert.ok(reviewLabels.indexOf("LAN") > reviewLabels.indexOf("可能仍公开"), reviewLabels.join(","));
+assert.ok(labels(s.visibilityRowOptions("recovery")).indexOf("需恢复") >= 0);
+
+// 出口关闭：公网按钮置灰，残留行独立显示红色撤回入口
+setup(false);
+const residualOpts = s.visibilityRowOptions("residual");
+assert.strictEqual(JSON.stringify(labels(residualOpts)), JSON.stringify(["可能仍公开", "LAN", "回环回源"]));
+assert.ok(residualOpts.publicReason);
+assert.strictEqual(residualOpts.revokeOnly, true);
+assert.ok(s.visibilityRowOptions("showcase").revokeOnly);
+assert.ok(!s.visibilityRowOptions("draft").revokeOnly);
+const residualRow = s.instances.find(r => r.id === "residual");
+const residualHtml = LWA.rowHtml(residualRow, {{}}, "lan", null, Object.assign({{}}, residualOpts, {{ compact: true }}));
+assert.ok(residualHtml.includes('data-op="network-revoke"'), residualHtml);
+assert.strictEqual((residualHtml.match(/data-op="network-revoke"/g) || []).length, 1);
+assert.ok(residualHtml.includes("可能仍公开"));
+
+// A03：列表 scopes 为空但快照仍授权 Tailscale → 徽章 Tailscale、地址待核实
+setup(true);
+const stoppedOpts = s.visibilityRowOptions("stopped");
+assert.strictEqual(JSON.stringify(labels(stoppedOpts)), JSON.stringify(["Tailscale"]));
+assert.strictEqual(stoppedOpts.address.tailscale.state, "pending");
+assert.strictEqual(stoppedOpts.address.tailscale.reason, "unverified");
+assert.ok(stoppedOpts.address.tailscale.titleReason.includes("服务已停止"));
+assert.ok(stoppedOpts.address.tailscale.titleReason.includes("后端未监听"));
+const stoppedRow = s.instances.find(r => r.id === "stopped");
+const stoppedHtml = LWA.rowHtml(stoppedRow, {{}}, "tailscale", "100.64.0.1", Object.assign({{}}, stoppedOpts, {{ compact: true }}));
+assert.ok(stoppedHtml.includes("已授权，地址待核实"), stoppedHtml);
+assert.ok(stoppedHtml.includes("network-badge-ts"), stoppedHtml);
+assert.ok(!stoppedHtml.includes('href="http://192.168.1.10'), stoppedHtml);
+
+// 快照失效：不显示「仅本机」，地址不借用旧字段
+s.visibility.stale = true;
+assert.strictEqual(JSON.stringify(labels(s.visibilityRowOptions("draft"))), JSON.stringify(["待核实"]));
+assert.ok(labels(s.visibilityRowOptions("album")).indexOf("仅本机") === -1);
+assert.strictEqual(s.visibilityRowOptions("album").address.lan.state, "unknown");
+assert.ok(s.visibilityRowOptions("album").privateReason);
+const staleHtml = LWA.rowHtml(s.instances[0], {{}}, "lan", null, Object.assign({{}}, s.visibilityRowOptions("album"), {{ compact: true }}));
+assert.ok(!staleHtml.includes('href="http://192.168.1.10'), staleHtml);
+assert.ok(staleHtml.includes("权限待核实"), staleHtml);
+setup(true);
+
+// 新模型缺字段：不得退回旧版主机名替换
+const nofieldRow = rw("nofield", [], {{}}, {{ lanUrl: "http://192.168.1.10:18000/nofield/", routeUrl: "http://192.168.1.10:18000/nofield/" }});
+delete nofieldRow.visibilityPrivateScopes;
+delete nofieldRow.visibilityPrivateUrls;
+s.instances.push(nofieldRow);
+s.visibility.snapshot.instances.nofield = mk("nofield", {{ authorized: {{ private: ["lan"], public: null }} }});
+assert.strictEqual(s.visibilityRowOptions("nofield").address.lan.state, "unknown");
+const nofieldHtml = LWA.rowHtml(nofieldRow, {{}}, "lan", null, Object.assign({{}}, s.visibilityRowOptions("nofield"), {{ compact: true }}));
+assert.ok(nofieldHtml.includes("权限待核实"), nofieldHtml);
+assert.ok(!nofieldHtml.includes('href="http://192.168.1.10:18000/nofield/"'), nofieldHtml);
+
+// 明确旧工作区：沿用旧模型地址显示与只读标记
+s.visibility.snapshot = {{ model: "legacy" }};
+const legacyRow = {{ id: "oldrow", name: "oldrow", status: "running", runtime: "shared-static",
+  servingMode: "shared-static", stack: [], redundant: false,
+  lanUrl: "http://192.168.1.10:18000/old/", localhostUrl: "http://127.0.0.1:18000/" }};
+s.instances.push(legacyRow);
+assert.strictEqual(s.visibilityRowOptions("oldrow").badges[0].label, "旧版只读");
+assert.ok(s.visibilityRowOptions("oldrow").privateReason);
+assert.strictEqual(s.visibilityRowOptions("oldrow").address.lan.state, "legacy");
+const legacyLan = LWA.rowHtml(legacyRow, {{}}, "lan", null, Object.assign({{}}, s.visibilityRowOptions("oldrow"), {{ compact: true }}));
+assert.ok(legacyLan.includes("192.168.1.10:18000/old/"), legacyLan);
+const legacyTs = LWA.rowHtml(legacyRow, {{}}, "tailscale", "100.64.0.1", Object.assign({{}}, s.visibilityRowOptions("oldrow"), {{ compact: true }}));
+assert.ok(legacyTs.includes("100.64.0.1:18000/old/"), legacyTs);
+setup(true);
+
+// 宽屏 12 列 / 窄屏 11 列；遵循「技术方案 → 网络访问（访问地址·网络范围·端口）→ 操作」，移除「期望」「资源」列
+const albumRow = s.instances.find(r => r.id === "album");
+const albumOpts = s.visibilityRowOptions("album");
+const wideHtml = LWA.rowHtml(albumRow, {{}}, "lan", null, Object.assign({{}}, albumOpts, {{ compact: false }}));
+const compactHtml = LWA.rowHtml(albumRow, {{}}, "lan", null, Object.assign({{}}, albumOpts, {{ compact: true }}));
+assert.strictEqual((wideHtml.match(/<td/g) || []).length, 12);
+assert.strictEqual((compactHtml.match(/<td/g) || []).length, 11);
+function tds(html) {{ return html.split("<td").slice(1); }}
+assert.ok(tds(wideHtml)[1].includes("badge-running"), wideHtml);
+assert.ok(tds(wideHtml)[6].includes("cell-url"), wideHtml);
+assert.ok(tds(wideHtml)[7].includes("cell-net"), wideHtml);
+assert.ok(!tds(wideHtml)[0].includes("network-ops"), wideHtml);
+assert.ok(tds(wideHtml)[7].includes("network-ops"), wideHtml);
+assert.ok(tds(compactHtml)[1].includes("badge-running"), compactHtml);
+assert.ok(tds(compactHtml)[6].includes("cell-url"), compactHtml);
+assert.ok(tds(compactHtml)[0].includes("network-ops"), compactHtml);
+assert.ok(tds(compactHtml)[0].includes("network-badges"), compactHtml);
+assert.ok(!compactHtml.includes('class="cell-net"'), compactHtml);
+for (const html of [wideHtml, compactHtml]) {{
+  assert.strictEqual((html.match(/data-op="network-private"/g) || []).length, 1);
+  assert.strictEqual((html.match(/data-op="network-public"/g) || []).length, 1);
+  assert.strictEqual((html.match(/data-detail="album"/g) || []).length, 1);
+}}
+
+// 状态列附加徽章（最近一次部署失败 / 验证有警告）自动排到第二排（.status-line-sub）
+const failedOpRow = Object.assign({{}}, albumRow, {{
+  lastOperation: {{ kind: "deploy", status: "failed", error: "boom" }},
+  verificationOverall: "degraded",
+}});
+const failedOpHtml = LWA.rowHtml(failedOpRow, {{}}, "lan", null, Object.assign({{}}, albumOpts, {{ compact: false }}));
+assert.ok(tds(failedOpHtml)[1].includes('class="status-lines"'), failedOpHtml);
+assert.ok(tds(failedOpHtml)[1].includes('class="status-line status-line-sub"'), failedOpHtml);
+assert.ok(tds(failedOpHtml)[1].split('status-line-sub')[1].includes("最近一次部署失败"), failedOpHtml);
+
+// 表头模板：宽窄两套列序、三态单选组（局域网/Tailscale/公网）与悬停 3 秒 Toast
+const tpl = root.template;
+assert.ok(tpl.includes('v-if="compactTable"'));
+assert.ok(tpl.includes('v-else'));
+assert.ok(tpl.includes(">局域网</span>"));
+assert.ok(tpl.includes(">Tailscale</span>"));
+assert.ok(tpl.includes(">公网</span>"));
+assert.ok(!tpl.includes("看局域网"));
+assert.ok(!tpl.includes("看 Tailscale"));
+assert.ok(!tpl.includes("address-mode-explain"));
+assert.ok(tpl.includes("onAddressHeaderEnter"));
+assert.ok(tpl.includes("onAddressHeaderLeave"));
+assert.ok(tpl.includes('role="radiogroup"'));
+assert.ok(tpl.includes('name="address-mode"'));
+assert.ok(tpl.includes("网络范围"));
+assert.ok(!tpl.includes('role="switch"'));
+assert.ok(!tpl.includes("address-toggle"));
+// 宽屏表头 12 列 / 窄屏表头 11 列；移除「期望」「资源」列
+const compactHead = tpl.split('<tr v-if="compactTable">')[1].split("</tr>")[0];
+const wideHead = tpl.split("<tr v-else>")[1].split("</tr>")[0];
+assert.strictEqual((compactHead.match(/<th\\b/g) || []).length, 11);
+assert.strictEqual((wideHead.match(/<th\\b/g) || []).length, 12);
+assert.ok(!wideHead.includes("<th>期望</th>") && !wideHead.includes("<th>资源</th>"), wideHead);
+assert.ok(!compactHead.includes("<th>期望</th>") && !compactHead.includes("<th>资源</th>"), compactHead);
+assert.ok(wideHead.indexOf("<th>技术栈</th>") < wideHead.indexOf('class="th-address"'), wideHead);
+assert.ok(wideHead.indexOf('class="th-address"') < wideHead.indexOf("<th>网络范围</th>"), wideHead);
+assert.ok(wideHead.indexOf("<th>网络范围</th>") < wideHead.indexOf("<th>端口</th>"), wideHead);
+
+// 空表 / 无匹配 / 加载失败列数与布局一致
+const tbody = root.computed.tbodyHtml;
+s.compactTable = true;
+s.instances = []; s.loadError = "";
+assert.ok(tbody.call(s).includes('colspan="11"'));
+s.loadError = "加载失败";
+assert.ok(tbody.call(s).includes('colspan="11"'));
+s.compactTable = false;
+assert.ok(tbody.call(s).includes('colspan="12"'));
+s.loadError = "";
+assert.ok(tbody.call(s).includes('colspan="12"'));
+s.instances = [albumRow]; s.filteredInstances = []; s.compactTable = true;
+assert.ok(tbody.call(s).includes('colspan="11"'));
+s.compactTable = false;
+assert.ok(tbody.call(s).includes('colspan="12"'));
+
+// 顶栏：出口状态、待核实、风险红点与统一摘要
+setup(true);
+s.compactTable = false;
+s.visibility.outletEnabled = false;
+assert.strictEqual(root.computed.networkSettingsLabel.call(s), "网络设置");
+s.visibility.outletEnabled = true;
+assert.strictEqual(root.computed.networkSettingsLabel.call(s), "网络设置 · 出口已开");
+s.visibility.stale = true;
+assert.strictEqual(root.computed.networkSettingsLabel.call(s), "网络设置 · 待核实");
+s.visibility.stale = false;
+const risk = root.computed.visibilityRiskSummary.call(s);
+assert.strictEqual(risk.hasRisk, true);
+assert.ok(risk.publicIds.indexOf("review") >= 0);
+assert.strictEqual(risk.reviewCount, 1);
+const summary = root.computed.networkSettingsSummary.call(s);
+assert.ok(summary.includes("管理面 仅本机"), summary);
+assert.ok(summary.includes("新实例默认 LAN"), summary);
+assert.ok(summary.includes("公网出口已开启"), summary);
+assert.ok(tpl.includes("networkSettingsLabel"));
+assert.ok(tpl.includes("networkSettingsRisk"));
+assert.ok(tpl.includes("risk-dot"));
+assert.ok(tpl.includes("sr-only"));
+assert.ok(tpl.includes("data-open-risks"));
+assert.ok(tpl.includes("openVisibilityRisks"));
+assert.strictEqual(typeof s.openVisibilityRisks, "function");
+""")
+
+
+def test_detail_and_snapshot_sync_share_private_address_state() -> None:
+    """P0 地址判定：列表与详情共用同源快照；宿主/范围/快照变化同步已打开详情。"""
+    _run(f"""
+const assert = require("node:assert");
+const context = {{ window: {{ __LWA_TEST_HOOKS__: {{}} }}, console, URL }};
+vm.runInNewContext({_load_helpers_body()}, context);
+vm.runInNewContext({_load_app_body()}, context);
+let root, requests = [];
+let visibilityData = null;
+let visibilityFail = false;
+function rowObj() {{
+  return {{
+    id: "books", name: "资料库", status: "running", desiredState: "running",
+    kind: "static", runtime: "shared-static", servingMode: "shared-static",
+    stack: [], redundant: false, updatedAt: "2026-12-25T10:00:00+08:00",
+    hostPort: 18000, routeHost: "books",
+    lastMemoryBytes: 134217728, lastCpuPercent: 12.5,
+    lanUrl: "http://192.168.1.10:9999/bogus/",
+    hostLanUrl: "http://192.168.1.10:9999/host-bogus/",
+    routeUrl: "http://192.168.1.10:9999/route-bogus/",
+    localhostUrl: "http://127.0.0.1:18000/",
+    visibilityPrivateScopes: ["lan", "tailscale"],
+    visibilityPrivateUrls: {{
+      lan: "https://192.168.1.10:8443/books/",
+      tailscale: "http://100.64.0.1:9443/books/"
+    }}
+  }};
+}}
+function snapshot(privScopes) {{
+  return {{
+    ok: true, model: "visibility-v1", readOnly: true, workspaceRevision: 1,
+    management: {{ scope: "local", networks: [] }},
+    applicationDefault: {{ "private": ["lan"] }},
+    outlet: {{ enabled: false }},
+    gateway: {{ restricted: false }},
+    instances: {{
+      books: {{
+        instanceId: "books", instanceIdentity: "id-books", managed: true, orphan: false, writable: true, identityState: "active",
+        status: "effective", statusLabel: "已生效", reason: "", policyRevision: 1,
+        privateScopeSource: "manual", privateScopeSourceLabel: "手动配置",
+        authorized: {{ private: privScopes, public: null }},
+        recommendedUrls: (privScopes.indexOf("lan") >= 0
+          ? [{{ kind: "private-lan", url: "https://192.168.1.10:8443/books/" }}]
+          : []).concat(privScopes.indexOf("tailscale") >= 0
+            ? [{{ kind: "private-tailscale", url: "http://100.64.0.1:9443/books/" }}]
+            : []),
+        lanNetworks: [], addressWarnings: [], noRouteReason: "", possiblyPublic: false
+      }}
+    }}
+  }};
+}}
+function response(data) {{
+  return {{
+    ok: true, status: 200,
+    headers: {{ get: (k) => k.toLowerCase().indexOf("api-version") >= 0 ? "1" : null }},
+    json: () => Promise.resolve(data)
+  }};
+}}
+context.window.LWA.createManagerApp({{createApp: r => {{ root = r; return {{}}; }}}}, {{
+  document: null,
+  fetch: (path) => {{
+    requests.push(path);
+    if (path === "/api/instances/books") {{
+      return Promise.resolve(response({{ instance: rowObj(), manifest: {{}} }}));
+    }}
+    if (path === "/api/visibility") {{
+      if (visibilityFail) return Promise.reject(new Error("network down"));
+      return Promise.resolve(response(visibilityData));
+    }}
+    return Promise.resolve(response({{ ok: true }}));
+  }},
+  now: () => 1000,
+}});
+const s = root.data(); Object.assign(s, root.methods);
+s.visibility.outletEnabled = false;
+s.visibility.snapshot = snapshot(["lan", "tailscale"]);
+s.visibility.stale = false;
+s.instances = [rowObj()];
+s.networkContext = {{ available: true, selectedIp: "100.64.0.1" }};
+s.networkExpiresAt = 1e9;
+
+async function run() {{
+  s.openDetail("books");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.strictEqual(requests.length, 1);
+  // 详情只展示已核实入口，不展示原始字段里的陈旧地址
+  assert.ok(s.drawer.body.includes('href="https://192.168.1.10:8443/books/"'), s.drawer.body);
+  assert.ok(!s.drawer.body.includes("bogus"), s.drawer.body);
+  assert.ok(!s.drawer.body.includes("100.64.0.1:9443"), s.drawer.body);
+  // 详情抽屉保留 CPU/内存实际用量（表格不再显示「资源」列）
+  assert.ok(s.drawer.body.includes("资源占用"), s.drawer.body);
+  assert.ok(s.drawer.body.includes("128.0MiB"), s.drawer.body);
+  assert.ok(s.drawer.body.includes("12.5%"), s.drawer.body);
+  // 切换 Tailscale 视图：仅更换地址，不重新请求详情
+  s.selectAddressMode("tailscale");
+  assert.ok(s.drawer.body.includes('href="http://100.64.0.1:9443/books/"'), s.drawer.body);
+  assert.ok(!s.drawer.body.includes("192.168.1.10:8443"), s.drawer.body);
+  assert.strictEqual(requests.length, 1);
+  // 快照撤销 Tailscale：已打开详情与新列表入口立即移除旧链接
+  visibilityData = snapshot(["lan"]);
+  await s.loadVisibility();
+  assert.ok(!s.drawer.body.includes('href="http://100.64.0.1:9443/books/"'), s.drawer.body);
+  assert.ok(s.drawer.body.includes("未授权 Tailscale"), s.drawer.body);
+  s.compactTable = true;
+  const rowHtml = context.window.LWA.rowHtml(rowObj(), {{}}, "tailscale", "100.64.0.1",
+    s.visibilityRowOptions("books"));
+  assert.ok(!rowHtml.includes("100.64.0.1:9443"), rowHtml);
+  assert.ok(rowHtml.includes("未授权 Tailscale"), rowHtml);
+  // 快照加载失败：详情不显示上轮链接，也不回退旧模型主机名替换
+  visibilityFail = true;
+  await s.loadVisibility();
+  assert.strictEqual(s.visibility.stale, true);
+  assert.ok(s.drawer.body.includes("权限待核实"), s.drawer.body);
+  assert.ok(!s.drawer.body.includes("100.64.0.1:9443"), s.drawer.body);
+  assert.ok(!s.drawer.body.includes("bogus"), s.drawer.body);
+  // 恢复快照后，详情立即回到已核实入口
+  visibilityFail = false;
+  visibilityData = snapshot(["lan", "tailscale"]);
+  await s.loadVisibility();
+  assert.strictEqual(s.visibility.stale, false);
+  assert.ok(s.drawer.body.includes('href="http://100.64.0.1:9443/books/"'), s.drawer.body);
+  // 列表行变化后详情立即采用同一列表行的判断，不保留详情旧字段里的失效链接
+  s.instances = [Object.assign({{}}, rowObj(), {{
+    visibilityPrivateScopes: [], visibilityPrivateUrls: {{}}
+  }})];
+  s.refreshDetailAddressMode();
+  assert.ok(!s.drawer.body.includes('href="http://100.64.0.1:9443/books/"'), s.drawer.body);
+  assert.ok(!s.drawer.body.includes('href="https://192.168.1.10:8443/books/"'), s.drawer.body);
+  assert.ok(s.drawer.body.includes("待核实"), s.drawer.body);
+  // 列表与详情字段冲突时也隐藏旧链接，直到两侧重新一致
+  s.instances = [rowObj()];
+  s.refreshDetailAddressMode();
+  assert.ok(s.drawer.body.includes('href="http://100.64.0.1:9443/books/"'), s.drawer.body);
+  const detailWithOld = Object.assign({{}}, s._detailData, {{ instance: Object.assign({{}}, rowObj(), {{
+    visibilityPrivateScopes: ["lan"], visibilityPrivateUrls: {{ lan: "https://192.168.1.10:8443/books/" }}
+  }}) }});
+  const listedWithBoth = [rowObj()];
+  s._detailData = detailWithOld;
+  s.instances = listedWithBoth;
+  s.refreshDetailAddressMode();
+  assert.ok(!s.drawer.body.includes("192.168.1.10:8443"), s.drawer.body);
+  assert.ok(!s.drawer.body.includes("100.64.0.1:9443"), s.drawer.body);
+  assert.ok(s.drawer.body.includes("待核实"), s.drawer.body);
+  s._detailData = Object.assign({{}}, detailWithOld, {{ instance: rowObj() }});
+  s.refreshDetailAddressMode();
+  // 同一快照及详情仍保留旧入口时，列表缺行必须优先，不能回退到详情字段。
+  s.instances = [];
+  s.refreshDetailAddressMode();
+  assert.ok(!s.drawer.body.includes("100.64.0.1:9443"), "列表缺行后仍显示旧入口");
+  assert.ok(s.drawer.body.includes("待核实"));
+  s.instances = [rowObj()];
+  s.refreshDetailAddressMode();
+  assert.ok(s.drawer.body.includes('href="http://100.64.0.1:9443/books/"'));
+  // 宿主缓存失效：详情暂停显示 Tailscale 链接
+  s.acceptNetworkContext({{ available: false, state: "stale", validForSeconds: 60 }});
+  assert.equal(s.addressMode, "tailscale");
+  assert.ok(s.drawer.body.includes("地址待核实"), s.drawer.body);
+  assert.ok(!s.drawer.body.includes("100.64.0.1:9443"), s.drawer.body);
+}}
+run().catch(e => {{ console.error(e); process.exitCode = 1; }});
+""")
+
+
+def test_visibility_identity_gate_and_lost_alert_persistence() -> None:
+    """评审修复：身份待核实统一禁用写入口；关闭弹窗不清除失联告警，恢复快照后才解除。"""
+    _run(f"""
+const assert = require("node:assert/strict");
+const context = {{ window: {{ __LWA_TEST_HOOKS__: {{}} }}, console, URL }};
+vm.runInNewContext({_load_helpers_body()}, context);
+vm.runInNewContext({_load_app_body()}, context);
+function response(data) {{
+  return {{
+    ok: true, status: 200,
+    headers: {{ get: (k) => k.toLowerCase().indexOf("api-version") >= 0 ? "1" : null }},
+    json: () => Promise.resolve(data)
+  }};
+}}
+const snap = () => ({{
+  ok: true, model: "visibility-v1", readOnly: true, workspaceRevision: 3,
+  management: {{ scope: "local", networks: [] }},
+  applicationDefault: {{ "private": ["lan"] }},
+  outlet: {{ enabled: true }},
+  gateway: {{ restricted: false }},
+  instances: {{
+    demo: {{
+      instanceId: "demo", managed: true, orphan: false, writable: true,
+      identityState: "pending",
+      status: "effective", authorized: {{ private: ["lan"], public: null }},
+      recommendedUrls: [{{ kind: "private-lan", url: "http://192.168.1.10:18000/demo/" }}],
+      lanNetworks: [], addressWarnings: [], noRouteReason: "", possiblyPublic: false
+    }}
+  }}
+}});
+let root;
+context.window.LWA.createManagerApp({{createApp: r => {{ root = r; return {{}}; }}}}, {{
+  document: null,
+  fetch: (path) => Promise.resolve(response(path === "/api/visibility" ? snap() : {{ ok: true }})),
+  now: () => 1000,
+}});
+const s = root.data(); Object.assign(s, root.methods);
+s.$refs = {{}};
+s.$nextTick = (fn) => {{ if (typeof fn === "function") fn(); }};
+s.visibility.outletEnabled = true;
+s.visibility.stale = false;
+s.visibility.snapshot = snap();
+s.instances = [{{
+  id: "demo", name: "演示", status: "running",
+  visibilityPrivateScopes: ["lan"],
+  visibilityPrivateUrls: {{ lan: "http://192.168.1.10:18000/demo/" }},
+  localhostUrl: "http://127.0.0.1:18000/"
+}}];
+
+// 身份待核实（非 active）：徽章与操作按钮统一只读
+const pendingInst = s.visibility.snapshot.instances.demo;
+assert.equal(s.visibilityIsWritableInstance(pendingInst), false);
+const pendingOpts = s.visibilityRowOptions("demo");
+assert.ok(pendingOpts.privateReason, pendingOpts.privateReason);
+assert.ok(pendingOpts.publicReason, pendingOpts.publicReason);
+assert.equal(pendingOpts.revokeOnly, false);
+assert.ok(pendingOpts.badges.some(b => b.label === "待核实"), JSON.stringify(pendingOpts.badges));
+s.openVisibilityDialog("private", "demo");
+s.openVisibilityDialog("public", "demo");
+s.openVisibilityDialog("revoke", "demo");
+assert.equal(s.visibilityDialog, null);
+// 身份字段缺失也不得放开写入口
+const missingIdentity = Object.assign({{}}, pendingInst);
+delete missingIdentity.identityState;
+s.visibility.snapshot.instances.demo = missingIdentity;
+assert.equal(s.visibilityIsWritableInstance(missingIdentity), false);
+assert.ok(s.visibilityRowOptions("demo").privateReason);
+assert.ok(s.visibilityRowOptions("demo").badges.some(b => b.label === "待核实"));
+// active 但缺少有效身份标识时，不能让两个 undefined 匹配或授权同名重建的实例。
+pendingInst.identityState = "active";
+s.visibility.snapshot.instances.demo = pendingInst;
+for (const identity of [undefined, null, "", "  ", 123]) {{
+  pendingInst.instanceIdentity = identity;
+  const opts = s.visibilityRowOptions("demo");
+  assert.ok(opts.privateReason && opts.publicReason, "缺少唯一身份仍可编辑");
+  assert.ok(opts.badges.some(b => b.label === "待核实"));
+  assert.equal(opts.address.lan.state, "unknown");
+  s.openVisibilityDialog("private", "demo");
+  s.openVisibilityDialog("public", "demo");
+  assert.equal(s.visibilityDialog, null);
+  s.visibilityDialog = {{ kind: "private", id: "demo", identity }};
+  assert.equal(root.computed.visibilityEditorTargets.call(s).length, 0);
+  s.visibilityDialog = null;
+}}
+pendingInst.instanceIdentity = "id-demo";
+const activeOpts = s.visibilityRowOptions("demo");
+assert.equal(activeOpts.privateReason, "");
+assert.equal(activeOpts.publicReason, "");
+s.openVisibilityDialog("private", "demo");
+assert.ok(s.visibilityDialog && s.visibilityDialog.kind === "private");
+s.visibilityDialog = null;
+
+// 管理面失联告警：关闭网络设置弹窗只取消草稿，不清除告警与恢复提示
+s.visibility.snapshot = snap();
+s.visibility.management.lost = true;
+s.visibility.management.recoveryNotice = "当前远程会话可能已失联；请在本机访问 http://127.0.0.1:17800/";
+s.visibility.management.preview = {{ digest: "x" }};
+s.visibility.management.scope = "lan";
+s.visibility.management.networksText = "10.0.0.0/8";
+s.visibilityDialog = {{ kind: "workspace" }};
+s.closeVisibilityDialog();
+assert.equal(s.visibilityDialog, null);
+assert.equal(s.visibility.management.preview, null);
+assert.equal(s.visibility.management.lost, true);
+assert.equal(s.visibility.management.recoveryNotice,
+  "当前远程会话可能已失联；请在本机访问 http://127.0.0.1:17800/");
+assert.equal(s.visibility.management.scope, "local");
+
+// 管理面重新可访问并加载到有效快照后才清除告警
+async function run() {{
+  await s.loadVisibility();
+  assert.equal(s.visibility.management.lost, false);
+  assert.equal(s.visibility.management.recoveryNotice, "");
+}}
+run().catch(e => {{ console.error(e); process.exitCode = 1; }});
+""")
+
+
+def test_management_lost_ignores_older_poll_and_resumes_after_verification() -> None:
+    """失联前发出的状态查询不能用旧快照清除告警，重新核实后只恢复一轮轮询。"""
+    _run(f"""
+const assert = require("node:assert/strict");
+const context = {{ window: {{}}, console, URL }};
+vm.runInNewContext({_load_helpers_body()}, context);
+vm.runInNewContext({_load_app_body()}, context);
+let root, finishOldPoll, intervals = 0;
+const reply = data => ({{ ok: true, json: async () => data }});
+const snap = {{
+  ok: true, model: "visibility-v1", instances: {{}}, management: {{scope: "local", networks: []}},
+  applicationDefault: {{private: []}}, outlet: {{enabled: false}}, gateway: {{restricted: false}}
+}};
+context.window.LWA.createManagerApp({{createApp: r => {{root = r; return {{}};}}}}, {{
+  fetch: async path => {{
+    if (path.endsWith("/management/apply")) return reply({{ok: true, changed: true, sessionLost: true}});
+    if (!finishOldPoll) return new Promise(resolve => {{finishOldPoll = () => resolve(reply(snap));}});
+    return reply(snap);
+  }},
+  setInterval: () => ++intervals,
+  clearInterval: () => {{}},
+}});
+const s = root.data(); Object.assign(s, root.methods);
+s.toast = () => {{}};
+s._timer = 12;
+s.visibility.snapshot = snap;
+const management = s.visibility.management;
+management.scope = "local";
+management.preview = {{target: {{scope: "local", networks: []}}, confirmationDigest: "digest"}};
+async function run() {{
+  const poll = s.loadVisibility({{poll: true}});
+  await s.visibilityApplyManagement();
+  assert.equal(management.lost, true);
+  finishOldPoll();
+  await poll;
+  assert.equal(management.lost, true, "失联前的旧请求清除了告警");
+  assert.ok(management.recoveryNotice);
+  assert.equal(s._timer, null);
+  await s.loadVisibility();
+  assert.equal(management.lost, false);
+  assert.equal(management.recoveryNotice, "");
+  await s.loadVisibility();
+  assert.equal(intervals, 1);
+}}
+run().catch(e => {{console.error(e);process.exitCode=1;}});
+""")
+
+
+def test_public_view_residual_risk_without_active_grant() -> None:
+    _run(f"""
+const assert = require("node:assert/strict");
+const context = {{window: {{}}, console, URL}};
+vm.runInNewContext({_load_helpers_body()}, context);
+vm.runInNewContext({_load_app_body()}, context);
+const LWA = context.window.LWA;
+let root;
+LWA.createManagerApp({{createApp: r => {{root = r; return {{}};}}}}, {{}});
+const s = Object.assign(root.data(), root.methods);
+const row = {{id:"books", visibilityPrivateScopes:[]}};
+const inst = {{
+  instanceId:"books", instanceIdentity:"id-books", managed:true, identityState:"active",
+  authorized:{{private:[], public:null}}, possiblyPublic:true, status:"residual_public",
+  recommendedUrls:[{{kind:"public-direct", url:"http://192.0.2.10:8080/"}}]
+}};
+s.instances = [row];
+s.visibility.snapshot = {{model:"visibility-v1", instances:{{books:inst}}, gateway:{{restricted:false}}}};
+s.addressMode = "public";
+s._detailData = {{instance:row}};
+for (const enabled of [false,true]) {{
+  s.visibility.outletEnabled = enabled;
+  const opts = s.visibilityRowOptions("books");
+  const html = LWA.urlHtml(row,"public",null,opts.address.public);
+  assert.ok(html.includes("可能仍公开") && html.includes("撤回公网"), html);
+  assert.ok(!html.includes("未授权公网") && !html.includes("href="), html);
+  assert.equal(opts.revokeOnly, !enabled);
+  s.refreshDetailAddressMode();
+  assert.ok(s.drawer.body.includes("可能仍公开"));
+  assert.ok(!s.drawer.body.includes("未授权公网") && !s.drawer.body.includes("192.0.2.10"));
+}}
+inst.writable = false;
+const readOnly = s.visibilityRowOptions("books");
+assert.ok(LWA.urlHtml(row,"public",null,readOnly.address.public).includes("风险与恢复"));
+inst.writable = true;
+inst.status = "effective";
+inst.authorized.public = {{mode:"direct"}};
+assert.equal(s.visibilityRowOptions("books").address.public.state, "ready");
+""")
+
+
+def test_guard_badge_requires_verified_alias_path() -> None:
+    _run(f"""
+const assert = require("node:assert/strict");
+const context = {{window: {{}}, console, URL}};
+vm.runInNewContext({_load_helpers_body()}, context);
+const row = {{routeHost:"books", aliasGuardResult:"failed:alias-white-screen"}};
+for (const mode of ["lan", "tailscale"]) {{
+  for (const path of ["/", "/books-2/", "/books/", "/books/sub/"]) {{
+    const html = context.window.LWA.urlHtml(row,mode,null,{{state:"ready", url:"http://192.0.2.10:8443"+path}});
+    assert.equal(html.includes("failed:alias-white-screen"), path.startsWith("/books/"), html);
+  }}
+}}
+""")
+
+
+def test_initial_visibility_error_agrees_with_address_badge() -> None:
+    _run(f"""
+const assert = require("node:assert/strict");
+const context = {{window: {{}}, console, URL}};
+vm.runInNewContext({_load_helpers_body()}, context);
+vm.runInNewContext({_load_app_body()}, context);
+let root;
+context.window.LWA.createManagerApp({{createApp: r => {{root = r; return {{}};}}}}, {{
+  fetch: async () => {{throw new Error("offline");}}
+}});
+const s = Object.assign(root.data(),root.methods);
+s.instances = [{{id:"books",visibilityPrivateScopes:[]}}];
+const loading = s.loadVisibility();
+assert.equal(s.visibilityRowOptions("books").badges[0].label, "读取中");
+assert.match(root.computed.networkSettingsSummary.call(s),/正在读取/);
+loading.then(() => {{
+  const opts = s.visibilityRowOptions("books");
+  assert.equal(opts.badges[0].label,"待核实");
+  assert.match(opts.badges[0].title,/刷新/);
+  assert.equal(opts.address.lan.loading,false);
+  assert.match(root.computed.networkSettingsSummary.call(s),/待核实/);
+  assert.ok(opts.privateReason && opts.publicReason);
+}}).catch(e => {{console.error(e);process.exitCode=1;}});
+""")
+
+
+def test_visibility_pending_write_prevents_cross_dialog_draft_loss() -> None:
+    _run(f"""
+const assert = require("node:assert/strict");
+const context = {{window: {{}}, console, URL}};
+vm.runInNewContext({_load_helpers_body()}, context);
+vm.runInNewContext({_load_app_body()}, context);
+let root, finish;
+const instance = id => ({{instanceId:id, instanceIdentity:"id-"+id, managed:true,
+  identityState:"active", authorized:{{private:["lan"],public:null}}}});
+const snap = {{ok:true,model:"visibility-v1",instances:{{a:instance("a"),b:instance("b")}},
+  management:{{scope:"local",networks:[]}}, applicationDefault:{{private:[]}},
+  gateway:{{restricted:false}},outlet:{{enabled:true}}}};
+const reply = data => ({{ok:true,json:async () => data}});
+context.window.LWA.createManagerApp({{createApp:r => {{root=r;return {{}};}}}}, {{
+  fetch: async path => {{
+    if (path.endsWith("/apply")) return new Promise(resolve => {{finish = resolve;}});
+    return reply(path === "/api/visibility" ? snap : {{ok:true}});
+  }}
+}});
+const s = Object.assign(root.data(),root.methods);
+s.$refs = {{}};
+s.$nextTick = fn => fn();
+s.toast = () => {{}};
+const v = s.visibility;
+v.snapshot = snap;
+async function run() {{
+  s.openVisibilityDialog("private","a");
+  v.instancePrivatePreview.a = {{confirmationDigest:"a-confirm"}};
+  const apply = s.visibilityApplyInstancePrivate("a");
+  assert.equal(v.instancePrivateSubmitting.a,true);
+  s.closeVisibilityDialog();
+  s.openVisibilityDialog("private","b");
+  assert.equal(s.visibilityDialog?.id,"a","提交期间切换到了另一个实例");
+  finish(reply({{ok:true,changed:true}}));
+  await apply;
+  await new Promise(resolve => setImmediate(resolve));
+  s.closeVisibilityDialog();
+  s.openVisibilityDialog("private","b");
+  assert.equal(s.visibilityDialog?.id,"b");
+  s.visibilityToggleInstancePrivate("b","tailscale",true);
+  v.instanceLanNetworks.b = "10.0.0.0/8";
+  v.instancePrivatePreview.b = {{confirmationDigest:"b-confirm"}};
+  const failed = s.visibilityApplyInstancePrivate("b");
+  finish({{ok:false,status:400,json:async () => ({{error:{{message:"invalid"}}}})}});
+  await failed;
+  assert.ok(s.hasVisibilityPrivate("b","tailscale"));
+  assert.equal(v.instanceLanNetworks.b,"10.0.0.0/8");
+  s.closeVisibilityDialog();
+  assert.equal(s.visibilityDialog,null);
+  s.visibilityRiskSummary = root.computed.visibilityRiskSummary.call(s);
+  s.openVisibilityDialog("workspace");
+  v.outletSubmitting = true;
+  s.closeVisibilityDialog();
+  assert.equal(s.visibilityDialog?.kind,"workspace");
+  s.needToken = true;
+  root.watch.needToken.call(s,true);
+  assert.equal(s.visibilityDialog,null,"令牌弹窗仍须可以接管");
+}}
+run().catch(e => {{console.error(e);process.exitCode=1;}});
+""")

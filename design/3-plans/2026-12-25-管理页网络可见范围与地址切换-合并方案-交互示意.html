@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'">
+<title>网络范围与地址切换 · 离线示意</title>
+<style>
+:root{color-scheme:light dark;--paper:#fff;--bg:#f5f7fa;--text:#192436;--muted:#57667a;--line:#dce2eb;--blue:#1851b2;--light:#e8f1ff;--green:#136544;--mint:#e0f5ea;--red:#ad3826;--pink:#ffede5}
+@media(prefers-color-scheme:dark){:root{--paper:#202630;--bg:#141922;--text:#e9edf5;--muted:#b5bed0;--line:#3a4555;--blue:#a1c6ff;--light:#223958;--green:#94dfb5;--mint:#183b32;--red:#ffb5a9;--pink:#522b27}}
+*{box-sizing:border-box}body{margin:0;font:14px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--text)}
+header{position:sticky;top:0;background:var(--paper);border-bottom:1px solid var(--line);z-index:2}
+.wrap,main{max-width:1160px;margin:auto;padding:16px 24px}
+.wrap,.bar,.tools,.actions,.modes,.title,.badges{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.wrap,.bar,.title{justify-content:space-between}h1,h2,p{margin:0}h1{font-size:17px}h2{font-size:16px}
+small,.muted{font-size:13px;color:var(--muted)}
+button,select{cursor:pointer;border:1px solid var(--line);border-radius:6px;padding:6px 10px;background:var(--paper);font:inherit;color:var(--text)}
+button:hover:enabled,select:hover{border-color:var(--blue)}button:disabled{cursor:not-allowed;background:var(--bg);color:var(--muted);opacity:.69}
+button:focus-visible,select:focus-visible,.modes input:focus-visible+span{outline:2px solid var(--blue);outline-offset:2px}
+#settings,.actions button:enabled,.link{color:var(--blue)}#settings.risk:before{content:"";display:inline-block;background:var(--red);width:8px;height:8px;border-radius:50%;margin-right:6px}.link{border:0;background:transparent;text-decoration:underline;text-underline-offset:3px;padding:2px 0}
+.tools{margin:12px 0 20px;font-size:13px}.tools label{white-space:nowrap}.tools small{margin-left:auto}
+section{background:var(--paper);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.bar{padding:14px 18px}.modes{display:inline-flex;gap:3px;padding:3px;background:var(--paper);border:1px solid var(--line);border-radius:8px}
+.modes label{position:relative;cursor:pointer}.modes input{position:absolute;width:1px;height:1px;opacity:0}
+.modes span{display:block;border:1px solid transparent;border-radius:5px;padding:3px 8px;font-weight:500;color:var(--muted)}
+.modes input:checked+span{border-color:currentColor;background:var(--light);color:var(--blue)}
+.modes label:first-child input:checked+span{background:var(--mint);color:var(--green)}
+.modes span:before{content:"✓ ";opacity:0}.modes input:checked+span:before{opacity:1}
+#picker{display:grid;gap:5px;justify-items:start}#picker small{font-weight:400;font-size:12px}
+table{border-collapse:collapse;width:100%;text-align:left}th,td{border-top:1px solid var(--line);padding:12px 18px}
+th{color:var(--muted);font-size:13px;background:var(--bg)}th:nth-child(3){width:33%}th:last-child{width:31%}
+tbody tr:hover{background:var(--bg)}td strong,td small{display:block}td small{font-size:12px}
+.badges{gap:4px;margin-bottom:6px}.tag{padding:2px 7px;border-radius:5px;font-size:12px;background:var(--bg);color:var(--muted);font-weight:550}
+.lan{background:var(--mint);color:var(--green)}.ts{background:var(--light);color:var(--blue)}
+.risk,.actions .danger:enabled{color:var(--red);background:var(--pink)}
+.actions{gap:5px}.actions button{padding:3px 8px;font-size:13px}
+#notice{color:var(--red);margin:8px 0}#notice:empty{margin:0}
+dialog{max-width:min(460px,94vw);border:1px solid var(--line);border-radius:12px;padding:18px;color:var(--text);background:var(--paper)}
+dialog::backdrop{background:#0c183266}dialog p{margin:14px 0}dialog .actions{justify-content:flex-end}dialog label{margin-right:12px}
+@media(max-width:947px){
+.wrap,main{padding:12px}.tools small{margin-left:0;width:100%}.tools{margin:0 0 12px}.bar{padding:12px}
+table,tbody{display:block}thead{display:none}tbody tr{display:grid;grid-template-columns:1fr 1fr;border-top:1px solid var(--line);gap:10px;padding:12px}
+td{border:0;padding:0}td:first-child{font-weight:bold}td:nth-child(2){text-align:right}
+td:last-child{grid-area:2/1}td:nth-child(3){grid-area:2/2;text-align:right;align-self:center}
+#picker{background:var(--bg);border-top:1px solid var(--line);padding:10px 12px}
+.actions button{min-height:30px;padding:4px 6px}.wrap h1{font-size:15px}#settings{font-size:13px}.badges{gap:3px}
+}
+</style>
+<header><div class="wrap"><h1>Local Webpage Access</h1><button id="settings">网络设置</button></div></header>
+<main>
+<div class="tools"><label>模拟宿主 <select id="host"><option value="ok">已接入 Tailscale</option><option value="off">未接入</option><option value="stale">状态过期</option></select></label>
+<label>模拟工作区 <select id="outlet"><option value="off">出口关闭</option><option value="empty">出口已开 · 无发布</option><option value="on">出口已开 · 两项授权</option><option value="risk">出口关闭 · 有残留</option></select></label>
+<button id="reset">重置</button><small>离线交互示意 · 全部为模拟数据，不访问真实服务</small></div>
+<div id="notice" role="status"></div>
+<section>
+<div class="bar"><h2>实例 <small>7</small></h2><small>仅展示与网络相关的列</small></div>
+<div id="mobile"></div>
+<table aria-label="模拟实例"><thead><tr><th>名称</th><th>状态</th><th id="desktop">
+<div id="picker"><span>访问地址</span>
+<div class="modes" role="radiogroup" aria-label="显示哪种访问地址" aria-describedby="explain">
+<label><input name="view" type="radio" value="lan" checked><span>局域网</span></label>
+<label><input name="view" type="radio" value="tailscale"><span>Tailscale</span></label>
+<label><input name="view" type="radio" value="public"><span>公网</span></label></div>
+<small id="explain" role="status" hidden>只切换本列地址显示，不修改实例访问权限；修改权限请点「网络范围」列按钮</small></div>
+</th><th>网络范围</th></tr></thead><tbody id="rows"></tbody></table>
+</section></main>
+<dialog aria-labelledby="dialogTitle"><div class="title"><h2 id="dialogTitle"></h2><button id="close">关闭</button></div><div id="body"></div></dialog>
+<script>
+const $=s=>document.querySelector(s), host=$('#host'),outlet=$('#outlet'),rows=$('#rows'),panel=$('dialog'),body=$('#body');
+const seed=[
+  ['相册','album',true,false],['读书笔记','notes',false,true],['资料库','books',true,true],
+  ['翻译服务','translate',false,true],['本地草稿','draft',false,false],['展示站','showcase',false,false],['演示站','demo',true,false]
+];
+let items,mode,timer,hintTimer;
+function hideHint(){clearTimeout(hintTimer);$('#explain').hidden=true}
+$('#picker').onmouseenter=()=>{hideHint();hintTimer=setTimeout(()=>{$('#explain').hidden=false},3000)};
+$('#picker').onmouseleave=hideHint;
+const narrow=matchMedia('(max-width:947px)');
+function layout(){ $(narrow.matches?'#mobile':'#desktop').append($('#picker')) }
+narrow.addEventListener('change',layout);layout();
+function message(text=''){
+  clearTimeout(timer);$('#notice').textContent=text;
+  if(text)timer=setTimeout(()=>message(),3000);
+  else if(outlet.value==='risk')$('#notice').textContent='展示站可能仍公开，请核实公网入口。';
+}
+function render(){
+  const published=outlet.value==='on',open=published||outlet.value==='empty',risk=outlet.value==='risk';
+  $('#settings').textContent=open?'网络设置 · 出口已开':risk?'网络设置 · 有风险':'网络设置';
+  $('#settings').className=risk?'risk':'';
+  $('input[value="'+mode+'"]').checked=true;
+  rows.innerHTML=items.map(([name,id,lan,ts],idx)=>{
+    const pub=published&&idx===5?'公网直连':published&&idx===6?'回环回源':'';
+    const residual=risk&&idx===5;
+    const badges=(lan?'<span class="tag lan">LAN</span>':'')+(ts?'<span class="tag ts">Tailscale</span>':'')+
+      (pub?'<span class="tag">'+pub+'</span>':'')+(residual?'<span class="tag risk">可能仍公开</span>':'');
+    const isTS=mode==='tailscale',granted=isTS?ts:lan;
+    const address=mode==='public'?
+      residual?'<span class="risk" title="请使用本行「撤回公网」">可能仍公开</span>':
+      pub==='公网直连'?'<button class="link" data-act="url">203.0.113.1:8080</button><small>公网直连</small>':
+      pub==='回环回源'?'<span class="muted">回环回源</span><small>http://127.0.0.1:42000（仅本机代理）</small>':
+      '<span class="muted">未授权公网</span>':
+      !granted?'<span class="muted" title="可在本行「私网设置」中开启">未授权'+(isTS?' Tailscale':'局域网')+'</span>':
+      idx===3||isTS&&host.value!=='ok'?'<span class="muted">已授权，地址待核实</span>':
+      '<button class="link" data-act="url">/'+id+'/</button><small>端口 '+(isTS?9443:8443)+'</small>';
+    return '<tr data-id="'+idx+'"><td><strong>'+name+'</strong><small>'+id+'</small></td><td>'+(idx===3?'已停止':'运行中')+'</td><td>'+
+      (mode==='lan'&&idx!==3&&idx!==5?'<button class="link" data-act="local">本机</button> · ':'')+address+'</td><td><div class="badges">'+(badges||'<span class="tag">仅本机</span>')+
+      '</div><div class="actions"><button data-act="private">私网设置</button><button data-act="public" '+(open?'':'disabled title="请先在右上角「网络设置」开启公网出口"')+'>公网发布</button>'+
+      (residual?'<button class="danger" data-act="revoke">撤回公网</button>':'')+'</div></td></tr>';
+  }).join('');
+}
+function reset(){items=seed.map(i=>i.slice());host.value='ok';outlet.value='off';mode='lan';message();render()}
+$('#reset').onclick=reset;reset();
+function choose(next){
+  hideHint();message();
+  if(next==='tailscale'&&host.value!=='ok')message(host.value==='off'?'当前主机没有可用的 Tailscale 地址':'Tailscale 状态待核实');
+  else mode=next;
+  render();
+}
+$('#picker').onchange=e=>choose(e.target.value);
+host.onchange=()=>{
+  message();
+  if(mode==='tailscale'&&host.value==='off'){mode='lan';message('当前主机没有可用的 Tailscale 地址')}
+  if(mode==='tailscale'&&host.value==='stale')message('Tailscale 状态待核实');
+  render();
+};
+outlet.onchange=()=>{message();render()};
+function show(title,html){$('#dialogTitle').textContent=title;body.innerHTML=html;panel.showModal()}
+$('#close').onclick=()=>panel.close();
+$('#settings').onclick=()=>{
+  show('网络可见范围','<p>1. 工作区管理面　仅本机</p><p>2. 新实例默认私网　LAN</p><p>3. 工作区公网出口　'+outlet.selectedOptions[0].text+'</p><details '+(outlet.value==='risk'?'open':'')+'><summary>风险、复核与恢复</summary><p>'+(outlet.value==='risk'?'展示站可能仍公开，可从实例行单独撤回。':'当前无待处理风险。')+'</p></details><p class="muted">本示意用页首「模拟工作区」切换场景。正式设置需预览并确认。</p>');
+};
+rows.onclick=e=>{
+  const act=e.target.dataset.act;if(!act)return;
+  const item=items[+e.target.closest('tr').dataset.id],id=item[1];
+  if(act==='url'||act==='local')return show('模拟入口 · '+id,'<p>'+(act==='local'?'本机':mode==='lan'?'局域网 · 8443':mode==='public'?'公网直连 · 203.0.113.1:8080':'Tailscale · 9443')+'</p><p>此处仅演示入口选择，不打开真实地址。</p>');
+  if(act==='revoke')return show('撤回公网 · '+id,'<p>出口已关闭。请核实旧绑定，撤回会保留私网授权。</p><p class="muted">示意中没有发布或切换接入方式的操作。</p>');
+  if(act==='public')return show('实例公网发布 · '+id,'<p>当前授权　'+(outlet.value==='on'&&id==='showcase'?'公网直连':outlet.value==='on'&&id==='demo'?'回环回源':'无')+'</p><p>出口已开，仍须逐实例确认。</p><p>选择回环回源或直接对外，填写监听地址和端口，再自检、预览并确认。</p><p class="muted">本示意不执行发布。</p>');
+  show('实例私网设置 · '+id,'<p><label><input type="checkbox" id="lan"> LAN</label><label><input type="checkbox" id="ts"> Tailscale</label></p><button id="defaults">使用工作区默认值</button><p class="muted">预览只修改草稿，确认后更新本页模拟数据。</p><div class="actions"><button id="preview">预览私网变更</button></div><div id="review"></div>');
+  const lan=$('#lan'),ts=$('#ts'),review=$('#review');lan.checked=item[2];ts.checked=item[3];
+  lan.onchange=ts.onchange=()=>review.replaceChildren();
+  $('#defaults').onclick=()=>{lan.checked=true;ts.checked=false;review.replaceChildren()};
+  $('#preview').onclick=()=>{
+    review.innerHTML='<p>拟授权　'+([lan.checked?'LAN':'',ts.checked?'Tailscale':''].filter(Boolean).join('、')||'无私网')+'</p><button id="apply">确认应用到示意</button>';
+    $('#apply').onclick=()=>{item[2]=lan.checked;item[3]=ts.checked;panel.close();render();rows.querySelector('[data-id="'+items.indexOf(item)+'"] [data-act="private"]').focus()};
+  };
+};
+</script>
+</html>
