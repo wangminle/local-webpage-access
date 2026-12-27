@@ -8014,6 +8014,127 @@ def test_https_probe_retries_transient_connection_reset_and_never_downgrades_to_
     assert not any("Tailscale IPv6" in w for w in report["warnings"])
 
 
+@pytest.fixture()
+def crowded_manager_page(env__visibility_w08_round2_fixes):
+    """真实 Registry 的两条活动身份与一条同名旧身份，模拟三个未关闭的监听。"""
+    from urllib.parse import urlsplit
+
+    from tests.scripts._browser import launch_chrome, require_playwright_sync
+
+    ws, reg, config = env__visibility_w08_round2_fixes
+    _seed__visibility_w08_round2_fixes(reg, ws, "constructor", 21002)
+    for iid, port in (("demo", 42000), ("constructor", 42001)):
+        identity = _identity__visibility_w08_round2_fixes(reg, iid)
+        _publish__visibility_w08_round2_fixes(reg, iid, identity, port)
+        set_instance_policy(reg, iid, InstanceVisibilityPolicy(private=[], public=None))
+    plan = _plan([_public_route("demo", "retired-id", 42002)])
+    write_route_manifest(ws, plan)
+    snapshot = collect_visibility_snapshot(
+        ws, config=config, registry=reg, gateway_running=True,
+        runtime_loader=lambda: {"digest": plan.digest()},
+        listener_checker=lambda _port: True,
+    )
+    risks = snapshot["instances"]
+    assert set(risks) == {"demo", "constructor", "orphan:demo:retired-id"}
+    assert all(i["possiblyPublic"] and i["status"] == "residual_public" for i in risks.values())
+    assert risks["demo"]["writable"] and risks["constructor"]["writable"]
+    assert risks["orphan:demo:retired-id"]["orphan"]
+
+    # 加普通行撑满表体。能力降级、网关受限与公网风险均由页面自己渲染。
+    snapshot["gateway"]["restricted"] = True
+    ids = ["demo", "constructor", *(f"app-{n}" for n in range(15))]
+    for iid in ids[2:]:
+        risks[iid] = {
+            "instanceId": iid, "instanceIdentity": "id-" + iid, "identityState": "active",
+            "managed": True, "writable": True, "authorized": {"private": [], "public": None},
+            "possiblyPublic": False, "status": "effective",
+        }
+    rows = [
+        {"id": iid, "name": iid, "status": "running", "kind": "static", "stack": [],
+         "runtime": "shared-static", "visibilityPrivateScopes": [], "visibilityPrivateUrls": {}}
+        for iid in ids
+    ]
+    responses = {
+        "/api/health": {"apiVersion": "1", "overall": "degraded"},
+        "/api/stats": {"counts": {"total": len(rows), "running": len(rows)}},
+        "/api/instances": {"instances": rows},
+        "/api/visibility": snapshot,
+    }
+
+    def serve(route):
+        path = urlsplit(route.request.url).path
+        if path.startswith("/api/"):
+            route.fulfill(json={"ok": True, **responses.get(path, {})}, headers={"X-LWA-API-Version": "1"})
+            return
+        asset = (STATIC / (path.lstrip("/") or "index.html")).resolve()
+        if asset.is_relative_to(STATIC.resolve()) and asset.is_file():
+            route.fulfill(path=asset)
+        else:
+            route.abort()
+
+    sync_api = require_playwright_sync()
+    with sync_api.sync_playwright() as pw:
+        browser = launch_chrome(pw)
+        try:
+            page = browser.new_page(viewport={"width": 800, "height": 540})
+            page.route("**/*", serve)
+            page.goto("http://127.0.0.1/")
+            page.wait_for_selector("[data-open-risks]", timeout=5000)
+            page.wait_for_selector(".address-picker-narrow", timeout=5000)
+            assert page.locator(".capability-banner").count() >= 3
+            yield page
+        finally:
+            browser.close()
+
+
+def test_real_browser_bug1540_last_row_reachable_by_wheel(crowded_manager_page):
+    page = crowded_manager_page
+
+    # 先滚动外层，再在表体上发送真实滚轮事件。中间的隐藏面板不得参与滚动。
+    outer = page.locator("#app")
+    assert outer.evaluate("el => { el.scrollTop = el.scrollHeight; return el.scrollTop; }") > 0
+    box = page.locator(".table-wrap").bounding_box()
+    assert box and box["height"] >= 200
+    assert box["y"] + box["height"] <= page.viewport_size["height"] + 1, box
+    # 等待外层滚动提交到合成器，再向可见的表体发滚轮事件。
+    page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + 60)
+    page.mouse.wheel(0, 5000)
+    page.wait_for_function(
+        """() => {
+            const e = document.querySelector('.table-wrap');
+            return e.scrollTop > 0 && e.scrollTop + e.clientHeight >= e.scrollHeight - 1;
+        }""",
+        timeout=3000,
+    )
+    # locator.click() 会自动滚动 overflow:hidden 的父面板，无法证明用户能点到。
+    hit = page.locator('tbody tr:last-child [data-op="network-private"]').evaluate(
+        """btn => {
+            const r = btn.getBoundingClientRect();
+            const x = r.left + r.width / 2, y = r.top + r.height / 2;
+            return {x, y, bottom: r.bottom, visible: btn.contains(document.elementFromPoint(x, y)),
+                    panelScroll: btn.closest('.panel').scrollTop};
+        }"""
+    )
+    assert hit["visible"] and hit["bottom"] <= 540 and hit["panelScroll"] == 0, hit
+    page.mouse.click(hit["x"], hit["y"])
+    page.wait_for_selector('dialog[open] [data-instance-section="private"][data-instance-id="app-14"]', timeout=3000)
+
+
+def test_real_browser_bug1541_risks_by_identity(crowded_manager_page):
+    page = crowded_manager_page
+    page.locator("[data-open-risks]").click()
+    support = page.locator(".visibility-support[open]")
+    support.wait_for(timeout=3000)
+    writable = support.locator("[data-support-public-risk]")
+    readonly = support.locator("[data-support-instance]")
+    assert writable.count() == 2, support.inner_text()
+    assert readonly.count() == 1
+    assert "42000" in support.locator('[data-support-public-risk="demo"]').inner_text()
+    assert "42001" in support.locator('[data-support-public-risk="constructor"]').inner_text()
+    assert "42002" in support.locator('[data-support-instance="orphan:demo:retired-id"]').inner_text()
+
+
 def test_real_browser_address_views_badges_and_container_layout() -> None:
     """P0/P1 真实浏览器矩阵：地址视图只改前端、授权徽章、容器宽度布局与三类宿主提示。"""
     import functools
@@ -8294,6 +8415,7 @@ def test_real_browser_address_views_badges_and_container_layout() -> None:
             assert abs(freeze_metrics["after"]["statsTop"] - freeze_metrics["before"]["statsTop"]) <= 1, freeze_metrics
             assert abs(freeze_metrics["after"]["headTop"] - freeze_metrics["before"]["headTop"]) <= 1, freeze_metrics
             assert abs(freeze_metrics["after"]["thTop"] - freeze_metrics["before"]["thTop"]) <= 1, freeze_metrics
+
             page.set_viewport_size({"width": 1280, "height": 900})
 
             # 鼠标悬停访问地址表头 3 秒以上弹出 Toast，移开即消失

@@ -2670,7 +2670,8 @@ for (const enabled of [false,true]) {{
   s.visibility.outletEnabled = enabled;
   const opts = s.visibilityRowOptions("books");
   const html = LWA.urlHtml(row,"public",null,opts.address.public);
-  assert.ok(html.includes("可能仍公开") && html.includes("撤回公网"), html);
+  assert.ok(html.includes("可能仍公开") && html.includes("风险与恢复") && html.includes("核实旧监听"), html);
+  assert.ok(!html.includes("使用本行「撤回公网」") && !html.includes("预览撤回公网"), html);
   assert.ok(!html.includes("未授权公网") && !html.includes("href="), html);
   assert.equal(opts.revokeOnly, !enabled);
   s.refreshDetailAddressMode();
@@ -2785,6 +2786,311 @@ async function run() {{
   s.needToken = true;
   root.watch.needToken.call(s,true);
   assert.equal(s.visibilityDialog,null,"令牌弹窗仍须可以接管");
+}}
+run().catch(e => {{console.error(e);process.exitCode=1;}});
+""")
+
+
+def test_review_p1_p2_p3_fixes() -> None:
+    """评审缺陷回归：P1 矮屏恢复外层滚动、P2 风险区可写残留/出口刷新顺序/旧模型过期守卫、P3 渲染 O(n)。"""
+    css = STYLE_CSS.read_text(encoding="utf-8")
+    assert "overflow-y: auto;" in css
+    assert "min-height: 200px;" in css
+    assert "html, body { height: 100%; overflow: hidden; }" not in css
+    stat_card_rule = _css_rule(css, ".stat-card")
+    stat_value_rule = _css_rule(css, ".stat-value")
+    assert "flex-direction: row;" in stat_card_rule
+    assert "align-items: center;" in stat_card_rule
+    assert "justify-content: space-between;" in stat_card_rule
+    assert "font-size: 24px;" in stat_value_rule
+
+    _run(f"""
+const assert = require("node:assert/strict");
+const context = {{window: {{}}, console, URL}};
+vm.runInNewContext({_load_helpers_body()}, context);
+vm.runInNewContext({_load_app_body()}, context);
+const LWA = context.window.LWA;
+let root;
+let nextSnap = null;
+const reply = data => ({{
+  ok: true,
+  status: 200,
+  headers: {{ get: k => k.toLowerCase().indexOf("api-version") >= 0 ? "1" : null }},
+  json: async () => data,
+}});
+LWA.createManagerApp({{createApp: r => {{root = r; return {{}};}}}}, {{
+  fetch: async path => reply(path === "/api/visibility" ? nextSnap : {{ok: true}}),
+}});
+
+// P2：支持区展示仍可写实例的公网残留风险，并与只读记录去重
+{{
+  const s = Object.assign(root.data(), root.methods);
+  s.visibility.outletEnabled = false;
+  s.visibility.snapshot = {{
+    ok: true, model: "visibility-v1", gateway: {{ restricted: true }},
+    outlet: {{ enabled: false }},
+    instances: {{
+      writable_risk: {{
+        instanceId: "writable_risk", instanceIdentity: "id-w", managed: true, orphan: false,
+        writable: true, identityState: "active", status: "residual_public", statusLabel: "公网残留",
+        possiblyPublic: true, reason: "旧端口 42000 仍在监听",
+        authorized: {{ private: [], public: null }}, recommendedUrls: [],
+      }},
+      readonly_risk: {{
+        instanceId: "readonly_risk", instanceIdentity: "id-r", managed: false, orphan: true,
+        writable: false, identityState: "deleted", status: "residual_public", statusLabel: "已删除",
+        possiblyPublic: true, reason: "孤儿残留",
+        authorized: {{ private: [], public: null }}, recommendedUrls: [],
+      }},
+    }},
+  }};
+  Object.defineProperty(s, "visibilityPublicRisks", {{
+    get: () => root.computed.visibilityPublicRisks.call(s),
+  }});
+  const writableRisks = root.computed.visibilityWritablePublicRisks.call(s);
+  assert.strictEqual(JSON.stringify(writableRisks.map(i => i.instanceId)), JSON.stringify(["writable_risk"]));
+  // BUG-1541：同名旧身份仅进入只读区，不能遮住当前身份或与 Object 原型同名的实例。
+  const instances = s.visibility.snapshot.instances;
+  instances.readonly_risk.instanceId = "writable_risk";
+  instances.constructor = {{ ...instances.writable_risk, instanceId: "constructor", instanceIdentity: "id-c" }};
+  const writable = root.computed.visibilityWritablePublicRisks.call(s);
+  assert.deepStrictEqual(Array.from(writable, i => i.instanceIdentity), ["id-w", "id-c"]);
+  assert.deepStrictEqual(Array.from(s.visibilitySupportEntries(), e => e.inst.instanceIdentity), ["id-r"]);
+  assert.ok(root.template.includes("data-support-public-risks"));
+  assert.ok(root.template.includes("visibilityWritablePublicRisks"));
+}}
+
+// P2：loadVisibility 更新 outletEnabled 后再刷新详情地址（列表与详情一致）
+async function testOutletDetailSync() {{
+  const s = Object.assign(root.data(), root.methods);
+  const row = {{
+    id: "showcase", name: "展示站", status: "running",
+    visibilityPrivateScopes: [], visibilityPrivateUrls: {{}}, localhostUrl: "",
+  }};
+  s.instances = [row];
+  s.addressMode = "public";
+  s.visibility.outletEnabled = false;
+  s._detailData = {{ instance: row, manifest: {{}} }};
+  nextSnap = {{
+    ok: true, model: "visibility-v1", workspaceRevision: 2,
+    management: {{ scope: "local", networks: [] }},
+    applicationDefault: {{ private: [] }},
+    outlet: {{ enabled: true }},
+    gateway: {{ restricted: false }},
+    instances: {{
+      showcase: {{
+        instanceId: "showcase", instanceIdentity: "id-s", managed: true, orphan: false,
+        writable: true, identityState: "active", status: "effective",
+        possiblyPublic: false, reason: "",
+        authorized: {{ private: [], public: {{ mode: "direct", listenHost: "203.0.113.1", listenPort: 8080 }} }},
+        recommendedUrls: [{{ kind: "public-direct", url: "http://203.0.113.1:8080/" }}],
+      }},
+    }},
+  }};
+  await s.loadVisibility();
+  assert.equal(s.visibility.outletEnabled, true);
+  const rowState = s.visibilityRowOptions("showcase", row).address.public;
+  assert.equal(rowState.state, "ready");
+  assert.ok(s.drawer.body.includes('href="http://203.0.113.1:8080/"'), s.drawer.body);
+  assert.ok(!s.drawer.body.includes("出口已停用"), s.drawer.body);
+}}
+
+// P2：旧工作区在 stale / apiVersionError / apiContractError 时不得回退旧模型主机名替换或显示旧版只读
+{{
+  const s = Object.assign(root.data(), root.methods);
+  const legacyRow = {{
+    id: "old", name: "旧站", status: "running",
+    lanUrl: "http://192.168.1.10:18000/", routeUrl: "http://192.168.1.10:18000/old/",
+    localhostUrl: "http://127.0.0.1:18000/",
+  }};
+  s.instances = [legacyRow];
+  s.visibility.snapshot = {{ ok: true, model: "legacy", instances: {{}} }};
+  // 正常有效时走 legacy
+  assert.equal(s.visibilityAddressFor(legacyRow, "tailscale").state, "legacy");
+  assert.equal(s.visibilityRowBadges(legacyRow, null)[0].label, "旧版只读");
+  for (const flag of ["stale", "apiVersionError", "apiContractError"]) {{
+    s.visibility.stale = flag === "stale";
+    s.visibility.apiVersionError = flag === "apiVersionError" ? "版本不兼容" : "";
+    s.visibility.apiContractError = flag === "apiContractError" ? "契约不兼容" : "";
+    const addr = s.visibilityAddressFor(legacyRow, "tailscale");
+    assert.equal(addr.state, "unknown", flag + " 应返回 unknown");
+    const html = LWA.urlHtml(legacyRow, "tailscale", "100.64.0.1", addr);
+    assert.ok(!html.includes("100.64.0.1") && !html.includes("href="), flag + ": " + html);
+    assert.equal(s.visibilityRowBadges(legacyRow, null)[0].label, "待核实", flag + " 徽章应待核实");
+  }}
+}}
+
+// P3：tbodyHtml 直接传行对象给 visibilityRowOptions，避免 O(n²) 扫描 this.instances
+{{
+  const s = Object.assign(root.data(), root.methods);
+  const N = 200;
+  const rawRows = [];
+  const instMap = {{}};
+  for (let i = 0; i < N; i++) {{
+    const id = "app-" + i;
+    rawRows.push({{
+      id, name: id, status: "running", kind: "static", runtime: "shared-static",
+      servingMode: "shared-static", stack: [], redundant: false,
+      visibilityPrivateScopes: ["lan"],
+      visibilityPrivateUrls: {{ lan: "http://192.168.1.10:8443/" + id + "/" }},
+      localhostUrl: "http://127.0.0.1:" + (18000 + i) + "/",
+    }});
+    instMap[id] = {{
+      instanceId: id, instanceIdentity: "id-" + i, managed: true, orphan: false,
+      writable: true, identityState: "active", status: "effective",
+      authorized: {{ private: ["lan"], public: null }},
+      recommendedUrls: [{{ kind: "private-lan", url: "http://192.168.1.10:8443/" + id + "/" }}],
+    }};
+  }}
+  let reads = 0;
+  const tracked = new Proxy(rawRows, {{
+    get(target, prop, receiver) {{
+      if (typeof prop === "string" && /^\\d+$/.test(prop)) reads++;
+      return Reflect.get(target, prop, receiver);
+    }},
+  }});
+  s.instances = tracked;
+  s.filteredInstances = rawRows;
+  s.compactTable = false;
+  s.visibility.snapshot = {{
+    ok: true, model: "visibility-v1", gateway: {{ restricted: false }},
+    outlet: {{ enabled: false }}, instances: instMap,
+  }};
+  const html = root.computed.tbodyHtml.call(s);
+  assert.equal((html.match(/<tr\\b/g) || []).length, N);
+  assert.equal(reads, 0, "tbodyHtml 不应逐行回扫 this.instances，实际索引读取次数=" + reads);
+}}
+
+testOutletDetailSync().catch(e => {{console.error(e);process.exitCode=1;}});
+""")
+
+
+def test_open_visibility_risks_clears_instance_drafts_and_invalidates_inflight_preview() -> None:
+    """BUG-1542：实例弹窗内跳转「风险与恢复」须清理原实例草稿/预览并作废在途预览请求。"""
+    _run(f"""
+const assert = require("node:assert/strict");
+const context = {{window: {{}}, console, URL}};
+vm.runInNewContext({_load_helpers_body()}, context);
+vm.runInNewContext({_load_app_body()}, context);
+const LWA = context.window.LWA;
+let root;
+let resolvePublicPreview, resolveRevokePreview, resolvePrivatePreview;
+const reply = data => ({{
+  ok: true,
+  status: 200,
+  headers: {{ get: k => k.toLowerCase().indexOf("api-version") >= 0 ? "1" : null }},
+  json: async () => data,
+}});
+LWA.createManagerApp({{createApp: r => {{root = r; return {{}};}}}}, {{
+  fetch: async path => {{
+    if (path.endsWith("/preview")) {{
+      if (resolvePublicPreview === "pending") {{
+        return new Promise(r => {{ resolvePublicPreview = r; }});
+      }}
+      if (resolvePrivatePreview === "pending") {{
+        return new Promise(r => {{ resolvePrivatePreview = r; }});
+      }}
+    }}
+    if (path.endsWith("/revoke")) {{
+      return new Promise(r => {{ resolveRevokePreview = r; }});
+    }}
+    return reply({{ok: true}});
+  }},
+}});
+const s = Object.assign(root.data(), root.methods);
+s.$refs = {{}};
+s.$nextTick = fn => fn();
+const snap = {{
+  ok: true, model: "visibility-v1", workspaceRevision: 1,
+  management: {{ scope: "local", networks: [] }},
+  applicationDefault: {{ private: ["lan"] }},
+  outlet: {{ enabled: true }},
+  gateway: {{ restricted: false }},
+  instances: {{
+    demo: {{
+      instanceId: "demo", instanceIdentity: "id-demo", managed: true, orphan: false,
+      writable: true, identityState: "active", status: "residual_public",
+      possiblyPublic: true, reason: "旧监听残留",
+      authorized: {{ private: ["lan"], public: null }},
+      lanNetworks: ["192.168.1.0/24"],
+      recommendedUrls: [],
+    }},
+  }},
+}};
+s.instances = [{{ id: "demo", visibilityPrivateScopes: ["lan"], visibilityPrivateUrls: {{}} }}];
+s.visibility.snapshot = snap;
+s.visibility.outletEnabled = true;
+
+async function run() {{
+  // 1. 公网弹窗：已有预览 + 表单草稿 + 在途预览/撤回预览，跳转「风险与恢复」后必须全部清理并作废在途请求
+  s.openVisibilityDialog("public", "demo");
+  s.visibility.instanceMode.demo = "direct";
+  s.visibility.instanceHost.demo = "203.0.113.10";
+  s.visibility.instancePort.demo = 41000;
+  s.visibility.instanceAddressFamily.demo = "ipv4";
+  s.visibility.instancePreview.demo = {{ confirmationDigest: "DIGEST-OLD", changed: true, mode: "direct" }};
+  s.visibility.preflight.demo = {{ allPassed: true, checks: [] }};
+  s.visibility.revokePreview.demo = {{ confirmationDigest: "REVOKE-OLD", changed: false }};
+  s.visibility.instanceError.demo = "旧报错";
+  const seqPubBefore = (s.visibility.readSeq && s.visibility.readSeq["public:demo"]) || 0;
+  const seqPreBefore = (s.visibility.readSeq && s.visibility.readSeq["preflight:demo"]) || 0;
+  const seqRevBefore = (s.visibility.readSeq && s.visibility.readSeq["revoke:demo"]) || 0;
+
+  // 发起在途公网预览与撤回预览，跳转后再让它们返回
+  resolvePublicPreview = "pending";
+  const inflightPub = s.visibilityPreviewInstance("demo");
+  const inflightRev = s.visibilityPreviewRevoke("demo");
+
+  s.openVisibilityRisks();
+  assert.equal(s.visibilityDialog.kind, "workspace");
+  assert.equal(s.visibility.instancePreview.demo, null);
+  assert.equal(s.visibility.preflight.demo, null);
+  assert.equal(s.visibility.revokePreview.demo, null);
+  assert.equal(s.visibility.instanceError.demo, "");
+  assert.equal(s.visibility.instanceMode.demo, "");
+  assert.equal(s.visibility.instanceHost.demo, "");
+  assert.equal(s.visibility.instancePort.demo, "");
+  assert.equal(s.visibility.instanceAddressFamily.demo, "");
+  assert.ok((s.visibility.readSeq["public:demo"] || 0) > seqPubBefore);
+  assert.ok((s.visibility.readSeq["preflight:demo"] || 0) > seqPreBefore);
+  assert.ok((s.visibility.readSeq["revoke:demo"] || 0) > seqRevBefore);
+
+  // 迟到的在途响应不得把旧预览写回状态
+  resolvePublicPreview(reply({{ ok: true, confirmation_digest: "DIGEST-LATE", changed: true, mode: "direct" }}));
+  resolveRevokePreview(reply({{ ok: true, confirmation_digest: "REVOKE-LATE", changed: true }}));
+  await Promise.all([inflightPub, inflightRev]);
+  assert.equal(s.visibility.instancePreview.demo, null, "迟到公网预览不得写回");
+  assert.equal(s.visibility.revokePreview.demo, null, "迟到撤回预览不得写回");
+
+  // 关闭工作区弹窗再重开公网弹窗：无旧预览、表单保持复位
+  s.closeVisibilityDialog();
+  s.openVisibilityDialog("public", "demo");
+  assert.equal(s.visibility.instancePreview.demo, null);
+  assert.equal(s.visibility.instanceMode.demo, "");
+  s.closeVisibilityDialog();
+
+  // 2. 私网弹窗：跳转「风险与恢复」同样清理私网草稿/预览并作废在途私网预览
+  s.openVisibilityDialog("private", "demo");
+  s.visibilityToggleInstancePrivate("demo", "tailscale", true);
+  s.visibility.instanceLanNetworks.demo = "10.0.0.0/8";
+  s.visibility.instancePrivatePreview.demo = {{ confirmationDigest: "PRIV-OLD", changed: true }};
+  s.visibility.instancePrivateError.demo = "私网旧错";
+  resolvePublicPreview = null;
+  resolvePrivatePreview = "pending";
+  const seqPrivBefore = s.visibility.readSeq["private:demo"] || 0;
+  const inflightPriv = s.visibilityPreviewInstancePrivate("demo");
+
+  s.openVisibilityRisks();
+  assert.equal(s.visibilityDialog.kind, "workspace");
+  assert.equal(s.visibility.instancePrivatePreview.demo, null);
+  assert.equal(s.visibility.instancePrivateError.demo, "");
+  assert.equal(s.visibility.instancePrivate.demo, undefined);
+  assert.equal(s.visibility.instanceLanNetworks.demo, "192.168.1.0/24");
+  assert.ok((s.visibility.readSeq["private:demo"] || 0) > seqPrivBefore);
+
+  resolvePrivatePreview(reply({{ ok: true, confirmation_digest: "PRIV-LATE", changed: true }}));
+  await inflightPriv;
+  assert.equal(s.visibility.instancePrivatePreview.demo, null, "迟到私网预览不得写回");
 }}
 run().catch(e => {{console.error(e);process.exitCode=1;}});
 """)

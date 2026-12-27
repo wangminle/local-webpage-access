@@ -378,13 +378,13 @@
     }
     if (state === "pending") {
       if (address.reason === "residual_public") {
+        var residualDetail = opts.titleReason ? "（" + opts.titleReason + "）" : "";
         return {
           text: "可能仍公开",
-          title: opts.readOnly
-            ? "旧公网入口尚未确认清理，请在「网络设置」的「风险与恢复」中核实"
-            : address.outletEnabled
-              ? "旧公网入口尚未确认清理，请在本行「公网发布」中预览撤回公网"
-              : "旧公网入口尚未确认清理，请使用本行「撤回公网」",
+          title:
+            "公网授权已撤销，但旧端口或监听可能仍在运行（撤回预览无配置变更）；" +
+            "请核实旧监听已关闭，并在右上角「网络设置 → 风险与恢复」中查看恢复或保留释放指引" +
+            residualDetail,
         };
       }
       if (address.reason === "outlet_disabled") {

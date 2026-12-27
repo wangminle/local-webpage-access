@@ -1118,6 +1118,13 @@
               (!enabled && (inst.possiblyPublic || (inst.authorized && inst.authorized.public)));
           });
         },
+        visibilityWritablePublicRisks: function () {
+          var self = this;
+          // 与 visibilitySupportEntries 按可写性互斥分组。同名的旧身份和新实例各有风险。
+          return this.visibilityPublicRisks.filter(function (inst) {
+            return self.visibilityIsWritableInstance(inst);
+          });
+        },
         counts: function () {
           return (this.stats && this.stats.counts) || {};
         },
@@ -1227,7 +1234,7 @@
             return '<tr class="empty-row"><td colspan="' + colspan + '">没有匹配的实例</td></tr>';
           }
           return rows.map(function (i) {
-            var options = self.visibilityRowOptions(i.id);
+            var options = self.visibilityRowOptions(i.id, i);
             options.compact = compact;
             return LWA.rowHtml(i, self.pageviewMap, self.addressMode,
               (self.networkContext || {}).selectedIp, options);
@@ -1260,11 +1267,6 @@
           var v = this.visibility || {};
           var snap = v.snapshot;
           var legacyRow = !row || !Array.isArray(row.visibilityPrivateScopes);
-          if (snap && snap.model === "legacy") {
-            if (mode === "public") return { state: "legacy_no_public" };
-            if (row && legacyRow) return { state: "legacy", legacy: true };
-            return { state: "unknown", loading: false };
-          }
           if (!snap) {
             return {
               state: "unknown",
@@ -1275,6 +1277,11 @@
             return { state: "unknown", loading: false };
           }
           if (v.refreshingDrafts) return { state: "unknown", loading: true };
+          if (snap.model === "legacy") {
+            if (mode === "public") return { state: "legacy_no_public" };
+            if (row && legacyRow) return { state: "legacy", legacy: true };
+            return { state: "unknown", loading: false };
+          }
           if (snap.model !== "visibility-v1") return { state: "unknown", loading: false };
           if (legacyRow) {
             // 新模型工作区缺少实例字段：不得退回旧版主机名替换。
@@ -1341,10 +1348,13 @@
           var possibly = (inst.possiblyPublic && inst.status !== "effective") ||
             (!v.outletEnabled && authorizedPublic);
           if (possibly) {
+            var riskTitle = authorizedPublic
+              ? "公网入口清理或核实尚未完成，请撤回公网或刷新状态"
+              : "公网授权已撤销，但旧端口或监听可能仍在运行；请核实旧监听并在右上角「网络设置 → 风险与恢复」中处理";
             badges.push({
               label: "可能仍公开",
               tone: "risk",
-              title: "公网入口清理或核实尚未完成，请撤回或刷新状态" + suffix,
+              title: riskTitle + suffix,
             });
           }
           return badges;
@@ -1353,18 +1363,22 @@
           var v = this.visibility || {};
           var snap = v.snapshot;
           if (!row) return [];
-          if (snap && snap.model === "legacy") {
-            return [{ label: "旧版只读", tone: "muted", title: "旧工作区仅支持查看，需迁移后启用逐实例授权" }];
-          }
           if (initialVisibilityLoading(v)) {
             return [{ label: "读取中", tone: "muted", title: "正在读取可见范围" }];
           }
-          var valid = snap && !v.stale && !v.apiVersionError && !v.apiContractError && !v.refreshingDrafts &&
-            snap.model === "visibility-v1";
-          if (!valid) {
+          var fresh = snap && !v.stale && !v.apiVersionError && !v.apiContractError && !v.refreshingDrafts;
+          if (!fresh) {
             var staleInst = this.visibilityInstanceById(row.id);
             return [{ label: "待核实", tone: "muted", title: "可见范围状态待核实，请在右上角「网络设置」中刷新" }]
               .concat(this.visibilityRiskBadges(staleInst, true));
+          }
+          if (snap.model === "legacy") {
+            return [{ label: "旧版只读", tone: "muted", title: "旧工作区仅支持查看，需迁移后启用逐实例授权" }];
+          }
+          if (snap.model !== "visibility-v1") {
+            var unknownInst = this.visibilityInstanceById(row.id);
+            return [{ label: "待核实", tone: "muted", title: "可见范围状态待核实，请在右上角「网络设置」中刷新" }]
+              .concat(this.visibilityRiskBadges(unknownInst, true));
           }
           if (!Array.isArray(row.visibilityPrivateScopes)) {
             return [{ label: "待核实", tone: "muted", title: "新模型工作区缺少实例可见范围字段，等待刷新核实" }];
@@ -1428,13 +1442,16 @@
           }
           return badges;
         },
-        visibilityRowOptions: function (id) {
+        visibilityRowOptions: function (idOrRow, rowArg) {
           var v = this.visibility;
+          var row = rowArg || (idOrRow && typeof idOrRow === "object" ? idOrRow : null);
+          var id = row ? row.id : idOrRow;
           var inst = this.visibilityInstanceById(id);
-          var row = null;
-          var list = this.instances || [];
-          for (var i = 0; i < list.length; i++) {
-            if (list[i] && list[i].id === id) { row = list[i]; break; }
+          if (!row && id !== undefined && id !== null) {
+            var list = this.instances || [];
+            for (var i = 0; i < list.length; i++) {
+              if (list[i] && list[i].id === id) { row = list[i]; break; }
+            }
           }
           var reason = this.visibilityBlockMessage();
           if (!v.snapshot) reason = reason || "可见范围待核实，请在网络设置中刷新状态";
@@ -1486,7 +1503,32 @@
             }
           });
         },
+        clearVisibilityDialogDrafts: function (dialog) {
+          if (!dialog) return;
+          if (dialog.kind === "workspace") {
+            this.visibilityCancelManagement();
+            this.visibilityCancelDefaults();
+            this.visibilityCancelOutlet();
+            this.visibility.support.recoverConfirmed = false;
+            this.visibility.support.releaseConfirmed = emptyVisMap();
+          } else if (dialog.kind === "private") {
+            this.visibilityCancelInstancePrivate(dialog.id);
+          } else {
+            this.visibilityCancelInstancePublic(dialog.id);
+            this.visibilityCancelRevoke(dialog.id);
+          }
+        },
         openVisibilityRisks: function (event) {
+          if (this.visibilityWritePending()) return;
+          if (this.visibilityDialog) {
+            if (this.visibilityDialog.kind !== "workspace") {
+              var prev = this.visibilityDialog;
+              this.clearVisibilityDialogDrafts(prev);
+              this.visibilityDialog = { kind: "workspace", id: null, identity: null };
+            }
+            this.focusVisibilitySupport();
+            return;
+          }
           this._focusVisibilitySupport = true;
           this.openVisibilityDialog("workspace", null, event);
         },
@@ -1566,18 +1608,7 @@
           this._visOpener = null;
           if (this.$refs.visibilityPanel) this.$refs.visibilityPanel.close();
           this.visibilityDialog = null;
-          if (dialog.kind === "workspace") {
-            this.visibilityCancelManagement();
-            this.visibilityCancelDefaults();
-            this.visibilityCancelOutlet();
-            this.visibility.support.recoverConfirmed = false;
-            this.visibility.support.releaseConfirmed = emptyVisMap();
-          } else if (dialog.kind === "private") {
-            this.visibilityCancelInstancePrivate(dialog.id);
-          } else {
-            this.visibilityCancelInstancePublic(dialog.id);
-            this.visibilityCancelRevoke(dialog.id);
-          }
+          this.clearVisibilityDialogDrafts(dialog);
           this.restoreVisibilityFocus(opener);
         },
         visibilityUseDefaults: function (instanceId) {
@@ -1666,6 +1697,7 @@
               if (poll && !self.visibility.stale &&
                   sameJson(visibilityPolicyKey(data), visibilityPolicyKey(self.visibility.snapshot))) {
                 self.visibility.snapshot = data;
+                self.visibility.outletEnabled = !!(data.outlet && data.outlet.enabled);
                 self.refreshDetailAddressMode();
                 return data;
               }
@@ -1676,7 +1708,6 @@
               // 后台轮询只允许清除它自己触发的加载契约错误，不能静默解除
               // 由预览/写入接口不兼容触发的阻断。
               clearContractError(self, poll ? "load" : undefined);
-              self.refreshDetailAddressMode();
               var revision = data.workspaceRevision;
               if (revision === undefined || revision === null) revision = data.visibilityRevision;
               if (revision === undefined || revision === null) revision = data.revision;
@@ -1706,6 +1737,7 @@
                 self.visibility.defaults["private"] = (data.applicationDefault["private"] || []).slice();
               }
               self.visibility.outletEnabled = !!(data.outlet && data.outlet.enabled);
+              self.refreshDetailAddressMode();
               var instances = data.instances;
               Object.keys(instances).forEach(function (id) {
                 if (!hasOwn(instances, id)) return;
@@ -5010,6 +5042,10 @@
     `      <p><strong>只读/不可写实例（{{ visibilitySupportEntries().length }}）</strong></p>`,
     `      <ul><li v-for="entry in visibilitySupportEntries()" :key="'support-' + entry.key" :data-support-instance="entry.key"><strong>{{ entry.inst.instanceId || entry.key }}</strong> <span class="cell-muted">{{ entry.inst.statusLabel || entry.inst.status || "状态未知" }}</span>；身份状态：{{ entry.inst.identityState || "未受管" }}<span v-if="entry.inst.orphan">（孤儿只读记录）</span>；{{ entry.inst.reason || "" }}<span v-if="entry.inst.possiblyPublic" class="visibility-public-risk">（可能仍公开）</span></li></ul>`,
     `    </div>`,
+    `    <div class="visibility-support-row" v-if="visibilityWritablePublicRisks.length" data-support-public-risks>`,
+    `      <p><strong>公网残留/未核实风险实例（{{ visibilityWritablePublicRisks.length }}）</strong></p>`,
+    `      <ul><li v-for="inst in visibilityWritablePublicRisks" :key="'pubrisk-' + inst.instanceId" :data-support-public-risk="inst.instanceId"><strong>{{ inst.instanceId }}</strong> <span class="cell-muted">{{ inst.statusLabel || inst.status || "状态未知" }}</span>；{{ (inst.authorized && inst.authorized.public) ? "仍持有公网绑定（可在实例行撤回公网或停用出口）" : "公网授权已撤销，旧监听清理尚未核实（无需重复撤回配置，请核实旧监听关闭并结合下方受保护恢复/保留释放处理）" }}<span v-if="inst.reason">；{{ inst.reason }}</span><span class="visibility-public-risk">（可能仍公开）</span></li></ul>`,
+    `    </div>`,
     `    <div class="visibility-support-row" data-support-operator-row>`,
     `      <label>操作人/复核人 <input type="text" v-model="visibility.support.operator" data-support-operator :disabled="visibilityActionsBlocked()" aria-label="操作人或复核人" :aria-invalid="!!visibility.support.error" aria-describedby="vis-support-error" placeholder="必填：执行复核/恢复/释放的操作人" /></label>`,
     `      <label>原因/备注 <input type="text" v-model="visibility.support.reason" data-support-reason :disabled="visibilityActionsBlocked()" aria-label="原因或备注" :aria-invalid="!!visibility.support.error" aria-describedby="vis-support-error" placeholder="必填：恢复/释放原因或复核备注" /></label>`,
@@ -5106,15 +5142,15 @@
     '      <button class="btn btn-sm btn-danger" type="button" :disabled="!visibility.revokePreview[inst.instanceId] || !!(visibility.revokePreview[inst.instanceId] && (visibility.revokePreview[inst.instanceId].blocked || visibility.revokePreview[inst.instanceId].changed === false)) || visibility.instanceRevokeSubmitting[inst.instanceId] || visibilityGatewayRestricted() || visibilityActionsBlocked()" @click="visibilityApplyRevoke(inst.instanceId)">确认只撤回公网</button>',
     '      <button class="btn btn-sm btn-ghost" type="button" v-if="visibility.revokePreview[inst.instanceId]" @click="visibilityCancelRevoke(inst.instanceId)">取消预览</button>',
     '      </div>',
-    '      <div class="visibility-preview" v-if="visibility.revokePreview[inst.instanceId]" data-revoke-preview>',
-    '        <p>撤回预览：当前公网绑定：{{ visibilityPublicBindingText(inst) }}；已变更：{{ visibility.revokePreview[inst.instanceId].changed === false ? "否（当前未公开公网，无需撤回）" : "是" }}；确认摘要：<code class="visibility-digest">{{ visibility.revokePreview[inst.instanceId].confirmation_digest || visibility.revokePreview[inst.instanceId].confirmationDigest }}</code></p>',
+      '      <div class="visibility-preview" v-if="visibility.revokePreview[inst.instanceId]" data-revoke-preview>',
+    '        <p>撤回预览：当前公网绑定：{{ visibilityPublicBindingText(inst) }}；已变更：{{ visibility.revokePreview[inst.instanceId].changed === false ? (inst.possiblyPublic ? "否（公网授权已撤销，无需重复撤回配置；旧监听清理尚未核实，请核实监听并在风险与恢复区处理）" : "否（当前未公开公网，无需撤回）") : "是" }}；确认摘要：<code class="visibility-digest">{{ visibility.revokePreview[inst.instanceId].confirmation_digest || visibility.revokePreview[inst.instanceId].confirmationDigest }}</code></p>',
     '        <p v-if="visibility.revokePreview[inst.instanceId].blocked" class="visibility-public-risk">阻塞原因：{{ (visibility.revokePreview[inst.instanceId].blocked_reasons || visibility.revokePreview[inst.instanceId].blockedReasons || []).join("；") || "当前撤回被阻止" }}</p>',
     '        <p v-if="(visibility.revokePreview[inst.instanceId].removed || []).length">将撤销入口：{{ visibilityEntryList(visibility.revokePreview[inst.instanceId].removed) }}</p>',
     '        <p>撤回公网后保留既有私网授权；旧端口/别名进入保留用于清理核实。</p>',
     '      </div>',
     '      <p class="detail-hint" v-if="visibilityLoopbackOrigin(inst.instanceId)" data-loopback-guide>回源地址（仅回环，不是互联网链接）：<code>{{ visibilityLoopbackOrigin(inst.instanceId) }}</code> <button class="btn btn-sm" type="button" @click="visibilityCopyLoopback(inst.instanceId)">复制回源地址</button></p>',
     '      <p class="path-alias-error" role="alert" aria-live="polite" tabindex="-1" :id="\'vis-public-error-\' + inst.instanceId" :data-vis-error="\'instance-public:\' + inst.instanceId" v-if="visibility.instanceError[inst.instanceId]">{{ visibility.instanceError[inst.instanceId] }} <button class="btn btn-sm btn-ghost" type="button" @click="visibilityReloadAll">刷新状态并重试</button></p>',
-    '      <p class="visibility-public-risk" v-if="inst.possiblyPublic && inst.status !== \'effective\'" role="alert">可能仍公开：{{ inst.reason || "公网入口清理尚未核实，请重试撤回或刷新状态" }}</p>',
+    '      <p class="visibility-public-risk" v-if="inst.possiblyPublic && inst.status !== \'effective\'" role="alert">可能仍公开：{{ inst.reason || ((inst.authorized && inst.authorized.public) ? "公网入口清理尚未核实，请重试撤回或刷新状态" : "公网授权已撤销但旧监听清理尚未核实，请核实旧监听并在「风险与恢复」中处理") }} <button v-if="!(inst.authorized && inst.authorized.public)" class="btn btn-sm" type="button" data-open-risks-from-instance @click="openVisibilityRisks($event)">前往风险与恢复</button></p>',
     '    </div>',
     '  </fieldset>',
     '  </template>',
