@@ -5,6 +5,7 @@ from __future__ import annotations
 from local_webpage_access.version_requirements import (
     MIN_CADDY_VERSION,
     MIN_DOCKER_VERSION,
+    RECOMMENDED_CADDY_VERSION,
     parse_version_string,
     version_ge,
 )
@@ -22,6 +23,9 @@ def test_version_ge_and_gt() -> None:
     assert version_ge("2.11.3", MIN_CADDY_VERSION)
     assert not version_ge("2.9.9", MIN_CADDY_VERSION)
     assert version_ge("2.10.0", MIN_CADDY_VERSION)
+    assert version_ge(RECOMMENDED_CADDY_VERSION, MIN_CADDY_VERSION)
+    assert version_ge("2.11.9", RECOMMENDED_CADDY_VERSION)
+    assert not version_ge("2.11.8", RECOMMENDED_CADDY_VERSION)
     assert version_ge("2.40.3", "2.40.2")
     assert not version_ge("2.39.9", "2.40.2")
     assert version_ge("5.2.0", "5.2.0")

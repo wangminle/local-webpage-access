@@ -996,14 +996,24 @@ def build_and_host_frontend(
                 instance_id=instance_id,
             )
         # sync_dir 只有完整复制并切换成功才算产物替换；失败时旧版本仍在服务。
-        sync_dir(dist, public_dir)
+        # P1 试点：仅构建产物可按配置生成/清理预压缩侧车，校验通过后整批切换。
+        precompress = bool(getattr(config, "staticPrecompress", False))
+        sync_dir(dist, public_dir, precompress=precompress)
         content_sync_started = True
         _record_stage(workspace, registry, instance_id, "sync_done")
         registry.finish_build(build_id, status="success")
         registry.add_event(instance_id, "build", f"构建成功，产物来自 {dist.name}/")
 
         # 9-10. 启用网关 + 健康检查（WBS-11.09/10；enable 内部重载网关配置）
-        manifest = _enable_static(workspace, config, registry, instance_id, manifest, public_dir)
+        manifest = _enable_static(
+            workspace,
+            config,
+            registry,
+            instance_id,
+            manifest,
+            public_dir,
+            precompressed=precompress,
+        )
         _record_stage(workspace, registry, instance_id, "gateway_reload_done")
         manifest.status = Status.RUNNING
         manifest.desiredState = DesiredState.RUNNING
@@ -3517,6 +3527,8 @@ def _enable_static(
     instance_id: str,
     manifest: InstanceManifest,
     public_dir: Path,
+    *,
+    precompressed: bool = False,
 ) -> InstanceManifest:
     """分配端口、启用网关、更新 manifest 的 static/network 字段。"""
     gateway = StaticGateway(workspace, config)
@@ -3543,7 +3555,12 @@ def _enable_static(
     spa_fallback = bool(manifest.entry.build)
     try:
         gateway.enable(
-            instance_id, host_port, public_dir, alias=path_alias, spa_fallback=spa_fallback
+            instance_id,
+            host_port,
+            public_dir,
+            alias=path_alias,
+            spa_fallback=spa_fallback,
+            precompressed=precompressed,
         )
     except Exception:
         # 网关启用失败：仅释放本轮新分配的端口，避免连续失败耗尽端口池（BUG-016）。
@@ -3561,6 +3578,7 @@ def _enable_static(
         hostPort=host_port,
         gatewayConfigPath=str(gateway.site_config_path(instance_id)),
         enabled=True,
+        precompressed=bool(precompressed),
     )
     # BUG-422：防御性一致化派生路径（含 gatewayConfigPath / appPath）
     _refresh_manifest_workspace_paths(workspace, manifest)
@@ -3718,8 +3736,13 @@ def sync_dir(
     dst: Path,
     *,
     skip: set[str] | None = None,
+    precompress: bool = False,
 ) -> None:
-    """先完整复制到临时目录，再切换；失败时保留原 dst。"""
+    """先完整复制到临时目录，再切换；失败时保留原 dst。
+
+    ``precompress=True`` 仅用于 LWA 控制的构建产物：在 staging 目录生成/清理
+    压缩侧车并解压校验一致后，才随目录一起原子替换。
+    """
     from uuid import uuid4
 
     skip = skip or set()
@@ -3731,6 +3754,10 @@ def sync_dir(
             if item.name in skip:
                 continue
             _copy_item(item, staging / item.name)
+        if precompress:
+            from local_webpage_access.static_precompress import precompress_directory
+
+            precompress_directory(staging)
         _replace_path(staging, dst)
     finally:
         if staging.exists():

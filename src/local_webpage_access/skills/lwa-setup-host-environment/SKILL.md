@@ -104,7 +104,7 @@ uv venv --seed --python 3.13 .venv   # --python 钉住版本；--seed 必带，�
 | fastapi / uvicorn | ≥ 0.138.0 / ≥ 0.45.0 | 始终（`pip install -e .`） |
 | Docker | ≥ 29.0.0 | 容器实例 |
 | Docker Compose | ≥ 2.40.2，推荐 ≥ 5.2.0（[docker/compose](https://github.com/docker/compose)） | 容器实例 |
-| Caddy | ≥ 2.10.0 | **路径别名 / 统一入口 / 浏览量（page 级，Caddy access log）** 的硬依赖：需 `staticGateway=caddy`、Caddy 在 PATH。切换后端用 **`lwa gateway switch caddy`**（勿只手改 YAML）；master 未起时再 `lwa gateway on`。仅临时预览、不用别名时，**default** 档缺失会降级 `builtin`（每实例独立 hostPort；`lwa alias set` 会被 IMP-022 拦截）。**Full** 档要求 Caddy 严格可用，不静默降级 |
+| Caddy | ≥ 2.10.0（建议 ≥ 2.11.9） | **路径别名 / 统一入口 / 浏览量（page 级，Caddy access log）** 的硬依赖：需 `staticGateway=caddy`、Caddy 在 PATH。切换后端用 **`lwa gateway switch caddy`**（勿只手改 YAML）；master 未起时再 `lwa gateway on`。仅临时预览、不用别名时，**default** 档缺失会降级 `builtin`（每实例独立 hostPort；`lwa alias set` 会被 IMP-022 拦截）。**Full** 档要求 Caddy 严格可用，不静默降级 |
 | Node.js | ≥ 24（推荐） | 前端 SPA 构建 |
 
 ## 处理流程

@@ -774,6 +774,63 @@ def test_host_static_site_config_has_no_spa_fallback(
     stop_instance(workspace, config, registry, "plain")
 
 
+def test_build_and_host_frontend_precompress_opt_in(
+    workspace: Workspace, registry: Registry, config: Config, monkeypatch
+) -> None:
+    """P1 试点：仅显式开启 staticPrecompress 时构建产物生成侧车并启用预压缩。"""
+    _seed_frontend_instance(workspace, registry, "spa")
+    config.staticPrecompress = True
+
+    def fake_run(cmd, *, cwd, log_path, **kw):
+        if "build" in cmd:
+            dist = Path(cwd) / "dist"
+            dist.mkdir(exist_ok=True)
+            (dist / "index.html").write_text("<html>built</html>" * 50)
+            (dist / "app.js").write_text("console.log('hello');" * 100)
+            (dist / "logo.png").write_bytes(b"PNGDATA" * 20)
+        return _subprocess_completed(0)
+
+    monkeypatch.setattr("local_webpage_access.hosting.run_command", fake_run)
+
+    manifest = build_and_host_frontend(workspace, config, registry, "spa")
+    public = workspace.app_public("spa")
+    assert (public / "index.html.gz").is_file()
+    assert (public / "index.html.zst").is_file()
+    assert (public / "app.js.gz").is_file()
+    assert not (public / "logo.png.gz").exists()
+    assert manifest.static is not None
+    assert manifest.static.precompressed is True
+    from local_webpage_access.static_gateway import StaticGateway
+
+    site_conf = StaticGateway(workspace, config).site_config_path("spa")
+    content = site_conf.read_text(encoding="utf-8")
+    assert "precompressed br zstd gzip" in content
+
+    stop_instance(workspace, config, registry, "spa")
+
+
+def test_host_static_never_precompresses_user_directory(
+    workspace: Workspace, registry: Registry, config: Config
+) -> None:
+    """用户可编辑的纯静态目录即使全局开关为开也不生成预压缩侧车。"""
+    _seed_static_instance(workspace, registry, "plain")
+    config.staticPrecompress = True
+
+    manifest = host_static(workspace, config, registry, "plain")
+    public = workspace.app_public("plain")
+    assert (public / "index.html").is_file()
+    assert not list(public.rglob("*.gz"))
+    assert not list(public.rglob("*.zst"))
+    assert not list(public.rglob("*.br"))
+    assert manifest.static is not None
+    assert manifest.static.precompressed is False
+    from local_webpage_access.static_gateway import StaticGateway
+
+    site_conf = StaticGateway(workspace, config).site_config_path("plain")
+    assert "precompressed" not in site_conf.read_text(encoding="utf-8")
+    stop_instance(workspace, config, registry, "plain")
+
+
 def test_build_and_host_frontend_resolves_corepack_install(
     workspace: Workspace, registry: Registry, config: Config, monkeypatch
 ) -> None:

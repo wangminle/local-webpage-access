@@ -138,6 +138,8 @@ class StaticConfig(BaseModel):
     gatewayConfigPath: str | None = None
     hostPort: int | None = None
     enabled: bool = True
+    # P1 试点：前端构建产物是否生成并启用预压缩侧车文件（用户静态目录恒为 false）。
+    precompressed: bool = False
 
 
 class ContainerConfig(BaseModel):

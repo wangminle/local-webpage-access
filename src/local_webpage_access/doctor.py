@@ -20,10 +20,12 @@
 from __future__ import annotations
 
 import contextlib
+import fnmatch
 import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -32,6 +34,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
+from local_webpage_access.caddy_runtime import (
+    metadata_matches_binary,
+    read_caddy_runtime,
+)
 from local_webpage_access.config import Config
 from local_webpage_access.logging import get_logger
 from local_webpage_access.paths import Workspace
@@ -43,6 +49,7 @@ from local_webpage_access.version_requirements import (
     MIN_DOCKER_VERSION,
     MIN_FASTAPI_VERSION,
     MIN_UVICORN_VERSION,
+    RECOMMENDED_CADDY_VERSION,
     RECOMMENDED_COMPOSE_VERSION,
     installed_package_version,
     version_ge,
@@ -645,6 +652,49 @@ def check_node_toolchain(runner: SubprocessRunner = _default_runner) -> CheckRes
     )
 
 
+def _running_caddy_binary(workspace_root: Path | None) -> tuple[int, str] | None:
+    """只读解析本工作区 run/caddy.pid 指向的存活进程及其可执行文件路径。"""
+    if workspace_root is None:
+        return None
+    pid_path = Path(workspace_root) / "run" / "caddy.pid"
+    try:
+        pid = int(pid_path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+    if pid <= 0 or not _pid_alive_local(pid):
+        return None
+    executable: str | None = None
+    if sys.platform.startswith("linux"):
+        try:
+            executable = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            executable = None
+    if not executable:
+        from local_webpage_access.daemon import read_pid_cmdline
+
+        cmdline = read_pid_cmdline(pid)
+        if cmdline:
+            try:
+                parts = shlex.split(cmdline)
+            except ValueError:
+                parts = cmdline.split()
+            if parts:
+                executable = parts[0]
+    if not executable:
+        return None
+    if not os.path.isabs(executable):
+        resolved = shutil.which(executable)
+        if not resolved:
+            return None
+        executable = resolved
+    return pid, executable
+
+
+def _caddy_version_line(result: subprocess.CompletedProcess[str]) -> str:
+    lines = ((result.stdout or "") + (result.stderr or "")).strip().splitlines()
+    return lines[0] if lines else ""
+
+
 def check_caddy(
     config: Config,
     runner: SubprocessRunner = _default_runner,
@@ -671,7 +721,7 @@ def check_caddy(
                 "配置 staticGateway=caddy 但启动被阻断："
                 + (decision.blocked_reason or "未找到 caddy"),
                 suggestion=(
-                    f"安装 Caddy ≥ {MIN_CADDY_VERSION} 并加入 PATH"
+                    f"安装 Caddy ≥ {RECOMMENDED_CADDY_VERSION}（最低兼容 ≥ {MIN_CADDY_VERSION}）并加入 PATH"
                     + ("；" + "；".join(decision.steps) if decision.steps else "")
                     + "；不会把可见范围网关降级为 builtin 对外提供入口"
                 ),
@@ -682,7 +732,7 @@ def check_caddy(
             "配置 staticGateway=caddy 但未找到 caddy；仅可用受限本机 builtin 预览，"
             "别名/远程/内部 HTTPS 不可用",
             suggestion=(
-                f"安装 Caddy ≥ {MIN_CADDY_VERSION} 并加入 PATH；"
+                f"安装 Caddy ≥ {RECOMMENDED_CADDY_VERSION}（最低兼容 ≥ {MIN_CADDY_VERSION}）并加入 PATH；"
                 + ("；".join(decision.steps) if decision.steps else "")
             ),
         )
@@ -696,8 +746,7 @@ def check_caddy(
             detail=stderr[:200] or None,
             suggestion=f"确认 caddy 可执行且版本 ≥ {MIN_CADDY_VERSION}",
         )
-    version_line = ((result.stdout or "") + (result.stderr or "")).strip().splitlines()
-    version = version_line[0] if version_line else ""
+    version = _caddy_version_line(result)
     if not version_ge(version, MIN_CADDY_VERSION):
         if not version.strip():
             # 评审-组5：空版本原产出"Caddy  不满足…"双空格消息
@@ -711,12 +760,85 @@ def check_caddy(
             "caddy",
             STATUS_FAIL,
             f"Caddy {version.strip()} 不满足最低要求 ≥ {MIN_CADDY_VERSION}",
-            suggestion=f"升级 Caddy 至 ≥ {MIN_CADDY_VERSION}",
+            suggestion=f"升级 Caddy 至 ≥ {RECOMMENDED_CADDY_VERSION}（最低兼容 {MIN_CADDY_VERSION}）",
+        )
+    warnings: list[str] = []
+    if not version_ge(version, RECOMMENDED_CADDY_VERSION):
+        warnings.append(
+            f"低于建议安全版本 ≥ {RECOMMENDED_CADDY_VERSION}（最低兼容 ≥ {MIN_CADDY_VERSION}）"
+        )
+    running = _running_caddy_binary(workspace_root)
+    path_binary = shutil.which("caddy")
+    if running is not None:
+        pid, running_binary = running
+        deleted_marker = " (deleted)"
+        deleted = running_binary.endswith(deleted_marker)
+        probe_path = (
+            running_binary[: -len(deleted_marker)] if deleted else running_binary
+        )
+        same_path = False
+        if path_binary and not deleted:
+            with contextlib.suppress(OSError):
+                same_path = os.path.realpath(probe_path) == os.path.realpath(path_binary)
+        if path_binary and not deleted and not same_path:
+            warnings.append(
+                f"实际运行二进制与 PATH 不一致（pid {pid}: {running_binary}；PATH: {path_binary}）"
+            )
+        running_version: str | None = None
+        if deleted:
+            warnings.append(
+                f"实际运行 Caddy 二进制已被删除或替换（pid {pid}: {running_binary}）；需受控重启后复检"
+            )
+        elif same_path:
+            metadata = read_caddy_runtime(workspace_root) if workspace_root is not None else None
+            if metadata is None:
+                warnings.append(
+                    f"缺少运行中 Caddy（pid {pid}）二进制指纹记录，无法确认实际运行版本；请受控重启后复检"
+                )
+            elif metadata_matches_binary(metadata, probe_path):
+                running_version = version
+            else:
+                warnings.append(
+                    f"磁盘 Caddy 二进制已在进程启动后变化（pid {pid}），运行中可能仍为旧版本；需受控重启"
+                )
+        else:
+            metadata = read_caddy_runtime(workspace_root) if workspace_root is not None else None
+            if metadata is not None and not metadata_matches_binary(metadata, probe_path):
+                warnings.append(
+                    f"实际运行 Caddy 二进制与启动记录不一致（pid {pid}），运行版本无法确认；请受控重启"
+                )
+            try:
+                probe = runner([probe_path, "version"])
+            except OSError as exc:
+                warnings.append(f"无法读取实际运行 Caddy（pid {pid}）版本：{exc}")
+            else:
+                if probe.returncode == 0:
+                    running_version = _caddy_version_line(probe)
+                else:
+                    warnings.append(f"无法读取实际运行 Caddy（pid {pid}）版本")
+        if running_version:
+            if not version_ge(running_version, MIN_CADDY_VERSION):
+                warnings.append(
+                    f"实际运行 Caddy {running_version.strip()} 低于最低要求 ≥ {MIN_CADDY_VERSION}"
+                )
+            elif not version_ge(running_version, RECOMMENDED_CADDY_VERSION):
+                warnings.append(
+                    f"实际运行 Caddy {running_version.strip()} 低于建议安全版本 ≥ {RECOMMENDED_CADDY_VERSION}"
+                )
+    if warnings:
+        return CheckResult(
+            "caddy",
+            STATUS_WARN,
+            f"Caddy {version.strip()} 可用但需升级/核对：" + "；".join(warnings),
+            suggestion=(
+                f"升级 Caddy 至 ≥ {RECOMMENDED_CADDY_VERSION}，在维护窗口受控重启后"
+                "核对 PATH 与实际运行二进制；普通 reload 不会替换运行中的二进制"
+            ),
         )
     return CheckResult(
         "caddy",
         STATUS_OK,
-        f"Caddy 可用（{version.strip()}，≥ {MIN_CADDY_VERSION}）",
+        f"Caddy 可用（{version.strip()}，最低 {MIN_CADDY_VERSION} / 建议 {RECOMMENDED_CADDY_VERSION}）",
     )
 
 
@@ -891,6 +1013,97 @@ def check_static_gateway(ws: Workspace) -> CheckResult:
     return CheckResult("static_gateway", STATUS_OK, f"静态网关目录就绪（{ws.static_gateway}）")
 
 
+_CADDY_IMPORT = re.compile(r'^\s*import[ \t]+(`[^`]*`|"(?:[^"\\]|\\.)*"|\S+)', re.MULTILINE)
+
+
+def _imported_log_fragments(ws: Workspace, source: Path, text: str) -> set[Path]:
+    """只匹配受管目录的配置片段，不按自定义 import 读取工作区外的文件。"""
+    paths: set[Path] = set()
+    for match in _CADDY_IMPORT.finditer(text):
+        token = match[1]
+        if token.startswith("`"):
+            token = token[1:-1]
+        elif token.startswith('"'):
+            token = token[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        target = Path(os.path.abspath(source.parent / token))
+        for folder in (ws.static_sites, ws.static_aliases):
+            if target.parent != folder.absolute():
+                continue
+            if not any(char in target.name for char in "*?["):
+                if target.suffix == ".conf" and target.is_file():
+                    paths.add(folder / target.name)
+            else:
+                paths.update(
+                    path for path in folder.glob("*.conf")
+                    if fnmatch.fnmatch(path.name, target.name)
+                )
+    return paths
+
+
+def check_caddy_log_redaction(ws: Workspace, config: Config | None = None) -> CheckResult:
+    """BUG-1593/1594/1596：检出旧模型残留或自定义的未脱敏 Caddy 日志配置。"""
+    if config is not None and getattr(config, "staticGateway", None) not in (None, "caddy"):
+        return CheckResult(
+            "caddy_log_redaction",
+            STATUS_SKIP,
+            f"staticGateway={config.staticGateway}，跳过 Caddy 日志脱敏巡检",
+        )
+    from local_webpage_access.caddy_logging import (
+        has_redacted_global_log,
+        has_unredacted_log_config,
+    )
+    from local_webpage_access.visibility_runtime import uses_visibility_model
+
+    issues: list[str] = []
+    main = ws.static_gateway / "Caddyfile"
+    main_text = ""
+    if main.is_file():
+        try:
+            main_text = main.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            issues.append(f"{main}: 无法读取主配置，无法核实日志脱敏")
+        if main_text.strip():
+            if not has_redacted_global_log(main_text):
+                issues.append(
+                    f"{main}: 缺少全局 log default 脱敏过滤（错误日志可能泄露查询令牌/请求头）"
+                )
+            if has_unredacted_log_config(main_text):
+                issues.append(f"{main}: 存在未脱敏的 log 块或 format json")
+    # BUG-1604：旧模型冷启动会重新组装全部片段，新模型只检查实际引用的片段。
+    new_model = uses_visibility_model(config)
+    if new_model:
+        pending = _imported_log_fragments(ws, main, main_text)
+    else:
+        pending = {p for folder in (ws.static_sites, ws.static_aliases) for p in folder.glob("*.conf")}
+    seen: set[Path] = set()
+    while pending:
+        path = pending.pop()
+        seen.add(path)
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            issues.append(f"{path}: 无法读取片段，无法核实日志脱敏")
+            continue
+        if has_unredacted_log_config(text):
+            issues.append(f"{path}: 存在未脱敏的 log 块或 format json")
+        if new_model:
+            pending.update(_imported_log_fragments(ws, path, text) - seen)
+    if issues:
+        return CheckResult(
+            "caddy_log_redaction",
+            STATUS_WARN,
+            f"发现 {len(issues)} 处 Caddy 日志配置未脱敏或无法核实",
+            detail="\n".join(sorted(issues)),
+            suggestion="执行 `lwa gateway on` 触发旧模型站点日志配置迁移/重新生成，"
+            "随后重载网关；自定义模板会自动补齐脱敏 format，也可按提示重新启用实例",
+        )
+    return CheckResult(
+        "caddy_log_redaction",
+        STATUS_OK,
+        "未发现未脱敏的 Caddy 日志配置",
+    )
+
+
 def _pid_alive_local(pid: int) -> bool:
     """跨平台 pid 存活探测（不依赖 psutil）。
 
@@ -989,14 +1202,14 @@ def check_caddy_health(
                 STATUS_FAIL,
                 "Caddy 缺失，网关启动被阻断："
                 + (decision.blocked_reason or "未找到 caddy"),
-                suggestion=f"安装 Caddy ≥ {MIN_CADDY_VERSION} 并加入 PATH 后执行 lwa gateway on",
+                suggestion=f"安装 Caddy ≥ {RECOMMENDED_CADDY_VERSION}（最低兼容 ≥ {MIN_CADDY_VERSION}）并加入 PATH 后执行 lwa gateway on",
             )
         return CheckResult(
             "caddy_health",
             STATUS_WARN,
             "配置 staticGateway=caddy 但未找到 caddy；仅可用受限本机 builtin 预览，"
             "不会开启别名/远程/内部 HTTPS",
-            suggestion=f"安装 Caddy ≥ {MIN_CADDY_VERSION} 并加入 PATH 后执行 lwa gateway on",
+            suggestion=f"安装 Caddy ≥ {RECOMMENDED_CADDY_VERSION}（最低兼容 ≥ {MIN_CADDY_VERSION}）并加入 PATH 后执行 lwa gateway on",
         )
     gateway = StaticGateway(ws, config)
 
@@ -3318,6 +3531,7 @@ def run_doctor(
             check_port_pool(config, port_in_use=port_in_use, allocated_ports=allocated_ports),
             check_registry(ws),
             check_static_gateway(ws),
+            check_caddy_log_redaction(ws, config),
             # IMP-060：自有服务运行态（FAIL 级）+ 重启韧性（WARN 级）
             check_service_runtime_state(ws, config),
             check_service_version_drift(ws, config),
@@ -4043,6 +4257,7 @@ __all__ = [
     "check_service_version_drift",
     "check_restart_resilience",
     "check_caddy_health",
+    "check_caddy_log_redaction",
     "check_workspace_path_consistency",
     "check_lan_url_stale",
     "check_wsl_lan_exposure",

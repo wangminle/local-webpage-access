@@ -20,6 +20,7 @@ from local_webpage_access.doctor import (
     check_docker_compose,
     check_caddy,
     check_caddy_health,
+    check_caddy_log_redaction,
     check_lan_url_stale,
     check_wsl_lan_exposure,
     check_backend_handoff,
@@ -61,7 +62,8 @@ from local_webpage_access.host_bootstrap import resolve_profile
 from local_webpage_access.host_bootstrap import run_full_bootstrap
 from local_webpage_access.host_bootstrap import should_offer_docker_install
 from local_webpage_access.host_bootstrap import maybe_offer_docker_install
-from local_webpage_access.version_requirements import MIN_CADDY_VERSION
+from local_webpage_access.caddy_runtime import save_caddy_runtime, snapshot_caddy_runtime
+from local_webpage_access.version_requirements import MIN_CADDY_VERSION, RECOMMENDED_CADDY_VERSION
 from local_webpage_access.version_requirements import MIN_COMPOSE_VERSION
 from local_webpage_access.version_requirements import MIN_DOCKER_VERSION
 import os
@@ -298,9 +300,169 @@ def test_check_caddy_required_and_ok(env, monkeypatch) -> None:
     _ws, config, _reg = env
     config.staticGateway = "caddy"
     monkeypatch.setattr("local_webpage_access.doctor.shutil.which", lambda _: "/usr/bin/caddy")
-    runner = _runner_from_map({("caddy", "version"): _proc(0, stdout="v2.10.0\n")})
+    runner = _runner_from_map(
+        {("caddy", "version"): _proc(0, stdout=f"v{RECOMMENDED_CADDY_VERSION}\n")}
+    )
     r = check_caddy(config, runner=runner)
     assert r.status == STATUS_OK
+    assert RECOMMENDED_CADDY_VERSION in r.message
+
+
+def test_check_caddy_old_compatible_version_warns(env, monkeypatch) -> None:
+    _ws, config, _reg = env
+    config.staticGateway = "caddy"
+    monkeypatch.setattr("local_webpage_access.doctor.shutil.which", lambda _: "/usr/bin/caddy")
+    runner = _runner_from_map({("caddy", "version"): _proc(0, stdout="v2.10.0\n")})
+    r = check_caddy(config, runner=runner)
+    assert r.status == STATUS_WARN
+    assert "建议安全版本" in r.message
+    assert RECOMMENDED_CADDY_VERSION in r.message
+
+
+def test_check_caddy_running_binary_mismatch_warns(env, monkeypatch) -> None:
+    _ws, config, _reg = env
+    config.staticGateway = "caddy"
+    monkeypatch.setattr(
+        "local_webpage_access.doctor.shutil.which", lambda _: "/usr/local/bin/caddy"
+    )
+    monkeypatch.setattr("local_webpage_access.doctor._pid_alive_local", lambda _pid: True)
+    monkeypatch.setattr(
+        "local_webpage_access.daemon.read_pid_cmdline",
+        lambda _pid: "/opt/old-caddy/caddy run --config /tmp/Caddyfile",
+    )
+    pid_path = _ws.root / "run" / "caddy.pid"
+    pid_path.parent.mkdir(parents=True, exist_ok=True)
+    pid_path.write_text("4242\n", encoding="utf-8")
+    runner = _runner_from_map(
+        {
+            ("caddy", "version"): _proc(0, stdout=f"v{RECOMMENDED_CADDY_VERSION}\n"),
+            ("/opt/old-caddy/caddy", "version"): _proc(0, stdout="v2.10.0\n"),
+        }
+    )
+    r = check_caddy(config, runner=runner, workspace_root=_ws.root)
+    assert r.status == STATUS_WARN
+    assert "实际运行二进制与 PATH 不一致" in r.message
+    assert "实际运行 Caddy v2.10.0 低于建议安全版本" in r.message
+
+
+def test_check_caddy_running_matches_path_ok(env, monkeypatch, tmp_path) -> None:
+    _ws, config, _reg = env
+    config.staticGateway = "caddy"
+    bin_path = tmp_path / "caddy"
+    bin_path.write_bytes(b"fake-caddy-binary")
+    monkeypatch.setattr("local_webpage_access.doctor.shutil.which", lambda _: str(bin_path))
+    monkeypatch.setattr("local_webpage_access.doctor._pid_alive_local", lambda _pid: True)
+    monkeypatch.setattr(
+        "local_webpage_access.daemon.read_pid_cmdline",
+        lambda _pid: f"{bin_path} run --config /tmp/Caddyfile",
+    )
+    pid_path = _ws.root / "run" / "caddy.pid"
+    pid_path.parent.mkdir(parents=True, exist_ok=True)
+    pid_path.write_text("4242\n", encoding="utf-8")
+    metadata = snapshot_caddy_runtime(str(bin_path))
+    assert metadata is not None
+    save_caddy_runtime(_ws.root, metadata)
+    runner = _runner_from_map(
+        {("caddy", "version"): _proc(0, stdout=f"v{RECOMMENDED_CADDY_VERSION}\n")}
+    )
+    r = check_caddy(config, runner=runner, workspace_root=_ws.root)
+    assert r.status == STATUS_OK
+
+
+def test_check_caddy_running_same_path_without_metadata_warns(
+    env, monkeypatch, tmp_path
+) -> None:
+    """BUG-1595/1599：同路径无法确认运行版本时不得误报 OK。"""
+    _ws, config, _reg = env
+    config.staticGateway = "caddy"
+    bin_path = tmp_path / "caddy"
+    bin_path.write_bytes(b"fake-caddy-binary")
+    monkeypatch.setattr("local_webpage_access.doctor.shutil.which", lambda _: str(bin_path))
+    monkeypatch.setattr("local_webpage_access.doctor._pid_alive_local", lambda _pid: True)
+    monkeypatch.setattr(
+        "local_webpage_access.daemon.read_pid_cmdline",
+        lambda _pid: f"{bin_path} run --config /tmp/Caddyfile",
+    )
+    pid_path = _ws.root / "run" / "caddy.pid"
+    pid_path.parent.mkdir(parents=True, exist_ok=True)
+    pid_path.write_text("4242\n", encoding="utf-8")
+    runner = _runner_from_map(
+        {("caddy", "version"): _proc(0, stdout=f"v{RECOMMENDED_CADDY_VERSION}\n")}
+    )
+    r = check_caddy(config, runner=runner, workspace_root=_ws.root)
+    assert r.status == STATUS_WARN
+    assert "缺少运行中 Caddy" in r.message
+
+
+def test_check_caddy_running_same_path_binary_replaced_warns(
+    env, monkeypatch, tmp_path
+) -> None:
+    """BUG-1595/1599：同路径原地覆盖升级后，运行中旧进程不能复用磁盘新版本 OK。"""
+    _ws, config, _reg = env
+    config.staticGateway = "caddy"
+    bin_path = tmp_path / "caddy"
+    bin_path.write_bytes(b"old-bin-content")
+    monkeypatch.setattr("local_webpage_access.doctor.shutil.which", lambda _: str(bin_path))
+    monkeypatch.setattr("local_webpage_access.doctor._pid_alive_local", lambda _pid: True)
+    monkeypatch.setattr(
+        "local_webpage_access.daemon.read_pid_cmdline",
+        lambda _pid: f"{bin_path} run --config /tmp/Caddyfile",
+    )
+    pid_path = _ws.root / "run" / "caddy.pid"
+    pid_path.parent.mkdir(parents=True, exist_ok=True)
+    pid_path.write_text("4242\n", encoding="utf-8")
+    metadata = snapshot_caddy_runtime(str(bin_path))
+    assert metadata is not None
+    save_caddy_runtime(_ws.root, metadata)
+    # 模拟原地覆盖：inode 可能不变，但内容大小/修改时间变化。
+    bin_path.write_bytes(b"new-bin-content-longer")
+    runner = _runner_from_map(
+        {("caddy", "version"): _proc(0, stdout=f"v{RECOMMENDED_CADDY_VERSION}\n")}
+    )
+    r = check_caddy(config, runner=runner, workspace_root=_ws.root)
+    assert r.status == STATUS_WARN
+    assert "磁盘 Caddy 二进制已在进程启动后变化" in r.message
+
+
+def test_check_caddy_deleted_running_binary_warns(env, monkeypatch) -> None:
+    """BUG-1599：Linux /proc/pid/exe 返回 (deleted) 时不得崩溃或误报 OK。"""
+    _ws, config, _reg = env
+    config.staticGateway = "caddy"
+    monkeypatch.setattr(
+        "local_webpage_access.doctor.shutil.which", lambda _: "/usr/local/bin/caddy"
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.doctor._running_caddy_binary",
+        lambda _root: (4242, "/usr/local/bin/caddy (deleted)"),
+    )
+    runner = _runner_from_map(
+        {("caddy", "version"): _proc(0, stdout=f"v{RECOMMENDED_CADDY_VERSION}\n")}
+    )
+    r = check_caddy(config, runner=runner, workspace_root=_ws.root)
+    assert r.status == STATUS_WARN
+    assert "已被删除或替换" in r.message
+
+
+def test_check_caddy_probe_oserror_warns_instead_of_crash(env, monkeypatch) -> None:
+    """BUG-1599：自定义 runner 抛 FileNotFoundError 时必须转为 WARN。"""
+    _ws, config, _reg = env
+    config.staticGateway = "caddy"
+    monkeypatch.setattr(
+        "local_webpage_access.doctor.shutil.which", lambda _: "/usr/local/bin/caddy"
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.doctor._running_caddy_binary",
+        lambda _root: (4242, "/opt/removed/caddy"),
+    )
+
+    def runner(cmd, **_kwargs):
+        if cmd == ["caddy", "version"]:
+            return _proc(0, stdout=f"v{RECOMMENDED_CADDY_VERSION}\n")
+        raise FileNotFoundError("removed caddy binary")
+
+    r = check_caddy(config, runner=runner, workspace_root=_ws.root)
+    assert r.status == STATUS_WARN
+    assert "无法读取实际运行 Caddy" in r.message
 
 
 def test_check_caddy_missing_warns_and_falls_back(env, monkeypatch) -> None:
@@ -545,6 +707,79 @@ def test_check_static_gateway_missing(tmp_path: Path) -> None:
     # 不创建目录
     r = check_static_gateway(ws)
     assert r.status == STATUS_WARN
+
+
+def test_check_caddy_log_redaction_warns_on_legacy_site_and_passes_after_fix(
+    tmp_path: Path,
+) -> None:
+    from local_webpage_access.caddy_logging import (
+        redact_legacy_format_json,
+        render_global_log_options,
+    )
+    from local_webpage_access.config import Config
+
+    ws = Workspace(tmp_path / "ws")
+    (ws.static_gateway / "sites").mkdir(parents=True, exist_ok=True)
+    config = Config()
+    main = ws.static_gateway / "Caddyfile"
+    main.write_text(
+        "{\n" + render_global_log_options() + "\n}\n",
+        encoding="utf-8",
+    )
+    site = ws.static_sites / "demo.conf"
+    legacy = (
+        ":18001 {\n\troot * `/tmp/public`\n\tfile_server\n"
+        "\tlog {\n\t\tformat json\n\t}\n}\n"
+    )
+    site.write_text(legacy, encoding="utf-8")
+
+    warned = check_caddy_log_redaction(ws, config)
+    assert warned.status == STATUS_WARN
+    assert "demo.conf" in (warned.detail or "")
+
+    site.write_text(redact_legacy_format_json(legacy), encoding="utf-8")
+    fixed = check_caddy_log_redaction(ws, config)
+    assert fixed.status == STATUS_OK
+
+    main.write_text("{\n\tadmin off\n}\n", encoding="utf-8")
+    missing = check_caddy_log_redaction(ws, config)
+    assert missing.status == STATUS_WARN
+    assert "log default" in (missing.detail or "")
+
+
+def test_check_caddy_log_redaction_ignores_unloaded_sites_in_visibility_model(
+    tmp_path: Path,
+) -> None:
+    """BUG-1604：可见范围新模型下未加载的残留 sites/*.conf 不应引发长期告警。"""
+    from local_webpage_access.caddy_logging import render_global_log_options
+    from local_webpage_access.config import Config
+
+    ws = Workspace(tmp_path / "ws")
+    (ws.static_gateway / "sites").mkdir(parents=True, exist_ok=True)
+    config = Config.model_validate({"staticGateway": "caddy", "visibility": {}})
+    main = ws.static_gateway / "Caddyfile"
+    main.write_text(
+        "{\n" + render_global_log_options() + "\n}\n",
+        encoding="utf-8",
+    )
+    legacy_site = ws.static_sites / "legacy.conf"
+    legacy_site.write_text(
+        ":18001 {\n\troot * `/tmp/public`\n\tfile_server\n\tlog {\n\t\tformat json\n\t}\n}\n",
+        encoding="utf-8",
+    )
+
+    # 主 Caddyfile 无 import：未加载的旧片段不误报 WARN。
+    res = check_caddy_log_redaction(ws, config)
+    assert res.status == STATUS_OK
+
+    # 若主 Caddyfile 显式 import 片段：仍必须检出未脱敏配置。
+    main.write_text(
+        "{\n" + render_global_log_options() + "\n}\nimport sites/*.conf\n",
+        encoding="utf-8",
+    )
+    imported = check_caddy_log_redaction(ws, config)
+    assert imported.status == STATUS_WARN
+    assert "legacy.conf" in (imported.detail or "")
 
 
 # ---- WBS-26.08 磁盘空间 ----------------------------------------------------
@@ -2883,7 +3118,18 @@ def test_detect_compose_and_caddy(monkeypatch) -> None:
         return _proc__host_bootstrap(127)
 
     assert detect_docker_compose(runner=runner).status == "ok"
-    assert detect_caddy(runner=runner).status == "ok"
+    caddy_state = detect_caddy(runner=runner)
+    assert caddy_state.status == "ok"
+    assert caddy_state.recommended is False
+
+
+def test_detect_caddy_recommended(monkeypatch) -> None:
+    monkeypatch.setattr("local_webpage_access.host_bootstrap.shutil.which", lambda _: "/bin/caddy")
+    state = detect_caddy(
+        runner=lambda args: _proc__host_bootstrap(0, f"v{RECOMMENDED_CADDY_VERSION}\n")
+    )
+    assert state.status == "ok"
+    assert state.recommended is True
 
 
 def test_plan_full_install_lists_missing(monkeypatch) -> None:
@@ -3730,6 +3976,28 @@ def test_caddy_scripts_exist() -> None:
         text = path.read_text(encoding="utf-8")
         assert "set -euo pipefail" in text
         assert MIN_CADDY_VERSION in text
+        assert RECOMMENDED_CADDY_VERSION in text
+        assert "verify_modules" in text
+
+    linux_text = (_SCRIPTS / "install-caddy-linux.sh").read_text(encoding="utf-8")
+    assert "tr '[:upper:]' '[:lower:]'" in linux_text
+    assert "expected_sha" in linux_text
+
+
+def test_caddy_linux_github_fallback_verifies_builtin_sha256() -> None:
+    """BUG-1597：GitHub 回退默认强制校验内置官方 2.11.9 摘要。"""
+    text = (_SCRIPTS / "install-caddy-linux.sh").read_text(encoding="utf-8")
+    assert "default_caddy_tarball_sha256" in text
+    assert "2.11.9:amd64" in text
+    assert "2.11.9:arm64" in text
+    assert "2.11.9:armv7" in text
+    assert "5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb" in text
+    assert "5e377cff994fc9362a6fcf695c53f226cfca3a3ef85bd3a3687cf252d6310165" in text
+    assert "8c191dd2688c30dbe19793a0a3f532ede64547c5a70a47eebf7d8ab43a4d7514" in text
+    assert 'if [[ -n "${LWA_CADDY_TARBALL_SHA256:-}" ]]' in text
+    assert "未内置 Caddy" in text
+    macos_text = (_SCRIPTS / "install-caddy-macos.sh").read_text(encoding="utf-8")
+    assert "不固定为 2.11.9" in macos_text
 
 
 def test_caddy_linux_guards_against_ubuntu_old_package() -> None:
@@ -4905,3 +5173,36 @@ def test_linux_plan_runs_script_after_sudo_ok(
     assert len(sudo_calls) == 1
     assert len(script_calls) == 1
     assert result.ok is False
+
+
+def test_visibility_log_redaction_follows_imported_fragments_only(tmp_path: Path) -> None:
+    """BUG-1604：新模型忽略不再加载的旧文件，仍检查主文件及实际引用。"""
+    from local_webpage_access.caddy_logging import render_global_log_options
+    from local_webpage_access.config import Config
+
+    ws = Workspace(tmp_path / "ws with spaces")
+    for folder in (ws.static_sites, ws.static_aliases):
+        folder.mkdir(parents=True, exist_ok=True)
+    config = Config(visibility={})
+    main = ws.static_gateway / "Caddyfile"
+    base = "{\n" + render_global_log_options() + "\n}\n"
+    legacy = ":18000 {\n\tlog {\n\t\tformat json\n\t}\n}\n"
+    stale = ws.static_sites / "stale.conf"
+    active = ws.static_aliases / "active.conf"
+    stale.write_text(legacy, encoding="utf-8")
+    active.write_text(legacy, encoding="utf-8")
+    main.write_text(base + "# import sites/*.conf\n", encoding="utf-8")
+    assert check_caddy_log_redaction(ws, config).status == STATUS_OK
+    assert stale.read_text(encoding="utf-8") == legacy
+    for ref in (f"`{active.as_posix()}`", '"aliases/*.conf" # active'):
+        main.write_text(base + f"import {ref}\n", encoding="utf-8")
+        result = check_caddy_log_redaction(ws, config)
+        assert result.status == STATUS_WARN
+        assert "active.conf" in result.detail and "stale.conf" not in result.detail
+    active.write_text("import ../sites/stale.conf\n", encoding="utf-8")
+    result = check_caddy_log_redaction(ws, config)
+    assert result.status == STATUS_WARN and "stale.conf" in result.detail
+    main.write_text(base + legacy, encoding="utf-8")
+    result = check_caddy_log_redaction(ws, config)
+    assert result.status == STATUS_WARN
+    assert "Caddyfile" in result.detail and "stale.conf" not in result.detail

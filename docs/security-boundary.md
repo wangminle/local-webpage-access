@@ -109,7 +109,7 @@
   （仅 CLI 终端打印）。查看管理页运行日志用 `lwa manager logs`。
 * 轮换：删除 `run/manager-token.json` 后 `lwa manager off && lwa manager on`（旧 token 立即失效）。
 * API 传 token 支持 `Authorization: Bearer`、`X-LWA-Token`，以及 `?token=` 查询参数
-  （管理页新标签等）；**查询参数会进入浏览器历史 / Referer / 反代 access log**，属有意保留的便利通道，日常优先用 Header。详见 [管理页鉴权](manager-page.md#鉴权)。
+  （管理页新标签等）；**查询参数会进入浏览器历史 / Referer / 应用与外部代理日志**，属有意保留的便利通道，日常优先用 Header。V0.11.6 起，LWA 生成的 Caddy 访问日志、全局错误日志与重定向 `Location` 统一脱敏删除查询参数 `token`、请求头 `X-Lwa-Token`、`Referer` 与响应头 `Location`；旧模型残留站点片段由冷启动迁移并由 `lwa doctor` 告警，但不会追溯清理历史轮转文件、既有错误日志、应用自身日志或外部代理日志。详见 [管理页鉴权](manager-page.md#鉴权)。
 * **回环写请求鉴权（BUG-1363 收紧，原 BUG-295 同源放行已取消）**：本机 `GET`/`HEAD`/`OPTIONS` 仍可免 token；本机任何写请求（POST/PATCH/DELETE/…）都必须携带有效管理 token（`Authorization: Bearer` 或 `X-LWA-Token`），不再信任可伪造的 `Origin`/`Sec-Fetch-Site`，缺失/无效返回 403 `csrf_forbidden`；Agent 凭据不能调用管理写接口。
 * **DNS rebinding Host 校验（BUG-576）**：loopback 免鉴权判定 = 客户端地址为回环 **且** Host 头主机名属于 `127.0.0.1` / `localhost` / `::1`；攻击者域名解析到 127.0.0.1 时浏览器虽视为同源，也无法借免 token 路径发起写操作（缺 Host 头的非浏览器客户端放行）。
 * **WSL NAT 回环身份不可信（BUG-980）**：Windows portproxy → `127.0.0.1` 的回环转发会丢失真实来源，peer/Host/XFF/Origin 均不能证明本机身份。WSL NAT（或网络模式探测失败，fail-closed）时回环免 token 豁免整体停用——所有 `/api/*` 须有效 token，`/api/health` 的 `workspaceRoot` 凭 token 解锁（CLI 归属探测自动携带工作区 token）；`pick-directory` 等本机专属能力在该模式下不可用。Agent M1 通道（`/api/agent/v1/*`、`lwa mcp`）消费同一信任状态：不可信时整体 `permission_denied`，有效 token 不解锁（BUG-983）——M1 没有「仅凭 token」的远程通道。信任判定在 manager 启动时以单条 `wslinfo --networking-mode` 轻量探测完成并施加短超时（BUG-982），探测失败即 fail-closed，不以完整网络诊断阻塞启动。WSL mirrored 与非 WSL 平台维持既有豁免。
@@ -190,6 +190,7 @@ defaultResourceLimits:
 - **网关门禁**：`builtin` 仅本机回环静态预览，不支持别名/内部 HTTPS/远程与公网专用入口；工作区 Caddy 使用独立配置、管理地址与进程归属检查，失败不会重载或停止其他工作区/外部 Caddy。冷启动按当前授权重建路由并同步清单/apply state；编译失败时拒绝启动而不是以空路由静默上线。
 - **职责分工表**：LWA 负责工作区策略、实例身份/授权、资源保留、工作区 Caddy 渲染/reload/归属与自身监听诊断；操作系统/Docker 负责实际端口绑定、网络命名空间与权限；外部代理/隧道、DNS、公网证书、路由器端口映射与主机防火墙由运维负责，LWA 不检测、不托管、不宣称外部可达。
 - **入口用途表**：`managerPort`（管理回环后端，新装 `17800`）仅本机；`managerTlsPort`（新装 `17943`）仅管理面远程 HTTPS；`staticGatewayPort`/`gatewayTlsPort`（新装默认 `17880` 分享/`17843` HTTPS）为共享别名/受限私网入口；HTTP 分享端口仅在显式授权的实例路径上监听，未授权时关闭且不作为授权来源；公网 `direct`/`loopback` 使用每实例独立专用网关端口；实例 `hostPort` 池（新装 `18000`～`18999`，共 1000 个；旧工作区保留原池直到显式迁移）为应用后端回环端口；Caddy admin 端口仅本机控制面。改端口号不改变用途，旧模型全量明文入口不会被推导为逐实例分享许可。
+- **访问/错误日志脱敏与静态预压缩（V0.11.6）**：所有 LWA 生成的 Caddy 访问日志与全局默认日志按共享过滤器删除查询 `token`、`X-Lwa-Token`、`Referer` 与响应 `Location`，并保留 JSON 结构与轮转；全局 `log default` 覆盖 `http.log.error.*`，旧模型残留 `sites/*.conf` 在冷启动迁移并由 `lwa doctor` 巡检，历史文件与既有错误日志、应用/外部代理日志不由 LWA 接管。静态预压缩默认关闭，仅在显式配置 `staticPrecompress` 时用于前端构建产物，用户可编辑静态目录不启用；侧车解压校验一致后才原子替换，不删除原文件或构建产物已有压缩资产，同名冲突时校验或中止。
 - **逐实例私网 HTTP 分享（V0.11.4）**：`httpShareScopes` 只能是已授权私网 `lan`/`tailscale` 的子集，默认空；未授权、Caddy/内部 HTTPS 不可用、网关受限/阻断或证据过期时拒绝开启，绝不将 HTTPS 主入口降级为默认 HTTP。分享监听按已声明别名/根路径专口与来源网段渲染，未知路径返回 403/404 且不转发上游；撤销范围只移除对应路径，最后一条路径移除后关闭该监听且重启不复开。纯分享启停不把 HTTP 专属名称加入 TLS SAN、不触发重签；旧配置全量明文、旧转发/代理映射、不得冒充分享授权。诊断把缺失、多开、协议/TLS 错配、撤销残留与证据不足分开报告，回滚保留授权撤销结果与未清理监听风险。
 - **旧转发残留风险**：换网、迁移、撤回或删除实例后，宿主机/Windows portproxy/路由器/外部反代上的旧端口映射不会由 LWA 自动清理，旧地址可能仍指向新监听或其他服务；须由运维核对并解除外部映射，LWA 仅在维护者显式确认后才释放端口/别名保留（`retracted_reserved`）。
 - **直开/同源风险**：`direct` 公网入口默认明文，暴露面取决于地址绑定与专用端口；`loopback` 仅本机回环，不是互联网链接。浏览器同源请求可携带本机凭据，管理页静态资源/同源脚本与远程接入须避免把管理 token 暴露给不受信页面或外部代理日志；`?token=` 会进入历史/日志，日常只用 Header。

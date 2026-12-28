@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# LWA：在 macOS 上安装 Caddy（满足 MIN_CADDY_VERSION，默认 ≥ 2.10.0）。
+# LWA：在 macOS 上安装 Caddy（最低兼容 2.10.0，建议安全版本 2.11.9）。
 #
-# 优先：Homebrew `brew install caddy`
+# 优先：Homebrew `brew install caddy` / `brew upgrade caddy`
 # 参考：https://caddyserver.com/docs/install
+#
+# 版本来源说明：Homebrew 安装其仓库当前提供的版本，不固定为 2.11.9；
+# 脚本校验必需模块与最低版本，低于建议安全版本时告警，包完整性由 Homebrew 校验。
 #
 # 用法：bash install-caddy-macos.sh
 #
@@ -10,6 +13,7 @@ set -euo pipefail
 
 SCRIPT_NAME="$(basename "$0")"
 MIN_CADDY_VERSION="${LWA_MIN_CADDY_VERSION:-2.10.0}"
+RECOMMENDED_CADDY_VERSION="${LWA_RECOMMENDED_CADDY_VERSION:-2.11.9}"
 
 log()  { printf '==> [%s] %s\n' "$SCRIPT_NAME" "$*"; }
 warn() { printf '⚠️  [%s] %s\n' "$SCRIPT_NAME" "$*" >&2; }
@@ -46,8 +50,24 @@ already_good() {
     warn "Caddy $ver < $MIN_CADDY_VERSION，将继续安装/升级"
     return 1
   }
-  log "已满足：Caddy $ver（≥ $MIN_CADDY_VERSION）"
+  if ! version_ge "$ver" "$RECOMMENDED_CADDY_VERSION"; then
+    warn "Caddy $ver 满足最低兼容版本 $MIN_CADDY_VERSION，但低于建议安全版本 $RECOMMENDED_CADDY_VERSION；请在维护窗口升级并核对 PATH 与实际运行二进制"
+  else
+    log "已满足：Caddy $ver（≥ $RECOMMENDED_CADDY_VERSION，最低兼容 $MIN_CADDY_VERSION）"
+  fi
+  verify_modules
   return 0
+}
+
+verify_modules() {
+  local modules m
+  modules="$(caddy list-modules 2>/dev/null || true)"
+  [[ -n "$modules" ]] || die "无法读取 caddy list-modules"
+  for m in http.handlers.file_server http.handlers.reverse_proxy http.handlers.encode http.encoders.gzip caddy.logging.encoders.filter; do
+    if ! grep -qx "$m" <<<"$modules"; then
+      die "Caddy 缺少必要模块：$m"
+    fi
+  done
 }
 
 install_brew() {
@@ -67,7 +87,11 @@ verify() {
   ver="$(extract_semver "$raw")"
   [[ -n "$ver" ]] || die "无法读取 caddy version"
   version_ge "$ver" "$MIN_CADDY_VERSION" || die "Caddy $ver < $MIN_CADDY_VERSION"
-  log "完成：Caddy $ver"
+  verify_modules
+  if ! version_ge "$ver" "$RECOMMENDED_CADDY_VERSION"; then
+    warn "Caddy $ver 低于建议安全版本 $RECOMMENDED_CADDY_VERSION；建议在维护窗口升级并核对模块与包摘要"
+  fi
+  log "完成：Caddy $ver（最低兼容 $MIN_CADDY_VERSION，建议安全 $RECOMMENDED_CADDY_VERSION）"
 }
 
 main() {

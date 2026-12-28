@@ -1730,6 +1730,7 @@ def _capture_live_auth_state(workspace: Any) -> dict[str, Any]:
                     "identity": identity,
                     "state": item.get("state"),
                     "policy_revision": int(item.get("policy_revision") or 0),
+                    "route_version": int(item.get("route_version") or 0),
                     "private_scope": [str(x) for x in private] if isinstance(private, list) else [],
                     "share_key_present": share_key_present,
                     "share_scopes": share_scopes,
@@ -1744,32 +1745,22 @@ def _capture_live_auth_state(workspace: Any) -> dict[str, Any]:
     return captured
 
 
-def _is_strictly_wider_lan_networks(
-    narrow: list[str], wide: list[str]
-) -> bool:
-    """判断 ``wide`` 是否严格放宽了 ``narrow``（``narrow`` 全部被覆盖且 ``wide`` 有多余范围）。"""
+def _common_lan_networks(snapshot: list[str], live: list[str]) -> list[str]:
+    """只保留快照和现场共同允许的网段，空交集显式拒绝 LAN。"""
     import ipaddress
 
     try:
-        narrow_nets = [ipaddress.ip_network(x, strict=False) for x in narrow if str(x).strip()]
-        wide_nets = [ipaddress.ip_network(x, strict=False) for x in wide if str(x).strip()]
+        previous = [ipaddress.ip_network(net, strict=False) for net in snapshot]
+        current = [ipaddress.ip_network(net, strict=False) for net in live]
     except ValueError:
-        return False
-    if not wide_nets:
-        return False
-    if not narrow_nets:
-        return True
-    all_narrow_covered = all(
-        any(n.version == w.version and n.subnet_of(w) for w in wide_nets)
-        for n in narrow_nets
-    )
-    if not all_narrow_covered:
-        return False
-    any_wide_extra = any(
-        not any(w.version == n.version and w.subnet_of(n) for n in narrow_nets)
-        for w in wide_nets
-    )
-    return any_wide_extra
+        return []
+    # CIDR 相交时一定是包含关系，按现场顺序去重，避免凭空增加来源。
+    return list(dict.fromkeys(
+        str(a if a.subnet_of(b) else b)
+        for a in current
+        for b in previous
+        if a.version == b.version and a.overlaps(b)
+    ))
 
 
 def _preserve_live_revocations(workspace: Any, live: dict[str, Any]) -> list[str]:
@@ -1872,19 +1863,12 @@ def _preserve_live_revocations(workspace: Any, live: dict[str, Any]) -> list[str
                         restored_lan_networks = None
                 live_lan_present = bool(live_row.get("lan_networks_key_present"))
                 live_lan_networks = list(live_row.get("lan_networks") or [])
-                # 只保留不扩大访问范围的现场 LAN 限制：
-                # 1) 现场新增实例级限制或收窄/清空原限制 -> 保留现场；
-                # 2) 现场删除了快照原有实例级限制或将其纯放宽（如 /32 -> /24）-> 保留更严的快照限制。
-                preserve_live_lan = False
-                if live_lan_present:
-                    if restored_lan_row is None:
-                        preserve_live_lan = True
-                    elif live_lan_networks != (restored_lan_networks or []):
-                        if not _is_strictly_wider_lan_networks(
-                            restored_lan_networks or [], live_lan_networks
-                        ):
-                            preserve_live_lan = True
-                if preserve_live_lan:
+                # 未设置覆盖与显式空集合不同。两侧都有覆盖时不能整组择一。
+                if restored_lan_row is not None and live_lan_present:
+                    live_lan_networks = _common_lan_networks(
+                        restored_lan_networks or [], live_lan_networks
+                    )
+                if live_lan_present and live_lan_networks != restored_lan_networks:
                     tx.execute(
                         "INSERT OR REPLACE INTO workspace_meta(key, value) VALUES (?, ?)",
                         (lan_key, json.dumps(live_lan_networks, ensure_ascii=False)),
@@ -1939,13 +1923,13 @@ def _preserve_live_revocations(workspace: Any, live: dict[str, Any]) -> list[str
                         (identity,),
                     )
                     applied.append(f"{iid}: revoked public grant kept revoked")
-                live_revision = int(live_row.get("policy_revision") or 0)
-                if live_revision:
-                    tx.execute(
-                        "UPDATE visibility_identities SET "
-                        "policy_revision = MAX(policy_revision, ?) WHERE instance_id = ?",
-                        (live_revision, iid),
-                    )
+                tx.execute(
+                    "UPDATE visibility_identities SET "
+                    "policy_revision = MAX(policy_revision, ?), "
+                    "route_version = MAX(route_version, ?) WHERE instance_id = ?",
+                    (int(live_row.get("policy_revision") or 0),
+                     int(live_row.get("route_version") or 0), iid),
+                )
     finally:
         reg.close()
     return applied

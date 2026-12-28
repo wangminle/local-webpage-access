@@ -123,7 +123,7 @@ swap=4GB
   * **纯静态 / 前端构建产物** → `shared-static`（Caddy 或 builtin `http.server`）；
   * **含 Python / Node 等后端的全栈** → **仅** `docker-compose`（`host_container`）。**没有**「本机 venv / systemd 直接跑 uvicorn/gunicorn」的本地 Python 运行时；坚持不装 Docker 则无法用 lwa 托管此类后端（见 FAQ「Python 后端是否支持本地直跑」）。
 * **不纳管外部既有站点**：已在机上的 nginx+systemd、独立进程、非本工作区 Caddy 等，**不能** `adopt` / 登记进 lwa 生命周期。`lwa autostart` 只监管 **本工作区** 的 manager/daemon/gateway；要把旧站纳入 lwa，须改为 zip 导入并由 lwa 重新部署（静态走网关，全栈走 Compose）。与 Full Profile「禁止静默复用系统 caddy.service / 外部 `:2019`」一致。
-* **静态网关**：默认 Caddy 优先；Default 档无 Caddy 时可降级内置 `http.server`。
+* **静态网关**：默认 Caddy 优先；Default 档无 Caddy 时可降级内置 `http.server`。Caddy 最低兼容 2.10.0、建议安全版本 2.11.9；`staticPrecompress` 默认关闭，仅用于前端构建产物，用户静态目录不启用。访问/错误日志与重定向 `Location` 的脱敏覆盖 LWA 生成或迁移/重载后的 Caddy 配置，不追溯清理历史轮转文件、既有错误日志、应用日志或外部代理日志；旧模型残留站点片段在网关冷启动迁移并由 `lwa doctor` 告警。
   Full Profile 要求可用的 LWA 托管 Caddy（见上）。`staticGateway=nginx` 为历史无效值（IMP-067 收敛）：新配置仅接受 `caddy | builtin`，旧 YAML 加载时自动按 builtin 兼容（单进程一次警告），`lwa update` 会备份后持久迁移为 builtin。
 * **HTTPS**：V0.9.0 起 Caddy 可用 `gatewayTls: internal` 打开传输加密（内嵌 CA，别名 `:8443`、管理面 `:9443`；详见 [https.md](https.md)）；本机在线的 Tailscale IPv4/IPv6 地址亦已纳入证书与网关监听覆盖（BUG-1025）。**builtin 网关无 TLS**；Let's Encrypt / 公网 ACME / 自定义域名证书自动化仍不在范围内。客户端须 `lwa ca export` 后手动信任根证书，禁止点穿告警；Tailscale 网络加密不可替代浏览器证书校验。
 * **自定义域名**：不支持。通过 `IP:端口` 访问。

@@ -425,3 +425,80 @@ def test_migration_rollback_keeps_stricter_lan_networks_in_both_directions(
         assert after["policy_revision"] >= live_state["policy_revision"]
     finally:
         reg.close()
+
+
+@pytest.mark.parametrize("live_extra", [[], ["192.168.2.0/24"]])
+def test_rollback_lan_sources_keep_only_common_networks_and_revisions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_extra: list[str]
+) -> None:
+    """BUG-1584：同时收窄和新增来源时不能恢复双方任一侧的额外访问权。"""
+    from local_webpage_access.port_migration import _capture_live_auth_state, _preserve_live_revocations
+    from local_webpage_access.visibility_store import get_instance_state
+
+    import sqlite3
+    from contextlib import closing
+
+    ws, reg, _, _ = _alias_ws(tmp_path, monkeypatch)
+    try:
+        target = dict(private=["lan"], httpShareScopes=["lan"])
+        set_instance_policy(reg, "demo", {**target, "lanNetworks": ["192.168.1.0/24"]})
+        snapshot = tmp_path / "snapshot.db"
+        with closing(sqlite3.connect(snapshot)) as backup:
+            reg.conn.backup(backup)
+            live = set_instance_policy(
+                reg, "demo", {**target, "lanNetworks": ["192.168.1.20/32", *live_extra]}
+            )
+            captured = _capture_live_auth_state(ws)
+            backup.backup(reg.conn)
+        _preserve_live_revocations(ws, captured)
+        final = get_instance_state(reg, "demo")
+        assert final["lan_networks"] == ["192.168.1.20/32"]
+        assert final["policy_revision"] >= live["policy_revision"]
+        assert final["route_version"] >= live["route_version"]
+    finally:
+        reg.close()
+
+
+def test_confirmed_share_port_cannot_change_during_gateway_allocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BUG-1586：持锁重算通过后、实际登记前被其他程序抢占也不能换号发布。"""
+    from local_webpage_access import lan_network, visibility_routes, visibility_service
+    from local_webpage_access.visibility_gateway_adapter import StaticVisibilityGateway
+    from local_webpage_access.visibility_policy import VisibilityPolicyError
+
+    ws, reg, cfg, evidence = _alias_ws(tmp_path, monkeypatch, alias=False)
+    monkeypatch.setattr(lan_network, "lan_candidates", lambda: evidence)
+    gw = StaticVisibilityGateway(ws, cfg)
+    try:
+        primary = compile_workspace_routes_from_state(ws, cfg, reg, lan_evidence=evidence)
+        write_route_manifest(ws, primary)
+        target = InstanceVisibilityPolicy(private=["lan"], httpShareScopes=["lan"])
+        pv = preview_instance_policy(reg, "demo", target, config=cfg, gateway=gw)
+        candidate = pv["http_share_candidates"][0]["listen_port"]
+        original = gw._build_plan
+        initial = set(reg.allocated_ports())
+        published = []
+
+        def race(plan):
+            monkeypatch.setattr(visibility_routes, "is_port_in_use", lambda p, **kw: p == candidate)
+            return original(plan)
+
+        def record(plan, **kwargs):
+            published.append(plan)
+            return {"ok": True, "verified": True}
+
+        monkeypatch.setattr(gw, "_build_plan", race)
+        monkeypatch.setattr(gw, "_apply_with_probes", record)
+        monkeypatch.setattr(gw, "verify_visibility", lambda *a: True)
+        monkeypatch.setattr(gw, "rollback_visibility", lambda *a: True)
+        with pytest.raises(VisibilityPolicyError) as error:
+            visibility_service.apply_policy_change(
+                reg, "demo", target, config=cfg, gateway=gw, confirmed=True,
+                preview_digest=pv["previewDigest"], expected_revision=pv["policy_revision"],
+            )
+        assert getattr(error.value, "code", None) == "stale_preview"
+        assert not published
+        assert set(reg.allocated_ports()) == initial
+    finally:
+        reg.close()

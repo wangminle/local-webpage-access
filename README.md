@@ -67,7 +67,7 @@ source .venv/bin/activate
 
 If your distribution's own `python3` is already ≥ 3.13 (Ubuntu 24.10+, Debian 13+, Fedora 41+), skip uv entirely: `sudo apt install python3-venv python3-pip` (or `sudo dnf install python3-pip`), then `python3 -V` and `python3 -m venv .venv`. The advice never names a minor version, because each release ships a different default — Ubuntu 24.04 has 3.12, 26.04 has 3.14. On distros older than that (Ubuntu 22.04/24.04, Debian 12, Fedora 40) the repos simply cannot provide 3.13, so `apt/dnf install python3.13` fails there.
 
-`lwa setup` checks host tools and reports missing dependencies. Containers require **Docker 29.0.0+** and **Compose 2.40.2+**; Caddy **2.10.0+** enables path aliases and HTTPS. Frontend builds also need the project's Node.js/package-manager toolchain.
+`lwa setup` checks host tools and reports missing dependencies. Containers require **Docker 29.0.0+** and **Compose 2.40.2+**; Caddy **2.10.0+** enables path aliases and HTTPS (secure version **2.11.9+** recommended). Frontend builds also need the project's Node.js/package-manager toolchain.
 
 Supported hosts: **Ubuntu LTS 22.04 / 24.04 / 26.04, Debian 12 / 13, Fedora 43 / 44, WSL2 with supported Linux distributions, and macOS 14+**. Native Windows and WSL1 are unsupported. See [platform requirements and WSL2 preparation](docs/known-limitations.md).
 
@@ -221,7 +221,7 @@ source .venv/bin/activate
 
 如果发行版自带的 `python3` 已是 3.13 或更高（Ubuntu 24.10+ / Debian 13+ / Fedora 41+），可以完全跳过 uv：先 `sudo apt install python3-venv python3-pip`（Fedora 是 `sudo dnf install python3-pip`），再 `python3 -V`、`python3 -m venv .venv`。这些命令**不点名具体小版本**，因为每个发行版自带的默认版本不同——Ubuntu 24.04 是 3.12、26.04 是 3.14。更老的发行版（Ubuntu 22.04/24.04、Debian 12、Fedora 40）仓库里拿不到 3.13，`apt/dnf install python3.13` 在那些机器上装不上。
 
-`lwa setup` 检测宿主工具并提示缺失依赖。容器需要 **Docker 29.0.0+**、**Compose 2.40.2+**；路径别名与 HTTPS 需要 **Caddy 2.10.0+**。前端构建还需要项目对应的 Node.js 和包管理器工具链。
+`lwa setup` 检测宿主工具并提示缺失依赖。容器需要 **Docker 29.0.0+**、**Compose 2.40.2+**；路径别名与 HTTPS 需要 **Caddy 2.10.0+**（建议安全版本 **2.11.9+**）。前端构建还需要项目对应的 Node.js 和包管理器工具链。
 
 支持 **Ubuntu LTS 22.04 / 24.04 / 26.04、Debian 12 / 13、Fedora 43 / 44、运行受支持 Linux 发行版的 WSL2，以及 macOS 14+**。不支持 Windows 原生进程和 WSL1。详见[平台要求与 WSL2 准备](docs/known-limitations.md)。
 

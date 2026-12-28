@@ -93,8 +93,66 @@ def test_generate_site_config_includes_access_log(
     gateway.generate_site_config("demo", 18001, root)
     content = gateway.site_config_path("demo").read_text(encoding="utf-8")
     assert "log {" in content
-    assert "format json" in content
+    assert "format json" not in content
+    assert "format filter {" in content
+    assert "wrap json" in content
+    assert "delete token" in content
+    assert "request>headers>X-Lwa-Token delete" in content
+    assert "request>headers>Referer delete" in content
     assert str(workspace.logs / "static-access.log").replace("\\", "/") in content
+
+
+def test_generate_site_config_redacts_legacy_template_log(
+    gateway: StaticGateway, workspace: Workspace
+) -> None:
+    tpl_dir = workspace.templates / "static"
+    tpl_dir.mkdir(parents=True)
+    (tpl_dir / "caddy_site.conf.tpl").write_text(
+        ":{host_port} {{\n\troot * {root}\n\tfile_server\n"
+        "\tlog {{\n\t\tformat json\n\t}}\n}}\n",
+        encoding="utf-8",
+    )
+    root = workspace.app_public("demo")
+    root.mkdir(parents=True)
+    gateway.generate_site_config("demo", 18001, root)
+    content = gateway.site_config_path("demo").read_text(encoding="utf-8")
+    assert "format json" not in content
+    assert "format filter {" in content
+    assert "delete token" in content
+
+
+def test_generate_site_config_precompressed_enabled_and_default_off(
+    gateway: StaticGateway, workspace: Workspace
+) -> None:
+    root = workspace.app_public("demo")
+    root.mkdir(parents=True)
+    gateway.generate_site_config("demo", 18001, root)
+    content = gateway.site_config_path("demo").read_text(encoding="utf-8")
+    assert "precompressed" not in content
+    assert "\tfile_server\n" in content
+
+    gateway.generate_site_config("demo", 18001, root, precompressed=True)
+    content = gateway.site_config_path("demo").read_text(encoding="utf-8")
+    assert "file_server {\n\t\tprecompressed br zstd gzip\n\t}" in content
+    assert "encode gzip" in content
+
+
+def test_generate_site_config_precompressed_injected_into_legacy_template(
+    gateway: StaticGateway, workspace: Workspace
+) -> None:
+    tpl_dir = workspace.templates / "static"
+    tpl_dir.mkdir(parents=True)
+    (tpl_dir / "caddy_site.conf.tpl").write_text(
+        ":{host_port} {{\n\troot * {root}\n\tfile_server\n\tencode gzip\n}}\n",
+        encoding="utf-8",
+    )
+    root = workspace.app_public("demo")
+    root.mkdir(parents=True)
+    gateway.generate_site_config("demo", 18001, root, precompressed=True)
+    content = gateway.site_config_path("demo").read_text(encoding="utf-8")
+    assert "file_server {" in content
+    assert "precompressed br zstd gzip" in content
+    assert "encode gzip" in content
 
 
 # ---- BUG-861：前端 SPA 站点注入 try_files history 路由回退 --------------------
@@ -665,6 +723,56 @@ def test_start_builtin_rotates_gateway_log_before_open(
 # BUG-014：_assemble_main_config 此前输出 ``admin off`` 全局块，首次加载后
 #          Caddy admin 端点被关闭，后续 enable/disable 的 reload 全部失败。
 # BUG-020：import / root 路径未做 Caddyfile 引用，含空格的工作区路径被拆词。
+
+
+def test_assemble_main_config_includes_redacted_global_default_log(
+    gateway: StaticGateway, workspace: Workspace
+) -> None:
+    """BUG-1593：主配置全局默认 logger 对错误日志应用同一脱敏过滤器。"""
+    content = gateway._assemble_main_config()
+    assert "log default {" in content
+    assert "format filter {" in content
+    assert "delete token" in content
+    assert "resp_headers>Location delete" in content
+
+
+def test_write_main_config_migrates_legacy_site_log_config(
+    workspace: Workspace, monkeypatch
+) -> None:
+    """BUG-1596：旧模型冷启动写主配置前迁移残留 sites/*.conf 的未脱敏日志。"""
+    gw = StaticGateway(workspace, Config(staticGateway="caddy"))
+    monkeypatch.setattr(gw, "detect_backend", lambda: "caddy")
+    site = workspace.static_sites / "demo.conf"
+    site.parent.mkdir(parents=True, exist_ok=True)
+    legacy = (
+        ":18001 {\n"
+        "\troot * `/tmp/public`\n"
+        "\tfile_server\n"
+        "\tlog {\n"
+        "\t\toutput file `/tmp/access.log` {\n"
+        "\t\t\troll_size 10mb\n"
+        "\t\t}\n"
+        "\t\tformat json {\n"
+        "\t\t\tmessage_key msg\n"
+        "\t\t}\n"
+        "\t}\n"
+        "}\n"
+    )
+    site.write_text(legacy, encoding="utf-8")
+
+    gw.write_main_config()
+
+    migrated = site.read_text(encoding="utf-8")
+    assert "format json" not in migrated
+    assert "message_key" not in migrated
+    assert "format filter {" in migrated
+    assert "resp_headers>Location delete" in migrated
+    assert "roll_size 10mb" in migrated
+    main = gw.main_config_path().read_text(encoding="utf-8")
+    assert "log default {" in main
+    assert "format filter {" in main
+    gw.write_main_config()
+    assert site.read_text(encoding="utf-8") == migrated
 
 
 def test_assemble_main_config_has_no_admin_off(
@@ -1623,6 +1731,36 @@ def test_caddy_start_uses_main_when_present(
     cmd_str = " ".join(captured["cmd"])
     assert str(main) in cmd_str
     assert "--pidfile" in cmd_str
+
+
+def test_caddy_start_records_runtime_binary_metadata(
+    gateway: StaticGateway, workspace: Workspace, monkeypatch, tmp_path: Path
+) -> None:
+    """BUG-1595：启动成功时记录二进制路径与内容指纹，供 doctor 核对实际运行版本。"""
+    from local_webpage_access.caddy_runtime import (
+        metadata_matches_binary,
+        read_caddy_runtime,
+        snapshot_caddy_runtime,
+    )
+
+    fake_bin = tmp_path / "caddy"
+    fake_bin.write_bytes(b"caddy-binary-v1")
+    snapshot = snapshot_caddy_runtime(str(fake_bin))
+    assert snapshot is not None
+    monkeypatch.setattr(
+        "local_webpage_access.static_gateway.snapshot_caddy_runtime", lambda: snapshot
+    )
+
+    def fake_popen(cmd, **kw):
+        return _FakeCaddyPopen(cmd, returncode=0)
+
+    monkeypatch.setattr("local_webpage_access.static_gateway.subprocess.Popen", fake_popen)
+    monkeypatch.setattr(gateway, "_admin_alive", lambda **kw: True)
+    monkeypatch.setattr(gateway, "_workspace_caddy_pid_alive", lambda: True)
+    assert gateway.caddy_start() is True
+    recorded = read_caddy_runtime(workspace.root)
+    assert recorded is not None
+    assert metadata_matches_binary(recorded, fake_bin)
 
 
 def test_caddy_start_falls_back_to_bootstrap_when_no_main(

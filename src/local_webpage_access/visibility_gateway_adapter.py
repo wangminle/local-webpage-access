@@ -75,6 +75,11 @@ class StaticVisibilityGateway:
                 "override_route_version": int(plan.get("route_version") or 0),
                 "override_alias": plan.get("alias"),
             }
+            if "http_share_candidates" in plan:
+                compile_kwargs["confirmed_share_ports"] = {
+                    (item["scope"], item["listen_host"]): item["listen_port"]
+                    for item in plan["http_share_candidates"]
+                }
             if "httpShareScopes" in target:
                 compile_kwargs["override_http_share"] = list(
                     target.get("httpShareScopes") or []

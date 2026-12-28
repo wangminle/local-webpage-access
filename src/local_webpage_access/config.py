@@ -397,6 +397,9 @@ class Config(BaseModel):
     # 端口上监听并按 ``/<alias>/*`` 反向代理到各实例 hostPort；无别名时该端口
     # 不被占用。``None`` 表示彻底关闭别名入口（即便实例配置了 alias 也只走端口）。
     staticGatewayPort: int | None = Field(default=STATIC_GATEWAY_PORT_DEFAULT, ge=1, le=65535)
+    # P1 试点：仅对 frontend-static 构建产物生成 .gz/.zst/.br 侧车并启用
+    # Caddy file_server precompressed；默认关闭，用户可编辑的纯静态目录永不启用。
+    staticPrecompress: bool = False
     buildConcurrency: int = Field(default=1, ge=1, le=8)
     # CHK-422：宿主前端/Node 构建单步超时（秒）。excalidraw 级 monorepo 首次
     # install 在 registry 抖动时 600s 不够；与容器构建 1800s 对齐。

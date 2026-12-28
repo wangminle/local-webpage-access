@@ -23,7 +23,12 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Literal
 
+from local_webpage_access.caddy_logging import (
+    render_access_log_block,
+    render_global_log_options,
+)
 from local_webpage_access.errors import RegistryError
+from local_webpage_access.static_precompress import render_file_server_directives
 from local_webpage_access.paths import validate_path_alias
 from local_webpage_access.ports import format_http_host, is_port_in_use
 from local_webpage_access.visibility_policy import (
@@ -57,6 +62,10 @@ _KEEP = object()
 
 class RouteConflictError(VisibilityPolicyError):
     """路由清单冲突或未命中的路由引用。"""
+
+
+class ShareCandidateChanged(RouteConflictError):
+    """已确认的分享入口在实际编译前发生漂移，尚未向网关提交。"""
 
 
 def route_response_marker(route: "RouteEntry") -> str:
@@ -112,6 +121,8 @@ class RouteEntry:
     serve: str = "proxy"
     root: str | None = None
     spa_fallback: bool = False
+    # 静态构建产物启用 Caddy file_server precompressed（默认关闭）。
+    precompressed: bool = False
 
     def excludes_self(self) -> bool:
         address = ipaddress.ip_address(self.listen_host.strip("[]"))
@@ -516,6 +527,7 @@ def compile_route_plan(
                 serve=entry.serve,
                 root=entry.root,
                 spa_fallback=bool(entry.spa_fallback),
+                precompressed=bool(entry.precompressed),
             )
         )
     plan = RoutePlan(
@@ -635,6 +647,7 @@ def compile_workspace_plan(
                         serve="static",
                         root=root,
                         spa_fallback=bool(local_static.get("spa_fallback", False)),
+                        precompressed=bool(local_static.get("precompressed", False)),
                     )
                 )
         identity = app.get("instance_identity")
@@ -994,7 +1007,9 @@ def _render_static_directives(
     )
     if entry.spa_fallback:
         lines.append("\ttry_files {path} /index.html")
-    lines.append("\tfile_server")
+    lines.extend(
+        render_file_server_directives(precompressed=entry.precompressed).splitlines()
+    )
     lines.append("\tencode gzip")
     lines.extend(rate_limit_block)
     header_lines = list(_SECURITY_HEADER_LINES)
@@ -1032,13 +1047,7 @@ def _render_group(
         else:
             raise RouteConflictError(f"HTTPS 路由 {first.entry_id} 缺少证书/信任链配置")
     if access_log is not None:
-        lines.append("\tlog {")
-        lines.append(f"\t\toutput file {_quote(str(access_log))} {{")
-        lines.append("\t\t\troll_size 10mb")
-        lines.append("\t\t\troll_keep 3")
-        lines.append("\t\t}")
-        lines.append("\t\tformat json")
-        lines.append("\t}")
+        lines.extend(render_access_log_block(_quote(str(access_log))).splitlines())
 
     static_entries = [entry for entry in entries if entry.serve == "static"]
     if static_entries:
@@ -1393,13 +1402,15 @@ def render_plan_config(
         for option in ("auto_https disable_redirects", "skip_install_trust"):
             if option not in options:
                 options.append(option)
-    if admin_port is not None or options:
-        lines.append("{")
-        if admin_port is not None:
-            lines.append(f"\tadmin 127.0.0.1:{int(admin_port)}")
-        lines.extend(f"\t{option}" for option in options)
-        lines.append("}")
-        lines.append("")
+    if not any("log default" in option for option in options):
+        options.append(render_global_log_options(indent=""))
+    lines.append("{")
+    if admin_port is not None:
+        lines.append(f"\tadmin 127.0.0.1:{int(admin_port)}")
+    for option in options:
+        lines.extend(f"\t{option_line}" for option_line in option.splitlines())
+    lines.append("}")
+    lines.append("")
     lines.append(f"# {plan.digest_marker()}")
     for scope in SCOPES:
         scope_lines = render_scope_routes(
@@ -1716,6 +1727,7 @@ def _allocate_private_gateway_port(
     instance_identity: str = "",
     purpose: str | None = None,
     persist: bool = True,
+    confirmed_port: int | None = None,
 ) -> int:
     """为无别名私网根路径入口分配持久、稳定且不与实例端口池冲突的独立端口。
 
@@ -1824,6 +1836,24 @@ def _allocate_private_gateway_port(
                 port=port,
             )
         return True
+
+    if confirmed_port is not None:
+        # 提交只能认领已确认号码。已有映射允许网关自身占用，新增映射必须可绑定。
+        reusable = existing == confirmed_port
+        if (
+            start <= confirmed_port <= end
+            and confirmed_port not in forbidden
+            and (reusable or (
+                existing is None and confirmed_port not in busy
+                and not _private_gateway_port_in_use(confirmed_port, listen_host)
+            ))
+        ):
+            try:
+                if not persist or claim(confirmed_port):
+                    return confirmed_port
+            except VisibilityConflictError as exc:
+                raise ShareCandidateChanged("HTTP 分享专口被占用，请重新预览") from exc
+        raise ShareCandidateChanged("HTTP 分享专口已变化，请重新预览")
 
     if existing is not None and start <= existing <= end and existing not in forbidden:
         if not persist:
@@ -2135,6 +2165,7 @@ def manifest_route_target(
             "listenPort": int(static_cfg.hostPort),
             "root": str(ws.app_public(instance_id)),
             "spa_fallback": bool(getattr(getattr(manifest, "entry", None), "build", None)),
+            "precompressed": bool(getattr(static_cfg, "precompressed", False)),
         }
         if host_port is None:
             host_port = int(static_cfg.hostPort)
@@ -2219,6 +2250,7 @@ def compile_workspace_routes_from_state(
     local_static_overrides: dict[str, dict[str, Any]] | None = None,
     defer_ambiguous_lan: bool = False,
     persist_private_ports: bool = True,
+    confirmed_share_ports: dict[tuple[str, str], int] | None = None,
 ) -> RoutePlan:
     """从配置、registry 授权和实例 manifest 编译新模型工作区的路由清单。
 
@@ -2466,6 +2498,11 @@ def compile_workspace_routes_from_state(
                 "spa_fallback": bool(
                     override_local.get("spa_fallback", (local_static or {}).get("spa_fallback", False))
                 ),
+                "precompressed": bool(
+                    override_local.get(
+                        "precompressed", (local_static or {}).get("precompressed", False)
+                    )
+                ),
             }
             if local_static["listenPort"] > 0 and not host_port:
                 host_port = int(local_static["listenPort"])
@@ -2672,6 +2709,11 @@ def compile_workspace_routes_from_state(
                     }
                 )
                 if priv_scope in http_share_scopes:
+                    confirmed_port = None
+                    if instance_id == override_instance_id and confirmed_share_ports is not None:
+                        confirmed_port = confirmed_share_ports.get((priv_scope, addr))
+                        if confirmed_port is None or (effective_alias and confirmed_port != share_gateway_port):
+                            raise ShareCandidateChanged("HTTP 分享地址已变化，请重新预览")
                     if effective_alias:
                         if share_gateway_port is None:
                             raise RouteConflictError(
@@ -2689,6 +2731,7 @@ def compile_workspace_routes_from_state(
                             instance_identity=str(state["identity"]),
                             purpose=PRIVATE_PORT_PURPOSE_SHARE_HTTP,
                             persist=persist_private_ports,
+                            confirmed_port=confirmed_port,
                         )
                         forbidden_ports.add(share_port)
                     private_routes.append(
@@ -2735,6 +2778,7 @@ def compile_workspace_routes_from_state(
                     "listenPort": port,
                     "root": root_path,
                     "spa_fallback": bool(override_local.get("spa_fallback", False)),
+                    "precompressed": bool(override_local.get("precompressed", False)),
                 },
                 "route_version": 0,
             }

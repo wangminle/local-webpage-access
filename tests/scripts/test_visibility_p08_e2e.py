@@ -1023,3 +1023,96 @@ def test_p08_a20_real_supervisor_recovers_killed_caddy_without_reviving_revoked_
         # 仅当 admin 端口仍由本用例的 master 监听时按 pidfile 兜底清理。
         if not _port_closed("127.0.0.1", admin_port) and pid_path.is_file():
             os.kill(master_pid(), signal.SIGKILL)
+
+
+@requires_caddy
+def test_http_share_502_disables_copy_in_chrome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """BUG-1588：网关监听仍正常、后端退出时，真实 502 必须撤掉复制入口。"""
+    from dataclasses import replace
+
+    from local_webpage_access import visibility_status as status
+    from local_webpage_access.visibility_routes import (
+        compile_workspace_routes_from_state,
+        write_route_manifest,
+    )
+    from local_webpage_access.visibility_store import set_instance_policy
+    from tests.scripts._browser import launch_chrome, require_playwright_sync
+    from tests.scripts.test_visibility_http_share_p04_p05 import _alias_ws
+
+    sync_api = require_playwright_sync()
+    ws, registry, config, evidence = _alias_ws(tmp_path, monkeypatch)
+    import ipaddress
+
+    from local_webpage_access import visibility_policy
+
+    # 只在夹具内将回环视为 LAN，真实监听和来源校验均限制在本机。
+    monkeypatch.setattr(
+        visibility_policy, "LAN_PRIVATE_RANGES",
+        (*visibility_policy.LAN_PRIVATE_RANGES, ipaddress.ip_network("127.0.0.0/8")),
+    )
+    server, backend, _ = _start_marker_server("SHARE_502")
+    admin, https, share = _distinct_ports(3)
+    config = config.model_copy(update={"gatewayTlsPort": https, "staticGatewayPort": share})
+    proc = None
+    try:
+        set_instance_policy(registry, "demo", {"private": ["lan"], "httpShareScopes": ["lan"]})
+        plan = compile_workspace_routes_from_state(ws, config, registry, lan_evidence=evidence)
+        set_instance_policy(registry, "demo", {
+            "private": ["lan"], "httpShareScopes": ["lan"], "lanNetworks": ["127.0.0.0/8"],
+        })
+        routes = tuple(
+            replace(
+                route, listen_host="127.0.0.1", upstream_port=backend,
+                tls_names=("127.0.0.1",) if route.protocol == "https" else (),
+                allowed_sources=("127.0.0.0/8",),
+            )
+            for route in plan.routes if route.scope == "private"
+        )
+        plan = replace(plan, routes=routes)
+        write_route_manifest(ws, plan)
+        main = ws.static_gateway / "Caddyfile"
+        main.write_text(render_plan_config(plan, admin_port=admin), encoding="utf-8")
+        proc = subprocess.Popen(
+            [caddy_binary(), "run", "--config", str(main), "--adapter", "caddyfile"],
+            env=dict(os.environ, HOME=str(tmp_path), XDG_DATA_HOME=str(tmp_path / "data"),
+                     XDG_CONFIG_HOME=str(tmp_path / "cfg")),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        _wait_admin(admin)
+        helpers = Path(status.__file__).parent / "manager_static" / "helpers.js"
+        url = f"http://127.0.0.1:{share}/demo/"
+        with sync_api.sync_playwright() as pw:
+            browser = launch_chrome(pw)
+            try:
+                page = browser.new_page()
+                page.add_script_tag(path=str(helpers))
+                for online in (True, False):
+                    if not online:
+                        server.shutdown()
+                        server.server_close()
+                    code, body = _request(url)
+                    assert code == (200 if online else 502)
+                    assert ("SHARE_502" in body) == online
+                    snap = status.collect_visibility_snapshot(
+                        ws, config=config, registry=registry, gateway_running=True,
+                        host_ports={"demo": backend},
+                        runtime_loader=lambda: json.loads(_request(f"http://127.0.0.1:{admin}/config/")[1]),
+                        listener_checker=status._make_socket_listener_checker(workspace_root=str(ws.root)),
+                        host_port_checker=status._make_host_port_checker(),
+                    )
+                    item = snap["instances"]["demo"]
+                    assert item["httpShare"]["verified"] is online, item["httpShare"]
+                    assert status.evaluate_http_share_doctor(snap)["status"] == ("ok" if online else "fail")
+                    info = page.evaluate("d => window.LWA.httpShareInfo(d, 'lan')", item)
+                    assert info["verified"] is online
+                    assert info["url"] == (url if online else "")
+                    assert proc.poll() is None
+            finally:
+                browser.close()
+    finally:
+        if proc is not None:
+            proc.terminate()
+            proc.wait(timeout=10)
+        server.shutdown()
+        server.server_close()
+        registry.close()

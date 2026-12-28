@@ -440,14 +440,15 @@ def _enable_running_builtin(
             public = alt if alt.is_dir() else public
         alias = st.routeHost if st.routeMode == RouteMode.NAME.value and st.routeHost else None
         # BUG-861：前端 SPA 站点（有 entry.build）重启用时保留 try_files 回退
-        gateway.enable(
-            iid,
-            int(st.hostPort),
-            public,
-            wait_health=True,
-            alias=alias,
-            spa_fallback=bool(manifest.entry.build),
-        )
+        enable_kwargs: dict[str, object] = {
+            "wait_health": True,
+            "alias": alias,
+            "spa_fallback": bool(manifest.entry.build),
+        }
+        # 仅显式开启时传 precompressed，兼容旧测试/外部实现的最小 enable 签名。
+        if getattr(st, "precompressed", False):
+            enable_kwargs["precompressed"] = True
+        gateway.enable(iid, int(st.hostPort), public, **enable_kwargs)
         enabled.append(iid)
         if alias:
             try:

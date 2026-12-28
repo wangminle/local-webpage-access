@@ -246,6 +246,8 @@ _REAL_PORT_FILES = frozenset(
         "test_hosting",
         "test_lifecycle",
         "test_manager_service",
+        "test_port_migration_docker",
+        "test_port_migration_p06",
         "test_ports",
         "test_static_gateway",
         "test_visibility_gateway",

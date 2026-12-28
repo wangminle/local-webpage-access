@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# LWA：在 Ubuntu 22.04+ / Debian 12+ / Fedora 43+（含 WSL）上安装 Caddy（≥ MIN_CADDY_VERSION，默认 2.10.0）。
+# LWA：在 Ubuntu 22.04+ / Debian 12+ / Fedora 43+（含 WSL）上安装 Caddy（最低兼容 2.10.0，推荐安全版 2.11.9）。
 #
 # Debian 系：优先官方 Cloudsmith apt 仓库
 #   https://caddyserver.com/docs/install#debian-ubuntu-raspbian
@@ -11,16 +11,24 @@
 # 用法：bash install-caddy-linux.sh
 #
 # 环境变量：
-#   LWA_MIN_CADDY_VERSION     最低版本（默认 2.10.0）
-#   LWA_CADDY_RELEASE_VERSION GitHub 回退时下载的版本（默认 2.11.4）
+#   LWA_MIN_CADDY_VERSION     最低兼容版本（默认 2.10.0）
+#   LWA_RECOMMENDED_CADDY_VERSION 建议安全版本（默认 2.11.9）
+#   LWA_CADDY_RELEASE_VERSION GitHub 回退时下载的版本（默认 2.11.9）
+#   LWA_CADDY_TARBALL_SHA256  可选覆盖：GitHub 回退 tarball 的 SHA-256 校验值；
+#                             默认使用内置官方发布摘要（2.11.9 linux amd64/arm64/armv7）
 #   LWA_CADDY_GITHUB_BASE     Release 下载根 URL（可换镜像；默认 github.com）
+#
+# 版本来源说明：
+#   - apt/dnf 安装各自仓库当前提供的版本（脚本只保证 ≥ 最低兼容版本，低于建议安全版本告警）；
+#   - GitHub 回退默认固定下载 2.11.9 并强制校验内置官方 SHA-256，不受镜像切换影响。
 #
 set -euo pipefail
 
 SCRIPT_NAME="$(basename "$0")"
 MIN_CADDY_VERSION="${LWA_MIN_CADDY_VERSION:-2.10.0}"
+RECOMMENDED_CADDY_VERSION="${LWA_RECOMMENDED_CADDY_VERSION:-2.11.9}"
 # GitHub 回退用的稳定版；勿用 MIN（门槛号未必有对应 release asset）
-CADDY_RELEASE_VERSION="${LWA_CADDY_RELEASE_VERSION:-2.11.4}"
+CADDY_RELEASE_VERSION="${LWA_CADDY_RELEASE_VERSION:-2.11.9}"
 GITHUB_BASE="${LWA_CADDY_GITHUB_BASE:-https://github.com/caddyserver/caddy/releases/download}"
 
 KEYRING_PATH="/usr/share/keyrings/caddy-stable-archive-keyring.gpg"
@@ -81,8 +89,24 @@ already_good() {
     warn "Caddy $ver < $MIN_CADDY_VERSION，将继续安装/升级"
     return 1
   }
-  log "已满足：Caddy $ver（≥ $MIN_CADDY_VERSION）"
+  if ! version_ge "$ver" "$RECOMMENDED_CADDY_VERSION"; then
+    warn "Caddy $ver 满足最低兼容版本 $MIN_CADDY_VERSION，但低于建议安全版本 $RECOMMENDED_CADDY_VERSION；请在维护窗口升级并核对 PATH 与实际运行二进制"
+  else
+    log "已满足：Caddy $ver（≥ $RECOMMENDED_CADDY_VERSION，最低兼容 $MIN_CADDY_VERSION）"
+  fi
+  verify_modules
   return 0
+}
+
+verify_modules() {
+  local modules m
+  modules="$(caddy list-modules 2>/dev/null || true)"
+  [[ -n "$modules" ]] || die "无法读取 caddy list-modules"
+  for m in http.handlers.file_server http.handlers.reverse_proxy http.handlers.encode http.encoders.gzip caddy.logging.encoders.filter; do
+    if ! grep -qx "$m" <<<"$modules"; then
+      die "Caddy 缺少必要模块：$m"
+    fi
+  done
 }
 
 # detect 后置的发行版家族（ubuntu|debian|fedora），供 main 分支选择安装路径
@@ -198,6 +222,19 @@ detect_arch() {
     aarch64|arm64) echo "arm64" ;;
     armv7l|armhf) echo "armv7" ;;
     *) die "不支持的架构: $(uname -m)" ;;
+  esac
+}
+
+# 内置官方 Caddy GitHub Release tarball 的 SHA-256（按版本与架构）。
+# 2.11.9 三个 Linux 架构摘要由官方发布文件实际下载计算并核对；
+# 其他自定义版本/架构不猜测，要求显式提供 LWA_CADDY_TARBALL_SHA256。
+default_caddy_tarball_sha256() {
+  local ver="$1" arch="$2"
+  case "${ver}:${arch}" in
+    2.11.9:amd64) echo "5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb" ;;
+    2.11.9:arm64) echo "5e377cff994fc9362a6fcf695c53f226cfca3a3ef85bd3a3687cf252d6310165" ;;
+    2.11.9:armv7) echo "8c191dd2688c30dbe19793a0a3f532ede64547c5a70a47eebf7d8ab43a4d7514" ;;
+    *) echo "" ;;
   esac
 }
 
@@ -418,6 +455,28 @@ install_via_github_release() {
     warn "GitHub Release 下载失败。可设 LWA_CADDY_GITHUB_BASE 换镜像后重试。"
     return 1
   fi
+  local expected_sha actual_sha
+  if [[ -n "${LWA_CADDY_TARBALL_SHA256:-}" ]]; then
+    expected_sha="${LWA_CADDY_TARBALL_SHA256}"
+  else
+    expected_sha="$(default_caddy_tarball_sha256 "$ver" "$arch")"
+  fi
+  expected_sha="$(printf '%s' "$expected_sha" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+  if [[ -z "$expected_sha" ]]; then
+    warn "未内置 Caddy ${ver}（${arch}）官方 tarball SHA-256；请设置 LWA_CADDY_TARBALL_SHA256 后重试。"
+    return 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual_sha="$(sha256sum "$tarball" | awk '{print $1}')"
+  else
+    actual_sha="$(shasum -a 256 "$tarball" | awk '{print $1}')"
+  fi
+  actual_sha="$(printf '%s' "$actual_sha" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+  if [[ "$actual_sha" != "$expected_sha" ]]; then
+    warn "Caddy tarball SHA-256 不匹配：期望 ${expected_sha}，实际 ${actual_sha}"
+    return 1
+  fi
+  log "已校验 Caddy tarball SHA-256（${expected_sha}）"
 
   tar -xzf "$tarball" -C "$tmpdir" caddy
   precheck_existing_caddy_binary
@@ -451,7 +510,11 @@ verify() {
     apt_policy_hint >&2
     die "Caddy $ver < $MIN_CADDY_VERSION。请勿使用 Ubuntu universe 旧包；确认 Cloudsmith 源可用后执行：sudo apt update && sudo apt install -y caddy；或重跑本脚本走 GitHub 回退。"
   fi
-  log "完成：Caddy $ver"
+  verify_modules
+  if ! version_ge "$ver" "$RECOMMENDED_CADDY_VERSION"; then
+    warn "Caddy $ver 低于建议安全版本 $RECOMMENDED_CADDY_VERSION；建议在维护窗口升级并核对模块与包摘要"
+  fi
+  log "完成：Caddy $ver（最低兼容 $MIN_CADDY_VERSION，建议安全 $RECOMMENDED_CADDY_VERSION）"
   warn "若启用发行版 caddy.service，请勿与 lwa gateway on 同时托管（争用 :2019）；推荐由 LWA 管理 Caddy（脚本已尝试 disable）。"
 }
 

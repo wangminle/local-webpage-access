@@ -28,6 +28,7 @@ from local_webpage_access.version_requirements import (
     MIN_CADDY_VERSION,
     MIN_COMPOSE_VERSION,
     MIN_DOCKER_VERSION,
+    RECOMMENDED_CADDY_VERSION,
     version_ge,
 )
 
@@ -55,6 +56,8 @@ class ComponentNeed:
     status: Literal["missing", "outdated", "ok", "daemon_down"]
     version: str | None = None
     detail: str | None = None
+    # 仅 Caddy 使用：False 表示满足最低兼容版本但低于建议安全版本。
+    recommended: bool = True
 
 
 @dataclass(frozen=True)
@@ -251,6 +254,17 @@ def detect_caddy(runner: SubprocessRunner = _default_runner) -> ComponentNeed:
     raw = line[0] if line else ""
     if not version_ge(raw, MIN_CADDY_VERSION):
         return ComponentNeed(name="caddy", status="outdated", version=raw.strip())
+    if not version_ge(raw, RECOMMENDED_CADDY_VERSION):
+        return ComponentNeed(
+            name="caddy",
+            status="ok",
+            version=raw.strip(),
+            detail=(
+                f"满足最低兼容版本 {MIN_CADDY_VERSION}，但低于建议安全版本 "
+                f"{RECOMMENDED_CADDY_VERSION}"
+            ),
+            recommended=False,
+        )
     return ComponentNeed(name="caddy", status="ok", version=raw.strip())
 
 
@@ -740,6 +754,12 @@ def run_full_bootstrap(
     if docker_after.status == "daemon_down":
         messages.append("安装完成但 Docker daemon 未起，请启动后再验。")
         components_ok = False
+    if caddy_after.status == "ok" and not caddy_after.recommended:
+        messages.append(
+            f"提示：当前 Caddy {caddy_after.version} 低于建议安全版本 ≥ "
+            f"{RECOMMENDED_CADDY_VERSION}；请在维护窗口升级并核对 PATH 与实际运行二进制"
+            "（普通 reload 不会替换运行中的二进制）。"
+        )
     if not components_ok:
         # 复检已证明安装完成标记过期；清掉后 --resume 才能重新规划/安装。
         completed.discard("components_installed")
@@ -1188,6 +1208,11 @@ def maybe_offer_caddy_install(
             f"Caddy 已满足最低要求（{state.version or '?'}"
             f"{'，路径 ' + binary if binary else ''}），跳过安装。"
         )
+        if not state.recommended:
+            messages.append(
+                f"提示：当前 Caddy 低于建议安全版本 ≥ {RECOMMENDED_CADDY_VERSION}；"
+                "请在维护窗口升级并核对 PATH 与实际运行二进制（普通 reload 不会替换运行中的二进制）。"
+            )
         return CaddyOfferResult(
             messages=messages,
             status="ok",
@@ -1314,6 +1339,11 @@ def maybe_offer_caddy_install(
         )
     else:
         messages.append(f"Caddy 安装并复检通过：{after.version}（路径 {shutil.which('caddy')}）。")
+        if not after.recommended:
+            messages.append(
+                f"提示：安装后的 Caddy 仍低于建议安全版本 ≥ {RECOMMENDED_CADDY_VERSION}；"
+                "建议改用经验证版本并受控重启。"
+            )
     return CaddyOfferResult(
         messages=messages,
         status="installed" if recheck else "failed",

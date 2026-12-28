@@ -73,7 +73,7 @@ runtime/                      ← 工作区根（Runtime 根目录）
 ### `static-gateway/`
 
 - **用途**：共享静态网关配置。
-- **Caddy 模式**：旧模型使用 `sites/<id>.conf` 与 `aliases/<id>.conf` 片段；新模型（`visibility`）由当前授权重新编译并原子写成主 `Caddyfile`，同时落盘取证清单 `static-gateway/visibility-routes.json`（不要手工编辑，勿作为运行真源）。站点块开启 JSON access log（`logs/static-access.log`：别名按路径前缀归属，无别名静态按 host 端口归属，IMP-024/028）。
+- **Caddy 模式**：旧模型使用 `sites/<id>.conf` 与 `aliases/<id>.conf` 片段；新模型（`visibility`）由当前授权重新编译并原子写成主 `Caddyfile`，同时落盘取证清单 `static-gateway/visibility-routes.json`（不要手工编辑，勿作为运行真源）。站点块开启 JSON access log（`logs/static-access.log`：别名按路径前缀归属，无别名静态按 host 端口归属，IMP-024/028）；V0.11.6 起日志统一用 Caddy `format filter` 脱敏（删除查询 `token`、`X-Lwa-Token`、`Referer`），保留轮转与 JSON 结构。显式启用 `staticPrecompress` 的前端构建产物会同步生成 `.gz`/`.zst`/`.br` 侧车并写入 `manifest.static.precompressed`。
 - **builtin 模式**：每个静态实例仍占独立 hostPort，由内置 `http.server` 子进程服务；**不支持**路径别名统一入口。设置别名会被 **IMP-022 拦截报错**（仅清除别名允许）；访问请用 hostPort。
 
 ### `logs/`

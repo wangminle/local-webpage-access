@@ -162,7 +162,14 @@ lwa 的静态站点 / 路径别名由"静态网关"承载，两种后端二选�
 | 单点监听 | 1 个端口（默认 8080）聚合所有别名 | 每个静态实例各占 1 个 hostPort |
 | master 生命周期 | `lwa gateway on/off/status` 管理（admin 分配端口探活，未分配为 :2019） | 无；每实例 `python -m http.server` 子进程 |
 | 自愈 | reload 失败自愈、stale pid 清理（BUG-069/070） | daemon reconcile 重 spawn 死掉的静态进程 |
-| 安装前提 | 需安装 Caddy ≥ `MIN_CADDY_VERSION` 并在 PATH | 无外部依赖，纯 Python |
+| 安装前提 | 需安装 Caddy ≥ 2.10.0（建议安全版本 ≥ 2.11.9）并在 PATH | 无外部依赖，纯 Python |
+
+**Caddy 版本与升级（V0.11.6）**：
+
+- 最低兼容版本为 **2.10.0**；建议安全版本为 **2.11.9**（2.11.4 及以下受 GHSA-78xx-29qj-496p 影响，2.11.5 起修复）。`lwa doctor` 对 2.10.0～2.11.8 给出 `WARN`，并核对 PATH 中的 `caddy` 与工作区 `run/caddy.pid` 实际运行二进制；两者不一致或实际运行版本过旧也会告警。
+- `lwa setup` / 安装脚本始终校验必需 Caddy 模块（`file_server`、`reverse_proxy`、`encode`、`gzip`、`filter`）并要求版本 ≥ 2.10.0，低于建议安全版本 2.11.9 时告警。Linux GitHub Release 回退默认固定 `LWA_CADDY_RELEASE_VERSION=2.11.9`，并用内置官方 SHA-256 校验（可用 `LWA_CADDY_TARBALL_SHA256` 显式覆盖；自定义版本/架构未提供摘要时拒绝安装）。Homebrew、Cloudsmith apt 与 Fedora dnf 渠道安装各自仓库当前提供的版本，**不固定 2.11.9**，包完整性由对应包管理器校验，安装后仍须核对版本与模块。
+- 升级前备份旧二进制、配置、`static-gateway/visibility-routes.json` 与原 CA 数据；在维护窗口受控重启受管进程并复验进程版本、证书、授权/拒绝、访问统计与日志。普通 `caddy reload` 只会重载配置，**不会替换运行中的二进制**；失败时恢复原二进制与匹配配置并核实监听，不要通过放宽 builtin 绑定范围绕过失败。
+- 2.11.6+ 默认收紧请求头上限至 16 KiB，并增加按实际读写进展计算的 1 分钟停滞保护；保留默认防护，确有需要再按路由评估超时。真实 LAN/Tailscale 设备、HTTP/3 回退、超过 60 秒的安静 SSE、WebSocket 重连和慢上传需在目标网络单独验收。
 
 **选型建议**：
 

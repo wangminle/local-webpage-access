@@ -53,7 +53,20 @@ from local_webpage_access.file_lock import (
     release_exclusive,
     try_acquire_exclusive,
 )
+from local_webpage_access.caddy_logging import (
+    redact_legacy_format_json,
+    render_access_log_block,
+    render_global_log_options,
+)
+from local_webpage_access.caddy_runtime import (
+    save_caddy_runtime,
+    snapshot_caddy_runtime,
+)
 from local_webpage_access.logging import get_logger, write_instance_log
+from local_webpage_access.static_precompress import (
+    inject_precompressed_directive,
+    render_file_server_directives,
+)
 from local_webpage_access.paths import Workspace
 from local_webpage_access.probe import mark_probe_url, urlopen_direct
 
@@ -696,15 +709,23 @@ _FALLBACK_TEMPLATE = """\
 # 由 lwa 自动生成，请勿手动编辑。
 :{host_port} {{
 {bind_directive}\troot * {root}
-{spa_fallback_block}\tfile_server
-\tencode gzip
+{spa_fallback_block}{file_server_block}\tencode gzip
 {rate_limit_block}
 \tlog {{
 \t\toutput file {access_log} {{
 \t\t\troll_size 10mb
 \t\t\troll_keep 3
 \t\t}}
-\t\tformat json
+\t\tformat filter {{
+\t\t\twrap json
+\t\t\tfields {{
+\t\t\t\trequest>uri query {{
+\t\t\t\t\tdelete token
+\t\t\t\t}}
+\t\t\t\trequest>headers>X-Lwa-Token delete
+\t\t\t\trequest>headers>Referer delete
+\t\t\t}}
+\t\t}}
 \t}}
 }}
 """
@@ -950,12 +971,15 @@ class StaticGateway:
         root: Path,
         *,
         spa_fallback: bool = False,
+        precompressed: bool = False,
     ) -> Path:
         """渲染并写入 ``static-gateway/sites/<id>.conf``（WBS-09.03）。
 
         ``spa_fallback=True``（BUG-861，前端 SPA 站点）时注入 ``try_files``
         history 路由回退；模板无 ``{spa_fallback_block}`` 占位符（旧工作区 /
         用户自定义模板）时兜底在 ``file_server`` 前注入。
+        ``precompressed=True`` 时启用 ``file_server { precompressed br zstd gzip }``，
+        保留 ``encode gzip`` 作为无侧车文件的动态兜底。
         """
         template = self._load_template()
         from local_webpage_access.visibility_runtime import uses_visibility_model
@@ -976,6 +1000,9 @@ class StaticGateway:
                 site_id=instance_id,
                 rate_limit_block=self._rate_limit_directive(instance_id),
                 spa_fallback_block=_spa_fallback_block(spa_fallback),
+                file_server_block=render_file_server_directives(
+                    precompressed=precompressed
+                ),
                 access_log=_caddy_quote(str(self.ws.logs / "static-access.log").replace("\\", "/")),
             )
         except (KeyError, ValueError, IndexError) as exc:
@@ -997,6 +1024,9 @@ class StaticGateway:
                 )
         if spa_fallback and "try_files" not in content:
             content = _inject_spa_fallback(content)
+        if precompressed:
+            content = inject_precompressed_directive(content)
+        content = redact_legacy_format_json(content)
         path = self.site_config_path(instance_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
@@ -1006,6 +1036,7 @@ class StaticGateway:
                 "listenPort": int(host_port),
                 "root": str(root),
                 "spa_fallback": bool(spa_fallback),
+                "precompressed": bool(precompressed),
             }
         log.info("已生成站点配置：%s", path)
         return path
@@ -1030,6 +1061,35 @@ class StaticGateway:
         if bind in ("0.0.0.0", "::"):
             return ""
         return f"\tbind {bind}\n"
+
+    def _migrate_legacy_log_configs(self) -> None:
+        """旧模型冷启动前迁移残留 sites/aliases 中的未脱敏日志配置（BUG-1596）。
+
+        主 Caddyfile 只 import 已有片段；若不迁移，历史站点在实例重新启用前会
+        一直沿用旧 ``format json``/无 format 日志块。只重写确有变化的片段，
+        已规范或新生成的配置保持不变（幂等）。
+        """
+        from local_webpage_access.visibility_runtime import uses_visibility_model
+
+        if uses_visibility_model(self.config):
+            return
+        for folder in (self.ws.static_sites, self.ws.static_aliases):
+            if not folder.is_dir():
+                continue
+            for path in sorted(folder.glob("*.conf")):
+                try:
+                    content = path.read_text(encoding="utf-8")
+                except OSError:
+                    continue
+                updated = redact_legacy_format_json(content)
+                if updated == content:
+                    continue
+                try:
+                    atomic_write_text(path, updated)
+                except OSError as exc:
+                    log.warning("旧站点日志脱敏迁移写入失败（%s）：%s", path, exc)
+                    continue
+                log.info("已迁移旧 Caddy 站点日志脱敏配置：%s", path)
 
     def remove_site_config(self, instance_id: str) -> None:
         self._visibility_site_overrides.pop(instance_id, None)
@@ -1165,6 +1225,7 @@ class StaticGateway:
         wait_health: bool = True,
         alias: str | None = None,
         spa_fallback: bool = False,
+        precompressed: bool = False,
     ) -> None:
         """启用静态站点（WBS-09.04/05/06/07）。
 
@@ -1209,7 +1270,13 @@ class StaticGateway:
             except ValueError as exc:
                 raise GatewayError(str(exc), instance_id=instance_id) from exc
         try:
-            self.generate_site_config(instance_id, host_port, root, spa_fallback=spa_fallback)
+            self.generate_site_config(
+                instance_id,
+                host_port,
+                root,
+                spa_fallback=spa_fallback,
+                precompressed=precompressed,
+            )
             # IMP-006：别名片段仅在 Caddy 模式下生成；builtin 多端口模式无统一入口。
             if alias is not None and backend == "caddy":
                 self.generate_alias_config(instance_id, alias, host_port)
@@ -1462,6 +1529,7 @@ class StaticGateway:
         main = self.main_config_path()
         main.parent.mkdir(parents=True, exist_ok=True)
         previous = main.read_text(encoding="utf-8") if main.exists() else None
+        self._migrate_legacy_log_configs()
         new_content = self._assemble_main_config()
 
         if previous is not None:
@@ -1556,6 +1624,7 @@ class StaticGateway:
         """
         if self.detect_backend() != "caddy":
             return
+        self._migrate_legacy_log_configs()
         main = self.main_config_path()
         main.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write_text(main, self._assemble_main_config())
@@ -1725,15 +1794,15 @@ class StaticGateway:
         #   会额外监听明文 :80，非 root 的 Linux 上 permission denied 导致
         #   整份配置加载失败。
         admin_port = read_admin_port(self.ws)
-        if tls_enabled(self.config) or (admin_port is not None and admin_port != LEGACY_ADMIN_PORT):
-            lines.append("{")
-            if admin_port is not None and admin_port != LEGACY_ADMIN_PORT:
-                lines.append(f"\tadmin 127.0.0.1:{admin_port}")
-            if tls_enabled(self.config):
-                lines.append("\tauto_https disable_redirects")
-                lines.append("\tskip_install_trust")
-            lines.append("}")
-            lines.append("")
+        lines.append("{")
+        if admin_port is not None and admin_port != LEGACY_ADMIN_PORT:
+            lines.append(f"\tadmin 127.0.0.1:{admin_port}")
+        if tls_enabled(self.config):
+            lines.append("\tauto_https disable_redirects")
+            lines.append("\tskip_install_trust")
+        lines.extend(render_global_log_options(indent="\t").splitlines())
+        lines.append("}")
+        lines.append("")
         sites = sorted(self.ws.static_sites.glob("*.conf"))
         for site in sites:
             lines.append(f"import {_caddy_quote(site.as_posix())}")
@@ -1751,13 +1820,9 @@ class StaticGateway:
             # 计入浏览量；直连 hostPort 的访问不计（hostPort 多用于本机预览）。
             access_log = self.ws.logs / "static-access.log"
             access_log.parent.mkdir(parents=True, exist_ok=True)
-            lines.append("\tlog {")
-            lines.append(f"\t\toutput file {_caddy_quote(access_log.as_posix())} {{")
-            lines.append("\t\t\troll_size 10mb")
-            lines.append("\t\t\troll_keep 3")
-            lines.append("\t\t}")
-            lines.append("\t\tformat json")
-            lines.append("\t}")
+            lines.extend(
+                render_access_log_block(_caddy_quote(access_log.as_posix())).splitlines()
+            )
             for alias_conf in aliases:
                 lines.append(f"\timport {_caddy_quote(alias_conf.as_posix())}")
             # issue #21：统一入口对未命中任何别名 handle 的请求显式 404。
@@ -1894,13 +1959,9 @@ class StaticGateway:
             lines.append(f"\t{tls_directive}")
             access_log = self.ws.logs / "static-access.log"
             access_log.parent.mkdir(parents=True, exist_ok=True)
-            lines.append("\tlog {")
-            lines.append(f"\t\toutput file {_caddy_quote(access_log.as_posix())} {{")
-            lines.append("\t\t\troll_size 10mb")
-            lines.append("\t\t\troll_keep 3")
-            lines.append("\t\t}")
-            lines.append("\t\tformat json")
-            lines.append("\t}")
+            lines.extend(
+                render_access_log_block(_caddy_quote(access_log.as_posix())).splitlines()
+            )
             for alias_conf in aliases:
                 lines.append(f"\timport {_caddy_quote(alias_conf.as_posix())}")
             lines.append("\thandle {")
@@ -1929,13 +1990,9 @@ class StaticGateway:
             lines.append(f"# 明文别名入口（gatewayPlainPort={plain_port}，非安全边界）")
             lines.append(f":{plain_port} {{")
             access_log = self.ws.logs / "static-access.log"
-            lines.append("\tlog {")
-            lines.append(f"\t\toutput file {_caddy_quote(access_log.as_posix())} {{")
-            lines.append("\t\t\troll_size 10mb")
-            lines.append("\t\t\troll_keep 3")
-            lines.append("\t\t}")
-            lines.append("\t\tformat json")
-            lines.append("\t}")
+            lines.extend(
+                render_access_log_block(_caddy_quote(access_log.as_posix())).splitlines()
+            )
             for alias_conf in aliases:
                 lines.append(f"\timport {_caddy_quote(alias_conf.as_posix())}")
             lines.append("\thandle {")
@@ -2000,7 +2057,10 @@ class StaticGateway:
                 if _recover_entry_certificate_files(entry_tls_dir(self.ws)):
                     self._entry_cert_renewed = True
                 self._last_start_visibility_plan = None
+                runtime_snapshot = snapshot_caddy_runtime()
                 ok = self._caddy_start_with_entry_tls_locked()
+                if ok and runtime_snapshot is not None:
+                    save_caddy_runtime(self.ws.root, runtime_snapshot)
                 plan = self._last_start_visibility_plan
                 if ok and plan is not None:
                     from local_webpage_access.visibility_apply import record_restart_sync
@@ -2035,6 +2095,9 @@ class StaticGateway:
             plan = self._compile_visibility_plan()
             self._last_start_visibility_plan = plan
             _atomic_write_text(main, self._render_visibility_config(plan))
+        else:
+            # BUG-1596：旧模型存量 sites/*.conf 在主配置 import 前完成日志脱敏迁移。
+            self._migrate_legacy_log_configs()
         if main.is_file() and main.read_text(encoding="utf-8").strip():
             config_path = main
         else:

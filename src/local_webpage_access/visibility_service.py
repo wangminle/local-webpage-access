@@ -1923,6 +1923,7 @@ def apply_policy_change(
             "previous_binding": old_binding,
             "added": fresh["added"],
             "removed": fresh["removed"],
+            "http_share_candidates": fresh["http_share_candidates"],
             "alias": fresh.get("alias"),
         }
         resolved_alias = fresh.get("alias")
@@ -2168,8 +2169,19 @@ def apply_policy_change(
             )
             raise VisibilityBlockedError(f"操作状态写入失败：{exc}") from exc
 
+        from local_webpage_access.visibility_routes import ShareCandidateChanged
+
         try:
             gateway_result = apply_fn(plan)
+        except ShareCandidateChanged as exc:
+            # 仅编译阶段抛出，未重载网关，不应把旧路由标成未知或回放已撤销的公网。
+            if removed_private:
+                restore_private_grants(registry, instance_id, removed_private)
+            if public_changed and new_binding is not None:
+                _release_failed_new_reservation(
+                    registry, new_binding, op_id=op_id, reason="share candidate changed"
+                )
+            raise _error(str(exc), code=VisibilityServiceCode.STALE_PREVIEW) from exc
         except Exception as exc:  # noqa: BLE001 — 网关失败必须记录并保持安全状态
             rollback_ok = _capture_rollback("gateway apply failed")
             if not rollback_ok:

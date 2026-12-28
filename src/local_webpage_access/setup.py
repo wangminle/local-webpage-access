@@ -34,6 +34,7 @@ from local_webpage_access.python_bootstrap import (
 )
 from local_webpage_access.version_requirements import (
     MIN_CADDY_VERSION,
+    RECOMMENDED_CADDY_VERSION,
     MIN_COMPOSE_VERSION,
     MIN_DOCKER_VERSION,
     MIN_FASTAPI_VERSION,
@@ -218,7 +219,10 @@ def run_setup(
         _from_doctor_check(
             check_caddy,
             name="caddy",
-            required=f"Caddy ≥ {MIN_CADDY_VERSION}（缺失时降级 builtin）",
+            required=(
+                f"Caddy ≥ {MIN_CADDY_VERSION}（建议安全版本 ≥ {RECOMMENDED_CADDY_VERSION}；"
+                "缺失时降级 builtin）"
+            ),
             install_hint=_caddy_install_hint(hint_plat),
             optional=static_gateway != "caddy",
             config=config,
@@ -285,17 +289,26 @@ def _caddy_install_hint(plat: str) -> str:
     except FileNotFoundError:
         builtin = "内置 Caddy 安装脚本不可用"
     if plat == "macos":
-        return f"{builtin}；或 `brew install caddy`（需 ≥ {MIN_CADDY_VERSION}）"
+        return (
+            f"{builtin}；或 `brew install caddy`"
+            f"（需 ≥ {MIN_CADDY_VERSION}，建议 ≥ {RECOMMENDED_CADDY_VERSION}）"
+        )
     if plat == "linux":
         return (
             f"{builtin}；或官方包管理器源："
             "https://caddyserver.com/docs/install#debian-ubuntu-raspbian "
             "（Debian/Ubuntu 用 apt；Fedora 用 dnf）"
-            f"（需 ≥ {MIN_CADDY_VERSION}）"
+            f"（需 ≥ {MIN_CADDY_VERSION}，建议 ≥ {RECOMMENDED_CADDY_VERSION}）"
         )
     if plat == "windows":
-        return f"Windows 原生不受支持；请在 WSL2 内安装 Caddy（需 ≥ {MIN_CADDY_VERSION}）"
-    return f"安装 Caddy ≥ {MIN_CADDY_VERSION}；或将 local-web.yml 的 staticGateway 设为 builtin"
+        return (
+            "Windows 原生不受支持；请在 WSL2 内安装 Caddy"
+            f"（需 ≥ {MIN_CADDY_VERSION}，建议 ≥ {RECOMMENDED_CADDY_VERSION}）"
+        )
+    return (
+        f"安装 Caddy ≥ {MIN_CADDY_VERSION}（建议 ≥ {RECOMMENDED_CADDY_VERSION}）；"
+        "或将 local-web.yml 的 staticGateway 设为 builtin"
+    )
 
 
 def _node_install_hint(plat: str) -> str:
