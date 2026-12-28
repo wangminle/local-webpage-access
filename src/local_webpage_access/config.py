@@ -25,6 +25,21 @@ PORT_POOL_END_DEFAULT = 19999
 # 管理页（17800），且无需特权绑定（80 需要 root/cap_net_bind_service）。
 # 该端口仅在存在已启用别名时才被 Caddy 占用。
 STATIC_GATEWAY_PORT_DEFAULT = 8080
+# HTTPS 首版读取层默认值（存量工作区缺省字段的历史解释；升级不得漂移）。
+GATEWAY_TLS_DEFAULT = "off"
+GATEWAY_TLS_PORT_DEFAULT = 8443
+MANAGER_TLS_PORT_DEFAULT = 9443
+
+# 新装显式写入的目标值（只由 new_workspace_config_text() 生成，不修改
+# Config/PortPool 的读取层缺省，避免存量工作区原地升级后静默换号）。
+NEW_MANAGER_PORT = 17800
+NEW_GATEWAY_TLS_PORT = 17843
+NEW_HTTP_SHARE_PORT = 17880
+NEW_MANAGER_TLS_PORT = 17943
+NEW_PORT_POOL_START = 18000
+NEW_PORT_POOL_END = 18999
+NEW_PORT_POOL_SIZE = 1000
+NEW_GATEWAY_TLS = "internal"
 
 
 class PortPool(BaseModel):
@@ -418,13 +433,15 @@ class Config(BaseModel):
     # ---- HTTPS 首版交付（2026-09-18 WBS / CHK-352）---------------------------
     # gatewayTls：别名入口与管理的传输加密。仅 staticGateway=caddy 支持
     # （internal = Caddy 内嵌 CA 自动签发，根证书经 `lwa ca export` 分发）。
-    gatewayTls: str = "off"
+    # 读取层缺省保持历史值 off；新装由 new_workspace_config_text() 显式写入 internal。
+    gatewayTls: str = GATEWAY_TLS_DEFAULT
     # HTTPS 别名入口端口（gatewayTls=internal 时生效；证书 SAN 覆盖回环+LAN IP）
-    gatewayTlsPort: int = Field(default=8443, ge=1, le=65535)
+    gatewayTlsPort: int = Field(default=GATEWAY_TLS_PORT_DEFAULT, ge=1, le=65535)
     # 管理面独立 HTTPS origin 端口（独立端口而非同源 /manager/，CHK-352 修订 H1-B5）
-    managerTlsPort: int = Field(default=9443, ge=1, le=65535)
+    managerTlsPort: int = Field(default=MANAGER_TLS_PORT_DEFAULT, ge=1, le=65535)
     # TLS 开启后的明文入口端口：None=默认关闭（推荐）；设为端口号可保留明文
     # （非安全边界——IP 访问无 HSTS，重定向可被在径剥离，见 docs/https.md）
+    # 新模型另见 http_share_port()：显式 gatewayPlainPort 覆盖 staticGatewayPort。
     gatewayPlainPort: int | None = Field(default=None, ge=1, le=65535)
     # 实例直连绑定地址：0.0.0.0（默认，兼容现状）/ 127.0.0.1（收敛——
     # LAN 仅剩网关入口；影响 builtin --bind、Caddy 站点块、Docker 端口发布）
@@ -594,7 +611,9 @@ class Config(BaseModel):
                     f"{name}({port}) 不能落在端口池 "
                     f"[{self.portPool.start}, {self.portPool.end}] 内",
                 )
-        if self.gatewayTls == "internal" and self.gatewayPlainPort is not None:
+        # http_share_port() 无论 gatewayTls 取值都会采用 gatewayPlainPort，
+        # 因此 off 档同样必须校验与管理口/TLS 口/端口池互斥。
+        if self.gatewayPlainPort is not None:
             plain = self.gatewayPlainPort
             # BUG-722：与 staticGatewayPort 同规格查全——撞 managerPort 时
             # Caddy 抢不到端口，落端口池则与实例直连冲突。
@@ -670,6 +689,91 @@ def tls_enabled(config: Config) -> bool:
     已拒绝 builtin+TLS 组合）。
     """
     return config.gatewayTls == "internal" and config.staticGateway == "caddy"
+
+
+def http_share_port(config: Config) -> int | None:
+    """新模型私网 HTTP 分享入口端口（唯一来源）。
+
+    * 显式 ``gatewayPlainPort`` 优先（覆盖值）；
+    * 未显式设置时复用 ``staticGatewayPort``；
+    * 两者均为空/None 表示禁用 HTTP 分享入口。
+
+    注意：旧模型（``visibility`` 缺失）的 ``staticGatewayPort`` 仍是全量明文
+    别名入口，不由此函数推导逐实例分享授权。
+    """
+    if getattr(config, "gatewayPlainPort", None) is not None:
+        return int(config.gatewayPlainPort)
+    static_port = getattr(config, "staticGatewayPort", None)
+    if static_port is None:
+        return None
+    return int(static_port)
+
+
+def http_share_disabled(config: Config) -> bool:
+    """新模型 HTTP 分享入口是否被显式/隐式禁用。"""
+    return http_share_port(config) is None
+
+
+def https_entry_port(config: Config) -> int | None:
+    """对外 HTTPS 别名入口端口；TLS 未启用时返回旧明文入口端口。"""
+    if tls_enabled(config):
+        return int(config.gatewayTlsPort)
+    return None if config.staticGatewayPort is None else int(config.staticGatewayPort)
+
+
+def validate_new_workspace_config(config: Config) -> list[str]:
+    """核对新工作区是否满足新装目标（端口、池、内部 HTTPS、仅本机管理、无私网授权）。
+
+    返回问题列表；空列表表示通过。``init_workspace`` 在写入新模板后调用，
+    测试可用同一函数断言新装契约。
+    """
+    errors: list[str] = []
+    if config.managerPort != NEW_MANAGER_PORT:
+        errors.append(f"managerPort 应为 {NEW_MANAGER_PORT}，实际 {config.managerPort}")
+    if config.staticGateway not in ("caddy", "builtin"):
+        errors.append(f"新装 staticGateway 应为 caddy（或显式 builtin 预览），实际 {config.staticGateway!r}")
+    expected_tls = "off" if config.staticGateway == "builtin" else NEW_GATEWAY_TLS
+    if config.gatewayTls != expected_tls:
+        errors.append(f"gatewayTls 应为 {expected_tls}，实际 {config.gatewayTls!r}")
+    if config.gatewayTlsPort != NEW_GATEWAY_TLS_PORT:
+        errors.append(
+            f"gatewayTlsPort 应为 {NEW_GATEWAY_TLS_PORT}，实际 {config.gatewayTlsPort}"
+        )
+    if config.managerTlsPort != NEW_MANAGER_TLS_PORT:
+        errors.append(f"managerTlsPort 应为 {NEW_MANAGER_TLS_PORT}，实际 {config.managerTlsPort}")
+    if config.staticGatewayPort != NEW_HTTP_SHARE_PORT:
+        errors.append(
+            f"staticGatewayPort 应为 {NEW_HTTP_SHARE_PORT}，实际 {config.staticGatewayPort}"
+        )
+    if config.gatewayPlainPort is not None:
+        errors.append(f"新装不应预设 gatewayPlainPort，实际 {config.gatewayPlainPort}")
+    if (
+        config.portPool.start != NEW_PORT_POOL_START
+        or config.portPool.end != NEW_PORT_POOL_END
+    ):
+        errors.append(
+            f"portPool 应为 {NEW_PORT_POOL_START}~{NEW_PORT_POOL_END}，"
+            f"实际 {config.portPool.start}~{config.portPool.end}"
+        )
+    if len(config.portPool) != NEW_PORT_POOL_SIZE:
+        errors.append(f"portPool 候选数应为 {NEW_PORT_POOL_SIZE}，实际 {len(config.portPool)}")
+    if config.managerHost != "127.0.0.1":
+        errors.append(f"managerHost 应为 127.0.0.1，实际 {config.managerHost!r}")
+    if config.instanceBindHost != "127.0.0.1":
+        errors.append(f"instanceBindHost 应为 127.0.0.1，实际 {config.instanceBindHost!r}")
+    visibility = config.visibility
+    if visibility is None:
+        errors.append("缺少 visibility 段")
+    else:
+        if getattr(visibility.management, "scope", None) != "local":
+            errors.append("新装管理范围应仅本机（local）")
+        private = list(getattr(visibility.applicationDefault, "private", []) or [])
+        if private:
+            errors.append(f"新装不应预设私网授权，实际 {private}")
+        shares = getattr(visibility.applicationDefault, "httpShareScopes", None)
+        if shares not in (None, []):
+            errors.append(f"新装不应预设 HTTP 分享授权，实际 {shares}")
+    return errors
 
 
 def default_config() -> Config:
@@ -759,16 +863,52 @@ visibility:
 
 
 def new_workspace_config_text(*, static_gateway: str | None = None) -> str:
-    """新建工作区配置：默认本机回环监听 + 版本 1 可见范围策略。"""
+    """新建工作区配置：显式写入新装端口目标、内部 HTTPS 与只读本机策略。
+
+    读取层 ``Config``/``PortPool`` 的历史缺省（8080/8443/9443/18000~19999/TLS off）
+    保持不变；本函数只在**新装**时显式生成目标值，保证存量升级不漂移：
+
+    * 管理后端 17800、HTTPS 网页 17843、HTTP 分享 17880、管理 HTTPS 17943；
+    * 端口池 18000~18999（1000 个候选）；
+    * Caddy 新装写 ``gatewayTls: internal``，显式 builtin 预览模板写 ``off``；
+    * 管理/实例监听仅回环，无新增私网或 HTTP 分享授权。
+    """
     import re
 
     text = example_config_text(static_gateway=static_gateway)
-    text = re.sub(r"(?m)^managerHost:\s*\S+", "managerHost: 127.0.0.1", text, count=1)
-    text = re.sub(
-        r"(?m)^instanceBindHost:\s*\S+",
+    tls_mode = "off" if (static_gateway or "").strip().lower() == "builtin" else NEW_GATEWAY_TLS
+
+    def _sub(pattern: str, replacement: str, source: str) -> str:
+        updated, count = re.subn(pattern, replacement, source, count=1, flags=re.MULTILINE)
+        return updated if count else source
+
+    text = _sub(r"^managerPort:\s*\S+", f"managerPort: {NEW_MANAGER_PORT}", text)
+    text = _sub(r"^managerHost:\s*\S+", "managerHost: 127.0.0.1", text)
+    text = _sub(
+        r"^portPool:\n\s+start:\s*\d+\n\s+end:\s*\d+",
+        f"portPool:\n  start: {NEW_PORT_POOL_START}\n  end: {NEW_PORT_POOL_END}",
+        text,
+    )
+    text = _sub(
+        r"^staticGatewayPort:\s*\S+",
+        f"staticGatewayPort: {NEW_HTTP_SHARE_PORT}",
+        text,
+    )
+    text = _sub(r"^gatewayTls:\s*\S+", f"gatewayTls: {tls_mode}", text)
+    text = _sub(
+        r"^gatewayTlsPort:\s*\d+",
+        f"gatewayTlsPort: {NEW_GATEWAY_TLS_PORT}",
+        text,
+    )
+    text = _sub(
+        r"^managerTlsPort:\s*\d+",
+        f"managerTlsPort: {NEW_MANAGER_TLS_PORT}",
+        text,
+    )
+    text = _sub(
+        r"^instanceBindHost:\s*\S+",
         "instanceBindHost: 127.0.0.1",
         text,
-        count=1,
     )
     if "\nvisibility:" not in text:
         if not text.endswith("\n"):
@@ -925,5 +1065,20 @@ __all__ = [
     "PORT_POOL_START_DEFAULT",
     "PORT_POOL_END_DEFAULT",
     "STATIC_GATEWAY_PORT_DEFAULT",
+    "GATEWAY_TLS_DEFAULT",
+    "GATEWAY_TLS_PORT_DEFAULT",
+    "MANAGER_TLS_PORT_DEFAULT",
+    "NEW_MANAGER_PORT",
+    "NEW_GATEWAY_TLS_PORT",
+    "NEW_HTTP_SHARE_PORT",
+    "NEW_MANAGER_TLS_PORT",
+    "NEW_PORT_POOL_START",
+    "NEW_PORT_POOL_END",
+    "NEW_PORT_POOL_SIZE",
+    "NEW_GATEWAY_TLS",
     "tls_enabled",
+    "http_share_port",
+    "http_share_disabled",
+    "https_entry_port",
+    "validate_new_workspace_config",
 ]

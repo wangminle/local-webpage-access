@@ -97,9 +97,12 @@ def main_callback(
     ctx.call_on_close(lambda: pop_cli_workspace(tokens))
     # W09-B24：只读迁移预览不得写 logs/lwa.log。
     token_args = list(ctx.meta.get("lwa_raw_args", []) or []) + list(sys.argv[1:])
-    readonly_preview = (
-        ctx.invoked_subcommand == "visibility-migrate-preview"
-        or "visibility-migrate-preview" in token_args
+    readonly_preview = any(
+        name in token_args
+        for name in ("visibility-migrate-preview", "port-migration-preview")
+    ) or ctx.invoked_subcommand in (
+        "visibility-migrate-preview",
+        "port-migration-preview",
     )
     bootstrap(
         "DEBUG" if verbose else "INFO",
@@ -130,7 +133,7 @@ def main_callback(
 
 @app.command()
 def version() -> None:
-    """显示版本号（与 Git commit 主题 ``V0.11.2-Build...`` 对齐）。"""
+    """显示版本号（与 Git commit 主题 ``V0.11.3-Build...`` 对齐）。"""
     from local_webpage_access.version_info import display_version
 
     typer.echo(display_version())

@@ -1070,15 +1070,17 @@ def _environment_requirements_met(covered: set[str], required: set[str]) -> bool
 
 
 # 本轮实机环境证据采集于 V0.10.12 基线工作树（含 BUG-1508～1512 修复）；
-# 仅允许显式登记的版本继承。V0.11.0～V0.11.2（0.11.1/0.11.2 仅含管理页前端
-# 交互重构与测试修复，未改动后端可见范围/网关/安全边界逻辑）均须核对逐场景复核清单。
+# 仅允许显式登记的版本继承。V0.11.0～V0.11.3（0.11.1/0.11.2 仅含管理页前端
+# 交互重构与测试修复；0.11.3 新增端口收敛 P01～P03 与 BUG-1546 后端判定修复，
+# 旧工作区端口缺省与既有可见范围路由保持兼容）均须核对逐场景复核清单。
 _ACCEPTED_EVIDENCE_BASE_VERSIONS_BY_RELEASE: dict[str, frozenset[str]] = {
     "0.10.13": frozenset({"0.10.12"}),
     "0.11.0": frozenset({"0.10.12"}),
     "0.11.1": frozenset({"0.10.12"}),
     "0.11.2": frozenset({"0.10.12"}),
+    "0.11.3": frozenset({"0.10.12"}),
 }
-_INHERITANCE_MANIFEST_VERSIONS: frozenset[str] = frozenset({"0.11.0", "0.11.1", "0.11.2"})
+_INHERITANCE_MANIFEST_VERSIONS: frozenset[str] = frozenset({"0.11.0", "0.11.1", "0.11.2", "0.11.3"})
 
 
 def _validate_inheritance(key: str, source: str, digest: str) -> None:
@@ -3042,10 +3044,10 @@ def test_environment_evidence_rejects_wrong_version_time_and_environment(tmp_pat
             _validate_environment_evidence("A14", entry, tmp_path)
 
 
-@pytest.mark.parametrize("version", ["0.10.13", "0.11.0", "0.11.1", "0.11.2", "0.11.3"])
+@pytest.mark.parametrize("version", ["0.10.13", "0.11.0", "0.11.1", "0.11.2", "0.11.3", "0.11.4"])
 def test_real_evidence_inheritance_is_release_specific(version, monkeypatch, tmp_path) -> None:
     monkeypatch.setattr("local_webpage_access.version_info.resolve_version", lambda: version)
-    if version == "0.11.3":
+    if version == "0.11.4":
         with pytest.raises(AssertionError, match="版本过期"):
             validate_scenario_matrix(SCENARIOS)
         return

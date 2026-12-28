@@ -290,12 +290,10 @@ def entry_scheme(config: Config | None = None) -> str:
 
 
 def lan_entry_port(config: Config) -> int | None:
-    """W07：对外别名入口端口——TLS 开启时为 gatewayTlsPort，否则 staticGatewayPort。"""
-    from local_webpage_access.config import tls_enabled
+    """W07：对外别名入口端口（统一取 config.https_entry_port）。"""
+    from local_webpage_access.config import https_entry_port
 
-    if tls_enabled(config):
-        return config.gatewayTlsPort
-    return config.staticGatewayPort
+    return https_entry_port(config)
 
 
 def manager_entry_url(config: Config, lan_ip: str | None) -> str | None:
@@ -432,6 +430,120 @@ class PortAllocator:
         self.registry.release_instance_ports(instance_id)
 
 
+@dataclass(frozen=True)
+class PortPoolCapacity:
+    """端口池容量报告（P02.03）：账面余量与可绑定数分开统计。
+
+    合并来源按端口号去重：Registry 已登记、工作区/主机保留账本、系统探测
+    占用都只扣一次。仅统计当前配置端口池范围内号码；账本读取或系统探测
+    无法确认的占用单列 ``*_unknown``，不冒充可用。
+    """
+
+    pool_start: int
+    pool_end: int
+    total: int
+    registry_ports: tuple[int, ...] = ()
+    reserved_ports: tuple[int, ...] = ()
+    occupied_ports: tuple[int, ...] = ()
+    booked_free: int = 0
+    system_in_use: tuple[int, ...] = ()
+    system_unknown: tuple[int, ...] = ()
+    bindable: int = 0
+    probe_enabled: bool = True
+    reserved_ledger_error: str | None = None
+
+    def to_dict(self) -> dict:
+        return {
+            "poolStart": self.pool_start,
+            "poolEnd": self.pool_end,
+            "total": self.total,
+            "registryPorts": list(self.registry_ports),
+            "reservedPorts": list(self.reserved_ports),
+            "occupiedPorts": list(self.occupied_ports),
+            "bookedFree": self.booked_free,
+            "systemInUse": list(self.system_in_use),
+            "systemUnknown": list(self.system_unknown),
+            "bindable": self.bindable,
+            "probeEnabled": self.probe_enabled,
+            "reservedLedgerError": self.reserved_ledger_error,
+        }
+
+
+def inspect_port_pool_capacity(
+    config: Config,
+    registry: Registry,
+    *,
+    probe_host: bool = True,
+    host: str = "0.0.0.0",
+    probe: object | None = None,
+) -> PortPoolCapacity:
+    """只读合并 Registry、工作区/主机保留与系统探测结果，统计池容量。
+
+    不会释放或改写任何保留记录；其他工作区的保留（主机账本）同样计入占用。
+    """
+    pool = config.portPool
+    start, end = int(pool.start), int(pool.end)
+    candidates = range(start, end + 1)
+    total = end - start + 1 if end >= start else 0
+
+    registry_ports = sorted(
+        {int(p) for p in registry.allocated_ports() if start <= int(p) <= end}
+    )
+    ledger_error: str | None = None
+    reserved: set[int] = set()
+    try:
+        from local_webpage_access.visibility_store import reserved_ports
+
+        reserved = {int(p) for p in reserved_ports(registry) if start <= int(p) <= end}
+    except Exception as exc:  # noqa: BLE001 — 账本不可读时显式标记未知，不当作空闲
+        ledger_error = str(exc) or type(exc).__name__
+    occupied = set(registry_ports) | reserved
+    booked_free = max(0, total - len(occupied))
+
+    probe_fn = probe if callable(probe) else is_port_in_use
+    system_in_use: list[int] = []
+    system_unknown: list[int] = []
+    if probe_host:
+        for port in candidates:
+            if port in occupied:
+                continue
+            try:
+                # 任何非默认通配 IPv4 的显式 host（IPv6、回环、指定网卡 IPv4）
+                # 都必须传给探测器；默认 0.0.0.0 保持单参数探测以兼容自定义 probe。
+                if ":" in host or host != "0.0.0.0":
+                    busy = bool(probe_fn(port, host=host))  # type: ignore[operator]
+                else:
+                    busy = bool(probe_fn(port))
+            except Exception:  # noqa: BLE001 — 探测失败归为未知占用
+                system_unknown.append(port)
+                continue
+            if busy:
+                system_in_use.append(port)
+    if ledger_error is not None:
+        # 保留账本不可读：无法确认其他工作区/主机占用，未占用候选全部明示为未知。
+        unknown_set = set(system_unknown)
+        in_use_set = set(system_in_use)
+        for port in candidates:
+            if port not in occupied and port not in in_use_set:
+                unknown_set.add(port)
+        system_unknown = sorted(unknown_set)
+    bindable = max(0, booked_free - len(system_in_use) - len(system_unknown))
+    return PortPoolCapacity(
+        pool_start=start,
+        pool_end=end,
+        total=total,
+        registry_ports=tuple(registry_ports),
+        reserved_ports=tuple(sorted(reserved)),
+        occupied_ports=tuple(sorted(occupied)),
+        booked_free=booked_free,
+        system_in_use=tuple(system_in_use),
+        system_unknown=tuple(system_unknown),
+        bindable=bindable,
+        probe_enabled=bool(probe_host),
+        reserved_ledger_error=ledger_error,
+    )
+
+
 def _keep_lan_url(
     url: str | None,
     *,
@@ -511,6 +623,8 @@ def build_network_entry(
 
 __all__ = [
     "PortAllocator",
+    "PortPoolCapacity",
+    "inspect_port_pool_capacity",
     "is_port_in_use",
     "is_port_listening",
     "detect_lan_ip",

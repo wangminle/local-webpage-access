@@ -1,11 +1,15 @@
 # Local Webpage Access 默认配置示例
-# 由 lwa init 写入工作区根目录。
+# 由 lwa init 写入工作区根目录（新装目标：17800 / 17843 / 17880 / 17943，池 18000~18999）。
 
 managerPort: 17800
 portPool:
   start: 18000
-  end: 19999
+  end: 18999
 staticGateway: caddy          # caddy | builtin（nginx 为历史无效值，加载时自动按 builtin 兼容）
+staticGatewayPort: 17880
+gatewayTls: internal
+gatewayTlsPort: 17843
+managerTlsPort: 17943
 buildConcurrency: 1
 defaultResourceLimits:
   memory: 512m

@@ -220,10 +220,168 @@ def caddy_available() -> bool:
     return shutil.which("caddy") is not None
 
 
+def effective_profile_name(config: Any, *, workspace_root: Any = None) -> str:
+    """解析有效档位：config.profile 或已落盘的 Full/ready 状态。"""
+    profile = getattr(config, "profile", None) or "default"
+    if profile != "full" and workspace_root is not None:
+        from local_webpage_access.capability import load_profile_state
+
+        try:
+            state = load_profile_state(Path(workspace_root))
+        except Exception:  # noqa: BLE001 — 状态文件损坏按非 Full 处理
+            state = {}
+        if state.get("profile") == "full" and state.get("overall") == "ready":
+            profile = "full"
+    return str(profile)
+
+
+@dataclass(frozen=True)
+class GatewayBackendDecision:
+    """统一启动决策：配置目标、有效档位、允许后端与阻断原因（BUG-1546）。
+
+    执行层（``StaticGateway.detect_backend``）与只读状态层
+    （``gateway_runtime_status``）共用本判定，不因读取状态而启动服务。
+    """
+
+    configured_gateway: str
+    expected_gateway: str
+    effective_profile: str
+    caddy_available: bool
+    allowed_backend: str | None
+    blocked: bool = False
+    blocked_reason: str | None = None
+    restricted: bool = False
+    restrictions: list[str] = field(default_factory=list)
+    reasons: list[str] = field(default_factory=list)
+    steps: list[str] = field(default_factory=list)
+
+    @property
+    def fallback_to_builtin(self) -> bool:
+        return (
+            self.configured_gateway == "caddy"
+            and not self.caddy_available
+            and self.allowed_backend == "builtin"
+        )
+
+
+def decide_gateway_backend(
+    config: Any,
+    *,
+    workspace_root: Any = None,
+    caddy_bin: bool | None = None,
+) -> GatewayBackendDecision:
+    """按配置、有效档位（含持久 Full/ready）与 Caddy 探测给出统一后端决策。"""
+    from local_webpage_access.config import tls_enabled
+
+    configured = getattr(config, "staticGateway", "caddy") or "caddy"
+    available = caddy_available() if caddy_bin is None else bool(caddy_bin)
+    profile = effective_profile_name(config, workspace_root=workspace_root)
+    strict = profile == "full"
+    new_model = uses_visibility_model(config)
+    base = {
+        "configured_gateway": configured,
+        "expected_gateway": configured,
+        "effective_profile": profile,
+        "caddy_available": available,
+    }
+    if configured == "builtin":
+        if strict:
+            reason = (
+                "Full Profile 要求 Caddy，但 staticGateway=builtin；"
+                "请改为 caddy 或执行 lwa setup --full --resume"
+            )
+            return GatewayBackendDecision(
+                **base,
+                allowed_backend=None,
+                blocked=True,
+                blocked_reason=reason,
+                reasons=[reason],
+                steps=["将 staticGateway 改为 caddy 并安装 Caddy，或执行 `lwa setup --full --resume`"],
+            )
+        return GatewayBackendDecision(
+            **base,
+            allowed_backend="builtin",
+            restricted=True,
+            restrictions=[BUILTIN_RESTRICTION_REASON],
+            reasons=["用户显式选择 builtin 受限后端"],
+            steps=["安装 Caddy 后执行 `lwa gateway switch caddy` 或修改 local-web.yml"],
+        )
+    if configured == "caddy":
+        if available:
+            return GatewayBackendDecision(**base, allowed_backend="caddy")
+        if strict:
+            reason = (
+                "配置 staticGateway=caddy 但未找到 caddy 可执行文件"
+                "（Full/严格模式禁止降级 builtin）"
+            )
+            return GatewayBackendDecision(
+                **base,
+                allowed_backend=None,
+                blocked=True,
+                blocked_reason=reason,
+                reasons=[reason],
+                steps=["运行 `lwa setup --full --resume` 或安装 Caddy 后重试"],
+            )
+        if new_model and tls_enabled(config):
+            reason = (
+                "未找到 caddy 可执行文件：新模型受限 builtin 预览不支持内部 HTTPS；"
+                "请安装 Caddy 后重试"
+            )
+            return GatewayBackendDecision(
+                **base,
+                allowed_backend=None,
+                blocked=True,
+                blocked_reason=reason,
+                reasons=[reason],
+                steps=["运行 `lwa setup --install-caddy` 或 `lwa init --install-caddy` 安装 Caddy"],
+            )
+        restrictions = [BUILTIN_RESTRICTION_REASON]
+        reasons = [
+            "未找到 caddy 可执行文件，新模型仅保留回环静态预览"
+            if new_model
+            else "未找到 caddy 可执行文件，默认档回退 builtin（旧模型兼容）"
+        ]
+        return GatewayBackendDecision(
+            **base,
+            allowed_backend="builtin",
+            restricted=True,
+            restrictions=restrictions,
+            reasons=reasons,
+            steps=[
+                "运行 `lwa setup --install-caddy` 或 `lwa init --install-caddy` 安装 Caddy"
+                if new_model
+                else "安装 Caddy 后执行 `lwa gateway on`"
+            ],
+        )
+    if strict:
+        reason = f"staticGateway={configured} 尚未实现，Full/严格模式禁止降级 builtin"
+        return GatewayBackendDecision(
+            **base,
+            allowed_backend=None,
+            blocked=True,
+            blocked_reason=reason,
+            reasons=[reason],
+            steps=["将 staticGateway 改为 caddy 并安装 Caddy"],
+        )
+    return GatewayBackendDecision(
+        **base,
+        allowed_backend="builtin",
+        restricted=True,
+        restrictions=[BUILTIN_RESTRICTION_REASON],
+        reasons=[f"staticGateway={configured} 尚未实现，降级 builtin"],
+        steps=["将 staticGateway 改为 caddy 并安装 Caddy"],
+    )
+
+
 @dataclass
 class GatewayRuntimeStatus:
     expected_gateway: str
-    actual_gateway: str
+    actual_gateway: str | None = None
+    allowed_gateway: str | None = None
+    blocked: bool = False
+    blocked_reason: str | None = None
+    status: str = "unverified"
+    running: bool | None = None
     restricted: bool = False
     restrictions: list[str] = field(default_factory=list)
     reasons: list[str] = field(default_factory=list)
@@ -233,6 +391,11 @@ class GatewayRuntimeStatus:
         return {
             "expectedGateway": self.expected_gateway,
             "actualGateway": self.actual_gateway,
+            "allowedGateway": self.allowed_gateway,
+            "blocked": self.blocked,
+            "blockedReason": self.blocked_reason,
+            "status": self.status,
+            "running": self.running,
             "restricted": self.restricted,
             "restrictions": list(self.restrictions),
             "reasons": list(self.reasons),
@@ -240,43 +403,110 @@ class GatewayRuntimeStatus:
         }
 
 
-def gateway_runtime_status(config: Any, *, caddy_bin: bool | None = None) -> GatewayRuntimeStatus:
-    """分开报告期望网关、实际网关、限制原因与补装/切换步骤。"""
-    expected = getattr(config, "staticGateway", "caddy") or "caddy"
-    available = caddy_available() if caddy_bin is None else caddy_bin
-    new_model = uses_visibility_model(config)
-    if expected == "builtin":
-        return GatewayRuntimeStatus(
-            expected_gateway="builtin",
-            actual_gateway="builtin",
-            restricted=True,
-            restrictions=[BUILTIN_RESTRICTION_REASON],
-            reasons=["用户显式选择 builtin 受限后端"],
-            steps=["安装 Caddy 后执行 `lwa gateway switch caddy` 或修改 local-web.yml"],
-        )
-    if available:
-        return GatewayRuntimeStatus(expected_gateway="caddy", actual_gateway="caddy")
-    if new_model:
-        tls = "internal" if getattr(config, "gatewayTls", "off") == "internal" else "off"
-        restrictions = [BUILTIN_RESTRICTION_REASON]
-        if tls == "internal":
-            restrictions.append("未安装 Caddy：内部 HTTPS 不可用")
-        return GatewayRuntimeStatus(
-            expected_gateway="caddy",
-            actual_gateway="builtin",
-            restricted=True,
-            restrictions=restrictions,
-            reasons=["未找到 caddy 可执行文件，新模型仅保留回环静态预览"],
-            steps=["运行 `lwa setup --install-caddy` 或 `lwa init --install-caddy` 安装 Caddy"],
-        )
-    return GatewayRuntimeStatus(
-        expected_gateway="caddy",
-        actual_gateway="builtin",
-        restricted=True,
-        restrictions=[BUILTIN_RESTRICTION_REASON],
-        reasons=["未找到 caddy 可执行文件，默认档回退 builtin（旧模型兼容）"],
-        steps=["安装 Caddy 后执行 `lwa gateway on`"],
+def gateway_runtime_status(
+    config: Any,
+    *,
+    caddy_bin: bool | None = None,
+    workspace_root: Any = None,
+    running: bool | None = None,
+    actual_gateway: str | None = None,
+) -> GatewayRuntimeStatus:
+    """只读报告期望网关、允许启动的后端、实际证据与阻断原因。
+
+    * ``expectedGateway`` 始终是配置目标 ``staticGateway``；
+    * ``allowedGateway`` 是统一启动判定允许的后端（阻断时为 ``None``）；
+    * ``actualGateway`` 只在调用方提供已核实证据（运行中的进程/归属）时填写，
+      绝不从配置目标、PATH 或期望值猜测，也不因读取状态启动任何服务。
+    """
+    decision = decide_gateway_backend(
+        config, workspace_root=workspace_root, caddy_bin=caddy_bin
     )
+    verified_actual = actual_gateway
+    if verified_actual is None and running is True and decision.allowed_backend == "caddy":
+        verified_actual = "caddy"
+    if running is None and verified_actual is not None:
+        running = True
+    if decision.blocked:
+        status = "blocked"
+    elif decision.allowed_backend == "builtin":
+        status = "restricted_preview"
+    else:
+        status = "ready"
+    reasons = list(decision.reasons)
+    if verified_actual is not None and verified_actual != decision.allowed_backend:
+        if decision.blocked:
+            reasons.append(
+                f"旧进程仍在运行（{verified_actual}），但当前配置/依赖已无法重新启动该后端"
+            )
+        elif verified_actual == "builtin":
+            reasons.append("builtin 受限后端正在运行（仅本机回环静态预览）")
+    return GatewayRuntimeStatus(
+        expected_gateway=decision.expected_gateway,
+        actual_gateway=verified_actual,
+        allowed_gateway=decision.allowed_backend,
+        blocked=decision.blocked,
+        blocked_reason=decision.blocked_reason,
+        status=status,
+        running=running,
+        restricted=decision.restricted,
+        restrictions=list(decision.restrictions),
+        reasons=reasons,
+        steps=list(decision.steps),
+    )
+
+
+def verified_builtin_preview_running(workspace: Any) -> bool:
+    """是否核实到存活的本机 builtin 静态预览进程与回环监听。
+
+    只依据 ``run/static-<id>.pid`` 的存活 PID（命令行须含 http.server /
+    builtin_static_server 与本工作区 apps 路径，防 PID 复用）+ 对应实例 manifest 的
+    ``static.hostPort`` 在 ``127.0.0.1`` 上可连接；不因配置或 PATH 推断。
+    """
+    import json
+    import socket
+
+    from local_webpage_access.daemon import pid_cmdline_contains
+
+    root = getattr(workspace, "root", workspace)
+    if root is None:
+        return False
+    root_path = Path(root)
+    run_dir = root_path / "run"
+    if not run_dir.is_dir():
+        return False
+    for pid_path in sorted(run_dir.glob("static-*.pid")):
+        iid = pid_path.name[len("static-") : -len(".pid")]
+        if not iid:
+            continue
+        try:
+            pid = int(pid_path.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            continue
+        if not _pid_is_alive(pid):
+            continue
+        # PID 复用防护：命令行必须同时含静态服务模块与本工作区 apps 路径。
+        apps_prefix = str(root_path / "apps")
+        if not (
+            pid_cmdline_contains(pid, "http.server", apps_prefix)
+            or pid_cmdline_contains(pid, "builtin_static_server", apps_prefix)
+        ):
+            continue
+        manifest_path = root_path / "apps" / iid / "local-web.json"
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            static = manifest.get("static") if isinstance(manifest, dict) else None
+            port = int((static or {}).get("hostPort") or 0)
+        except (OSError, ValueError, TypeError):
+            continue
+        if port <= 0:
+            continue
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                pass
+            return True
+        except OSError:
+            continue
+    return False
 
 
 def assert_builtin_preview_allowed(config: Any, *, alias: str | None = None) -> None:
@@ -291,6 +521,7 @@ def assert_builtin_preview_allowed(config: Any, *, alias: str | None = None) -> 
 
 __all__ = [
     "BUILTIN_RESTRICTION_REASON",
+    "GatewayBackendDecision",
     "GatewayRuntimeStatus",
     "LOOPBACK_BIND",
     "assert_builtin_preview_allowed",
@@ -299,8 +530,11 @@ __all__ = [
     "assert_workspace_startable",
     "caddy_available",
     "compose_publish_bind",
+    "decide_gateway_backend",
+    "effective_profile_name",
     "gateway_runtime_status",
     "resolve_manager_bind",
     "resolve_static_bind",
     "uses_visibility_model",
+    "verified_builtin_preview_running",
 ]

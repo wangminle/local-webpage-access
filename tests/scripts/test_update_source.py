@@ -1050,12 +1050,13 @@ def test_cli_check_and_dry_run_mutually_exclusive() -> None:
     assert "互斥" in result.output
 
 
-def test_cli_check_without_workspace(git_env: GitEnv) -> None:
+def test_cli_check_without_workspace(git_env: GitEnv, monkeypatch: pytest.MonkeyPatch) -> None:
     """--check：无 workspace 可用（不 require_workspace），不改工作树。"""
     from typer.testing import CliRunner
 
     from local_webpage_access.cli import app
 
+    monkeypatch.setattr("local_webpage_access.paths.locate_workspace_root", lambda: None)
     git_env.push_commit("a.txt", "1", "V0.7.12-Build3000")
     _git(git_env.repo, "reset", "-q", "--hard", "origin/main~1")
     head_before = _git(git_env.repo, "rev-parse", "HEAD").strip()

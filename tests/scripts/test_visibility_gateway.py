@@ -2133,7 +2133,7 @@ state.loadVisibility = () => Promise.resolve();
         management={
             "scope": "lan",
             "listenHost": "192.168.1.10",
-            "listenPort": 9443,
+            "listenPort": cfg.managerTlsPort,
             "protocol": "https",
             "tls": "internal",
             "hosts": ("192.168.1.10",),
@@ -2176,7 +2176,9 @@ state.loadVisibility = () => Promise.resolve();
     }
     try:
         with TestClient(
-            app, client=("127.0.0.1", 45678), base_url="https://192.168.1.10:9443"
+            app,
+            client=("127.0.0.1", 45678),
+            base_url=f"https://192.168.1.10:{cfg.managerTlsPort}",
         ) as client:
             res = client.post(
                 "/api/visibility/management/preview",
@@ -2634,7 +2636,9 @@ def test_remote_manager_guard_requires_ready_route_and_authorized_host(tmp_path:
     }
     try:
         with TestClient(
-            app, client=("127.0.0.1", 45678), base_url="https://192.168.1.10:9443"
+            app,
+            client=("127.0.0.1", 45678),
+            base_url=f"https://192.168.1.10:{cfg.managerTlsPort}",
         ) as client:
             response = client.get("/api/visibility", headers=headers)
             assert response.status_code == 403
@@ -2646,7 +2650,7 @@ def test_remote_manager_guard_requires_ready_route_and_authorized_host(tmp_path:
                 management={
                     "scope": "lan",
                     "listenHost": "192.168.1.10",
-                    "listenPort": 9443,
+                    "listenPort": cfg.managerTlsPort,
                     "protocol": "https",
                     "tls": "internal",
                     "hosts": ("192.168.1.10",),
@@ -2662,7 +2666,8 @@ def test_remote_manager_guard_requires_ready_route_and_authorized_host(tmp_path:
             response = client.get("/api/visibility", headers=headers)
             assert response.status_code == 200, response.text
             response = client.get(
-                "/api/visibility", headers={**headers, "Host": "evil.example:9443"}
+                "/api/visibility",
+                headers={**headers, "Host": f"evil.example:{cfg.managerTlsPort}"},
             )
             assert response.status_code == 403
             assert response.json()["error"]["code"] == "host_mismatch"
@@ -3748,7 +3753,7 @@ def test_w05_hot_migration_loads_guard_and_remote_proxy_token_cannot_be_local_ag
                 management={
                     "scope": "lan",
                     "listenHost": "192.168.1.10",
-                    "listenPort": 9443,
+                    "listenPort": cfg.managerTlsPort,
                     "protocol": "https",
                     "tls": "internal",
                     "hosts": ("192.168.1.10",),
@@ -5183,7 +5188,7 @@ def test_round3_bug14_session_loss_preview_includes_current_entry_host(tmp_path:
         with TestClient(
             app,
             client=("127.0.0.1", 45678),
-            base_url="https://192.168.2.10:9443",
+            base_url=f"https://192.168.2.10:{cfg.managerTlsPort}",
         ) as client:
             res = client.post(
                 "/api/visibility/management/preview",

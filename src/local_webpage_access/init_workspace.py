@@ -141,6 +141,16 @@ def init_workspace(
                     + "），禁止使用 init 覆盖配置；请先撤回公网入口并核实监听关闭"
                 )
         config_written = _write_default_config(ws, force=force, static_gateway=static_gateway)
+        if config_written:
+            # P01.01：前置校验与实际落盘共用新装模板，写入后立即核对生成结果。
+            from local_webpage_access.config import (
+                load_config as _load_new_cfg,
+                validate_new_workspace_config,
+            )
+
+            new_errors = validate_new_workspace_config(_load_new_cfg(ws))
+            if new_errors:
+                raise ValueError("新装配置不符合目标默认值：" + "；".join(new_errors))
         if management_target is not None or default_target is not None:
             from local_webpage_access.config import load_config as _load_vis_cfg
             from local_webpage_access.config_edit import save_workspace_visibility
@@ -336,6 +346,25 @@ def _format_summary(
     lines.append(
         f"  配置文件     {'已写入' if config_written else '已存在（保留）'}  {ws.config_path}"
     )
+    if getattr(config, "gatewayTls", "off") == "internal":
+        lines.append(
+            f"  HTTPS 入口   https://<已授权私网地址>:{config.gatewayTlsPort}/ "
+            f"（管理面 :{config.managerTlsPort}，端口池 "
+            f"{config.portPool.start}~{config.portPool.end}）"
+        )
+        lines.append("  根证书       lwa ca export --out lwa-root-ca.crt，在访问设备上信任后再访问")
+        from local_webpage_access.visibility_runtime import caddy_available
+
+        if not caddy_available():
+            lines.append(
+                "  网关依赖     未检测到 Caddy：内部 HTTPS 暂不可用；"
+                "请安装 Caddy（lwa init --install-caddy 或 lwa setup --install-caddy），"
+                "不会自动降级为明文"
+            )
+        else:
+            lines.append("  网关依赖     Caddy 已就绪")
+    elif getattr(config, "staticGateway", "caddy") == "builtin":
+        lines.append("  网关         builtin 仅提供本机回环静态预览，无内部 HTTPS / 别名 / 私网分享")
     if templates_written:
         lines.append(f"  默认模板     已复制 {len(templates_written)} 个文件")
     else:

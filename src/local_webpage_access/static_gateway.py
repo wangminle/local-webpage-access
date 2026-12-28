@@ -815,58 +815,30 @@ class StaticGateway:
     # ---- 后端探测 -----------------------------------------------------------
 
     def detect_backend(self) -> str:
-        """返回 ``"caddy"`` 或 ``"builtin"``，遵循 ``config.staticGateway``。
+        """返回 ``"caddy"`` 或 ``"builtin"``，与状态层共用统一启动判定（BUG-1546）。
 
-        IMP-033：仅 Full Profile **禁止**静默降级 builtin；default 档即使配置
-        ``staticGateway=caddy``，缺少二进制时仍按 BUG-003 的兼容承诺降级。
-        新模型下回退 builtin 只保留本机回环静态预览，且内部 HTTPS 不可用。
+        仅 Full Profile（含持久 Full/ready 状态）禁止静默降级 builtin；新模型
+        启用内部 HTTPS 时缺 Caddy 直接阻断。Default 关闭 TLS/旧模型缺 Caddy 时
+        仍允许受限 builtin 预览，且由 :func:`resolve_static_bind` 强制回环。
         """
-        from local_webpage_access.capability import load_profile_state
-        from local_webpage_access.config import tls_enabled
         from local_webpage_access.errors import GatewayError
-        from local_webpage_access.visibility_runtime import uses_visibility_model
+        from local_webpage_access.visibility_runtime import decide_gateway_backend
 
-        configured = self.config.staticGateway
-        profile = getattr(self.config, "profile", None) or "default"
-        if profile != "full":
-            state = load_profile_state(self.ws.root)
-            if state.get("profile") == "full" and state.get("overall") == "ready":
-                profile = "full"
-        strict = profile == "full"
-        new_model = uses_visibility_model(self.config)
-
-        if configured == "builtin":
-            if profile == "full":
-                raise GatewayError(
-                    "Full Profile 要求 Caddy，但 staticGateway=builtin；"
-                    "请改为 caddy 或执行 lwa setup --full --resume",
-                )
-            return "builtin"
-        if configured == "caddy":
-            if shutil.which("caddy"):
-                return "caddy"
-            if strict:
-                raise GatewayError(
-                    "配置 staticGateway=caddy 但未找到 caddy 可执行文件"
-                    "（Full/严格模式禁止降级 builtin）",
-                )
-            if new_model and tls_enabled(self.config):
-                raise GatewayError(
-                    "未找到 caddy 可执行文件：新模型受限 builtin 预览不支持内部 HTTPS；"
-                    "请安装 Caddy 后重试"
-                )
+        decision = decide_gateway_backend(
+            self.config, workspace_root=self.ws.root
+        )
+        if decision.blocked:
+            raise GatewayError(
+                decision.blocked_reason or "网关后端被阻断",
+            )
+        if decision.fallback_to_builtin:
             log.warning(
                 "配置 staticGateway=caddy 但未找到 caddy 可执行文件，%s",
-                "新模型回退 builtin 仅提供本机回环静态预览" if new_model else "降级 builtin",
+                "新模型回退 builtin 仅提供本机回环静态预览"
+                if getattr(self.config, "visibility", None) is not None
+                else "降级 builtin",
             )
-            return "builtin"
-        # 未知/历史值（IMP-067 后 nginx 已在加载层映射 builtin，正常不可达）
-        if strict:
-            raise GatewayError(
-                f"staticGateway={configured} 尚未实现，Full/严格模式禁止降级 builtin",
-            )
-        log.warning("staticGateway=%s 尚未实现，降级 builtin", configured)
-        return "builtin"
+        return decision.allowed_backend or "builtin"
 
     # ---- IMP-005：频率限制能力探测与指令生成 ---------------------------------
 

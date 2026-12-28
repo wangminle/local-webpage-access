@@ -401,6 +401,52 @@ def workspace_visibility_migrate_preview(
         raise typer.Exit(code=1)
 
 
+@app.command("port-migration-preview")
+def workspace_port_migration_preview(
+    json_output: bool = typer.Option(False, "--json", help="输出 JSON"),
+) -> None:
+    """只读预览端口收敛迁移映射、容量、链接对照与摘要（不写配置/账本/监听）。"""
+    from local_webpage_access.paths import require_workspace
+    from local_webpage_access.port_migration import preview_port_migration
+
+    try:
+        ws = require_workspace()
+        result = preview_port_migration(ws)
+    except Exception as exc:  # noqa: BLE001
+        _migration_error(exc, json_output=json_output)
+        raise typer.Exit(code=1) from exc
+    blocked = bool(result.get("blockers"))
+    summary = result.get("summary") or {}
+    lines = [
+        f"模型：{result.get('model')}",
+        f"预览摘要：{result.get('digest')}",
+        f"汇总：后端保留 {summary.get('backendRetained')} / 换号 {summary.get('backendRenumber')}；"
+        f"专口保留 {summary.get('dedicatedRetained')} / 换号 {summary.get('dedicatedRenumber')}；"
+        f"HTTPS 别名保留 {summary.get('httpsAliasRetained')} / 换号 {summary.get('httpsAliasRenumber')}",
+        f"容量：{(result.get('capacity') or {}).get('remainingFree')} 个可分配余量",
+    ]
+    for item in result.get("items") or []:
+        if item.get("classification") != "retain":
+            lines.append(
+                f"  {item.get('id')}: {item.get('currentPort')} → "
+                f"{item.get('targetPort')} [{item.get('classification')}] {item.get('reason') or ''}"
+            )
+    for link in result.get("links") or []:
+        if link.get("status") != "retain" and link.get("oldUrl"):
+            lines.append(
+                f"链接 {link.get('scope')}/{link.get('protocol')}: {link.get('oldUrl')} → "
+                f"{link.get('newUrl') or '（关闭/需重新确认）'}"
+            )
+    for blocker in result.get("blockers") or []:
+        lines.append(f"阻断：{blocker}")
+    for warn in result.get("warnings") or []:
+        lines.append(f"提示：{warn}")
+    payload = {"ok": not blocked, **result}
+    _migration_emit(payload, json_output=json_output, text="\n".join(lines))
+    if blocked:
+        raise typer.Exit(code=1)
+
+
 @app.command("visibility-migrate-apply")
 def workspace_visibility_migrate_apply(
     preview_digest: str = typer.Option(

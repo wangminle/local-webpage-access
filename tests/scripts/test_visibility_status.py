@@ -803,7 +803,7 @@ def test_b05_loopback_backend_has_no_lan_direct_url_and_revoked_links_hidden(env
         config, 21001, path_alias="demo", lan_ip="192.168.1.10"
     )
     assert entry["lanUrl"] is None
-    assert entry["routeUrl"] == "http://192.168.1.10:8080/demo/"
+    assert entry["routeUrl"] == f"https://192.168.1.10:{config.gatewayTlsPort}/demo/"
     no_alias = build_network_entry(config, 21001, lan_ip="192.168.1.10")
     assert no_alias["lanUrl"] is None
 
@@ -6034,10 +6034,11 @@ def test_real_browser_visibility_panel_preview_confirm_refresh(tmp_path, monkeyp
                     assert page.locator(f'[data-section="{section}"]').is_visible(), section
                 page.locator(".visibility-support summary").click()
                 assert page.locator('[data-section="support"]').is_visible()
-                # builtin 受限：横幅显示实际网关与原因，补装/切换步骤仅在独立列表中展示一次
+                # builtin 受限：未核实到存活回环预览进程时不宣称已运行，仅提示可用本机预览
                 page.wait_for_selector('[data-gateway-banner]', timeout=10000)
                 banner = page.locator('[data-gateway-banner]').inner_text()
-                assert "实际网关受限" in banner
+                assert "本机预览可用" in banner
+                assert "未核实进程" in banner or "实际网关受限" in banner
                 assert "builtin" in banner
                 steps = page.locator('[aria-label="网关补装或切换指引"] li').all_inner_texts()
                 assert any("Caddy" in line for line in steps)

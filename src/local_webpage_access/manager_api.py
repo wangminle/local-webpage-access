@@ -52,7 +52,7 @@ from local_webpage_access.capability import (
     CAPABILITY_RETRY_BACKOFF_MAX,
     next_capability_probe_delay,
 )
-from local_webpage_access.config import Config
+from local_webpage_access.config import MANAGER_TLS_PORT_DEFAULT, Config
 from local_webpage_access.errors import (
     BuildError,
     ConfigError,
@@ -1296,7 +1296,9 @@ def create_app(
                 ctx,
                 allowed_hosts=allowed_hosts or None,
                 manager_port=int(getattr(cfg, "managerPort", 17800)),
-                management_tls_port=int(getattr(cfg, "managerTlsPort", 9443)),
+                management_tls_port=int(
+                    getattr(cfg, "managerTlsPort", MANAGER_TLS_PORT_DEFAULT)
+                ),
                 tailscale_evidence_verified=tailscale_verified,
                 manage_route_ready=_management_route_ready(
                     getattr(scoped_mgmt, "scope", "local")

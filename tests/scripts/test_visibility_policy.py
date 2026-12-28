@@ -983,7 +983,9 @@ def test_static_bind_and_builtin_restrictions(
     assert StaticGateway(workspace, fallback_cfg).detect_backend() == "builtin"
     status = gateway_runtime_status(fallback_cfg, caddy_bin=False)
     assert status.expected_gateway == "caddy"
-    assert status.actual_gateway == "builtin"
+    assert status.allowed_gateway == "builtin"
+    # BUG-1546：未核实到真实进程时不得把期望/允许后端填成实际网关。
+    assert status.actual_gateway is None
     assert status.restricted is True
     assert BUILTIN_RESTRICTION_REASON in status.restrictions
     assert status.steps
@@ -2259,8 +2261,8 @@ def test_w06_b05_dual_stack_repeated_compile_is_idempotent_and_reuses_legacy_key
                 assert by_family["ipv4"] == 19102, "旧版映射的 IPv4 端口应被复用"
                 mapping = routes_mod._load_private_gateway_ports(reg)
                 assert "demo:tailscale" not in mapping
-                assert mapping["demo:tailscale:ipv4"]["port"] == 19102
-                assert "demo:tailscale:ipv6" in mapping
+                assert mapping["demo:tailscale:ipv4:primary_http"]["port"] == 19102
+                assert "demo:tailscale:ipv6:primary_http" in mapping
                 expected = routes
             assert routes == expected, f"第 {round_index + 1} 次编译端口漂移：{routes}"
             reserved = reg._fetchall(

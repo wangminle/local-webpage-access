@@ -1521,6 +1521,18 @@ def _tailscale_route_state(
 
 
 _PRIVATE_PORT_META_KEY = "visibility_private_gateway_ports"
+# 私网专口用途：主入口（内部 HTTPS 或存量 TLS off 原生明文主入口）与
+# 额外 HTTP 分享专口。专口键、写入去重、旧键搜索和释放都必须按用途隔离，
+# 新增 HTTP 分享不得覆盖/释放旧主入口映射（P02.02、A10）。
+PRIVATE_PORT_PURPOSE_PRIMARY_HTTPS = "primary_https"
+PRIVATE_PORT_PURPOSE_PRIMARY_HTTP = "primary_http"
+PRIVATE_PORT_PURPOSE_SHARE_HTTP = "share_http"
+_PRIVATE_PORT_PRIMARY_PURPOSES = frozenset(
+    {PRIVATE_PORT_PURPOSE_PRIMARY_HTTPS, PRIVATE_PORT_PURPOSE_PRIMARY_HTTP}
+)
+_PRIVATE_PORT_PURPOSES = frozenset(
+    {*_PRIVATE_PORT_PRIMARY_PURPOSES, PRIVATE_PORT_PURPOSE_SHARE_HTTP}
+)
 
 
 def _private_port_family(listen_host: str) -> str:
@@ -1535,10 +1547,28 @@ def _private_mapping_family(item: dict[str, Any]) -> str:
     return _private_port_family(str(item.get("listen_host") or ""))
 
 
-def _private_port_key(instance_id: str, scope: str, listen_host: str) -> str:
-    # 端口绑定实例身份与接入范围，DHCP/换网不得改变端口；双栈 IPv4/IPv6
-    # 必须分别持久映射，否则后分配的地址会覆盖前一地址并造成端口漂移。
-    return f"{instance_id}:{scope}:{_private_port_family(listen_host)}"
+def _private_port_key(
+    instance_id: str,
+    scope: str,
+    listen_host: str,
+    purpose: str = PRIVATE_PORT_PURPOSE_PRIMARY_HTTPS,
+) -> str:
+    # 端口绑定实例身份、接入范围、地址族与用途，DHCP/换网不得改变端口；
+    # 双栈 IPv4/IPv6 分别持久映射；主入口与额外 HTTP 分享专口互不覆盖。
+    if purpose not in _PRIVATE_PORT_PURPOSES:
+        raise RouteConflictError(f"未知私网专口用途：{purpose!r}")
+    return f"{instance_id}:{scope}:{_private_port_family(listen_host)}:{purpose}"
+
+
+def _private_entry_purpose(key: str, item: dict[str, Any]) -> str:
+    """读取映射项用途；无用途旧键返回空串（只能由已核实的原主入口认领）。"""
+    raw = str(item.get("purpose") or "").strip()
+    if raw in _PRIVATE_PORT_PURPOSES:
+        return raw
+    tail = str(key).rsplit(":", 1)[-1]
+    if tail in _PRIVATE_PORT_PURPOSES and str(key).count(":") >= 3:
+        return tail
+    return ""
 
 
 def _load_private_gateway_ports(registry: Any) -> dict[str, dict[str, Any]]:
@@ -1589,13 +1619,23 @@ def _store_private_gateway_port(
     entry: dict[str, Any],
 ) -> None:
     entry_family = str(entry.get("address_family") or _private_mapping_family(entry))
+    entry_purpose = str(entry.get("purpose") or "").strip()
+    if entry_purpose not in _PRIVATE_PORT_PURPOSES:
+        entry_purpose = _private_entry_purpose(key, entry)
     for old_key in list(mapping):
         item = mapping[old_key]
+        old_purpose = _private_entry_purpose(old_key, item)
         if (
             old_key != key
             and str(item.get("instance_id") or "") == str(entry.get("instance_id") or "")
             and str(item.get("scope") or "") == str(entry.get("scope") or "")
             and _private_mapping_family(item) == entry_family
+            and (
+                old_purpose == entry_purpose
+                # 无用途旧键只允许主入口在收敛到带用途新键时替换；
+                # 额外 HTTP 分享永不认领/删除无用途旧键。
+                or (old_purpose == "" and entry_purpose in _PRIVATE_PORT_PRIMARY_PURPOSES)
+            )
         ):
             mapping.pop(old_key)
     mapping[key] = entry
@@ -1674,15 +1714,32 @@ def _allocate_private_gateway_port(
     listen_host: str,
     forbidden: set[int],
     instance_identity: str = "",
+    purpose: str | None = None,
 ) -> int:
     """为无别名私网根路径入口分配持久、稳定且不与实例端口池冲突的独立端口。
 
-    * workspace_meta 持久记录端口及其所属实例身份；实例删除/重建（身份变化）
-      或网卡变化不会把旧端口静默转给新身份；
+    * workspace_meta 持久记录端口、用途及其所属实例身份；实例删除/重建（身份
+      变化）或网卡变化不会把旧端口静默转给新身份；
+    * 主入口与额外 HTTP 分享专口按用途使用不同键与保留记录，写入/释放互不覆盖；
+    * 无用途旧键只供已核实的原主入口（含存量 TLS off 原生主入口）复用，新增
+      HTTP 分享永不认领；
     * workspace ``ports`` 与 ``visibility_reservations``/主机账本同时保留，
       使 PortAllocator、公网发布与其他工作区都不会复用；
-    * 新选端口检查 OS 占用（独占 bind 语义），避免选中已被外部进程监听的端口。
+    * 新选端口检查 OS 占用（独占 bind 语义，含只 bind 未 listen 的占用）。
     """
+    from local_webpage_access.config import tls_enabled
+
+    if purpose is None:
+        purpose = (
+            PRIVATE_PORT_PURPOSE_PRIMARY_HTTPS
+            if tls_enabled(config)
+            else PRIVATE_PORT_PURPOSE_PRIMARY_HTTP
+        )
+    if purpose not in _PRIVATE_PORT_PURPOSES:
+        raise RouteConflictError(f"未知私网专口用途：{purpose!r}")
+    raw_host = str(listen_host or "").strip().strip("[]")
+    if raw_host in ("", "*", "0.0.0.0", "::"):
+        raise RouteConflictError(f"私网专口绑定地址不得为通配或空：{listen_host!r}")
     pool = getattr(config, "portPool", None)
     start = int(getattr(pool, "start", 22000))
     end = int(getattr(pool, "end", 22050))
@@ -1691,20 +1748,19 @@ def _allocate_private_gateway_port(
     from local_webpage_access.visibility_policy import VisibilityConflictError
     from local_webpage_access.visibility_store import _host_connect, reserved_ports
 
-    busy = forbidden.union(
-        registry.allocated_ports(), reserved_ports(registry, include_host_ledger=False)
-    )
+    busy = forbidden.union(registry.allocated_ports(), reserved_ports(registry))
     mapping = _load_private_gateway_ports(registry)
-    key = _private_port_key(instance_id, scope, listen_host)
+    key = _private_port_key(instance_id, scope, listen_host, purpose)
     family = _private_port_family(listen_host)
     existing_entry = mapping.get(key)
-    if existing_entry is None:
-        # 兼容旧 key（instance:scope 或 instance:scope:listen_host）：仅匹配同一
-        # 地址族的记录，换网后复用原端口并收敛到新 key；另一地址族保持独立。
+    if existing_entry is None and purpose in _PRIVATE_PORT_PRIMARY_PURPOSES:
+        # 兼容无用途旧 key（instance:scope 或 instance:scope:listen_host）：
+        # 仅匹配同一实例身份、范围与地址族的记录；新增 HTTP 分享永不认领。
         legacy = [
             (old_key, item)
             for old_key, item in mapping.items()
-            if str(item.get("instance_id") or "") == instance_id
+            if _private_entry_purpose(old_key, item) == ""
+            and str(item.get("instance_id") or "") == instance_id
             and str(item.get("scope") or "") == scope
             and _private_mapping_family(item) == family
             and (
@@ -1749,6 +1805,7 @@ def _allocate_private_gateway_port(
                     "scope": scope,
                     "address_family": family,
                     "listen_host": str(listen_host).strip("[]"),
+                    "purpose": purpose,
                 },
             )
             # 按工作区、主机的固定顺序加锁，主机事务最后提交。工作区提交
@@ -1785,6 +1842,147 @@ def _allocate_private_gateway_port(
             # 新候选与主机其他工作区冲突时，本地占用与映射已一起回滚。
             continue
     raise RouteConflictError("端口池已耗尽，无法为无别名私网入口分配受限网关端口")
+
+
+def release_private_gateway_port(
+    registry: Any,
+    *,
+    instance_id: str,
+    instance_identity: str,
+    scope: str,
+    listen_host: str,
+    purpose: str,
+    verified_clear: bool,
+    confirmed_by: str | None,
+    release_reason: str,
+    listener_check: Any = None,
+) -> dict[str, Any]:
+    """按用途核实并释放单个私网专口（映射 + 两级保留 + 实例端口登记）。
+
+    只删除实例身份、范围、地址族与用途全部匹配的记录；关闭 HTTP 分享专口
+    不会释放 HTTPS 主入口、其他范围/地址族或其他工作区保留。无法证明对应
+    监听已关闭时保留占用并抛出错误。
+    """
+    if purpose not in _PRIVATE_PORT_PURPOSES:
+        raise RouteConflictError(f"未知私网专口用途：{purpose!r}")
+    if not verified_clear:
+        raise RouteConflictError("旧监听尚未核实清除，不能释放私网专口")
+    if not confirmed_by or not str(confirmed_by).strip():
+        raise RouteConflictError("释放私网专口必须记录确认人")
+    if not release_reason or not str(release_reason).strip():
+        raise RouteConflictError("释放私网专口必须记录原因")
+    family = _private_port_family(listen_host)
+    canonical_host = str(listen_host).strip().strip("[]")
+    key = _private_port_key(instance_id, scope, canonical_host, purpose)
+    mapping = _load_private_gateway_ports(registry)
+    entry = mapping.get(key)
+    if entry is None:
+        raise RouteConflictError("私网专口映射不存在或用途不匹配")
+    if (
+        str(entry.get("instance_id") or "") != instance_id
+        or str(entry.get("scope") or "") != scope
+        or _private_mapping_family(entry) != family
+        or _private_entry_purpose(key, entry) != purpose
+    ):
+        raise RouteConflictError("私网专口映射归属不匹配")
+    stored_identity = str(entry.get("instance_identity") or "")
+    if stored_identity and instance_identity and stored_identity != instance_identity:
+        raise RouteConflictError("私网专口属于旧实例身份，拒绝释放")
+    port = int(entry.get("port") or 0)
+    if port <= 0:
+        raise RouteConflictError("私网专口映射端口无效")
+    # 实际绑定地址以映射内持久化的 listen_host 为准（映射键只含地址族，调用方
+    # 传入同族另一 IP 时不得据此判定监听已关闭或清理保留）。
+    stored_host = str(entry.get("listen_host") or "").strip().strip("[]")
+    bound_host = stored_host or canonical_host
+    probe_hosts = [bound_host]
+    if canonical_host != bound_host:
+        probe_hosts.append(canonical_host)
+    if callable(listener_check):
+        check_fn = listener_check
+    else:
+        from local_webpage_access.visibility_apply import listener_socket_state
+
+        check_fn = listener_socket_state
+    for probe_host in probe_hosts:
+        socket_state = str(check_fn(probe_host, port))
+        if socket_state != "closed":
+            raise RouteConflictError(
+                f"端口 {probe_host}:{port} 仍未核实关闭（探测结果：{socket_state}），保留占用"
+            )
+    canonical_host = bound_host
+
+    from local_webpage_access.visibility_store import (
+        _host_connect,
+        get_instance_state,
+        now_iso,
+    )
+
+    state = get_instance_state(registry, instance_id) or {}
+    workspace_id = str(state.get("workspace_id") or "") or None
+    now = now_iso()
+    removed = False
+    # 固定加锁顺序：先工作区注册表、后主机保留账本，与分配路径一致，避免跨
+    # 工作区并发申请/释放时形成环路。
+    with registry.txn() as tx:
+        current = _load_private_gateway_ports(registry)
+        current_entry = current.get(key)
+        if current_entry != entry:
+            raise RouteConflictError("私网专口映射已发生变化，请重新核实")
+        del current[key]
+        _save_private_gateway_ports(registry, current)
+        tx.execute(
+            "UPDATE visibility_reservations SET state = 'released', released_at = ?, "
+            "release_confirmed_by = ?, release_reason = ? "
+            "WHERE port = ? AND address_family = ? AND listen_host = ? AND alias = '' "
+            "AND instance_id = ? AND instance_identity IS ? AND purpose = 'private_dedicated' "
+            "AND state = 'reserved'",
+            (
+                now,
+                confirmed_by,
+                release_reason,
+                port,
+                family,
+                canonical_host,
+                instance_id,
+                stored_identity or None,
+            ),
+        )
+        tx.execute(
+            "DELETE FROM ports WHERE port = ? AND instance_id = ?",
+            (port, instance_id),
+        )
+        with contextlib.closing(_host_connect()) as hconn, hconn:
+            hconn.execute("BEGIN IMMEDIATE")
+            if workspace_id:
+                hconn.execute(
+                    "UPDATE host_visibility_reservations SET state = 'released', released_at = ?, "
+                    "release_confirmed_by = ?, release_reason = ? "
+                    "WHERE port = ? AND address_family = ? AND listen_host = ? AND alias = '' "
+                    "AND workspace_id = ? AND instance_id = ? AND instance_identity IS ? "
+                    "AND purpose = 'private_dedicated' AND state = 'reserved'",
+                    (
+                        now,
+                        confirmed_by,
+                        release_reason,
+                        port,
+                        family,
+                        canonical_host,
+                        workspace_id,
+                        instance_id,
+                        stored_identity or None,
+                    ),
+                )
+        removed = True
+    return {
+        "released": removed,
+        "port": port,
+        "purpose": purpose,
+        "scope": scope,
+        "instance_id": instance_id,
+        "address_family": family,
+        "listen_host": canonical_host,
+    }
 
 
 def _effective_outlet_enabled(workspace: Any, config: Any) -> bool:
@@ -2090,7 +2288,10 @@ def compile_workspace_routes_from_state(
     elif scope == "lan" and management_networks:
         authorized_networks = list(management_networks)
     tls_mode = "internal" if getattr(config, "gatewayTls", "off") == "internal" else "off"
+    from local_webpage_access.config import MANAGER_TLS_PORT_DEFAULT, https_entry_port
+
     manager_port = int(getattr(config, "managerPort", 17800))
+    manager_tls_port = int(getattr(config, "managerTlsPort", MANAGER_TLS_PORT_DEFAULT))
     warnings: list[str] = []
 
     management: Any = None
@@ -2124,7 +2325,7 @@ def compile_workspace_routes_from_state(
                         "scope": "lan",
                         "listenHost": addr,
                         "addressFamily": "ipv6" if ":" in addr else "ipv4",
-                        "listenPort": int(getattr(config, "managerTlsPort", 9443)),
+                        "listenPort": manager_tls_port,
                         "protocol": "https",
                         "tls": "internal",
                         "hosts": (addr,),
@@ -2147,7 +2348,7 @@ def compile_workspace_routes_from_state(
                         "scope": "tailscale",
                         "listenHost": addr,
                         "addressFamily": "ipv6" if ":" in addr else "ipv4",
-                        "listenPort": int(getattr(config, "managerTlsPort", 9443)),
+                        "listenPort": manager_tls_port,
                         "protocol": "https",
                         "tls": "internal",
                         "hosts": (addr,),
@@ -2168,10 +2369,10 @@ def compile_workspace_routes_from_state(
     get_ws_id = getattr(registry, "get_or_create_workspace_id", None)
     if callable(get_ws_id):
         workspace_id = str(get_ws_id())
-    static_gateway_port = int(getattr(config, "staticGatewayPort", 8080) or 8080)
-    gateway_port = (
-        int(getattr(config, "gatewayTlsPort", 8443)) if tls_mode == "internal" else static_gateway_port
-    )
+    static_gateway_port = https_entry_port(config)
+    if static_gateway_port is None:
+        raise RouteConflictError("网关入口端口未配置（staticGatewayPort/gatewayTlsPort 为空）")
+    gateway_port = int(static_gateway_port)
     protocol = "https" if tls_mode == "internal" else "http"
     outlet_enabled = _effective_outlet_enabled(workspace, config)
     forbidden_ports: set[int] = {80, 443, int(ADMIN_DEFAULT_PORT), manager_port, gateway_port}

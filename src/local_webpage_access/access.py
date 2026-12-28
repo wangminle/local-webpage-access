@@ -2114,7 +2114,7 @@ def review_access(workspace: Workspace, config: Config, registry: Registry) -> A
     report = AccessReviewReport(
         lan_ip=lan_ip,
         backend=backend,
-        static_gateway_port=config.staticGatewayPort,
+        static_gateway_port=lan_entry_port(config),
     )
     visibility_model = False
     visibility_snapshot: dict[str, Any] | None = None

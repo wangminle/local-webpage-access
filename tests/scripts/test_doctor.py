@@ -304,15 +304,29 @@ def test_check_caddy_required_and_ok(env, monkeypatch) -> None:
 
 
 def test_check_caddy_missing_warns_and_falls_back(env, monkeypatch) -> None:
-    """默认 caddy 缺失时运行时会降级 builtin，doctor 只能告警。"""
+    """Default + 关闭内部 HTTPS 且缺 caddy 时允许受限 builtin 预览，doctor 告警。"""
     _ws, config, _reg = env
     config.staticGateway = "caddy"
+    config.gatewayTls = "off"
     monkeypatch.setattr("local_webpage_access.doctor.shutil.which", lambda _: None)
 
     r = check_caddy(config, runner=_failing_runner)
 
     assert r.status == STATUS_WARN
     assert "builtin" in r.message
+
+
+def test_check_caddy_missing_blocks_new_model_internal_tls(env, monkeypatch) -> None:
+    """新模型内部 HTTPS 缺 Caddy：与启动判定一致报告 FAIL，不再声称降级 builtin。"""
+    _ws, config, _reg = env
+    config.staticGateway = "caddy"
+    config.gatewayTls = "internal"
+    monkeypatch.setattr("local_webpage_access.doctor.shutil.which", lambda _: None)
+
+    r = check_caddy(config, runner=_failing_runner)
+
+    assert r.status == STATUS_FAIL
+    assert "内部 HTTPS" in r.message
 
 
 def test_check_caddy_version_too_low(env, monkeypatch) -> None:
@@ -774,7 +788,7 @@ def test_cli_doctor_json_valid_when_caddy_hidden(env, monkeypatch) -> None:
     data = json.loads(result.stdout)  # 不应 JSONDecodeError（无 warning 污染 stdout）
     assert "checks" in data
     names = {c["name"]: c["status"] for c in data["checks"]}
-    assert names.get("caddy_health") == "warn"
+    assert names.get("caddy_health") in {"warn", "fail"}
 
 
 # ---- IMP-020：Caddy 健康探针 -------------------------------------------------
@@ -822,13 +836,24 @@ def test_check_caddy_health_skip_for_builtin(env, monkeypatch) -> None:
 
 
 def test_check_caddy_health_warns_when_caddy_missing(env, monkeypatch) -> None:
-    """staticGateway=caddy 但 PATH 无 caddy（shutil.which=None）→ WARN，不污染 stdout。"""
+    """Default 关闭内部 HTTPS 且 PATH 无 caddy → 允许受限预览 WARN，不污染 stdout。"""
     ws, config, _reg = env
     config.staticGateway = "caddy"
+    config.gatewayTls = "off"
     monkeypatch.setattr("local_webpage_access.doctor.shutil.which", lambda name: None)
     r = check_caddy_health(ws, config, runner=_failing_runner)
     assert r.status == STATUS_WARN
     assert "builtin" in r.message
+
+
+def test_check_caddy_health_blocks_new_model_internal_tls_without_caddy(env, monkeypatch) -> None:
+    ws, config, _reg = env
+    config.staticGateway = "caddy"
+    config.gatewayTls = "internal"
+    monkeypatch.setattr("local_webpage_access.doctor.shutil.which", lambda name: None)
+    r = check_caddy_health(ws, config, runner=_failing_runner)
+    assert r.status == STATUS_FAIL
+    assert "内部 HTTPS" in r.message
 
 
 def test_check_caddy_health_ok_when_admin_up_and_validate_passes(env, monkeypatch) -> None:
@@ -954,7 +979,7 @@ def test_check_caddy_health_warns_on_unreachable_alias_entry(env, monkeypatch) -
     config.staticGateway = "caddy"
     _seed_static_for_doctor(ws, reg, "demo", host_port=21100, alias="myapp")
     # 站点 hostPort 可达，但别名入口端口不可达（任何路径都不通）
-    entry_port = config.staticGatewayPort
+    entry_port = int(config.gatewayTlsPort if config.gatewayTls == "internal" else config.staticGatewayPort)
 
     def _health(port, path="/"):
         return port != entry_port
@@ -1271,7 +1296,7 @@ def test_check_port_contention_fails_on_mixed_entry_listeners(env, monkeypatch) 
     """BUG-107：别名入口同时有 caddy 与 python 监听 → FAIL（不得因有 caddy 放行）。"""
     ws, config, _reg = env
     config.staticGateway = "caddy"
-    entry = int(config.staticGatewayPort)
+    entry = int(config.gatewayTlsPort if config.gatewayTls == "internal" else config.staticGatewayPort)
 
     def fake_listeners(port):
         if port == entry:
@@ -1301,7 +1326,7 @@ def test_check_port_contention_ok_when_entry_only_caddy(env, monkeypatch) -> Non
     """别名入口仅 caddy 监听 → OK。"""
     ws, config, _reg = env
     config.staticGateway = "caddy"
-    entry = int(config.staticGatewayPort)
+    entry = int(config.gatewayTlsPort if config.gatewayTls == "internal" else config.staticGatewayPort)
 
     monkeypatch.setattr(
         "local_webpage_access.doctor._list_listeners",

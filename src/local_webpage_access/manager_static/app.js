@@ -2036,7 +2036,8 @@
         },
         visibilityGatewayRestricted: function () {
           var snap = this.visibility && this.visibility.snapshot;
-          return !!(snap && snap.gateway && snap.gateway.restricted);
+          // 网关启动被阻断（blocked）与受限预览（restricted）一样必须禁用全部可见范围写入口。
+          return !!(snap && snap.gateway && (snap.gateway.restricted || snap.gateway.blocked));
         },
         visibilityGatewaySteps: function () {
           var snap = this.visibility && this.visibility.snapshot;
@@ -2047,20 +2048,31 @@
           var snap = this.visibility && this.visibility.snapshot;
           var gw = snap && snap.gateway;
           if (!gw) return "";
+          var expected = gw.expectedGateway || "";
+          if (gw.blocked) {
+            return "网关启动已阻断（期望 " + (expected || "未知") + "）：" +
+              (gw.blockedReason || (gw.reasons || []).join("；") || "当前配置无法启动");
+          }
           if (gw.restricted) {
             var parts = (gw.reasons || []).concat(gw.restrictions || []).filter(function (item, idx, arr) {
               return !!item && arr.indexOf(item) === idx;
             });
-            var actualGateway = gw.actualGateway || gw.expectedGateway || "未知";
+            var actualGateway = gw.actualGateway;
+            if (!actualGateway) {
+              return "本机预览可用（受限，未核实进程；期望：" + (expected || "未知") + "）：" +
+                (parts.join("；") || "当前网关不支持远程可见范围");
+            }
             return "实际网关受限（" + actualGateway + "）：" +
               (parts.join("；") || "当前网关不支持远程可见范围");
           }
           var actual = gw.actualGateway || "";
-          var expected = gw.expectedGateway || "";
-          if (actual && expected && actual !== expected) {
+          if (!actual) {
+            return "实际网关未核实（期望：" + (expected || "未知") + "）";
+          }
+          if (expected && actual !== expected) {
             return "实际网关：" + actual + "（期望：" + expected + "）";
           }
-          return "实际网关：" + (actual || expected || "未知");
+          return "实际网关：" + actual;
         },
         visibilityRecoveryUrl: function () {
           var pv = this.visibility && this.visibility.management && this.visibility.management.preview;
@@ -4944,7 +4956,7 @@
     // 实例列表
     '<main class="main">',
     '<template v-if="!visibilityDialog">',
-    '  <div class="capability-banner" v-if="visibility.snapshot && visibility.snapshot.gateway && visibility.snapshot.gateway.restricted" role="status" data-overall="degraded" data-gateway-banner>{{ visibilityGatewayText() }}</div>',
+    '  <div class="capability-banner" v-if="visibility.snapshot && visibility.snapshot.gateway && (visibility.snapshot.gateway.restricted || visibility.snapshot.gateway.blocked)" role="status" data-overall="degraded" data-gateway-banner>{{ visibilityGatewayText() }}</div>',
     '  <div class="capability-banner" v-if="visibilityIsLegacy()" role="status" data-legacy-banner>当前是旧工作区（未启用可见范围新模型），不提供可编辑配置。请先运行 <code>lwa workspace visibility-migrate-preview</code> 预览迁移，再执行 <code>lwa workspace visibility-migrate-apply</code> 切换。</div>',
     `  <div class="capability-banner" role="alert" v-if="visibility.stale || visibility.apiVersionError || visibility.apiContractError">{{ visibilityBlockMessage() }} <button type="button" class="btn btn-sm" @click="openVisibilityDialog('workspace')">查看网络设置</button></div>`,
     `  <div class="capability-banner" role="alert" v-if="visibilityRiskSummary.hasRisk">`,
@@ -4967,7 +4979,7 @@
     '  <p class="remove-dialog-error" role="alert" aria-live="polite" tabindex="-1" data-vis-error="api-version" v-if="visibility.apiVersionError">{{ visibility.apiVersionError }}</p>',
     '  <p class="remove-dialog-error" role="alert" aria-live="polite" tabindex="-1" data-vis-error="api-contract" v-if="visibility.apiContractError">{{ visibility.apiContractError }}</p>',
     '  <p class="capability-banner" role="alert" data-vis-stale v-if="visibility.stale">可见范围状态已过期或加载失败：请先点击“刷新状态”重新核实；当前预览与写操作已禁用。</p>',
-    '  <div class="capability-banner" v-if="visibility.snapshot && visibility.snapshot.gateway && visibility.snapshot.gateway.restricted" role="status" data-overall="degraded" data-gateway-banner>{{ visibilityGatewayText() }}</div>',
+    '  <div class="capability-banner" v-if="visibility.snapshot && visibility.snapshot.gateway && (visibility.snapshot.gateway.restricted || visibility.snapshot.gateway.blocked)" role="status" data-overall="degraded" data-gateway-banner>{{ visibilityGatewayText() }}</div>',
     '  <p class="detail-hint" v-if="visibility.snapshot && !visibilityGatewayRestricted()" data-gateway-status>{{ visibilityGatewayText() }}</p>',
     '  <ul class="detail-hint" v-if="visibilityGatewaySteps().length" aria-label="网关补装或切换指引"><li v-for="s in visibilityGatewaySteps()" :key="s">{{ s }}</li></ul>',
     '  <div class="capability-banner" v-if="visibilityIsLegacy()" role="status" data-legacy-banner>当前是旧工作区（未启用可见范围新模型），不提供可编辑配置。请先运行 <code>lwa workspace visibility-migrate-preview</code> 预览迁移，再执行 <code>lwa workspace visibility-migrate-apply</code> 切换。</div>',

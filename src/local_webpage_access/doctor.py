@@ -645,8 +645,13 @@ def check_node_toolchain(runner: SubprocessRunner = _default_runner) -> CheckRes
     )
 
 
-def check_caddy(config: Config, runner: SubprocessRunner = _default_runner) -> CheckResult:
-    """Caddy 版本检查：缺失时与运行时一致，降级 builtin 并告警。"""
+def check_caddy(
+    config: Config,
+    runner: SubprocessRunner = _default_runner,
+    *,
+    workspace_root: Path | None = None,
+) -> CheckResult:
+    """Caddy 版本检查：缺失时与启动判定一致（阻断或仅受限本机预览）。"""
     if config.staticGateway != "caddy":
         return CheckResult(
             "caddy",
@@ -654,26 +659,31 @@ def check_caddy(config: Config, runner: SubprocessRunner = _default_runner) -> C
             f"staticGateway={config.staticGateway}，跳过 Caddy 版本检查",
         )
     if not shutil.which("caddy"):
-        from local_webpage_access.visibility_runtime import uses_visibility_model
+        from local_webpage_access.visibility_runtime import decide_gateway_backend
 
-        if uses_visibility_model(config):
+        decision = decide_gateway_backend(
+            config, workspace_root=workspace_root, caddy_bin=False
+        )
+        if decision.blocked:
             return CheckResult(
                 "caddy",
-                STATUS_WARN,
-                "配置 staticGateway=caddy 但未找到 caddy；新模型仅保留受限本机 builtin 预览，"
-                "可见范围路由/内部 HTTPS 不可用",
+                STATUS_FAIL,
+                "配置 staticGateway=caddy 但启动被阻断："
+                + (decision.blocked_reason or "未找到 caddy"),
                 suggestion=(
-                    f"安装 Caddy ≥ {MIN_CADDY_VERSION} 并加入 PATH；"
-                    "新模型不会把可见范围网关降级为 builtin 对外提供入口"
+                    f"安装 Caddy ≥ {MIN_CADDY_VERSION} 并加入 PATH"
+                    + ("；" + "；".join(decision.steps) if decision.steps else "")
+                    + "；不会把可见范围网关降级为 builtin 对外提供入口"
                 ),
             )
         return CheckResult(
             "caddy",
             STATUS_WARN,
-            "配置 staticGateway=caddy 但未找到 caddy，可降级 builtin 静态服务",
+            "配置 staticGateway=caddy 但未找到 caddy；仅可用受限本机 builtin 预览，"
+            "别名/远程/内部 HTTPS 不可用",
             suggestion=(
-                f"如需 Caddy 模式，安装 Caddy ≥ {MIN_CADDY_VERSION} 并加入 PATH；"
-                "否则将使用内置静态服务"
+                f"安装 Caddy ≥ {MIN_CADDY_VERSION} 并加入 PATH；"
+                + ("；".join(decision.steps) if decision.steps else "")
             ),
         )
     result = runner(["caddy", "version"])
@@ -968,10 +978,24 @@ def check_caddy_health(
     # 写入 stdout，污染 `lwa doctor --json` 的输出导致 JSON 不可解析（BUG-075）。
     # 此处静默判定 caddy 是否在 PATH，结果与 detect_backend 的 caddy/builtin 分支一致。
     if not shutil.which("caddy"):
+        from local_webpage_access.visibility_runtime import decide_gateway_backend
+
+        decision = decide_gateway_backend(
+            config, workspace_root=getattr(ws, "root", None), caddy_bin=False
+        )
+        if decision.blocked:
+            return CheckResult(
+                "caddy_health",
+                STATUS_FAIL,
+                "Caddy 缺失，网关启动被阻断："
+                + (decision.blocked_reason or "未找到 caddy"),
+                suggestion=f"安装 Caddy ≥ {MIN_CADDY_VERSION} 并加入 PATH 后执行 lwa gateway on",
+            )
         return CheckResult(
             "caddy_health",
             STATUS_WARN,
-            "配置 staticGateway=caddy 但未找到 caddy，已降级 builtin",
+            "配置 staticGateway=caddy 但未找到 caddy；仅可用受限本机 builtin 预览，"
+            "不会开启别名/远程/内部 HTTPS",
             suggestion=f"安装 Caddy ≥ {MIN_CADDY_VERSION} 并加入 PATH 后执行 lwa gateway on",
         )
     gateway = StaticGateway(ws, config)
@@ -3286,7 +3310,7 @@ def run_doctor(
             check_docker_compose(runner=runner),
             # issue #14：基础镜像就绪度（纯本地，WARN 级）
             check_base_image_readiness(ws, runner=runner),
-            check_caddy(config, runner=runner),
+            check_caddy(config, runner=runner, workspace_root=ws.root),
             # IMP-065：git 可执行（缺失仅 WARN，不影响 zip/文件夹导入）
             check_git(runner=runner),
             # BUG-860 / BUG-877：宿主 Node 前端工具链（缺失仅 WARN）

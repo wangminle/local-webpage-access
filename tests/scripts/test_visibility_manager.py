@@ -523,10 +523,11 @@ def test_lan_scope_remote_browser_can_load_page_assets_without_token(tmp_path: P
     """远程浏览器无法给 HTML/静态资源带令牌：来源合法即放行，业务 API 仍要令牌。"""
     from fastapi.testclient import TestClient
 
-    _, reg, token, app = _remote_scope_app(tmp_path, "lan", ["192.168.1.0/24"])
+    ws, reg, token, app = _remote_scope_app(tmp_path, "lan", ["192.168.1.0/24"])
     try:
         headers = _gateway_headers("192.168.1.50")
-        with TestClient(app, client=("127.0.0.1", 45678), base_url="https://192.168.1.10:9443") as c:
+        port = load_config(ws).managerTlsPort
+        with TestClient(app, client=("127.0.0.1", 45678), base_url=f"https://192.168.1.10:{port}") as c:
             assert c.get("/", headers=headers).status_code == 200
             assert c.get("/style.css", headers=headers).status_code == 200
             assert c.get("/api/health", headers=headers).status_code == 200
@@ -548,7 +549,7 @@ def test_tailscale_scope_uses_real_path_evidence(tmp_path: Path, monkeypatch) ->
     from local_webpage_access import visibility_sources
     from local_webpage_access.visibility_sources import SourceDecision
 
-    _, reg, token, app = _remote_scope_app(tmp_path, "tailscale", [])
+    ws, reg, token, app = _remote_scope_app(tmp_path, "tailscale", [])
     try:
         headers = {**_gateway_headers("100.64.0.8"), "Authorization": f"Bearer {token}"}
 
@@ -561,7 +562,8 @@ def test_tailscale_scope_uses_real_path_evidence(tmp_path: Path, monkeypatch) ->
                 evidence_source="test",
             )
 
-        with TestClient(app, client=("127.0.0.1", 45678), base_url="https://100.64.0.1:9443") as c:
+        port = load_config(ws).managerTlsPort
+        with TestClient(app, client=("127.0.0.1", 45678), base_url=f"https://100.64.0.1:{port}") as c:
             monkeypatch.setattr(visibility_sources, "tailscale_path_evidence", lambda *a, **k: _decision(True))
             assert c.get("/api/instances", headers=headers).status_code == 200
             monkeypatch.setattr(visibility_sources, "tailscale_path_evidence", lambda *a, **k: _decision(False))
@@ -582,7 +584,8 @@ def test_management_scope_narrowed_on_disk_takes_effect_without_restart(tmp_path
     ws, reg, token, app = _remote_scope_app(tmp_path, "lan", ["192.168.1.0/24"])
     try:
         headers = {**_gateway_headers("192.168.1.50"), "Authorization": f"Bearer {token}"}
-        with TestClient(app, client=("127.0.0.1", 45678), base_url="https://192.168.1.10:9443") as c:
+        port = load_config(ws).managerTlsPort
+        with TestClient(app, client=("127.0.0.1", 45678), base_url=f"https://192.168.1.10:{port}") as c:
             assert c.get("/api/instances", headers=headers).status_code == 200
             current = load_config(ws).visibility
             save_workspace_visibility(
@@ -599,10 +602,11 @@ def test_management_preview_derives_session_from_request_not_body(tmp_path: Path
     """请求体自报 sessionKind=local 不得掩盖远程会话的失联风险。"""
     from fastapi.testclient import TestClient
 
-    _, reg, token, app = _remote_scope_app(tmp_path, "lan", ["192.168.1.0/24"])
+    ws, reg, token, app = _remote_scope_app(tmp_path, "lan", ["192.168.1.0/24"])
     try:
         headers = {**_gateway_headers("192.168.1.50"), "Authorization": f"Bearer {token}"}
-        with TestClient(app, client=("127.0.0.1", 45678), base_url="https://192.168.1.10:9443") as c:
+        port = load_config(ws).managerTlsPort
+        with TestClient(app, client=("127.0.0.1", 45678), base_url=f"https://192.168.1.10:{port}") as c:
             res = c.post(
                 "/api/visibility/management/preview",
                 headers=headers,
@@ -4446,6 +4450,18 @@ def test_w10_management_init_and_preview_share_tls_prechecks(tmp_path: Path) -> 
     local_root = tmp_path / "local"
     init_workspace(local_root, start_manager=False)
     ws = Workspace(local_root)
+    # 新装默认 gatewayTls=internal；此处显式关闭以覆盖“未启用内部 HTTPS”的阻断提示。
+    import re as _re
+
+    ws.config_path.write_text(
+        _re.sub(
+            r"(?m)^gatewayTls:\s*\S+",
+            "gatewayTls: off",
+            ws.config_path.read_text(encoding="utf-8"),
+            count=1,
+        ),
+        encoding="utf-8",
+    )
     cfg = load_config(ws)
     preview = preview_management_change(
         cfg.visibility.management,

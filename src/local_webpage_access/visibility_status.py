@@ -36,7 +36,11 @@ from local_webpage_access.visibility_routes import (
     RoutePlan,
     load_route_manifest,
 )
-from local_webpage_access.visibility_runtime import gateway_runtime_status, uses_visibility_model
+from local_webpage_access.visibility_runtime import (
+    gateway_runtime_status,
+    uses_visibility_model,
+    verified_builtin_preview_running,
+)
 from local_webpage_access.visibility_store import (
     active_reservations,
     get_instance_state,
@@ -2818,7 +2822,6 @@ def collect_visibility_snapshot(
     cfg = config or load_config(workspace)
     new_model = uses_visibility_model(cfg)
     model = "visibility-v1" if new_model else "legacy"
-    gateway = gateway_runtime_status(cfg)
     apply_state = read_apply_state(workspace)
     plan = load_route_manifest(workspace) if new_model else None
     notes: list[str] = []
@@ -2851,6 +2854,20 @@ def collect_visibility_snapshot(
         listener_checker = _make_socket_listener_checker(
             workspace_root=str(getattr(workspace, "root", workspace) or "") or None
         )
+
+    gateway_actual: str | None = None
+    if gateway_running is True:
+        gateway_actual = "caddy"
+    elif verified_builtin_preview_running(workspace):
+        # gateway_running 只表示 Caddy 探测结果；False 时 builtin 预览仍可能在运行，
+        # 必须独立核实，不能因 Caddy 未运行而短路。
+        gateway_actual = "builtin"
+    gateway = gateway_runtime_status(
+        cfg,
+        workspace_root=workspace_root,
+        running=True if gateway_actual == "builtin" else gateway_running,
+        actual_gateway=gateway_actual,
+    )
 
     runtime_evidence = _evaluate_runtime(runtime_loader, plan, gateway_running)
     if plan is not None:
@@ -3459,15 +3476,28 @@ def format_visibility_snapshot_text(snapshot: dict[str, Any]) -> str:
         for command in migration.get("nextCommands") or []:
             lines.append(f"  - {command}")
     gw = snapshot.get("gateway") or {}
-    lines.append(f"网关：期望 {gw.get('expectedGateway')} / 实际 {gw.get('actualGateway')}")
+    actual_text = gw.get("actualGateway") or "未核实"
+    allowed_text = gw.get("allowedGateway")
+    lines.append(
+        f"网关：期望 {gw.get('expectedGateway')} / 允许 {allowed_text or '已阻断'} / 实际 {actual_text}"
+    )
+    if gw.get("blocked"):
+        lines.append("启动阻断：" + str(gw.get("blockedReason") or "；".join(gw.get("reasons") or [])))
     if gw.get("running") is False:
         lines.append("网关进程：未运行")
     elif gw.get("running") is True:
         lines.append("网关进程：运行中")
-    if gw.get("restricted"):
+    elif gw.get("actualGateway") is None:
+        lines.append("网关进程：未核实（不根据配置推断实际后端）")
+    if gw.get("restricted") and gw.get("actualGateway") == "builtin":
+        lines.append("受限预览：builtin 仅本机回环运行，别名与远程访问不可用")
+    elif gw.get("restricted"):
         lines.append("受限原因：" + "；".join(gw.get("reasons") or gw.get("restrictions") or []))
         for step in gw.get("steps") or []:
             lines.append(f"  补装/切换：{step}")
+    elif gw.get("blocked"):
+        for step in gw.get("steps") or []:
+            lines.append(f"  恢复步骤：{step}")
     runtime = snapshot.get("runtime") or {}
     if runtime:
         lines.append(f"运行配置核实：{runtime.get('status')}")
@@ -3676,12 +3706,14 @@ def visibility_doctor_checks(
     )
     gw = snapshot.get("gateway") or {}
     gateway_restricted = bool(gw.get("restricted"))
+    gateway_blocked = bool(gw.get("blocked"))
     add(
         "gateway",
-        "ok" if not gateway_restricted else "warn",
-        f"expected={gw.get('expectedGateway')} actual={gw.get('actualGateway')}"
+        "fail" if gateway_blocked else "warn" if gateway_restricted else "ok",
+        f"expected={gw.get('expectedGateway')} allowed={gw.get('allowedGateway')} "
+        f"actual={gw.get('actualGateway')}"
         + ("" if gw.get("running") is None else f" running={gw.get('running')}"),
-        "；".join(gw.get("steps") or []) if gw.get("steps") else None,
+        gw.get("blockedReason") or ("；".join(gw.get("steps") or []) if gw.get("steps") else None),
     )
     if new_model:
         tls_req = management_tls_requirements(workspace, cfg)

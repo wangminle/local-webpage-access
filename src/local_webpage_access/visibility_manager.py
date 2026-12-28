@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 from urllib.parse import urlsplit
 
+from local_webpage_access.config import MANAGER_PORT_DEFAULT, MANAGER_TLS_PORT_DEFAULT
 from local_webpage_access.visibility_policy import (
     ManagementPolicy,
     VisibilityBlockedError,
@@ -307,8 +308,8 @@ def evaluate_manager_request(
     ctx: ManagerRequestContext,
     *,
     allowed_hosts: list[str] | tuple[str, ...] | None = None,
-    manager_port: int = 17800,
-    management_tls_port: int = 9443,
+    manager_port: int = MANAGER_PORT_DEFAULT,
+    management_tls_port: int = MANAGER_TLS_PORT_DEFAULT,
     tailscale_evidence_verified: bool | None = None,
     manage_route_ready: bool = True,
 ) -> ManagementAccessDecision:
@@ -1214,14 +1215,19 @@ def management_tls_requirements(
     tls_mode = getattr(config, "gatewayTls", "off")
     root_cert = caddy_root_cert_path(workspace)
     root_fp = caddy_root_cert_fingerprint(workspace)
+    from local_webpage_access.config import (
+        MANAGER_PORT_DEFAULT,
+        MANAGER_TLS_PORT_DEFAULT,
+    )
+
     result: dict[str, Any] = {
         "scope": scope,
         "requiresHttps": requires_https,
         "newModel": uses_visibility_model(config),
         "tlsMode": tls_mode,
-        "port": int(getattr(config, "managerTlsPort", 9443))
+        "port": int(getattr(config, "managerTlsPort", MANAGER_TLS_PORT_DEFAULT))
         if requires_https
-        else int(getattr(config, "managerPort", 17800)),
+        else int(getattr(config, "managerPort", MANAGER_PORT_DEFAULT)),
         "hosts": list(hosts),
         "rootCertPath": str(root_cert),
         "rootCertPresent": root_cert.is_file(),
