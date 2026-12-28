@@ -6591,7 +6591,7 @@ def test_real_browser_visibility_non_restricted_preview_confirm_refresh(tmp_path
                 page.route("**/api/visibility", _bad_api_version)
                 page.locator('[data-visibility-panel]').get_by_role("button", name="刷新状态").click()
                 page.wait_for_function(
-                    "() => document.querySelector('[data-visibility-panel]').innerText.includes('999') && document.querySelector('[data-section=\"outlet\"] button').disabled",
+                    "() => { const el = document.querySelector('[data-visibility-panel] [data-vis-error=\"api-version\"]'); return !!el && el.innerText.includes('999') && document.querySelector('[data-section=\"outlet\"] button').disabled; }",
                     timeout=10000,
                 )
                 assert demo_public.is_disabled() and demo_private.is_disabled()

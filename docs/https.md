@@ -1,7 +1,23 @@
 # HTTPS 传输加密（gatewayTls）
 
-> 适用版本：V0.11.4（HTTPS 自 V0.9.0 起；V0.9.1 起 LAN IP 漂移会重载在线 Caddy 的 TLS 站点绑定）。
-> 目标：为已授权的私网入口提供 HTTPS。公网专用入口的协议和加密方式见文末。
+> 适用版本：V0.11.5（HTTPS 自 V0.9.0 起；V0.9.1 起 LAN IP 漂移会重载在线 Caddy 的 TLS 站点绑定；V0.11.3 起新装采用收敛端口，V0.11.4 起支持逐实例私网 HTTP 分享）。
+> 目标：为已授权的私网入口提供 HTTPS。私网 HTTPS 是默认主入口；逐实例 HTTP 分享是默认关闭的额外明文入口。公网专用入口的协议和加密方式见文末。
+
+## 0. 新装端口与存量兼容（V0.11.3 / V0.11.4）
+
+**新装工作区**（`lwa init` / `new_workspace_config_text()`）显式写入以下目标，旧工作区不会因升级自动改号：
+
+| 用途 | 新装目标 | 旧配置兼容 |
+| --- | --- | --- |
+| 本机管理后端 | `17800`（仅 `127.0.0.1`） | 读取旧文件时保留旧值；管理服务仍可本机恢复 |
+| 网页 HTTPS 别名入口 | `17843`（`gatewayTls: internal` 默认） | 旧工作区保留 `8443` 等既有端口，直到显式迁移 |
+| 网页 HTTP 分享入口 | `17880`（`staticGatewayPort`，默认不监听） | 旧工作区保留旧值；`gatewayPlainPort` 存在时覆盖 `staticGatewayPort`，`null`/两者均空表示禁用 |
+| 管理 HTTPS | `17943` | 旧工作区保留 `9443` 等既有端口 |
+| 动态端口池 | `18000`～`18999`（1000 个） | 旧工作区保留原池（常见为 `18000`～`19999`），越界/缺失按显式迁移处理 |
+
+- 新装默认内部 HTTPS、仅本机管理、无任何私网授权；HTTP 分享端口虽然有计划值，但在没有逐实例 `httpShareScopes` 授权前**不监听、不渲染路由**。
+- 旧工作区升级不会因读取新默认值而改变实际监听；旧模型全量明文配置（含历史 `gatewayPlainPort` 或旧 `staticGatewayPort`）**不会**被推导为任何实例的 HTTP 分享授权。迁移时旧模型全量明文须显式选择 `--legacy-plaintext-choice close` 关闭。
+- `lwa workspace port-migration-preview` 只读列出保留/换号/冲突/归属未明、容量、新旧链接和摘要；应用前重新预览并用同一摘要执行 `lwa workspace port-migration-apply --preview-digest <digest> --confirm [--operation-id ...] --legacy-plaintext-choice close`。失败/中断可重试或 `lwa workspace port-migration-rollback`；回滚保留期间已撤销的分享授权与未清理监听风险，不复活旧分享。
 
 ## 1. 支持矩阵
 
@@ -21,10 +37,11 @@ TLS 失败（证书损坏、TLS 协议错误、端口连接被拒、唯一入口
 
 ```yaml
 staticGateway: caddy      # 前置条件
-gatewayTls: internal      # off（现状，明文）| internal
-gatewayTlsPort: 8443      # HTTPS 别名入口
-managerTlsPort: 9443      # 管理面独立 HTTPS origin（不是同源 /manager/ 路径）
-# gatewayPlainPort: 8080  # 可选保留明文入口——非安全边界，默认不设（关闭）
+gatewayTls: internal      # 新装默认；off（现状，明文）仅兼容旧配置/显式预览
+gatewayTlsPort: 17843     # HTTPS 别名入口（旧工作区迁移前保持原 8443 等值）
+managerTlsPort: 17943     # 管理面独立 HTTPS origin（旧工作区迁移前保持原 9443 等值）
+staticGatewayPort: 17880  # 新装 HTTP 分享端口；默认无授权不监听
+# gatewayPlainPort: 8080  # 可选显式覆盖分享端口——不是授权，也不会把旧全量明文变为分享
 # 新工作区模板固定为 127.0.0.1；仅旧模型在确需实例直连时才使用 0.0.0.0
 instanceBindHost: 127.0.0.1
 ```
@@ -40,8 +57,8 @@ lwa doctor                # gateway_tls 检查项：根证书/https 验证/明�
 
 **启用 HTTPS 不会自动授予 LAN 或 Tailscale 访问权限。** 新工作区的管理页和每个应用分别授权。按[命令参考](cli-reference.md)预览、确认后，核对网关实际生效的入口。
 
-- 执行 `lwa access show <ID> --json` 查看应用地址。别名示例为 `https://<LAN-IP>:8443/<alias>/`，无别名的根路径应用使用独立的私网网关端口。
-- 执行 `lwa manager visibility show --json` 查看管理范围。授权 LAN 并通过来源与证书检查后，默认管理入口为 `https://<LAN-IP>:9443/`。本机仍可访问 `http://127.0.0.1:17800/`。
+- 执行 `lwa access show <ID> --json` 查看应用地址。别名示例为 `https://<LAN-IP>:17843/<alias>/`（旧工作区迁移前可能是 `8443`），无别名的根路径应用使用独立的私网网关端口；开启 HTTP 分享时额外输出 `http://...:<分享端口>/<alias>/`，但默认链接仍是 HTTPS。
+- 执行 `lwa manager visibility show --json` 查看管理范围。授权 LAN 并通过来源与证书检查后，默认管理入口为 `https://<LAN-IP>:17943/`（旧工作区为既有管理端口）。本机仍可访问 `http://127.0.0.1:<managerPort>/`（新装为 `17800`）。
 - Tailscale 入口还需核实组网路径。使用该入口显示的完整地址，IPv6 字面量需放在方括号内。客户端同样需要信任工作区根证书。
 
 ## 3. 客户端信任（必做）
@@ -64,6 +81,13 @@ curl / Agent 客户端：`curl --cacert lwa-root-ca.crt https://…`；Python：
 | 实例直连 :18000+ | 新模型固定 `127.0.0.1`（见 §5）；仅旧模型可由 `instanceBindHost` 决定 |
 
 网关到实例后端的回环连接仍可使用 HTTP。额外开启的明文入口和公网直开端口不会因为启用内部 HTTPS 而自动加密。
+
+### 4.1 逐实例私网 HTTP 分享（默认关闭）
+
+- **授权与继承**：实例策略字段 `httpShareScopes` 只能是当前已授权私网范围（`lan` / `tailscale`）的子集，默认空。LAN 与 Tailscale 可分别勾选；副本/重建/重新授权不继承旧分享。旧 CLI、Agent 或 API 省略该字段时保留仍合法的交集；显式空数组（CLI `--http-share none`）清空；非法范围、显式 `null`、损坏记录或两键冲突拒绝。
+- **入口语义**：分享只增加明文 HTTP 额外入口，不改变 HTTPS 主入口与默认地址。有别名实例使用共享 HTTP 分享端口上的 `/<alias>/`；根路径实例按协议占用独立的 `share_http` 专口（不暴露实例后端端口，也不与 HTTPS 专口互换）。只渲染已授权别名/来源，未知路径与根路径返回 403/404，不落到其他实例。
+- **前提与关停**：仅当工作区为 Caddy + 内部 HTTPS、网关健康、端口可用且分享范围已授权时可开启。撤销某一范围只移除该范围 HTTP 路径，保留其他范围与 HTTPS；某个监听 IP 的最后一条 HTTP 路径移除后 Caddy reload 关闭该监听，重启后也不复开。纯分享启停不触发证书重签，HTTP 专属名称不进入 TLS SAN。
+- **诊断与核实**：`lwa access show`、`lwa access status --json`、管理页和 doctor 按实例/范围展示 `httpShare` 的期望、实际、核实、残留与风险原因；未启用、缺失、多开、协议/TLS 错配或无法核实时明确区分，未知证据不报已关闭。管理页支持区可定位并进入关闭/恢复流程。详见[命令参考](cli-reference.md)、[管理页](manager-page.md)与[安全边界](security-boundary.md)。
 
 ## 5. 实例直连收敛（instanceBindHost）
 
@@ -106,9 +130,9 @@ Tailscale 探测超时、权限或命令错误、控制面暂时离线时，重�
 
 ### 从至少两台设备验收
 
-以下示例假设已授权 LAN 管理和一个带别名的应用，并使用默认端口。
+以下示例假设已授权 LAN 管理和一个带别名的应用，并使用默认端口（以下为历史写法；新装默认使用 `17843`/`17943`，存量工作区迁移前保持原端口）。
 
-1. 安装根证书后 `https://<ip>:8443/<alias>/` 与 `https://<ip>:9443/` 无告警；
+1. 安装根证书后 `https://<ip>:8443/<alias>/` 与 `https://<ip>:9443/` 无告警（新装对应 `17843`/`17943`）；
 2. 未装证书的设备得到硬告警；
 3. 明文拒绝：`http://<ip>:8080`（默认关）、`http://<ip>:17800`（回环化）不可达；
 4. 无旁路：`instanceBindHost=127.0.0.1` 时 LAN 无法直连实例后端，实际网关监听与已授权路由逐项对应；

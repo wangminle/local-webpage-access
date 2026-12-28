@@ -2509,6 +2509,8 @@ def test_bug1303_agent_exposes_visibility_capabilities_snapshot_preview(tmp_path
 def test_bug1304_agent_access_urls_filters_revoked_lan_address(tmp_path: Path) -> None:
     from local_webpage_access.agent.auth import M1_LOCAL_OWNER_SCOPES, Principal
     from local_webpage_access.agent.contracts import GetAccessUrlsInput
+    from dataclasses import replace
+
     from local_webpage_access.agent.service import AgentService
 
     ws, reg = _workspace_reg(tmp_path)
@@ -2533,6 +2535,7 @@ def test_bug1304_agent_access_urls_filters_revoked_lan_address(tmp_path: Path) -
             address_family="ipv4", listen_host="192.168.1.8", listen_port=8080,
             upstream_port=21001, aliases=("album",), allowed_sources=("192.168.1.0/24",),
             policy_revision=state["policy_revision"], route_version=state["route_version"],
+            protocol="https", tls="internal",
         )
         plan = RoutePlan(workspace_id=state["workspace_id"], routes=(route,))
         write_route_manifest(ws, plan)
@@ -2542,7 +2545,18 @@ def test_bug1304_agent_access_urls_filters_revoked_lan_address(tmp_path: Path) -
         _write_state(ws, {"status": "verified", "applied_digest": plan.digest()})
         active = svc.get_access_urls(query)
         assert active.visibility["lanListenerVerified"]
-        assert [entry.url for entry in active.urls] == ["http://192.168.1.8:8080/album/"]
+        assert [entry.url for entry in active.urls] == ["https://192.168.1.8:8080/album/"]
+        # 内部 HTTPS 下，未授权分享的明文路由不能充当可用地址。
+        plain = RoutePlan(
+            workspace_id=plan.workspace_id,
+            routes=(replace(route, protocol="http", tls="off"),),
+        )
+        write_route_manifest(ws, plain)
+        _write_state(ws, {"status": "verified", "applied_digest": plain.digest()})
+        stale = svc.get_access_urls(query)
+        assert stale.urls == [] and not stale.visibility["lanListenerVerified"]
+        write_route_manifest(ws, plan)
+        _write_state(ws, {"status": "verified", "applied_digest": plan.digest()})
         set_instance_policy(reg, "demo", InstanceVisibilityPolicy(private=[]))
         filtered = svc.get_access_urls(
             GetAccessUrlsInput(instanceId="demo", perspective="lan")
@@ -4825,3 +4839,351 @@ def test_p04_cli_access_http_share_preview_confirm_and_none(cli_env) -> None:
     )
     assert res.exit_code == 0, res.output
     assert _state(ws)["http_share_scopes"] == []
+
+
+# ---- P07：管理页数据契约、CLI 展示、Agent 透传与诊断接口 ----
+
+
+def test_p07_api_snapshot_share_contract_and_diagnostics_endpoints(api_env) -> None:
+    client, ws, _token, _gateway, _app = api_env
+
+    def preview_apply(body: dict) -> dict:
+        pv = client.post("/api/visibility/instances/demo/preview", json=body)
+        assert pv.status_code == 200, pv.text + str(body)
+        preview = pv.json()["preview"]
+        ap = client.post(
+            "/api/visibility/instances/demo/apply",
+            json={
+                **body,
+                "previewDigest": preview["confirmation_digest"],
+                "confirmed": True,
+            },
+        )
+        assert ap.status_code == 200, ap.text + str(body)
+        return preview
+
+    preview_apply({"private": ["lan", "tailscale"], "httpShareScopes": ["lan"]})
+
+    snap_res = client.get("/api/visibility")
+    assert snap_res.status_code == 200, snap_res.text
+    snap = snap_res.json()
+    share_cap = snap.get("httpShare") or {}
+    assert isinstance(share_cap.get("internalHttpsEnabled"), bool)
+    assert "sharePort" in share_cap
+    assert "available" in share_cap and isinstance(share_cap.get("reasons"), list)
+    demo = snap["instances"]["demo"]
+    assert demo["authorized"]["httpShareScopes"] == ["lan"]
+    assert demo["httpShare"]["authorizedScopes"] == ["lan"]
+    entries = demo["httpShare"]["entries"]
+    assert entries and any(
+        entry.get("scope") == "lan" and entry.get("expected") is True
+        for entry in entries
+    )
+    # 旧字段/候选列表仍只承担 HTTPS 主入口，不把 HTTP 分享挤到首位或伪装成主地址。
+    assert not any(
+        str(item.get("kind") or "").startswith("http-share")
+        for item in demo.get("recommendedUrls") or []
+    )
+    detail = client.get("/api/visibility/instances/demo").json()
+    assert detail["authorized"]["httpShareScopes"] == ["lan"]
+    assert detail["httpShare"]["entries"] == entries
+
+    # 列表接口携带已核实的 HTTP 分享摘要，供列表行徽章/按钮与详情共用。
+    rows = client.get("/api/instances").json()["instances"]
+    demo_row = next(row for row in rows if row["id"] == "demo")
+    assert demo_row["visibilityHttpShare"]["authorizedScopes"] == ["lan"]
+    assert demo_row["visibilityHttpShare"]["entries"] == entries
+    # visibility_private_urls/旧字段不因 HTTP 分享而出现明文地址。
+    for url in (demo_row.get("visibilityPrivateUrls") or {}).values():
+        assert not str(url).startswith("http://192.168.")
+        assert not str(url).startswith("http://100.64.")
+
+    # P07.03 端口池实际容量/冲突原因（探测模式）与只读迁移预览。
+    pool_res = client.get("/api/port-pool?probe=1")
+    assert pool_res.status_code == 200, pool_res.text
+    pool = pool_res.json()["portPool"]
+    assert pool["probeEnabled"] is True
+    assert isinstance(pool["bindable"], int)
+    assert isinstance(pool["conflicts"], list)
+    for key in ("bookedFree", "occupancy", "capacity", "registryPorts", "reservedPorts"):
+        assert key in pool
+    assert "registered" not in str(pool.get("conflicts"))
+
+    before_cfg = ws.config_path.read_bytes()
+    mig_res = client.get("/api/visibility/port-migration")
+    assert mig_res.status_code == 200, mig_res.text
+    mig = mig_res.json()
+    assert "links" in mig and "digest" in mig and "model" in mig
+    alias_res = client.get("/api/port-migration/preview")
+    assert alias_res.status_code == 200
+    assert alias_res.json()["digest"] == mig["digest"]
+    assert ws.config_path.read_bytes() == before_cfg
+
+
+def test_p07_cli_show_distinguishes_primary_https_and_http_share(cli_env, monkeypatch) -> None:
+    import local_webpage_access.visibility_status as status_mod
+
+    runner, base, ws, _gateway = cli_env
+    snapshot = {
+        "ok": True,
+        "model": "visibility-v1",
+        "readOnly": True,
+        "workspaceRevision": 7,
+        "migrationRecovery": None,
+        "gateway": {
+            "expectedGateway": "caddy",
+            "actualGateway": "caddy",
+            "allowedGateway": "caddy",
+            "blocked": False,
+            "restricted": False,
+            "running": True,
+            "state": "recovering",
+            "reasons": [],
+            "steps": [],
+            "recovery": {
+                "failureCategory": "process_exit",
+                "recoveryAttempts": 2,
+                "recoveryNextRetryAt": "2026-12-28T10:00:30+08:00",
+                "recoverySteps": ["检查 caddy 日志后刷新状态"],
+            },
+        },
+        "httpShare": {
+            "status": "risk",
+            "detail": "存在待核实 HTTP 分享",
+            "hint": "在私网设置中关闭或恢复",
+            "reasons": ["存在未授权的 HTTP 分享路由"],
+        },
+        "outlet": {"enabled": False, "dependencies": []},
+        "instances": {
+            "demo": {
+                "instanceId": "demo",
+                "statusLabel": "已生效",
+                "reason": "",
+                "recommendedUrls": [
+                    {"kind": "private-lan", "url": "https://192.168.1.10:17843/demo/"},
+                    {"kind": "http-share-lan", "url": "http://192.168.1.10:17880/demo/"},
+                ],
+                "httpShare": {
+                    "status": "unverified",
+                    "entries": [
+                        {
+                            "scope": "tailscale",
+                            "expected": True,
+                            "verified": False,
+                            "risk": "探针未通过",
+                        }
+                    ],
+                },
+            }
+        },
+    }
+    monkeypatch.setattr(status_mod, "collect_visibility_snapshot", lambda *a, **k: snapshot)
+    res = runner.invoke(app, [*base, "show", "demo"])
+    assert res.exit_code == 0, res.output
+    out = res.output
+    assert "HTTPS 主地址 lan" in out and "https://192.168.1.10:17843/demo/" in out
+    assert "HTTP 分享 lan（明文，额外入口）" in out and "http://192.168.1.10:17880/demo/" in out
+    assert "HTTP 分享状态：unverified" in out
+    assert "HTTP 分享风险（tailscale）：探针未通过" in out
+
+    res_ws = runner.invoke(app, [*base, "show"])
+    assert res_ws.exit_code == 0, res_ws.output
+    ws_out = res_ws.output
+    assert "网关状态：recovering" in ws_out
+    assert "类别=process_exit" in ws_out
+    assert "下次重试=2026-12-28T10:00:30+08:00" in ws_out
+    assert "HTTP 分享：risk" in ws_out
+    assert "存在未授权的 HTTP 分享路由" in ws_out
+
+
+def test_p07_agent_set_private_preserves_and_updates_http_share(api_env) -> None:
+    from local_webpage_access.visibility_agent import (
+        ConfirmationContext,
+        agent_visibility_apply,
+        agent_visibility_preview,
+    )
+
+    client, ws, _token, gateway, app = api_env
+    config = load_config(ws)
+    registry = app.state.registry
+
+    step = client.post(
+        "/api/visibility/instances/demo/preview",
+        json={"private": ["lan", "tailscale"], "httpShareScopes": ["lan"]},
+    )
+    assert step.status_code == 200, step.text
+    preview = step.json()["preview"]
+    applied = client.post(
+        "/api/visibility/instances/demo/apply",
+        json={
+            "private": ["lan", "tailscale"],
+            "httpShareScopes": ["lan"],
+            "previewDigest": preview["confirmation_digest"],
+            "confirmed": True,
+        },
+    )
+    assert applied.status_code == 200, applied.text
+
+    # 省略分享字段：保留既有分享
+    omit = agent_visibility_preview(
+        ws,
+        config,
+        registry,
+        action="set-private",
+        instance_id="demo",
+        private=["lan", "tailscale"],
+        gateway=gateway,
+        workspace_root=str(ws.root),
+    )
+    assert omit["preview"]["target_policy"]["httpShareScopes"] == ["lan"]
+    # 显式设置/清空完整替换，且与既有授权求交集
+    set_ts = agent_visibility_preview(
+        ws,
+        config,
+        registry,
+        action="set-private",
+        instance_id="demo",
+        private=["lan", "tailscale"],
+        http_share_scopes=["tailscale"],
+        gateway=gateway,
+        workspace_root=str(ws.root),
+    )
+    assert set_ts["preview"]["target_policy"]["httpShareScopes"] == ["tailscale"]
+    clear = agent_visibility_preview(
+        ws,
+        config,
+        registry,
+        action="set-private",
+        instance_id="demo",
+        http_share_scopes=[],
+        gateway=gateway,
+        workspace_root=str(ws.root),
+    )
+    assert clear["preview"]["target_policy"]["httpShareScopes"] == []
+
+    # 可信本机维护者确认写入后，Agent 快照与旧字段均可读回分享授权。
+    good = ConfirmationContext(
+        channel="local_trusted",
+        trusted_local=True,
+        operator_kind="maintainer",
+        token_valid=True,
+        loopback=True,
+        request_source="127.0.0.1",
+    )
+    lan_preview = agent_visibility_preview(
+        ws,
+        config,
+        registry,
+        action="set-private",
+        instance_id="demo",
+        private=["lan", "tailscale"],
+        http_share_scopes=["lan"],
+        gateway=gateway,
+        workspace_root=str(ws.root),
+    )
+    assert lan_preview["preview"]["target_policy"]["httpShareScopes"] == ["lan"]
+    applied_agent = agent_visibility_apply(
+        ws,
+        config,
+        registry,
+        action="set-private",
+        instance_id="demo",
+        private=["lan", "tailscale"],
+        http_share_scopes=["lan"],
+        preview_digest=lan_preview["preview"]["confirmation_digest"],
+        confirmed=True,
+        confirmation=good,
+        gateway=gateway,
+        workspace_root=str(ws.root),
+    )
+    assert applied_agent["instance_id"] == "demo"
+    state = _api_state(ws)
+    assert state["http_share_scopes"] == ["lan"]
+    snap = client.get("/api/visibility").json()
+    assert snap["instances"]["demo"]["authorized"]["httpShareScopes"] == ["lan"]
+
+
+def test_a05_share_only_change_changed_revision_and_same_target_no_reload(api_env) -> None:
+    """A05：仅分享变化也须确认且修订各推进一次；相同健康目标不重载网关。"""
+    client, ws, _token, gateway, _app = api_env
+
+    def preview_apply(body: dict) -> tuple[dict, dict]:
+        pv = client.post("/api/visibility/instances/demo/preview", json=body)
+        assert pv.status_code == 200, pv.text
+        preview = pv.json()["preview"]
+        ap = client.post(
+            "/api/visibility/instances/demo/apply",
+            json={
+                **body,
+                "previewDigest": preview["confirmation_digest"],
+                "confirmed": True,
+            },
+        )
+        assert ap.status_code == 200, ap.text
+        return preview, ap.json()
+
+    base = {"private": ["lan", "tailscale"], "lanNetworks": ["192.168.1.0/24"]}
+    preview_apply(base)
+    before = _api_state(ws)
+    assert before is not None
+    applied0 = len(gateway.applied)
+
+    # 新增分享：仅分享变化，仍需确认，策略/路由修订各推进一次并调用一次网关。
+    enabled_body = {**base, "httpShareScopes": ["lan"]}
+    preview, applied = preview_apply(enabled_body)
+    assert preview["changed"] is True
+    assert preview["requires_confirmation"] is True
+    assert preview["http_share_added"] == ["lan"]
+    assert preview["http_share_removed"] == []
+    assert applied["changed"] is True
+    after_enable = _api_state(ws)
+    assert after_enable is not None
+    assert int(after_enable["policy_revision"]) == int(before["policy_revision"]) + 1
+    assert int(after_enable["route_version"]) == int(before["route_version"]) + 1
+    assert len(gateway.applied) == applied0 + 1
+
+    # 相同且健康目标：changed=false、不要求确认、不重复调用网关、修订不动。
+    pv = client.post("/api/visibility/instances/demo/preview", json=enabled_body)
+    assert pv.status_code == 200, pv.text
+    same_preview = pv.json()["preview"]
+    assert same_preview["changed"] is False
+    assert same_preview["requires_confirmation"] is False
+    ap = client.post(
+        "/api/visibility/instances/demo/apply",
+        json={
+            **enabled_body,
+            "previewDigest": same_preview["confirmation_digest"],
+            "confirmed": True,
+        },
+    )
+    assert ap.status_code == 200, ap.text
+    same_result = ap.json()
+    assert same_result["changed"] is False
+    assert same_result["gateway"] is None
+    assert len(gateway.applied) == applied0 + 1
+    after_same = _api_state(ws)
+    assert after_same is not None
+    assert int(after_same["policy_revision"]) == int(after_enable["policy_revision"])
+    assert int(after_same["route_version"]) == int(after_enable["route_version"])
+
+    # 移除分享：再次 changed=true、要求确认、各修订推进一次且调用一次网关。
+    removed_body = {**base, "httpShareScopes": []}
+    preview, applied = preview_apply(removed_body)
+    assert preview["changed"] is True
+    assert preview["requires_confirmation"] is True
+    assert preview["http_share_added"] == []
+    assert preview["http_share_removed"] == ["lan"]
+    assert applied["changed"] is True
+    after_remove = _api_state(ws)
+    assert after_remove is not None
+    assert int(after_remove["policy_revision"]) == int(after_enable["policy_revision"]) + 1
+    assert int(after_remove["route_version"]) == int(after_enable["route_version"]) + 1
+    assert len(gateway.applied) == applied0 + 2
+
+    # 重复相同移除目标：无变化、不调用网关。
+    pv = client.post("/api/visibility/instances/demo/preview", json=removed_body)
+    assert pv.status_code == 200, pv.text
+    repeat_preview = pv.json()["preview"]
+    assert repeat_preview["changed"] is False
+    assert repeat_preview["requires_confirmation"] is False
+    assert len(gateway.applied) == applied0 + 2

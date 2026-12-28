@@ -220,6 +220,117 @@
     return typeof value === "string" && /^https?:\/\//i.test(value) ? value : "";
   };
 
+  // P07：HTTP 分享信息统一解析（列表行/详情/弹窗共用；只认已核实入口）。
+  LWA.httpShareScopeLabel = function (scope) {
+    return scope === "tailscale" ? "HTTP·TS" : "HTTP·LAN";
+  };
+
+  LWA.httpShareEntryUrl = function (entry) {
+    if (!entry || typeof entry !== "object") return "";
+    if (entry.verified !== true) return "";
+    if (entry.expected === false) return "";
+    if (entry.httpsPreserved === false) return "";
+    if (entry.risk) return "";
+    return typeof entry.url === "string" && /^http:\/\//i.test(entry.url) ? entry.url : "";
+  };
+
+  LWA.httpShareInfo = function (inst, scope, row) {
+    var normalized = scope === "tailscale" ? "tailscale" : "lan";
+    var share = inst && inst.httpShare;
+    if (!share && row && row.visibilityHttpShare) share = row.visibilityHttpShare;
+    if (!share && inst && inst.visibilityHttpShare) share = inst.visibilityHttpShare;
+    if (!share && row && row.httpShare) share = row.httpShare;
+    var authorizedScopes = [];
+    if (inst && inst.authorized && Array.isArray(inst.authorized.httpShareScopes)) {
+      authorizedScopes = inst.authorized.httpShareScopes.slice();
+    } else if (share && Array.isArray(share.authorizedScopes)) {
+      authorizedScopes = share.authorizedScopes.slice();
+    }
+    var authorized = authorizedScopes.indexOf(normalized) >= 0;
+    var entries = [];
+    if (share && Array.isArray(share.entries)) {
+      entries = share.entries.filter(function (entry) {
+        return entry && entry.scope === normalized;
+      });
+    }
+    var verifiedEntry = null;
+    var backendDown = !!(
+      ((inst && inst.hostPort) || (row && row.hostPort)) &&
+      ((inst && inst.hostPort) || (row && row.hostPort)).status === "missing"
+    );
+    for (var i = 0; i < entries.length; i++) {
+      if (!backendDown && LWA.httpShareEntryUrl(entries[i])) { verifiedEntry = entries[i]; break; }
+    }
+    var entry = verifiedEntry || entries[0] || null;
+    var url = verifiedEntry ? LWA.httpShareEntryUrl(verifiedEntry) : "";
+    var risk = "";
+    if (backendDown) risk = "实例后端未监听，HTTP 分享不可用";
+    if (share && share.corrupt) risk = "私网 HTTP 分享记录损坏或越权";
+    if (entry && entry.httpsPreserved === false) risk = "HTTPS 主入口缺失或未核实，HTTP 分享不可复制";
+    if (entry && entry.risk) risk = String(entry.risk);
+    if (!risk && share && Array.isArray(share.riskReasons)) {
+      for (var j = 0; j < share.riskReasons.length; j++) {
+        var item = String(share.riskReasons[j] || "");
+        var scoped = /^(lan|tailscale):\s*(.*)$/.exec(item);
+        if (scoped) {
+          if (scoped[1] === normalized) {
+            risk = scoped[2];
+            break;
+          }
+          continue;
+        }
+        if (item.indexOf("HTTP") >= 0) {
+          risk = item;
+          break;
+        }
+      }
+    }
+    return {
+      scope: normalized,
+      label: LWA.httpShareScopeLabel(normalized),
+      authorized: authorized,
+      authorizedScopes: authorizedScopes,
+      entries: entries,
+      entry: entry,
+      verified: !!url,
+      url: url,
+      risk: risk,
+      status: (share && share.status) || (authorized ? "unverified" : "disabled"),
+      expected: !!(entry && entry.expected !== false) || authorized,
+      actual: !!(entry && entry.actual !== false && entry.actual !== undefined) || entries.length > 0
+    };
+  };
+
+  LWA.httpShareLineHtml = function (share, scope) {
+    if (!share) return "";
+    var label = LWA.httpShareScopeLabel(scope);
+    if (share.verified && share.url) {
+      var visible = share.url;
+      try {
+        var parsed = new URL(share.url);
+        visible = parsed.host + ((parsed.pathname && parsed.pathname !== "/") ? parsed.pathname : "/");
+      } catch (_) {}
+      return (
+        '<span class="url-line url-line-share" data-http-share-url="' + LWA.esc(share.url) + '">' +
+        '<span class="network-badge network-badge-http">' + LWA.esc(label) + "</span> " +
+        '<a href="' + LWA.esc(share.url) + '" target="_blank" rel="noopener" title="' +
+        LWA.esc("私网 HTTP 明文分享入口（已核实；HTTPS 主入口仍保留）：" + share.url) + '">' +
+        LWA.esc(visible) + "</a>" +
+        '<span class="cell-muted"> 明文</span></span>'
+      );
+    }
+    if (share.authorized || share.risk) {
+      var text = share.authorized ? "待核实（不可复制）" : "残留风险（不可复制）";
+      var title = share.risk || "HTTP 分享入口尚未核实，暂不可复制";
+      return (
+        '<span class="url-line url-line-share" data-http-share-pending="' + LWA.esc(scope) + '">' +
+        '<span class="network-badge network-badge-http network-badge-http-pending">' + LWA.esc(label) + "</span> " +
+        '<span class="cell-muted" title="' + LWA.esc(title) + '">' + LWA.esc(text) + "</span></span>"
+      );
+    }
+    return "";
+  };
+
   // 三步判定的纯函数入口（宿主能力 → 实例授权快照 → 入口核实）。
   // 调用方先确认快照有效、实例归属与模型；旧模型/本机回环链接单独处理。
   // 返回状态码供列表与详情统一翻译：
@@ -619,11 +730,16 @@
       );
     }
     firstParts.push(mainLinkHtml);
+    var shareLineHtml =
+      scope !== "public" && address && address.share
+        ? LWA.httpShareLineHtml(address.share, scope)
+        : "";
     return (
       '<span class="url-lines"><span class="url-line">' +
       firstParts.join('<span class="cell-muted"> · </span>') +
       "</span>" +
       metaHtml +
+      shareLineHtml +
       "</span>"
     );
   };
@@ -1023,6 +1139,29 @@
     var networkButtons = "";
     if (network) {
       var id = LWA.esc(i.id);
+      var shareAtMode =
+        network.address && mode !== "public" && network.address[mode]
+          ? network.address[mode].share || null
+          : null;
+      var shareButtons = "";
+      if (mode !== "public" && shareAtMode) {
+        var shareScope = mode === "tailscale" ? "tailscale" : "lan";
+        var shareLabel = LWA.httpShareScopeLabel(shareScope);
+        if (shareAtMode.verified && shareAtMode.url) {
+          shareButtons +=
+            '<button type="button" class="btn btn-sm" data-op="network-copy-http" data-id="' +
+            id + '" data-scope="' + shareScope + '" title="' +
+            LWA.esc("复制已核实的 " + shareLabel + " 明文分享链接") +
+            '" aria-label="' + LWA.esc("复制 HTTP · " + i.id) + '">复制 HTTP</button>';
+        }
+        if (shareAtMode.authorized || shareAtMode.risk) {
+          shareButtons +=
+            '<button type="button" class="btn btn-sm" data-op="network-close-http" data-id="' +
+            id + '" data-scope="' + shareScope + '" title="' +
+            LWA.esc("关闭 " + shareLabel + " 明文分享（先预览失效链接）") +
+            '" aria-label="' + LWA.esc("关闭分享 · " + i.id) + '">关闭分享</button>';
+        }
+      }
       networkButtons = '<span class="network-ops">' +
         LWA.opBtn(id, "network-private", "私网设置", !!network.privateReason,
           "实例私网设置 · " + (network.privateReason || i.id)) +
@@ -1030,6 +1169,7 @@
           "实例公网发布 · " + (network.publicReason || i.id)) +
         (network.revokeOnly ? LWA.opBtn(id, "network-revoke", "撤回公网", false,
           "撤回公网 · " + i.id) : "") +
+        shareButtons +
         "</span>";
     }
     var networkBlock = network
@@ -1231,6 +1371,8 @@
       window.__LWA_TEST_HOOKS__.urlHtml = LWA.urlHtml;
       window.__LWA_TEST_HOOKS__.privateEntryUrl = LWA.privateEntryUrl;
       window.__LWA_TEST_HOOKS__.privateAddressState = LWA.privateAddressState;
+      window.__LWA_TEST_HOOKS__.httpShareInfo = LWA.httpShareInfo;
+      window.__LWA_TEST_HOOKS__.httpShareLineHtml = LWA.httpShareLineHtml;
       window.__LWA_TEST_HOOKS__.publicAddressState = LWA.publicAddressState;
       window.__LWA_TEST_HOOKS__.privateAddressLabel = LWA.privateAddressLabel;
       window.__LWA_TEST_HOOKS__.networkBadgesHtml = LWA.networkBadgesHtml;

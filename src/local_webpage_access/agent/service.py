@@ -385,6 +385,13 @@ class AgentService:
                     "identity": state.get("identity") if state else None,
                     "state": state.get("state") if state else "unmanaged",
                     "private": list(state.get("private_scope") or []) if state else [],
+                    "authorized": {
+                        "private": list(state.get("private_scope") or []) if state else [],
+                        "httpShareScopes": (
+                            list(state.get("http_share_scopes") or []) if state else []
+                        ),
+                    },
+                    "httpShare": self._instance_http_share(instance_id),
                     "publicMode": state.get("public_mode") if state else None,
                     "policyRevision": state.get("policy_revision") if state else None,
                     "routeVersion": state.get("route_version") if state else None,
@@ -421,6 +428,23 @@ class AgentService:
             recentOperation=recent,
             visibility=visibility_info,
         )
+
+    def _instance_http_share(self, instance_id: str) -> dict[str, Any]:
+        """与 ``GET /visibility`` 同源的实例级分享状态；核实失败只报未知。"""
+        try:
+            from local_webpage_access.visibility_agent import redacted_visibility_snapshot
+
+            snapshot = redacted_visibility_snapshot(
+                self.workspace, self.config, self.registry
+            )
+            share = ((snapshot.get("instances") or {}).get(instance_id) or {}).get(
+                "httpShare"
+            )
+            if isinstance(share, dict):
+                return share
+        except Exception:  # noqa: BLE001
+            pass
+        return {"status": "unknown"}
 
     def get_access_urls(self, request: GetAccessUrlsInput) -> AccessUrlsResult:
         self._require("instances:read")
@@ -496,8 +520,30 @@ class AgentService:
                     and route.route_version == visibility_state["route_version"]
                     and route.policy_revision == visibility_state["policy_revision"]
                 ]
+        from local_webpage_access.config import tls_enabled
+
+        secure_primary = not legacy and tls_enabled(self.config)
+        if secure_primary:
+            # 内部 HTTPS 下私网 HTTP 路由即分享入口，只返回仍授权分享的范围。
+            share_scopes = set(
+                (visibility_state.get("http_share_scopes") or []) if active else []
+            )
+            verified_routes = [
+                route for route in verified_routes
+                if not (
+                    route.scope == "private"
+                    and route.protocol == "http"
+                    and route.access_mode not in share_scopes
+                )
+            ]
+        # 清单按端口排序；候选地址须 HTTPS 主入口在前、明文分享在后。
+        verified_routes = sorted(
+            verified_routes,
+            key=lambda route: 0 if str(route.protocol).lower() == "https" else 1,
+        )
         lan_listener_verified = lan_authorized and any(
             route.scope == "private" and route.access_mode == "lan"
+            and (not secure_primary or route.protocol == "https")
             for route in verified_routes
         )
         if localhost and wanted in (None, "localhost"):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -700,3 +701,442 @@ def test_degraded_gateway_supervisor_does_not_reload_every_poll(
     )
     # 初次核实（进入降级前的 1 次）之外，无变更的降级轮询不得再触发复核。
     assert calls["verify"] <= 1, calls
+
+
+def test_a03_a04_tailscale_only_and_dual_scope_share_route_matrix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A03/A04：Tailscale 单独分享、双范围独立启停与撤销后重新授权不恢复 HTTP。"""
+    import local_webpage_access.visibility_routes as routes
+
+    monkeypatch.setattr(routes, "is_port_in_use", lambda *_a, **_k: False)
+    ws, reg, cfg, evidence = _alias_ws(tmp_path, monkeypatch, alias=True)
+    ts_snapshot = {
+        "available": True,
+        "state": "Running",
+        "ipv4": "100.64.0.8",
+        "interfaceVerified": True,
+        "interfaceChecks": {
+            "ipv4": {"address": "100.64.0.8", "owned": True, "interface": "utun4"}
+        },
+    }
+
+    def compile_plan():
+        return compile_workspace_routes_from_state(
+            ws,
+            cfg,
+            reg,
+            lan_evidence=evidence,
+            tailscale_snapshot=ts_snapshot,
+        )
+
+    def by_scope_protocol(plan):
+        return {
+            (r.access_mode, r.protocol): r
+            for r in plan.routes
+            if r.scope == "private"
+        }
+
+    def stable(route):
+        data = dict(route.canonical())
+        data.pop("route_version", None)
+        data.pop("policy_revision", None)
+        return data
+
+    try:
+        # 仅授权 Tailscale：只有 Tailnet HTTPS；开启分享后只新增 Tailnet HTTP。
+        set_instance_policy(
+            reg,
+            "demo",
+            InstanceVisibilityPolicy(private=["tailscale"], httpShareScopes=[]),
+        )
+        ts_only = by_scope_protocol(compile_plan())
+        assert set(ts_only) == {("tailscale", "https")}
+        ts_https_before = stable(ts_only[("tailscale", "https")])
+
+        set_instance_policy(
+            reg,
+            "demo",
+            InstanceVisibilityPolicy(private=["tailscale"], httpShareScopes=["tailscale"]),
+        )
+        ts_shared = by_scope_protocol(compile_plan())
+        assert set(ts_shared) == {("tailscale", "https"), ("tailscale", "http")}
+        ts_http = ts_shared[("tailscale", "http")]
+        assert ts_http.listen_host == "100.64.0.8"
+        assert ts_http.listen_port == NEW_HTTP_SHARE_PORT
+        assert ts_http.allowed_sources == ("100.64.0.0/10",)
+        assert ts_http.tls == "off" and ts_http.tls_names == ()
+        assert stable(ts_shared[("tailscale", "https")]) == ts_https_before
+
+        # 加入 LAN 授权但只分享 Tailscale：LAN 只有 HTTPS，路由集不含 LAN HTTP。
+        set_instance_policy(
+            reg,
+            "demo",
+            InstanceVisibilityPolicy(
+                private=["lan", "tailscale"], httpShareScopes=["tailscale"]
+            ),
+        )
+        dual_ts_share = by_scope_protocol(compile_plan())
+        assert set(dual_ts_share) == {
+            ("lan", "https"),
+            ("tailscale", "https"),
+            ("tailscale", "http"),
+        }
+        lan_https_baseline = stable(dual_ts_share[("lan", "https")])
+
+        # 双授权仅 LAN 分享：Tailnet HTTP 消失，LAN HTTP 与 LAN HTTPS 独立。
+        set_instance_policy(
+            reg,
+            "demo",
+            InstanceVisibilityPolicy(private=["lan", "tailscale"], httpShareScopes=["lan"]),
+        )
+        dual_lan_share = by_scope_protocol(compile_plan())
+        assert set(dual_lan_share) == {
+            ("lan", "https"),
+            ("lan", "http"),
+            ("tailscale", "https"),
+        }
+        assert stable(dual_lan_share[("lan", "https")]) == lan_https_baseline
+        lan_http = dual_lan_share[("lan", "http")]
+        assert lan_http.listen_host == "192.168.1.10"
+        assert lan_http.listen_port == NEW_HTTP_SHARE_PORT
+        assert lan_http.allowed_sources == ("192.168.1.0/24",)
+        assert lan_http.tls == "off" and lan_http.tls_names == ()
+        assert stable(dual_lan_share[("tailscale", "https")]) == ts_https_before
+
+        # 双开：同分享端口、各自监听 IP，路径/来源/协议精确匹配。
+        set_instance_policy(
+            reg,
+            "demo",
+            InstanceVisibilityPolicy(
+                private=["lan", "tailscale"], httpShareScopes=["lan", "tailscale"]
+            ),
+        )
+        both = by_scope_protocol(compile_plan())
+        assert set(both) == {
+            ("lan", "https"),
+            ("lan", "http"),
+            ("tailscale", "https"),
+            ("tailscale", "http"),
+        }
+        assert both[("lan", "http")].listen_port == NEW_HTTP_SHARE_PORT
+        assert both[("tailscale", "http")].listen_port == NEW_HTTP_SHARE_PORT
+        assert both[("lan", "http")].listen_host != both[("tailscale", "http")].listen_host
+
+        # 撤销 Tailscale 私网后再重新授权：Tailscale HTTPS 恢复，HTTP 分享不复活。
+        set_instance_policy(
+            reg,
+            "demo",
+            InstanceVisibilityPolicy(private=["lan"], httpShareScopes=[]),
+        )
+        revoked = by_scope_protocol(compile_plan())
+        assert set(revoked) == {("lan", "https")}
+        set_instance_policy(
+            reg,
+            "demo",
+            InstanceVisibilityPolicy(private=["lan", "tailscale"], httpShareScopes=[]),
+        )
+        reauthorized = by_scope_protocol(compile_plan())
+        assert set(reauthorized) == {("lan", "https"), ("tailscale", "https")}
+        assert stable(reauthorized[("lan", "https")]) == lan_https_baseline
+        assert stable(reauthorized[("tailscale", "https")]) == ts_https_before
+    finally:
+        reg.close()
+
+
+@pytest.mark.parametrize(
+    ("admin_after_start", "caddy_missing", "expected"),
+    [
+        (False, False, FAILURE_PROCESS_EXIT),
+        (True, False, FAILURE_OWNERSHIP_CONFLICT),
+        (False, True, FAILURE_BINARY_MISSING),
+    ],
+)
+def test_real_start_failure_messages_map_to_the_right_recovery_category(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    admin_after_start: bool,
+    caddy_missing: bool,
+    expected: str,
+) -> None:
+    """start_gateway 的真实报错须分到正确类别：进程退出要重试，不得误判为归属冲突。"""
+    import local_webpage_access.gateway_service as gs
+    from local_webpage_access.config import load_config
+    from local_webpage_access.errors import LifecycleError
+    from local_webpage_access.init_workspace import init_workspace
+    from local_webpage_access.static_gateway import StaticGateway
+
+    ws = Workspace(tmp_path / "ws")
+    init_workspace(ws.root, static_gateway="caddy", start_manager=False)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    if not caddy_missing:
+        fake = bin_dir / "caddy"
+        fake.write_text("#!/bin/sh\necho v2.10.0\n", encoding="utf-8")
+        fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin")
+    admin = {"alive": False}
+
+    def failed_start(_self: StaticGateway) -> bool:
+        admin["alive"] = admin_after_start
+        return False
+
+    monkeypatch.setattr(StaticGateway, "_admin_alive", lambda _self, **_kw: admin["alive"])
+    monkeypatch.setattr(StaticGateway, "caddy_start", failed_start)
+    monkeypatch.setattr(
+        StaticGateway, "inspect_caddy_owner", lambda _self: {"owner": "system_caddy"}
+    )
+    with pytest.raises(LifecycleError) as exc:
+        gs.start_gateway(ws, load_config(ws))
+    assert classify_start_failure(str(exc.value)) == expected, str(exc.value)
+    if not caddy_missing:
+        state = gs.read_state(ws)
+        assert state is not None and state.enabled is True
+        assert state.last_failure_category == expected
+
+
+def test_a20_gateway_recovery_bounded_retry_permanent_and_disable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A20：受监管 Caddy 失败分类/有界重试/永久故障停止/等待期间停用。"""
+    import local_webpage_access.gateway_service as gs
+    from local_webpage_access.errors import LifecycleError
+    from local_webpage_access.gateway_service import GatewayState, read_state, write_state
+
+    def _workspace(name: str) -> tuple[Workspace, Config]:
+        ws = Workspace(tmp_path / name)
+        ws.ensure_workspace_dirs()
+        ws.config_path.write_text(
+            "staticGateway: caddy\nmanagerPort: 17800\n", encoding="utf-8"
+        )
+        write_state(ws, GatewayState(enabled=True, port=17843, admin_port=2019))
+        return ws, Config(staticGateway="caddy")
+
+    # 1) 仅 caddy 后端进入监管；builtin 不启动也不接管。
+    builtin_cfg = Config(staticGateway="builtin")
+    builtin_calls: list[str] = []
+    monkeypatch.setattr(gs, "start_gateway", lambda *_a, **_k: builtin_calls.append("start"))
+    assert gs.run_gateway_foreground(tmp_path / "no-ws", builtin_cfg) == 2
+    assert builtin_calls == []
+
+    # 2) 可重试故障：有界重试达到上限后停止，记录次数、类别与停止原因，不再循环。
+    ws, cfg = _workspace("bounded")
+    calls: list[str] = []
+    monkeypatch.setattr(
+        gs, "start_gateway", lambda *_a, **_k: (calls.append("start"), (_ for _ in ()).throw(LifecycleError("caddy 退出")))
+    )
+    monkeypatch.setattr(gs, "classify_start_failure", lambda _m: FAILURE_PROCESS_EXIT)
+    monkeypatch.setattr(gs, "_refresh_gateway_capability", lambda *_a, **_k: None)
+    monkeypatch.setattr(gs, "_load_recovery_config", lambda _ws, current: current)
+    rc = gs.run_gateway_foreground(
+        ws, cfg, poll_interval=0.001, max_recovery_attempts=2,
+        recovery_backoff=0.0, recovery_max_backoff=0.0,
+    )
+    assert rc == 1
+    assert calls == ["start", "start"]
+    st = read_state(ws)
+    assert st is not None and st.enabled is True
+    assert st.recovery_attempts == 2
+    assert st.recovery_next_retry_at is None
+    assert st.last_failure_category == FAILURE_PROCESS_EXIT
+    assert FAILURE_PROCESS_EXIT in (st.recovery_stopped_reason or "")
+
+    # 3) 永久故障（缺 Caddy/配置错误/归属冲突/阻断）只尝试一次即停止并给出原因。
+    ws_p, cfg_p = _workspace("permanent")
+    calls_p: list[str] = []
+    monkeypatch.setattr(
+        gs, "start_gateway", lambda *_a, **_k: (calls_p.append("start"), (_ for _ in ()).throw(LifecycleError("caddy 不可用")))
+    )
+    monkeypatch.setattr(gs, "classify_start_failure", lambda _m: FAILURE_BINARY_MISSING)
+    rc = gs.run_gateway_foreground(
+        ws_p, cfg_p, poll_interval=0.001, max_recovery_attempts=5,
+        recovery_backoff=0.0, recovery_max_backoff=0.0,
+    )
+    assert rc == 1 and calls_p == ["start"]
+    st_p = read_state(ws_p)
+    assert st_p is not None and st_p.recovery_attempts == 1
+    assert FAILURE_BINARY_MISSING in (st_p.recovery_stopped_reason or "")
+
+    # 4) 退避等待期间用户主动停用：立即终止恢复，不再调用 start_gateway。
+    ws_d, cfg_d = _workspace("disabled")
+    calls_d: list[str] = []
+    monkeypatch.setattr(
+        gs, "start_gateway", lambda *_a, **_k: (calls_d.append("start"), (_ for _ in ()).throw(LifecycleError("caddy 退出")))
+    )
+    monkeypatch.setattr(gs, "classify_start_failure", lambda _m: FAILURE_RELOAD)
+    real_wait = threading.Event.wait
+
+    def disable_once(self, timeout=None):  # noqa: ANN001
+        state = read_state(ws_d)
+        if state is not None and state.enabled:
+            state.enabled = False
+            write_state(ws_d, state)
+        real_wait(self, 0.001)
+        return False
+
+    monkeypatch.setattr(threading.Event, "wait", disable_once)
+    rc = gs.run_gateway_foreground(
+        ws_d, cfg_d, poll_interval=0.01, max_recovery_attempts=5,
+        recovery_backoff=0.05, recovery_max_backoff=0.05,
+    )
+    assert rc == 0 and calls_d == ["start"]
+    st_d = read_state(ws_d)
+    assert st_d is not None and st_d.enabled is False
+
+
+def test_http_share_preview_binds_concrete_candidate_and_rejects_stale_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    import local_webpage_access.lan_network as lan
+    import local_webpage_access.visibility_routes as routes
+    import local_webpage_access.visibility_service as service
+    from local_webpage_access.visibility_gateway_adapter import StaticVisibilityGateway
+    from local_webpage_access.visibility_policy import VisibilityPolicyError
+
+    ws, reg, cfg, evidence = _alias_ws(tmp_path, monkeypatch, alias=False)
+    monkeypatch.setenv("LWA_HOST_STATE_DIR", str(ws.root / "host"))
+    monkeypatch.setattr(lan, "lan_candidates", lambda: evidence)
+    target = InstanceVisibilityPolicy(private=["lan"], httpShareScopes=["lan"])
+    full = compile_workspace_routes_from_state(ws, cfg, reg, lan_evidence=evidence)
+    routes.write_route_manifest(ws, full)
+    reg.close()
+    backup = tmp_path / "before-preview"
+    shutil.copytree(ws.root, backup)
+    reg = Registry(ws.db_path)
+    reg.open()
+    gateway = StaticVisibilityGateway(ws, cfg)
+    before = service.preview_instance_policy(reg, "demo", target, config=cfg, gateway=gateway)
+    before_routes = before["added"][0]["routes"]
+    assert len(before_routes) == 1
+    candidate = before_routes[0]["listen_port"]
+    reg.close()
+
+    shutil.rmtree(ws.root)
+    shutil.move(backup, ws.root)
+    reg = Registry(ws.db_path)
+    reg.open()
+    monkeypatch.setattr(routes, "is_port_in_use", lambda port, *a, **k: port == candidate)
+    after = service.preview_instance_policy(reg, "demo", target, config=cfg, gateway=gateway)
+    after_routes = after["added"][0]["routes"]
+    assert len(after_routes) == 1
+    assert after_routes[0]["listen_port"] != candidate
+    assert after["previewDigest"] != before["previewDigest"]
+    with pytest.raises(VisibilityPolicyError, match="预览已过期") as exc:
+        service.apply_policy_change(
+            reg,
+            "demo",
+            target,
+            config=cfg,
+            gateway=gateway,
+            preview_digest=before["previewDigest"],
+            expected_revision=before["policy_revision"],
+            confirmed=True,
+            operation_id="digest-candidate-drift",
+        )
+    assert getattr(exc.value, "code", None) == service.VisibilityServiceCode.STALE_PREVIEW
+    reg.close()
+
+
+def test_effective_route_mismatch_compares_live_sources_and_blocks_share_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import local_webpage_access.lan_network as lan
+    from local_webpage_access.visibility_routes import write_route_manifest
+    from local_webpage_access.visibility_service import preview_instance_policy
+    from local_webpage_access.visibility_status import collect_visibility_snapshot
+
+    monkeypatch.setattr(lan, "lan_candidates", lambda: evidence)
+    ws, reg, cfg, evidence = _alias_ws(tmp_path, monkeypatch)
+    set_instance_policy(
+        reg,
+        "demo",
+        InstanceVisibilityPolicy(
+            private=["lan"], httpShareScopes=["lan"], lanNetworks=["192.168.1.0/24"]
+        ),
+    )
+    full = compile_workspace_routes_from_state(ws, cfg, reg, lan_evidence=evidence)
+    write_route_manifest(ws, full)
+    target = InstanceVisibilityPolicy(
+        private=["lan"], httpShareScopes=["lan"], lanNetworks=["192.168.1.20/32"]
+    )
+    set_instance_policy(reg, "demo", target)
+    preview = preview_instance_policy(reg, "demo", target, config=cfg)
+    assert preview["effectiveMismatch"] is True
+    assert preview["changed"] is True
+    assert preview["repair_actions"]
+    assert any("192.168.1.0/24" in reason and "192.168.1.20/32" in reason
+               for reason in preview["effectiveMismatchReasons"])
+
+    snapshot = collect_visibility_snapshot(
+        ws,
+        config=cfg,
+        registry=reg,
+        gateway_running=True,
+        host_ports={"demo": 18000},
+        runtime_loader=lambda: {"digest": full.digest()},
+        listener_checker=lambda _plan: True,
+        host_port_checker=lambda *_a: True,
+    )
+    item = snapshot["instances"]["demo"]
+    share = item["httpShare"]["entries"][0]
+    assert item["httpShare"]["status"] == "unverified"
+    assert share["verified"] is False
+    assert share["url"] is None
+    assert share["httpsPreserved"] is True
+    assert "来源限制" in share["risk"]
+    assert evaluate_http_share_doctor(snapshot)["status"] == "fail"
+    reg.close()
+
+
+def test_http_share_requires_available_backend_and_verified_https_primary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_webpage_access.visibility_routes import write_route_manifest
+    from local_webpage_access.visibility_status import collect_visibility_snapshot
+
+    ws, reg, cfg, evidence = _alias_ws(tmp_path, monkeypatch)
+    set_instance_policy(
+        reg, "demo", InstanceVisibilityPolicy(private=["lan"], httpShareScopes=["lan"])
+    )
+    full = compile_workspace_routes_from_state(ws, cfg, reg, lan_evidence=evidence)
+    for case in ("control", "backend_down", "missing_https"):
+        plan = full
+        if case == "missing_https":
+            plan = type(full)(
+                workspace_id=full.workspace_id,
+                routes=tuple(route for route in full.routes if route.protocol == "http"),
+                policy_revision=full.policy_revision,
+            )
+        write_route_manifest(ws, plan)
+        snapshot = collect_visibility_snapshot(
+            ws,
+            config=cfg,
+            registry=reg,
+            gateway_running=True,
+            host_ports={"demo": 18000},
+            runtime_loader=lambda: {"digest": plan.digest()},
+            listener_checker=lambda _plan: (
+                ["127.0.0.1:18000"] if case == "backend_down" else True
+            ),
+            host_port_checker=lambda *_a: case != "backend_down",
+        )
+        item = snapshot["instances"]["demo"]
+        share = item["httpShare"]["entries"][0]
+        if case == "control":
+            assert item["httpShare"]["status"] == "verified"
+            assert share["url"]
+            assert evaluate_http_share_doctor(snapshot)["status"] == "ok"
+        else:
+            assert item["httpShare"]["status"] == "unverified"
+            assert share["verified"] is False
+            assert share["url"] is None
+            assert evaluate_http_share_doctor(snapshot)["status"] == "fail"
+        if case == "backend_down":
+            assert item["hostPort"]["status"] == "missing"
+            assert "后端" in share["risk"]
+        if case == "missing_https":
+            assert share["httpsPreserved"] is False
+            assert "HTTPS 主入口" in share["risk"]
+    reg.close()

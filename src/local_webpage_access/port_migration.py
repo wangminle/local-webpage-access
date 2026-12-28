@@ -789,15 +789,17 @@ def preview_port_migration(
                         "currentPort": port,
                         "targetPort": None,
                         "classification": UNKNOWN_OWNER,
-                        "blocked": True,
-                        "reason": "目标池内存在未被本工作区账本/保留记录归属的监听",
+                        "blocked": False,
+                        "reason": "目标池内存在未被本工作区账本/保留记录归属的监听，已从候选端口排除（告警，不单独阻断迁移）",
                         "sources": ["listener_snapshot"],
                         "pid": listener.get("pid"),
                         "process": listener.get("process"),
                     }
                 )
-                blockers.append(f"unknown_owner: 目标池端口 {host}:{port} 有监听但归属未明")
-                # 归属未明的外部监听同样占用目标端口：候选分配不得选中。
+                warnings.append(
+                    f"unknown_owner: 目标池端口 {host}:{port} 有监听但归属未明，已从候选端口排除"
+                )
+                # 归属未明的外部监听同样占用目标端口：候选分配不得选中，但仅告警不阻断。
                 occupied_target.setdefault(port, f"listener:unknown:{host}:{port}")
             else:
                 occupied_target.setdefault(port, "listener:retained")
@@ -1690,10 +1692,11 @@ def _capture_live_auth_state(workspace: Any) -> dict[str, Any]:
             metas: dict[str, str] = {}
             if "workspace_meta" in tables:
                 for row in conn.execute(
-                    "SELECT key, value FROM workspace_meta WHERE key LIKE ?",
-                    (_SHARE_SCOPE_META_PREFIX + "%",),
+                    "SELECT key, value FROM workspace_meta "
+                    "WHERE key LIKE ? OR key LIKE ?",
+                    (_SHARE_SCOPE_META_PREFIX + "%", "visibility_lan_networks:%"),
                 ).fetchall():
-                    metas[str(row["key"])[len(_SHARE_SCOPE_META_PREFIX) :]] = str(row["value"])
+                    metas[str(row["key"])] = str(row["value"])
             for row in conn.execute("SELECT * FROM visibility_identities").fetchall():
                 item = dict(row)
                 identity = str(item.get("identity") or "")
@@ -1702,21 +1705,36 @@ def _capture_live_auth_state(workspace: Any) -> dict[str, Any]:
                     private = json.loads(item.get("private_scope_json") or "[]")
                 except (TypeError, ValueError):
                     private = []
-                share_key_present = identity in metas
+                share_key_present = _SHARE_SCOPE_META_PREFIX + identity in metas
                 share_scopes: list[str] = []
                 if share_key_present:
                     try:
-                        parsed = json.loads(metas.get(identity) or "[]")
+                        parsed = json.loads(
+                            metas.get(_SHARE_SCOPE_META_PREFIX + identity) or "[]"
+                        )
                         if isinstance(parsed, list):
                             share_scopes = [str(x) for x in parsed]
                     except (TypeError, ValueError):
                         share_scopes = []
+                lan_key = "visibility_lan_networks:" + identity
+                lan_key_present = lan_key in metas
+                lan_networks: list[str] = []
+                if lan_key_present:
+                    try:
+                        parsed_lan = json.loads(metas.get(lan_key) or "[]")
+                        if isinstance(parsed_lan, list):
+                            lan_networks = [str(x) for x in parsed_lan]
+                    except (TypeError, ValueError):
+                        lan_networks = []
                 captured["identities"][instance_id] = {
                     "identity": identity,
                     "state": item.get("state"),
+                    "policy_revision": int(item.get("policy_revision") or 0),
                     "private_scope": [str(x) for x in private] if isinstance(private, list) else [],
                     "share_key_present": share_key_present,
                     "share_scopes": share_scopes,
+                    "lan_networks_key_present": lan_key_present,
+                    "lan_networks": lan_networks,
                     "public_mode": item.get("public_mode"),
                 }
         finally:
@@ -1724,6 +1742,34 @@ def _capture_live_auth_state(workspace: Any) -> dict[str, Any]:
     except sqlite3.Error:
         return captured
     return captured
+
+
+def _is_strictly_wider_lan_networks(
+    narrow: list[str], wide: list[str]
+) -> bool:
+    """判断 ``wide`` 是否严格放宽了 ``narrow``（``narrow`` 全部被覆盖且 ``wide`` 有多余范围）。"""
+    import ipaddress
+
+    try:
+        narrow_nets = [ipaddress.ip_network(x, strict=False) for x in narrow if str(x).strip()]
+        wide_nets = [ipaddress.ip_network(x, strict=False) for x in wide if str(x).strip()]
+    except ValueError:
+        return False
+    if not wide_nets:
+        return False
+    if not narrow_nets:
+        return True
+    all_narrow_covered = all(
+        any(n.version == w.version and n.subnet_of(w) for w in wide_nets)
+        for n in narrow_nets
+    )
+    if not all_narrow_covered:
+        return False
+    any_wide_extra = any(
+        not any(w.version == n.version and w.subnet_of(n) for n in narrow_nets)
+        for w in wide_nets
+    )
+    return any_wide_extra
 
 
 def _preserve_live_revocations(workspace: Any, live: dict[str, Any]) -> list[str]:
@@ -1758,9 +1804,9 @@ def _preserve_live_revocations(workspace: Any, live: dict[str, Any]) -> list[str
                     # 当前现场不存在/身份已换：不得恢复快照里的旧授权。
                     tx.execute(
                         "UPDATE visibility_identities SET private_scope_json = '[]', "
-                        "public_mode = NULL, policy_revision = policy_revision + 1, "
+                        "public_mode = NULL, policy_revision = MAX(policy_revision + 1, ?), "
                         "updated_at = datetime('now') WHERE instance_id = ?",
-                        (iid,),
+                        (int(live_row.get("policy_revision") or 0) if isinstance(live_row, dict) else 0, iid),
                     )
                     share_key = _http_share_scopes_meta_key(identity)
                     tx.execute(
@@ -1810,6 +1856,40 @@ def _preserve_live_revocations(workspace: Any, live: dict[str, Any]) -> list[str
                     for scope in restored_share
                     if scope in live_share and scope in kept_private
                 ]
+                from local_webpage_access.visibility_store import _lan_networks_meta_key
+
+                lan_key = _lan_networks_meta_key(identity)
+                restored_lan_row = tx.execute(
+                    "SELECT value FROM workspace_meta WHERE key = ?", (lan_key,)
+                ).fetchone()
+                restored_lan_networks: list[str] | None = None
+                if restored_lan_row is not None:
+                    try:
+                        parsed_lan = json.loads(restored_lan_row["value"] or "[]")
+                        if isinstance(parsed_lan, list):
+                            restored_lan_networks = [str(x) for x in parsed_lan]
+                    except (TypeError, ValueError):
+                        restored_lan_networks = None
+                live_lan_present = bool(live_row.get("lan_networks_key_present"))
+                live_lan_networks = list(live_row.get("lan_networks") or [])
+                # 只保留不扩大访问范围的现场 LAN 限制：
+                # 1) 现场新增实例级限制或收窄/清空原限制 -> 保留现场；
+                # 2) 现场删除了快照原有实例级限制或将其纯放宽（如 /32 -> /24）-> 保留更严的快照限制。
+                preserve_live_lan = False
+                if live_lan_present:
+                    if restored_lan_row is None:
+                        preserve_live_lan = True
+                    elif live_lan_networks != (restored_lan_networks or []):
+                        if not _is_strictly_wider_lan_networks(
+                            restored_lan_networks or [], live_lan_networks
+                        ):
+                            preserve_live_lan = True
+                if preserve_live_lan:
+                    tx.execute(
+                        "INSERT OR REPLACE INTO workspace_meta(key, value) VALUES (?, ?)",
+                        (lan_key, json.dumps(live_lan_networks, ensure_ascii=False)),
+                    )
+                    applied.append(f"{iid}: live LAN network restrictions preserved")
                 changed_private = kept_private != restored_private
                 changed_share = kept_share != restored_share
                 if changed_private:
@@ -1859,6 +1939,13 @@ def _preserve_live_revocations(workspace: Any, live: dict[str, Any]) -> list[str
                         (identity,),
                     )
                     applied.append(f"{iid}: revoked public grant kept revoked")
+                live_revision = int(live_row.get("policy_revision") or 0)
+                if live_revision:
+                    tx.execute(
+                        "UPDATE visibility_identities SET "
+                        "policy_revision = MAX(policy_revision, ?) WHERE instance_id = ?",
+                        (live_revision, iid),
+                    )
     finally:
         reg.close()
     return applied
@@ -2357,6 +2444,83 @@ def _reserve_targets(workspace: Any, journal: dict[str, Any], config: Config) ->
         reg.close()
 
 
+def _recreate_migrated_container(workspace: Any, instance_id: str, expected_port: int) -> None:
+    from local_webpage_access.models import DesiredState, InstanceManifest, Runtime, Status
+
+    root = Path(getattr(workspace, "root", workspace))
+    manifest_path = root / "apps" / instance_id / "local-web.json"
+    manifest = InstanceManifest.load(manifest_path)
+    container = manifest.container
+    if (
+        manifest.runtime != Runtime.DOCKER_COMPOSE
+        or container is None
+        or manifest.desiredState != DesiredState.RUNNING
+        or manifest.status != Status.RUNNING
+    ):
+        return
+    project = str(container.projectName or instance_id)
+    service = str(container.serviceName or "app")
+    internal_port = int(container.internalPort or 0)
+    if internal_port <= 0:
+        raise PortMigrationError(
+            f"实例 {instance_id} 缺少容器内部端口，无法重建端口映射",
+            code="backend_recreate_failed",
+        )
+    compose_path = root / "apps" / instance_id / "docker" / "compose.yaml"
+    env_path = root / "apps" / instance_id / "docker" / ".env"
+    base = ["docker", "compose"]
+    if env_path.is_file():
+        base += ["--env-file", str(env_path)]
+    base += ["-f", str(compose_path), "-p", project]
+    try:
+        result = subprocess.run(
+            [*base, "up", "--force-recreate", "-d"],
+            cwd=root / "apps" / instance_id,
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise PortMigrationError(
+            f"实例 {instance_id} 容器重建失败：{exc}",
+            code="backend_recreate_failed",
+        ) from exc
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()[:500]
+        raise PortMigrationError(
+            f"实例 {instance_id} 容器重建失败：{detail}",
+            code="backend_recreate_failed",
+        )
+    try:
+        published = subprocess.run(
+            [*base, "port", service, str(internal_port)],
+            cwd=root / "apps" / instance_id,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise PortMigrationError(
+            f"实例 {instance_id} 新容器端口核实失败：{exc}",
+            code="backend_recreate_failed",
+        ) from exc
+    mappings = [line.strip() for line in published.stdout.splitlines() if line.strip()]
+    actual_ports: set[int] = set()
+    for mapping in mappings:
+        try:
+            actual_ports.add(int(mapping.rsplit(":", 1)[1]))
+        except (IndexError, ValueError):
+            continue
+    if published.returncode != 0 or expected_port not in actual_ports:
+        detail = (published.stderr or published.stdout or "").strip()[:500]
+        raise PortMigrationError(
+            f"实例 {instance_id} 容器未发布目标端口 {expected_port}：{detail}",
+            code="backend_recreate_failed",
+        )
+
+
 def _apply_backend_changes(workspace: Any, journal: dict[str, Any], config: Config) -> None:
     from local_webpage_access.registry import Registry
 
@@ -2402,6 +2566,12 @@ def _apply_backend_changes(workspace: Any, journal: dict[str, Any], config: Conf
                         "VALUES (?, ?, 'allocated', datetime('now'))",
                         (new, iid),
                     )
+            recreated = list(journal.get("recreatedInstances") or [])
+            if iid not in recreated:
+                recreated.append(iid)
+                journal["recreatedInstances"] = recreated
+                _write_journal(workspace, journal)
+            _recreate_migrated_container(workspace, iid, new)
     finally:
         reg.close()
 
@@ -3135,6 +3305,27 @@ def _rollback_runtime_and_files(
     revocations = _preserve_live_revocations(workspace, live_auth)
     _close_legacy_plaintext_after_restore(workspace, journal)
     restored_config = load_config(workspace)
+    container_risks: list[dict[str, Any]] = []
+    backend_old_ports = {
+        str(item.get("instance_id") or ""): int(item.get("currentPort") or 0)
+        for item in (journal.get("plan") or {}).get("items") or []
+        if item.get("kind") == "backend"
+    }
+    for iid in journal.get("recreatedInstances") or []:
+        old_port = backend_old_ports.get(str(iid), 0)
+        if not old_port:
+            continue
+        try:
+            _recreate_migrated_container(workspace, str(iid), old_port)
+        except Exception as exc:  # noqa: BLE001 — 回滚风险须显式保留
+            container_risks.append(
+                {
+                    "instance_id": str(iid),
+                    "port": old_port,
+                    "reason": f"回滚后容器旧端口映射恢复失败：{exc}",
+                    "occupancyKept": True,
+                }
+            )
     route_error: str | None = None
     route_applied = False
     stage_idx = _stage_index(str(journal.get("stage") or "prepared"))
@@ -3175,7 +3366,7 @@ def _rollback_runtime_and_files(
     plan_obj = journal.get("plan") or {}
     new_endpoint_map = _plan_new_endpoints(plan_obj)
     old_endpoints = _plan_old_endpoints(plan_obj)
-    risks: list[dict[str, Any]] = []
+    risks: list[dict[str, Any]] = list(container_risks)
     pre_open = {
         str(x) for x in (journal.get("preOpenNewEndpoints") or [])
     }

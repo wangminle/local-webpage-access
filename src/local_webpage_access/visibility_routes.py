@@ -1715,6 +1715,7 @@ def _allocate_private_gateway_port(
     forbidden: set[int],
     instance_identity: str = "",
     purpose: str | None = None,
+    persist: bool = True,
 ) -> int:
     """为无别名私网根路径入口分配持久、稳定且不与实例端口池冲突的独立端口。
 
@@ -1825,7 +1826,11 @@ def _allocate_private_gateway_port(
         return True
 
     if existing is not None and start <= existing <= end and existing not in forbidden:
-        if claim(existing):
+        if not persist:
+            owner = registry.port_owner(existing)
+            if owner is None or owner == instance_id:
+                return existing
+        elif claim(existing):
             return existing
 
     digest = hashlib.sha256(key.encode("utf-8")).digest()
@@ -1835,6 +1840,8 @@ def _allocate_private_gateway_port(
         port = start + ((offset + step) % size)
         if port in busy or _private_gateway_port_in_use(port, listen_host):
             continue
+        if not persist:
+            return port
         try:
             if claim(port):
                 return port
@@ -2211,6 +2218,7 @@ def compile_workspace_routes_from_state(
     tailscale_snapshot: dict[str, Any] | None = None,
     local_static_overrides: dict[str, dict[str, Any]] | None = None,
     defer_ambiguous_lan: bool = False,
+    persist_private_ports: bool = True,
 ) -> RoutePlan:
     """从配置、registry 授权和实例 manifest 编译新模型工作区的路由清单。
 
@@ -2641,6 +2649,7 @@ def compile_workspace_routes_from_state(
                         listen_host=addr,
                         forbidden=forbidden_ports,
                         instance_identity=str(state["identity"]),
+                        persist=persist_private_ports,
                     )
                     forbidden_ports.add(port)
                 if priv_scope == "tailscale":
@@ -2679,6 +2688,7 @@ def compile_workspace_routes_from_state(
                             forbidden=forbidden_ports,
                             instance_identity=str(state["identity"]),
                             purpose=PRIVATE_PORT_PURPOSE_SHARE_HTTP,
+                            persist=persist_private_ports,
                         )
                         forbidden_ports.add(share_port)
                     private_routes.append(

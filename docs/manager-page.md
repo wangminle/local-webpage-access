@@ -75,7 +75,7 @@ HTTPS 链接仍需客户端信任工作区根证书。组网在线、证书可�
 * **本机读例外（IMP-003）与写鉴权**：从 `127.0.0.1` / `localhost` / `::1` 访问时，**读请求**（GET/HEAD/OPTIONS）免 token；**写请求**（POST/PATCH/DELETE/…）无论是否携带 `Origin` 或 `Sec-Fetch-Site`，都必须有有效管理 token，否则 **403 `csrf_forbidden`**（Agent 凭据不能调用管理写接口）。本机显式携带错误 token 的读请求也返回 401；管理页在收到该 403 时弹出 token 输入框。loopback 判定还要求 **Host 头主机名为 `127.0.0.1` / `localhost` / `::1`**（BUG-576 DNS rebinding 加固）。**WSL NAT 例外（BUG-980）**：Windows portproxy → `127.0.0.1` 的回环转发会丢失真实来源，WSL NAT（或网络模式探测失败）时连本机读请求也须带 token；WSL mirrored 与其他平台读请求保持免 token。
 * `/api/health` **无需 token 即可探活**；但完整 CapabilityReport（`capabilities` / `action` 等）仅对本机客户端或**携带有效 token** 的局域网请求返回（BUG-236）。未鉴权 LAN 仅见 `profile` / `overall`；`workspaceRoot` 仍仅本机可见（BUG-169；WSL NAT 下回环不可信，改为凭有效 token 解锁，BUG-980）。
 * 缺失或错误 token 返回 `401`，统一错误格式 `{"error": {"code": "unauthorized", "message": "..."}}`。
-* **HTTPS 模式（V0.9.0）**：`gatewayTls: internal` 时本页经 `https://<LAN-IP>:<managerTlsPort>/` 访问（独立 HTTPS origin，manager 收敛仅回环监听），实例访问地址按 TLS 入口显示 `https://…:8443/<别名>/`（lanUrl 直连地址保持明文语义）；客户端需先 `lwa ca export` 导出并信任根证书——见 [https.md](https.md)。V0.9.1 起 LAN IP 变化后，在线 Caddy 会随地址刷新重载 8443/9443 绑定，不必再手工 `gateway on` 才能恢复别名入口。
+* **HTTPS 模式（V0.9.0；V0.11.3 端口收敛）**：`gatewayTls: internal` 时本页经 `https://<LAN-IP>:<managerTlsPort>/` 访问（独立 HTTPS origin，manager 收敛仅回环监听），实例访问地址按 TLS 入口显示 `https://…:8443/<别名>/`（新装模板使用 `17843`/`17943`，旧工作区迁移前保留既有端口；lanUrl 直连地址保持明文语义）；客户端需先 `lwa ca export` 导出并信任根证书——见 [https.md](https.md)。V0.9.1 起 LAN IP 变化后，在线 Caddy 会随地址刷新重载 8443/9443 绑定（新装对应 17843/17943），不必再手工 `gateway on` 才能恢复别名入口。
 * **Agent 端点（V0.8.18）**：`/api/agent/v1/*` 不继承回环免 token，也不接受 `?token=`——仅回环 + Header 凭据双条件，缺失任一即 401/403；见 [Agent 指南](agent-guide.md) §9。
 * token 为一次性生成的随机串，仅在本工作区有效；重置方式：删除 `run/` 下的 token 文件后重启管理页。
 * 管理页登录框默认隐藏输入；可用眼睛图标切换可见/隐藏，便于核对粘贴结果。
@@ -574,6 +574,10 @@ Authorization: Bearer <token>
 - **公网发布**在工作区公网出口关闭时置灰。出口启用后，先显式二选一（`loopback` 仅回环回源或 `direct` 直接对外监听），再填写监听地址与专用端口。未选方式时自检会被拒绝。运行「公开前自检」，核实未知项后预览并确认。修改接入方式、地址、端口或地址族会清空旧自检结果与旧预览，需要重新检查和预览。直接模式显示实际协议 `http`、地址与端口。回环模式提供可复制的回源地址，该地址仅供本机代理或隧道使用。
 - **撤回公网**保留私网授权。已发布的实例可在「公网发布」中单独预览并确认撤回。若出口已关闭但仍有绑定或可能公开的风险，可写实例在网关可用时会单独显示「撤回公网」。无需为清理残留重新激活出口。
 
+- **逐实例 HTTP 分享（V0.11.4）**：私网弹窗为已授权的 LAN 与 Tailscale 分别显示「局域网额外开启 HTTP 分享」「Tailscale 额外开启 HTTP 分享」复选框，默认关闭；HTTPS 始终保留为主入口。勾选/取消会先自动预览新增和撤销的明文路径与完整关闭警告，用户确认提交后才写入；成功后提供「确认开启并复制 HTTP 链接」（剪贴板不可用时显示可手动复制的完整 `http://` 地址）。未授权范围、无内部 HTTPS、非 Caddy、网关受限/阻断、分享端口不可用、实例不可写或证据过期时明确说明不可开启原因；表头切换仅改变查看范围，不产生写入。只改分享也属于有效策略变化，需要确认并推进修订。关闭单条分享只移除该地址；关闭某监听最后一条时提示对应监听将关闭。草稿、在途预览、轮询与切换实例沿用同一会话失效规则：迟到响应不能覆盖新实例草稿或摘要。
+- **地址与徽章**：列表、详情、复制与 CLI/API 统一区分「HTTPS 主地址」和「HTTP 分享」额外入口；分享徽章按范围显示 `HTTP·LAN` / `HTTP·TS`，仅对状态已核实的分享生成链接，缺失/待核实/残留风险显示为不可点击提示并可从支持区跳转关闭或恢复。
+- **端口与迁移诊断（V0.11.3/V0.11.4）**：网络设置与支持区展示端口池实际容量、可绑定数、系统占用/未知冲突原因（`GET /api/port-pool?probe=1`，正常登记与账本保留单列在占用中，不计为冲突；页面以中文展示原因）及只读迁移预览（`GET /api/visibility/port-migration`，别名 `GET /api/port-migration/preview`），列出保留/换号/冲突/归属未明和链接对照；池内未归属监听仅提示并从候选排除，不阻断无换号迁移，迁移执行仍须使用 CLI 的预览摘要、确认与维护窗口。网关横幅/状态按 `gateway.state`（`blocked` / `restricted_preview` / `recovering` / `not_running` / `unavailable` / `unverified` / `running`）区分，恢复区显示失败类别、尝试次数、下次重试、停止原因和可执行步骤；没有实际网关证据时不以期望值填充实际结果。
+
 ### 风险与恢复
 
 在「网络设置」底部展开「风险、复核与恢复」，查看只读实例、待复核实例、网关状态和资源保留。「公网残留/未核实风险实例」分组列出仍可写实例的公网风险；只读或不可写记录独立展示，同名新旧身份不会因名称相同而合并。主页也会提示可能仍公开、需要复核或网关受阻的情况。
@@ -584,6 +588,8 @@ Authorization: Bearer <token>
 
 可见范围接口沿用管理令牌与来源检查。前端会核对响应头 `X-LWA-API-Version: 1` 和 `/api/health` 的 `apiVersion`。状态过期或版本不匹配时暂停写入，请刷新并重新核实。
 
-**`/api/visibility/*` 正式路由（18 条，均需管理 token 与来源守卫）**：`GET /api/visibility`（快照，含 `X-LWA-API-Version`）、`GET /api/visibility/doctor`、`GET /api/visibility/outlet`、`GET /api/visibility/instances/{id}`、`POST /api/visibility/instances/{id}/preview|apply|revoke|complete-review`、`POST /api/visibility/outlet/preview|apply`、`POST /api/visibility/defaults/preview|apply`、`POST /api/visibility/management/preview|apply`、`POST /api/visibility/preflight`、`POST /api/visibility/reservations/release`、`POST /api/visibility/recover`、`POST /api/visibility/recover-blocked`。所有写接口必须携带有效管理 token；预览返回一次性 `confirmation_digest`，确认请求须复用同一目标参数。
+**`/api/visibility/*` 正式路由（19 条，均需管理 token 与来源守卫）**：`GET /api/visibility`（快照，含 `X-LWA-API-Version`）、`GET /api/visibility/doctor`、`GET /api/visibility/port-migration`（只读迁移预览；另有别名 `GET /api/port-migration/preview`）、`GET /api/visibility/outlet`、`GET /api/visibility/instances/{id}`、`POST /api/visibility/instances/{id}/preview|apply|revoke|complete-review`、`POST /api/visibility/outlet/preview|apply`、`POST /api/visibility/defaults/preview|apply`、`POST /api/visibility/management/preview|apply`、`POST /api/visibility/preflight`、`POST /api/visibility/reservations/release`、`POST /api/visibility/recover`、`POST /api/visibility/recover-blocked`。所有写接口必须携带有效管理 token；预览返回一次性 `confirmation_digest`，确认请求须复用同一目标参数。
+
+**逐实例 HTTP 分享与诊断契约（V0.11.4）**：快照包含顶层 `httpShare`（`status`/`detail`/`hint`/`verified`/`internalHttpsEnabled`/`sharePort`/`available`/`reasons`）、`authorized.httpShareScopes`、实例级 `httpShare`（`status`/`authorizedScopes`/`corrupt`/`expected`/`actual`/`verified`/`entries`/`unverified`/`riskReasons`）、列表行的 `visibilityHttpShare`，以及 `gateway.state`/`gateway.recovery`。`GET /api/instances/{id}` 详情同样返回 `httpShare`。`preview`/`apply` 接受 `httpShareScopes`（兼容别名 `http_share_scopes`，两键同时出现且不一致拒绝）；省略保留合法交集，`[]` 清空，仅可包含当前已授权私网范围。`GET /api/port-pool?probe=1` 返回 `probeEnabled`、`bookedFree`、`bindable`、`occupancy`、`capacity`、`conflicts`（`{port,reasons,instanceId}`）。
 
 远程来源与跨源写请求仍受管理面范围/Origin/令牌校验；API 与 CLI 执行同一服务层规则，不因入口不同而放宽。

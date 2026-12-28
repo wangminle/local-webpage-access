@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from local_webpage_access.config import Config
-from local_webpage_access.errors import LifecycleError
+from local_webpage_access.errors import GatewayError, LifecycleError
 from local_webpage_access.visibility_policy import VisibilityBlockedError
 from local_webpage_access.file_lock import (
     ensure_lockable,
@@ -212,9 +212,19 @@ def _read_caddy_pid(gateway: StaticGateway) -> int | None:
         return None
 
 
-def _require_caddy_backend(gateway: StaticGateway) -> None:
+def _require_caddy_backend(gateway: StaticGateway, config: Config) -> None:
     """``lwa gateway on`` 前置：backend 必须解析为 caddy，否则无意义。"""
-    if gateway.detect_backend() != "caddy":
+    try:
+        backend = gateway.detect_backend()
+    except GatewayError as exc:
+        # 缺 Caddy 等后端阻断须走启动失败契约；否则前台监管会因未捕获异常退出，
+        # 被系统服务反复拉起，而不是按“依赖缺失”停止重试。
+        raise LifecycleError(str(exc)) from exc
+    if backend != "caddy":
+        if config.staticGateway == "caddy":
+            raise LifecycleError(
+                f"未找到 caddy 可执行文件，网关服务无法启动；请安装 Caddy ≥ {MIN_CADDY_VERSION}"
+            )
         raise LifecycleError(
             "staticGateway 非 caddy，网关服务不适用；"
             f"请在 local-web.yml 设置 staticGateway: caddy 并安装 Caddy ≥ {MIN_CADDY_VERSION}",
@@ -228,8 +238,12 @@ def is_gateway_running(workspace: Workspace, config: Config) -> bool:
     进程，单看 pid 会误判（BUG-070）。backend 非 caddy 时恒为 False。
     """
     gateway = StaticGateway(workspace, config)
-    if gateway.detect_backend() != "caddy":
-        return False
+    try:
+        if gateway.detect_backend() != "caddy":
+            return False
+    except GatewayError:
+        # 可执行文件缺失只说明无法再次启动；已在运行的 master 仍以 admin 与归属为准。
+        pass
     if not gateway._admin_alive():
         return False
     owner = gateway.inspect_caddy_owner()
@@ -884,7 +898,7 @@ def start_gateway(
         raise
     except Exception as exc:  # noqa: BLE001
         raise LifecycleError(f"工作区启动守卫检查失败：{exc}") from exc
-    _require_caddy_backend(gateway)
+    _require_caddy_backend(gateway, config)
     # W07-B07：手工 gateway on 与自动重载共用主机身份/迁移守卫，复制的工作区
     # 或迁移未完成时拒绝启动并生成旧公网路由。
     try:
@@ -1094,16 +1108,17 @@ def start_gateway(
             _restore_stopped_builtin(workspace, registry, gateway, stopped_builtin)
             # IMP-064.02：失败只写失败观测 + 清 pid，绝不写 enabled=False。
             intent_state.pid = None
-            record_start_failure(
-                intent_state,
-                f"Caddy master 启动失败（admin :{_admin_port(workspace)} 不可达或非本工作区进程）",
-                source=source,
-            )
+            # 按事实区分原因：监督器据此决定重试或停止。只有 admin 端口确实被他人
+            # 应答才是归属冲突（永久停止）；无应答是进程退出，应走有界退避重试。
+            if gateway._admin_alive() and not is_gateway_running(workspace, config):
+                reason = f"admin :{_admin_port(workspace)} 被非本工作区进程占用"
+            else:
+                reason = f"进程已退出或未就绪，admin :{_admin_port(workspace)} 无响应"
+            message = f"Caddy master 启动失败（{reason}）"
+            record_start_failure(intent_state, message, source=source)
             write_state(workspace, intent_state)
             raise LifecycleError(
-                f"Caddy master 启动失败（admin :{_admin_port(workspace)} 不可达或非本工作区进程）；"
-                f"请检查 Caddyfile、PATH 中的 caddy，以及是否有测试孤儿占用 :{_admin_port(workspace)}；"
-                "Caddy 自身输出见 logs/caddy-runtime.log（CHK-280）",
+                f"{message}；Caddy 自身输出见 logs/caddy-runtime.log（CHK-280）",
             )
         if stopped_builtin:
             # 启动前清过占用 hostPort 的 builtin：再 reload 一次确保站点绑定生效。
@@ -1542,9 +1557,20 @@ def run_gateway_foreground(
         failure_category: str | None = None
         try:
             start_gateway(workspace, current_config)
-        except LifecycleError as exc:
-            error_message = str(exc)
+        except Exception as exc:  # noqa: BLE001
+            # 路由编译冲突等非 LifecycleError 同样走分类与有界退避；异常逃逸会让
+            # 监管进程崩溃，被系统服务无限拉起。
+            error_message = str(exc) or type(exc).__name__
             failure_category = classify_start_failure(error_message)
+            if not isinstance(exc, LifecycleError):
+                log.warning("网关启动出现未归类异常", exc_info=True)
+                fail_state = read_state(workspace) or GatewayState(
+                    enabled=True,
+                    port=lan_entry_port(current_config),
+                    admin_port=_admin_port(workspace),
+                )
+                record_start_failure(fail_state, error_message, source="autostart")
+                write_state(workspace, fail_state)
         else:
             # 启动成功瞬间若用户已停用（并发 off），不得让 master 继续运行。
             state_after = read_state(workspace)

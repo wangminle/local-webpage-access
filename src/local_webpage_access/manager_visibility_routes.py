@@ -972,6 +972,19 @@ def register_visibility_routes(app: Any, api: Any) -> None:
         except _read_errors as exc:
             return _error_response(exc)
 
+    @app.get("/api/visibility/port-migration", dependencies=[api], tags=["visibility"])
+    @app.get("/api/port-migration/preview", dependencies=[api], tags=["visibility"])
+    def get_visibility_port_migration() -> Any:
+        """P07.03：只读端口容量/迁移预览（不写配置、账本或监听）。"""
+        try:
+            ws, config, _registry = _state()
+            from local_webpage_access.port_migration import preview_port_migration
+
+            result = preview_port_migration(ws, config)
+            return {"ok": not bool(result.get("blockers")), **result}
+        except _read_errors as exc:
+            return _error_response(exc)
+
     @app.get("/api/visibility/outlet", dependencies=[api], tags=["visibility"])
     def get_visibility_outlet() -> Any:
         try:

@@ -2403,6 +2403,42 @@ def _instance_snapshot_from_materials(
 
     # 推荐地址：私网地址只来自仍被授权且运行配置/监听均核实的私网路由；
     # 公网地址只在核实生效后展示。
+    from local_webpage_access.visibility_policy import normalize_lan_networks
+
+    raw_lan_networks = state.get("lan_networks")
+    lan_networks = normalize_lan_networks(
+        list(raw_lan_networks)
+        if raw_lan_networks is not None
+        else list(default_lan_networks or [])
+    )
+
+    def _private_route_policy_risk(route: RouteEntry) -> str | None:
+        if route.access_mode == "lan":
+            try:
+                actual_sources = normalize_lan_networks(list(route.allowed_sources))
+            except (TypeError, ValueError):
+                actual_sources = []
+            if actual_sources != lan_networks:
+                return (
+                    "实际 LAN 来源限制与当前授权不一致（实际："
+                    + (", ".join(actual_sources) or "空")
+                    + "；授权："
+                    + (", ".join(lan_networks) or "空")
+                    + "）"
+                )
+        if (
+            tls_enabled_flag
+            and route.protocol == "http"
+            and route.serve == "proxy"
+            and host_port is not None
+            and route.upstream_port is not None
+            and int(route.upstream_port) != int(host_port)
+        ):
+            return (
+                f"实际上游端口 {route.upstream_port} 与实例后端端口 {int(host_port)} 不一致"
+            )
+        return None
+
     visible_routes: list[dict[str, Any]] = []
     unverified_private: set[str] = set()
     active_private_scopes = set(private_scopes)
@@ -2428,7 +2464,7 @@ def _instance_snapshot_from_materials(
             ls_state = _listener_status_for_endpoint(
                 listener_evidence, route.listen_host, route.listen_port
             )
-            if rt_state == "matched" and ls_state == "ok":
+            if rt_state == "matched" and ls_state == "ok" and not _private_route_policy_risk(route):
                 visible_routes.append(_route_dict(route))
             else:
                 unverified_private.add(str(route.access_mode))
@@ -2456,9 +2492,19 @@ def _instance_snapshot_from_materials(
         https_primary = any(
             r.access_mode == scope
             and (r.protocol == "https" if tls_enabled_flag else r.protocol == "http")
+            and _runtime_status_for_endpoint(runtime_evidence, r.listen_host, r.listen_port)[0]
+            == "matched"
+            and _listener_status_for_endpoint(listener_evidence, r.listen_host, r.listen_port)
+            == "ok"
             for r in private_routes
             if not (tls_enabled_flag and r.protocol == "http")
         )
+        if not https_primary:
+            all_share_verified = False
+            share_risk_reasons.append(f"{scope}: HTTPS 主入口缺失或未核实，HTTP 分享不可复制")
+        if host_port_status == "missing":
+            all_share_verified = False
+            share_risk_reasons.append(f"{scope}: 实例后端主机端口 {host_port} 未监听")
         if not matching_routes:
             all_share_verified = False
             risk = "私网 HTTP 分享入口尚未生成或已失效"
@@ -2488,11 +2534,24 @@ def _instance_snapshot_from_materials(
             ls_state = _listener_status_for_endpoint(
                 listener_evidence, route.listen_host, route.listen_port
             )
-            verified = rt_state == "matched" and ls_state == "ok"
+            policy_risk = _private_route_policy_risk(route)
+            verified = (
+                rt_state == "matched"
+                and ls_state == "ok"
+                and host_port_status != "missing"
+                and https_primary
+                and not policy_risk
+            )
             risk = None
             if not verified:
                 all_share_verified = False
-                if rt_state != "matched":
+                if policy_risk:
+                    risk = policy_risk
+                elif host_port_status == "missing":
+                    risk = f"实例后端主机端口 {host_port} 未监听，HTTP 请求将不可用"
+                elif not https_primary:
+                    risk = "HTTPS 主入口缺失或未核实，不能确认 HTTP 分享保留了安全入口"
+                elif rt_state != "matched":
                     risk = f"运行配置未核实（{rt_detail or rt_state}）"
                 elif ls_state != "ok":
                     risk = f"实际监听未核实（{ls_state}）"
@@ -2616,14 +2675,6 @@ def _instance_snapshot_from_materials(
             )
 
     runtime_verified = instance_runtime_status == "matched"
-    from local_webpage_access.visibility_policy import normalize_lan_networks
-
-    raw_lan_networks = state.get("lan_networks")
-    lan_networks = normalize_lan_networks(
-        list(raw_lan_networks)
-        if raw_lan_networks is not None
-        else list(default_lan_networks or [])
-    )
     available_aliases = sorted(
         {
             str(alias)
@@ -3080,6 +3131,77 @@ def collect_visibility_snapshot(
     )
 
     runtime_evidence = _evaluate_runtime(runtime_loader, plan, gateway_running)
+    # 统一运行状态（BUG-1546 / P07.03）：保留期望、允许后端与实际证据的区分，
+    # 同时把恢复/失败类别与下一步步骤透出给 CLI/doctor/管理页，不启动任何服务。
+    gateway_state_info: dict[str, Any] = {}
+    try:
+        from local_webpage_access.gateway_service import read_state as _read_gateway_state
+        from local_webpage_access.service_failures import (
+            classify_start_failure,
+            start_failure_guidance,
+        )
+
+        gw_state = _read_gateway_state(workspace) if workspace is not None else None
+        failure_category = None
+        if gw_state is not None:
+            failure_category = gw_state.last_failure_category
+            if not failure_category and gw_state.last_start_error is not None:
+                failure_category = classify_start_failure(gw_state.last_start_error.message)
+            gateway_state_info = {
+                "failureCategory": failure_category,
+                "consecutiveStartFailures": int(gw_state.consecutive_start_failures or 0),
+                "recoveryAttempts": int(gw_state.recovery_attempts or 0),
+                "recoveryNextRetryAt": gw_state.recovery_next_retry_at,
+                "recoveryStoppedReason": gw_state.recovery_stopped_reason,
+                "recoverySteps": start_failure_guidance(failure_category) if failure_category else [],
+                "lastStartError": (
+                    gw_state.last_start_error.to_dict()
+                    if gw_state.last_start_error is not None
+                    else None
+                ),
+            }
+    except Exception:  # noqa: BLE001 — 运维状态读取失败不阻断快照
+        gateway_state_info = {}
+    gw_state_name = "unverified"
+    if gateway.blocked:
+        gw_state_name = "blocked"
+    elif gateway.restricted or gateway.status == "restricted_preview":
+        gw_state_name = "restricted_preview"
+    elif gateway_state_info.get("recoveryStoppedReason"):
+        # 已停止自动恢复：需人工处理，不得继续报“恢复中”。
+        gw_state_name = "unavailable"
+    elif gateway_state_info.get("recoveryNextRetryAt") or (
+        int(gateway_state_info.get("recoveryAttempts") or 0) > 0
+        and gateway_running is not True
+    ):
+        gw_state_name = "recovering"
+    elif (
+        gateway_running is not True
+        and gateway_actual is None
+        and gateway_state_info.get("failureCategory")
+    ):
+        gw_state_name = "unavailable"
+    elif gateway_running is False:
+        gw_state_name = "not_running"
+    elif gateway_running is None and gateway_actual is None:
+        gw_state_name = "unverified"
+    elif plan is not None and runtime_evidence.get("status") == "mismatch":
+        gw_state_name = "unavailable"
+    elif gateway_running is True or gateway_actual is not None:
+        gw_state_name = "running"
+    gateway_info = {
+        **gateway.to_dict(),
+        "running": gateway_running,
+        "processStatus": (
+            "running"
+            if gateway_running is True
+            else "not_running"
+            if gateway_running is False
+            else "unknown"
+        ),
+        "state": gw_state_name,
+        "recovery": gateway_state_info,
+    }
     if plan is not None:
         if runtime_evidence["status"] == "unknown":
             if runtime_loader is None:
@@ -3550,17 +3672,7 @@ def collect_visibility_snapshot(
         "localRecoveryAvailable": recovery_available,
         "localRecoveryHint": "本机回环恢复通道独立于远程管理范围；远程会话失联时请在本机打开此地址",
         "managementTransport": management_transport,
-        "gateway": {
-            **gateway.to_dict(),
-            "running": gateway_running,
-            "processStatus": (
-                "running"
-                if gateway_running is True
-                else "not_running"
-                if gateway_running is False
-                else "unknown"
-            ),
-        },
+        "gateway": gateway_info,
         "management": (
             cfg.visibility.management.model_dump(mode="json") if new_model else None
         ),
@@ -3670,11 +3782,31 @@ def collect_visibility_snapshot(
     }
     if new_model:
         share_summary = evaluate_http_share_doctor(snapshot, plan)
+        from local_webpage_access.config import http_share_port
+
+        try:
+            share_port = http_share_port(cfg)
+        except Exception:  # noqa: BLE001
+            share_port = None
+        internal_https = bool(tls_enabled(cfg))
+        share_reasons: list[str] = []
+        if not internal_https:
+            share_reasons.append("工作区未启用内部 HTTPS，不能新开 HTTP 分享")
+        if getattr(cfg, "staticGateway", None) != "caddy":
+            share_reasons.append("当前后端不是 Caddy，不能新开 HTTP 分享")
+        if snapshot["gateway"].get("restricted") or snapshot["gateway"].get("blocked"):
+            share_reasons.append("网关受限或阻断，不能新开 HTTP 分享")
+        if share_port is None:
+            share_reasons.append("未配置 HTTP 分享入口端口")
         snapshot["httpShare"] = {
             "status": share_summary.get("status"),
             "detail": share_summary.get("detail"),
             "hint": share_summary.get("hint"),
             "verified": list(share_summary.get("verified") or []),
+            "internalHttpsEnabled": internal_https,
+            "sharePort": share_port,
+            "available": not share_reasons,
+            "reasons": share_reasons,
         }
     if instance_id is not None:
         snapshot["recentOperationsInstanceId"] = instance_id
@@ -3700,6 +3832,16 @@ def format_visibility_snapshot_text(snapshot: dict[str, Any]) -> str:
     lines.append(
         f"网关：期望 {gw.get('expectedGateway')} / 允许 {allowed_text or '已阻断'} / 实际 {actual_text}"
     )
+    if gw.get("state"):
+        lines.append(f"网关状态：{gw.get('state')}")
+    recovery = gw.get("recovery") if isinstance(gw.get("recovery"), dict) else {}
+    if recovery.get("failureCategory") or recovery.get("recoveryAttempts"):
+        lines.append(
+            f"网关恢复：类别={recovery.get('failureCategory') or '无'} "
+            f"尝试={recovery.get('recoveryAttempts') or 0} "
+            f"下次重试={recovery.get('recoveryNextRetryAt') or '无'} "
+            f"停止原因={recovery.get('recoveryStoppedReason') or '无'}"
+        )
     if gw.get("blocked"):
         lines.append("启动阻断：" + str(gw.get("blockedReason") or "；".join(gw.get("reasons") or [])))
     if gw.get("running") is False:
@@ -3720,6 +3862,14 @@ def format_visibility_snapshot_text(snapshot: dict[str, Any]) -> str:
     runtime = snapshot.get("runtime") or {}
     if runtime:
         lines.append(f"运行配置核实：{runtime.get('status')}")
+    share = snapshot.get("httpShare")
+    if isinstance(share, dict):
+        share_line = f"HTTP 分享：{share.get('status') or 'unknown'}；{share.get('detail') or ''}".rstrip("；")
+        if share.get("hint"):
+            share_line += f"；下一步：{share.get('hint')}"
+        lines.append(share_line)
+        if share.get("reasons"):
+            lines.append("HTTP 分享不可新开原因：" + "；".join(map(str, share.get("reasons") or [])))
     outlet = snapshot.get("outlet")
     if outlet is not None:
         deps = ", ".join(d["instance_id"] for d in outlet.get("dependencies") or []) or "无"
@@ -3749,12 +3899,24 @@ def format_visibility_snapshot_text(snapshot: dict[str, Any]) -> str:
             lines.append(f"  地址提示：{warning}")
         for url in entry.get("recommendedUrls") or []:
             kind = str(url.get("kind") or "")
-            label = (
-                f"HTTP 分享 {kind[len('http-share-'):]}（明文）"
-                if kind.startswith("http-share-")
-                else kind
-            )
+            if kind.startswith("http-share-"):
+                label = f"HTTP 分享 {kind[len('http-share-'):]}（明文，额外入口）"
+            elif kind.startswith("private-"):
+                secure = str(url.get("url") or "").lower().startswith("https://")
+                prefix = "HTTPS 主地址" if secure else "HTTP 主地址（明文）"
+                label = f"{prefix} {kind[len('private-'):]}"
+            else:
+                label = kind
             lines.append(f"  可用地址（{label}）：{url['url']}")
+        share_info = entry.get("httpShare")
+        if isinstance(share_info, dict) and share_info.get("status"):
+            lines.append(f"  HTTP 分享状态：{share_info.get('status')}")
+            for item in share_info.get("entries") or []:
+                if isinstance(item, dict) and not item.get("verified"):
+                    lines.append(
+                        f"  HTTP 分享风险（{item.get('scope')}）："
+                        f"{item.get('risk') or '未核实'}"
+                    )
     recent = snapshot.get("recentOperations")
     if isinstance(recent, list):
         status = snapshot.get("recentOperationsStatus") or {}

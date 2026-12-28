@@ -243,6 +243,13 @@ def clear_start_failures(state: Any) -> None:
     state.last_start_error = None
     with contextlib.suppress(Exception):
         state.last_failure_category = None
+    for name, empty in (
+        ("recovery_attempts", 0),
+        ("recovery_next_retry_at", None),
+        ("recovery_stopped_reason", None),
+    ):
+        if hasattr(state, name):
+            setattr(state, name, empty)
 
 
 def has_start_failures(state: Any) -> bool:

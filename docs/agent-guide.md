@@ -1,6 +1,6 @@
 # Agent 接入指南（Agent Guide）
 
-> **状态：本文描述 V0.11.4 当前实际可用的接入方式。**
+> **状态：本文描述 V0.11.5 当前实际可用的接入方式。**
 > V0.8.18 起提供 **M1 本机协作通道**：Agent 专用 HTTP API `GET/POST /api/agent/v1/*`（仅本机回环）、stdio MCP 适配器 `lwa mcp`、接入引导 `lwa agent connection-info`（见[第 9 节](#9-agent-专用通道m1-本机已落地)）。远程/LAN Agent 通道（M2）仍处规划阶段。管理页另有公开发现入口 `GET /llms.txt`、`GET /agent-info.json` 与 `GET /agent-guide`（即本指南精简版），可用来自动确认目标运行的是 LWA。
 
 **读者：** 代表用户操作 LWA 的 LLM Agent（本机或局域网），以及配置、监督这些 Agent 的人。
@@ -178,7 +178,7 @@ lwa configure <id> --build-env K=V  # 实例级构建环境变量
 | `GET /instances/{id}` | `lwa_get_instance` | 实例详情，含 `revision`、最近 operation 与脱敏的 `visibility` 摘要（私网/公网授权、路由状态） |
 | `GET /instances/{id}/access-urls` | `lwa_get_access_urls` | 当前可见范围模型下的访问地址（`localhost`/`lan`/`tailscale`/`public`，`perspective` 可选过滤；含 `routeScope`/`accessMode`/`listenHost`/`listenPort`/`effective`；`clientReachability=unknown`，不发探活） |
 | `GET /visibility`（别名 `/visibility/snapshot`、`/instances/{id}/visibility`） | `lwa_get_visibility` | 可传 `instanceId` 筛选实例。脱敏只读可见范围快照（不泄漏密钥/工作区绝对路径；无写入端点） |
-| `POST /visibility/preview` | `lwa_preview_visibility` | 只读预览。`action`：`set-private`/`publish`/`switch`/`revoke`/`outlet`/`defaults`/`management`；`set-private`/`publish`/`switch`/`revoke` 必填 `instanceId`；`outlet` 用 `enabled` 布尔值；`defaults` 用 `private`（可为空列表）；`management` 复用 `mode` 表示 scope（local/lan/tailscale，缺省 local）与 `private` 表示 LAN 网段列表；其余可选字段 `listenHost`/`listenPort`/`addressFamily`/`lanNetworks`/`alias`/`expectedRevision`。不写入；无本机可信确认通道时只能把预览转交维护者 |
+| `POST /visibility/preview` | `lwa_preview_visibility` | 只读预览。`action`：`set-private`/`publish`/`switch`/`revoke`/`outlet`/`defaults`/`management`；`set-private`/`publish`/`switch`/`revoke` 必填 `instanceId`；`outlet` 用 `enabled` 布尔值；`defaults` 用 `private`（可为空列表）；`management` 复用 `mode` 表示 scope（local/lan/tailscale，缺省 local）与 `private` 表示 LAN 网段列表；其余可选字段 `listenHost`/`listenPort`/`addressFamily`/`lanNetworks`/`alias`/`expectedRevision`/`httpShareScopes`。`httpShareScopes` 仅接受当前已授权私网范围的子集，省略保留合法交集，显式空数组 `[]` 清空，`null` 或与别名 `http_share_scopes` 冲突拒绝。不写入；无本机可信确认通道时只能把预览转交维护者 |
 | `GET /logs?instanceId=…&category=…` | `lwa_get_logs` | 日志分页（向更早翻页；敏感串脱敏；`category` 可选定向 build/run/gateway/import/scan，缺省读最新一个日志，V0.8.18 BUG-695） |
 | `POST /plans` | `lwa_plan_deployment` | 生成部署计划（快照源码、算 digest；不构建不导入；TTL 30 分钟） |
 | `POST /deployments` | `lwa_apply_deployment` | 应用计划 → 202 + operation（异步执行） |
@@ -238,6 +238,7 @@ lwa configure <id> --build-env K=V  # 实例级构建环境变量
 - 代码中的 `local_webpage_access.visibility_agent.agent_visibility_apply()` 是仅限本机受信调用方使用的内部服务层函数，不对应任何 HTTP Agent 路由或 MCP 工具；它仍强制校验服务端构造的受信确认上下文（本机回环来源、受信本机会话、维护者主体、有效管理令牌）与显式 `confirmed=true`，拒绝调用方自报字典、伪造/缺失回环来源与非严格布尔值。预览摘要一次性（默认 10 分钟 TTL，成功应用后消费，不可重放），并沿用幂等操作 ID 与前置检查。
 - 预览/只读视图里的 `set-private` 语义不会清空既有私网默认值、LAN 网段覆盖或既有公网绑定；未提供字段保持现状。管理面预览/确认使用服务端核验会话，不接受请求体自报 `sessionSource`/`sessionKind`。
 - 默认值/管理面/实例可见范围的写入接口严格拒绝未知字段、冲突形状、`public` 默认/管理选项与 `direct+https` 组合（预检明确 fail）。
+- **逐实例私网 HTTP 分享（V0.11.4）**：HTTP 分享是默认关闭的额外明文入口，主入口仍是 HTTPS。`GET /visibility` 与 `GET /instances/{id}` 的脱敏视图包含 `authorized.httpShareScopes` 与实例级 `httpShare`（状态、期望/实际/核实、残留/风险原因），快照还有顶层 `httpShare` 可用性摘要、`gateway.state`/`gateway.recovery`。Agent 仍不能直接写入，只能在 `POST /visibility/preview` 的 `set-private`/`publish`/`switch`/`revoke` 中传 `httpShareScopes` 并转交维护者确认；旧客户端省略该字段不会清空既有分享，显式 `[]` 才会清空；非法范围、显式 `null`、损坏记录或双键冲突拒绝。预览/诊断只读，不把网关不可用、证据不足或旧工作区全量明文描述为已可分享或已关闭。
 - 导入包内元数据不能声明或自动获得可见范围/公网授权；以 `lwa import --visibility` 或工作区应用默认值为准。
 - 预检与诊断只检查 LWA 自身配置/网关/监听，不探测上层代理，也不将本机 200 推断为公网可达。
 - `builtin` 是受限后端（仅本机回环静态预览，不提供别名/内部 HTTPS/远程与公网专用入口）；Agent 查询会如实显示受限原因，不会放宽限制。

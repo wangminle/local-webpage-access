@@ -1016,6 +1016,8 @@ def _instance_effective_route_mismatch(
     target_policy: InstanceVisibilityPolicy,
     *,
     config: Any = None,
+    expected_private_routes: list[Any] | None = None,
+    target_lan_networks: list[str] | None = None,
 ) -> tuple[bool, list[str]]:
     """检查已保存策略与路由清单/最近应用状态是否失配，失配时必须允许重新应用修复。"""
     if workspace is None:
@@ -1087,6 +1089,53 @@ def _instance_effective_route_mismatch(
             or str(route.instance_identity) == identity
         )
     ]
+    if expected_private_routes is not None:
+        def route_effective_key(route: Any) -> str:
+            value = {
+                "access_mode": str(getattr(route, "access_mode", "") or ""),
+                "address_family": str(getattr(route, "address_family", "") or ""),
+                "listen_host": str(getattr(route, "listen_host", "") or ""),
+                "listen_port": int(getattr(route, "listen_port", 0) or 0),
+                "protocol": str(getattr(route, "protocol", "") or ""),
+                "aliases": sorted(str(x) for x in (getattr(route, "aliases", ()) or ())),
+                "path_prefix": str(getattr(route, "path_prefix", "/") or "/"),
+                "allowed_sources": sorted(
+                    str(x) for x in (getattr(route, "allowed_sources", ()) or ())
+                ),
+                "upstream_host": str(getattr(route, "upstream_host", "") or ""),
+                "upstream_port": getattr(route, "upstream_port", None),
+                "serve": str(getattr(route, "serve", "") or ""),
+                "root": getattr(route, "root", None),
+            }
+            return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+        actual_keys = sorted(route_effective_key(route) for route in private_routes)
+        expected_keys = sorted(route_effective_key(route) for route in expected_private_routes)
+        if actual_keys != expected_keys:
+            actual_sources = sorted(
+                {
+                    source
+                    for route in private_routes
+                    for source in (getattr(route, "allowed_sources", ()) or ())
+                }
+            )
+            expected_sources = sorted(
+                {
+                    source
+                    for route in expected_private_routes
+                    for source in (getattr(route, "allowed_sources", ()) or ())
+                }
+            )
+            if actual_sources != expected_sources:
+                reasons.append(
+                    "私网路由来源限制与当前授权不一致（实际："
+                    + (", ".join(actual_sources) or "空")
+                    + "；期望："
+                    + (", ".join(expected_sources) or "空")
+                    + "）"
+                )
+            reasons.append("私网路由的来源、地址、端口、别名、路径或上游与当前授权不一致")
+        return bool(reasons), reasons
     target_private = list(target_policy.private)
     target_private_set = set(target_private)
     manifest_private_modes = {
@@ -1105,6 +1154,32 @@ def _instance_effective_route_mismatch(
             reasons.append("路由清单仍残留未授权私网路由（" + ", ".join(extra_modes) + "）")
     if not target_private and private_routes:
         reasons.append("路由清单仍残留私网路由")
+    if "lan" in target_private_set and target_lan_networks is not None:
+        from local_webpage_access.visibility_policy import normalize_lan_networks
+
+        lan_routes = [
+            route for route in private_routes if str(route.access_mode or "") == "lan"
+        ]
+        if lan_routes:
+            expected_sources = normalize_lan_networks(list(target_lan_networks))
+            for route in lan_routes:
+                try:
+                    actual_sources = normalize_lan_networks(
+                        list(getattr(route, "allowed_sources", ()) or ())
+                    )
+                except (TypeError, ValueError):
+                    actual_sources = sorted(
+                        str(x) for x in (getattr(route, "allowed_sources", ()) or ())
+                    )
+                if actual_sources != expected_sources:
+                    reasons.append(
+                        "私网路由来源限制与当前授权不一致（实际："
+                        + (", ".join(actual_sources) or "空")
+                        + "；期望："
+                        + (", ".join(expected_sources) or "空")
+                        + "）"
+                    )
+                    break
     from local_webpage_access.config import tls_enabled
 
     if config is not None and tls_enabled(config):
@@ -1270,7 +1345,68 @@ def preview_instance_policy(
     for net in lan_removed:
         removed.append({"kind": "lan_network", "network": net, "scope": net})
 
-    # HTTP 分享差异：移除时列出旧清单中的每条 HTTP 入口，新增时列出范围与端口来源。
+    expected_private_routes: list[Any] | None = None
+    http_share_candidates: list[dict[str, Any]] = []
+    if (
+        workspace is not None
+        and getattr(config, "visibility", None) is not None
+        and (target_http_share or current_http_share or share_added_scopes)
+    ):
+        from local_webpage_access.visibility_routes import compile_workspace_routes_from_state
+
+        expected_public = None
+        if new_public is not None:
+            expected_public = {
+                "mode": new_public.get("mode"),
+                "protocol": new_public.get("protocol") or "http",
+                "addressFamily": new_public.get("address_family"),
+                "listenHost": new_public.get("listen_host"),
+                "listenPort": new_public.get("listen_port"),
+            }
+        try:
+            expected_plan = compile_workspace_routes_from_state(
+                workspace,
+                config,
+                registry,
+                override_instance_id=instance_id,
+                override_private=target_private,
+                override_http_share=target_http_share,
+                override_public=expected_public,
+                override_lan_networks=target_lan_networks,
+                override_route_version=int(state["route_version"]) + 1,
+                override_alias=effective_alias,
+                persist_private_ports=False,
+            )
+            expected_private_routes = [
+                route
+                for route in expected_plan.routes
+                if route.scope == "private"
+                and str(route.instance_id or "") == instance_id
+                and str(route.instance_identity or "") == identity
+            ]
+            for route in expected_private_routes:
+                if route.protocol != "http":
+                    continue
+                http_share_candidates.append(
+                    {
+                        "scope": route.access_mode,
+                        "protocol": route.protocol,
+                        "address_family": route.address_family,
+                        "listen_host": route.listen_host,
+                        "listen_port": int(route.listen_port),
+                        "aliases": list(route.aliases),
+                        "path_prefix": route.path_prefix,
+                        "allowed_sources": list(route.allowed_sources),
+                        "upstream_host": route.upstream_host,
+                        "upstream_port": route.upstream_port,
+                        "serve": route.serve,
+                        "root": route.root,
+                    }
+                )
+        except Exception as exc:  # noqa: BLE001 — 无法生成准确目标时禁止凭旧摘要应用
+            blocked_reasons.append(f"无法预生成目标路由与分享候选端口：{exc}")
+
+    # HTTP 分享差异：移除列出旧入口，新增绑定本次编译得到的具体候选入口。
     existing_share_routes: list[Any] = []
     try:
         from local_webpage_access.visibility_routes import load_route_manifest
@@ -1318,6 +1454,11 @@ def preview_instance_policy(
                 }
             )
     for scope in share_added_scopes:
+        candidates = [
+            dict(candidate)
+            for candidate in http_share_candidates
+            if candidate.get("scope") == scope
+        ]
         added.append(
             {
                 "kind": "http_share",
@@ -1326,6 +1467,7 @@ def preview_instance_policy(
                 "action": "add",
                 "alias": effective_alias,
                 "port_source": "shared_alias" if effective_alias else "dedicated_pool",
+                "routes": candidates,
             }
         )
 
@@ -1396,7 +1538,37 @@ def preview_instance_policy(
         current_public,
         policy,
         config=config,
+        expected_private_routes=expected_private_routes,
+        target_lan_networks=target_lan_networks,
     )
+    from local_webpage_access.config import tls_enabled
+
+    if config is not None and tls_enabled(config):
+        # 内部 HTTPS 下私网 HTTP 路由只能来自分享；授权里已没有、清单里仍在的
+        # 即残留监听，应用时会移除，预览须如实列出并要求确认。
+        handled = set(target_http_share) | set(share_removed_scopes)
+        for route in existing_share_routes:
+            if route.access_mode in handled:
+                continue
+            removed.append(
+                {
+                    "kind": "http_share",
+                    "scope": route.access_mode,
+                    "protocol": "http",
+                    "action": "remove",
+                    "residual": True,
+                    "listen_host": route.listen_host,
+                    "listen_port": int(route.listen_port),
+                    "address_family": route.address_family,
+                    "alias": route.aliases[0] if route.aliases else None,
+                }
+            )
+            requires_confirmation = True
+    if effective_mismatch:
+        repair_actions.append(
+            "实际路由与已保存授权不一致（" + "；".join(effective_mismatch_reasons)
+            + "）；应用本次变更将按授权重新生成并核实"
+        )
     _visibility_cfg = getattr(config, "visibility", None)
     route_config = {
         "gatewayTls": getattr(config, "gatewayTls", None),
@@ -1443,6 +1615,7 @@ def preview_instance_policy(
         "current_private": current_private,
         "current_http_share_scopes": current_http_share,
         "target_http_share_scopes": target_http_share,
+        "http_share_candidates": http_share_candidates,
         "http_share_corrupt": http_share_corrupt,
         "current_lan_networks": current_lan_networks,
         "target_lan_networks": target_lan_networks,
@@ -1479,6 +1652,7 @@ def preview_instance_policy(
         "target_http_share_scopes": target_http_share,
         "http_share_added": share_added_scopes,
         "http_share_removed": share_removed_scopes,
+        "http_share_candidates": http_share_candidates,
         "current_lan_networks": current_lan_networks,
         "target_lan_networks": target_lan_networks,
         "target_policy": policy.model_dump(mode="json"),

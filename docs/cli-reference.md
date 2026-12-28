@@ -104,7 +104,7 @@
 | `lwa probe reset <ID>` / `lwa probe auto <ID> <on或off>` | 清空探针覆盖，或切换自动契约探针 |
 | `lwa ca export [--out PATH]` | 导出内部 CA 根证书、指纹及客户端信任指引 |
 
-默认 HTTP 别名入口为 `:8080`。内部 CA 的 HTTPS 配置、端口与客户端信任步骤见 [HTTPS 指南](https.md)。Caddy admin 端口只用于本机管理，不应开放到局域网。
+默认 HTTP 别名入口为 `:8080`（新装模板的私网 HTTP 分享端口为 `:17880`，默认无授权不监听；存量工作区迁移前保持原端口）。内部 CA 的 HTTPS 配置、端口与客户端信任步骤见 [HTTPS 指南](https.md)。Caddy admin 端口只用于本机管理，不应开放到局域网。
 
 ## 管理页、自动导入与自启
 
@@ -147,7 +147,7 @@
 
 读写方式按命令区分，**并非所有写命令都有统一 `--preview`/`--preview-digest` 保护**：
 
-- **只读**：`access show` / `access status` / `access outlet`（无 `--enable/--disable`）、`access lan show`、`manager visibility show`、`workspace visibility-migrate-preview`、`gateway status` 等不写授权或配置。
+- **只读**：`access show` / `access status` / `access outlet`（无 `--enable/--disable`）、`access lan show`、`manager visibility show`、`workspace visibility-migrate-preview`、`workspace port-migration-preview` / `port-migration-status`、`gateway status` 等不写授权或配置。
 - **预览 + 摘要（+ 必要时 `--confirm`）**：`access outlet --enable|--disable`、`access set`、`access revoke`、`manager visibility set`、`manager visibility default` 先带 `--preview` 获取摘要，再用同一组目标参数加 `--preview-digest <digest>`（缩减/切换/发布/停用等高风险操作还需 `--confirm`）。缺少摘要、摘要与当前目标不一致或缺少所需确认时返回非零且不写入。
 - **按各自确认条件直接生效**：`access release-reservation`、`access recover-blocked` 没有 `--preview`/统一预览摘要，分别要求 `--confirm --confirmed-by ... --reason ...` 及对应的清理核实参数/运行配置核对；旧工作区 `workspace visibility-migrate-apply` 由独立预览命令提供摘要，并要求 `--backup-confirmed` 及按提示追加的条件确认参数，`workspace visibility-migrate-restore` 要求 `--confirm-old-ports-reopen`（详见迁移小节）。
 
@@ -195,6 +195,10 @@ lwa access set demo --private lan --lan-network 192.168.1.0/24 --expected-revisi
 lwa access set demo --private lan --lan-network 192.168.1.0/24 --expected-revision 1 --preview-digest <digest> --confirm --json
 lwa access set demo public --mode loopback --listen-host 127.0.0.1 --listen-port 41000 --private lan --preview --json
 lwa access set demo public --mode loopback --listen-host 127.0.0.1 --listen-port 41000 --private lan --preview-digest <digest> --confirm --json
+lwa access set demo --private lan --http-share lan --preview --json
+lwa access set demo --private lan --http-share lan --preview-digest <digest> --confirm --json
+lwa access set demo --http-share none --preview --json
+lwa access set demo --http-share none --preview-digest <digest> --confirm --json
 lwa access revoke demo --preview --json
 lwa access revoke demo --preview-digest <digest> --confirm --json
 lwa access release-reservation --port 41000 --listen-host 127.0.0.1 --confirm --confirmed-by ops --reason "已核实清理" --active-connections 0 --backend-clear --external-mapping confirmed_removed --json
@@ -210,6 +214,21 @@ lwa access recover-blocked --confirm --confirmed-by ops --reason "人工核对�
 - `revoke` 仅撤回公网授权并保留 LAN/Tailscale 私网与其他实例；切换 `local` 会撤销全部远程入口但保留本机回环。
 - 操作可带 `--operation-id` 幂等重放；同一 ID 参数不同返回冲突，不重复发布。
 - 现有 `lwa access lan set` / `refresh` / `review` / `record-observation` 保持原有职责：选址、刷新与复核不会擅自修改授权或公开实例。
+- **逐实例 HTTP 分享（V0.11.4）**：`--http-share <lan|tailscale|lan,tailscale|none>` 设置 `httpShareScopes`，只能是当前已授权私网范围的子集；省略保留仍合法的已有交集，`none` 显式清空，空片段/未知范围拒绝。仅修改分享也会进入预览摘要并推进策略/路由修订；`access show` 区分「HTTPS 主地址」与「HTTP 分享（明文，额外入口）」，并展示 `httpShare` 状态、未核实风险与网关状态/恢复信息。新装目标端口为管理 `17800`、HTTPS `17843`、HTTP 分享 `17880`、管理 HTTPS `17943`、动态池 `18000`～`18999`；旧配置保持既有值直到迁移。
+
+### 端口迁移命令（V0.11.3 / V0.11.4）
+
+```bash
+lwa workspace port-migration-preview --json
+lwa workspace port-migration-apply --preview-digest <digest> --confirm --operation-id op-1 --json
+lwa workspace port-migration-apply --preview-digest <digest> --confirm --legacy-plaintext-choice close --json
+lwa workspace port-migration-rollback [--operation-id op-1] [--reason "回滚原因"] --json
+lwa workspace port-migration-status --json
+```
+
+- `port-migration-preview` 严格只读、可重放，列出保留/换号/冲突/归属未明对象、容量、新旧链接对照与摘要；池内未归属监听仅作为提示并从候选端口排除，容量不足或目标占用等阻断项才返回非零。配置、注册表与监听在预览前后不变。
+- `port-migration-apply` 必须带 `--preview-digest` 与显式 `--confirm`，加锁复核摘要并保存快照，按依赖迁移越界后端端口、私网专口、容器映射、配置与端口池；相同 `--operation-id`/摘要幂等续跑，异参冲突拒绝。旧模型全量明文须显式 `--legacy-plaintext-choice close`，不会转换为 HTTP 分享许可；期间被撤销的分享授权不复活。
+- `port-migration-rollback` 恢复配置/端口/路由快照并保留期间授权撤销与未清理监听风险；`port-migration-status` 只读查看迁移日志与快照状态。
 
 ### 旧工作区迁移
 

@@ -7,12 +7,13 @@
 - [ ] `pyproject.toml` 的 `version` 已设为目标发布版本（如 `0.8.0` / `1.0.0`）；该值在 pip 安装时固化为包元数据，是 git 不可用时的版本来源。
 - [ ] 发布提交主题为 `V<x.y.z>-Build<NNNN>-<YYYYMMDD>` 格式：`resolve_version()`（version_info.py）在 git 检出内优先解析最新 commit 主题，其次包元数据，最后 `_FALLBACK_VERSION`；主题不带 `V` 版本前缀时 `lwa version` 与管理页将显示旧版本（DOC-120）。发布提交后须再跑一次验收/门禁，确认新提交版本号对应的实机证据继承与测试全部通过。
 - [ ] `src/local_webpage_access/cli/` 包入口（`cli/__init__.py` 的 `version` 命令 / `version_info.py`）可正常解析版本；`python3 -m local_webpage_access` 与 `python3 -m local_webpage_access.cli` 均可调用。
-- [x] V0.10.6～V0.11.4 发布记录已按版本拆分并逐版核对（见下方独立版本条目）；`README.md` 的特性、命令、路线图与实际实现一致（含可见范围新模型、逐实例私网/公网授权、内部 HTTPS/远程管理、迁移/恢复、管理页支持区与 Agent 只读通道）。
+- [x] V0.10.6～V0.11.5 发布记录已按版本拆分并逐版核对（见下方独立版本条目）；`README.md` 的特性、命令、路线图与实际实现一致（含可见范围新模型、逐实例私网/公网授权、内部 HTTPS/远程管理、迁移/恢复、管理页支持区与 Agent 只读通道）。
 - [x] V0.11.0-Build9675（2026-12-25，`b14e34c`；**可见范围首版 W00～W12 G5 正式签收**）：在首版支持范围内正式完成 G5 签收（47 场景 = 19 整体通过 + 10 纯本地通过 + 18 经确认延期；本机 / 局域网测试机 / 云端测试机 三机完成 V0.10.13 升级验证，双机跨子网 LAN 放行/403 拒绝、管理面内部 HTTPS+CA+Token、公网 `loopback` 与 VPS 专用端口 `direct` 真实公网直连均实测通过）；修复三机实测发现的两项体验与缓存问题——① `access set --preview` 在真实网关路径前置核查跨子网不重叠 LAN 物理网卡与未验证平台 Tailscale 路径，预览即返回 `blocked: true` 与具体原因（不再等到 apply 才回滚报通用错；不阻断公网撤回或缩减私网）；② `lwa update` 执行运行期刷新时自动失效 `run/version-check.json` 缓存，且缓存记录 `currentHead`、仓库 HEAD 变更自动穿透重探，避免 `lwa doctor` 的 `version_freshness` 短期命中升级前滞后缓存。版本号统一升至 `0.11.0`（`pyproject.toml`、`version_info.py`、`cli/__init__.py`、`uv.lock`、`test_version_info.py`、`lwa-update-runtime` SKILL、Agent 指南、`docs/agent-guide.md`、`docs/https.md`、`docs/cli-reference.md`）。
 - [x] V0.11.1-Build9733（2026-12-26，`eab899b`；管理页网络可见范围交互重构与地址切换增强）：① **布局与交互重构（ADJ-060～064、DEV-182）**：将工作区网络设置与风险恢复移入右上角原生 `<dialog>` 弹窗，实例私网/公网改为逐实例弹窗（出口关闭时禁用发布、残留风险独立红色撤回）；主表恢复「技术方案→网络访问→操作」12 列顺序（移除「期望」「资源」列，详情抽屉仍保留；「访问地址」与「端口」间新增「网络范围」列显示授权徽章与双按钮）；表头升级为「局域网 ⎮ Tailscale ⎮ 公网」三态单选组，去掉常驻说明行改为表头悬停 3 秒弹 Toast（移开即消失）；状态列与访问地址列附加项及更新时间 `(UTC+8)` 均排到第二行，操作列加宽至 `360px`；桌面视口冻结顶栏/统计/工具栏/表头并在视口底边常驻横向滚动条。② **缺陷修复（BUG-1525～1538）**：修复 `command_failed`/过期缓存/请求失败下的 Tailscale 判定、详情抽屉失效地址与 CPU/内存用量、非 active/空身份写入口拦截、关闭弹窗清除失联告警、别名「推荐」与端口直达白屏提示、深色模式 `.network-toast` 主题变量及弹窗打开抑制悬停 Toast。版本号统一升至 `0.11.1`（`pyproject.toml`、`version_info.py`、`cli/__init__.py`、`uv.lock`、`test_version_info.py`、`lwa-update-runtime` SKILL、Agent 指南、`docs/agent-guide.md`、`docs/https.md`、`docs/manager-page.md`）。
 - [x] V0.11.2-Build9759（2026-12-27，`aa4df84`；管理页评审缺陷修复、统计卡片紧凑化与门禁修复）：修复桌面矮屏（800x540/721x540 叠加多横幅）滚到底后末行不可达（BUG-1539、BUG-1540）、已撤销公网授权但旧监听残留的提示与恢复引导、可写实例公网残留风险区缺失及同名新旧身份/`constructor` 分组去重（BUG-1539、BUG-1541）、出口刷新后详情滞后、旧模型过期回退、表格渲染 O(n²) 回扫（BUG-1539）、实例弹窗内跳转「风险与恢复」遗留原实例草稿/预览与未作废在途请求（BUG-1542）；将顶部统计卡片改为单行半高水平居中布局（ADJ-065）；登记纯前端维护版本 `0.11.1`/`0.11.2` 的实机证据继承与 19 场景指纹复核守卫（BUG-1543），并新增 `tests/conftest.py` 恢复 `local_webpage_access` 根 logger 状态根治并行门禁 `caplog` 污染（BUG-1544）；另修复无工作区 CLI 测试误定位生产 `runtime/`、写生产日志并污染 JSON 输出的问题（BUG-1545）。版本号统一升至 `0.11.2`（`pyproject.toml`、`version_info.py`、`cli/__init__.py`、`uv.lock`、`test_version_info.py`、`lwa-update-runtime` SKILL、Agent 指南、`docs/agent-guide.md`、`docs/https.md`、`docs/manager-page.md`）。
+- [ ] V0.11.5（2026-12-28 待发布；P07 管理页/CLI/Agent、P08 隔离验收与文档收口；基线提交 `234e3bc` 含 P04～P06，P07/P08、BUG-1570～1574 与版本升级尚未提交，随本条目发布）：完成管理页逐实例 HTTP 分享勾选/自动预览/确认复制/关闭警告、窄屏与轮询/重复提交/风险区交互及 BUG-1570～1574 修复（池内未归属监听仅告警并排除候选、分享风险按范围匹配、端口池冲突仅列系统占用/未知并中文化、`unverified` 纳入风险摘要、使用默认值同步收窄分享草稿）；完成 CLI `--http-share` 与端口容量/迁移诊断、Agent 脱敏快照与 `httpShareScopes` 预览；补齐隔离真实 Caddy/Chrome/容器回归、Tailscale 双范围路由矩阵、分享变更确认与网关恢复注入测试，并同步 `docs/https.md`、`docs/manager-page.md`、`docs/cli-reference.md`、`docs/agent-guide.md`、`docs/security-boundary.md` 与 WBS 验收矩阵。版本号统一升至 `0.11.5`（`pyproject.toml`、`version_info.py`、`cli/__init__.py`、`uv.lock`、`test_version_info.py`、`lwa-update-runtime` SKILL、Agent 指南、`docs/agent-guide.md`、`docs/https.md`、`docs/release-checklist.md`）；登记 `0.11.5` 实机证据继承复核；稳定全量门禁 6099 passed / 23 skipped，证据见 `design/5-checkpoints/p08-final-20261228/REPORT.md`；真实 LAN/Tailnet 独立设备验收（A17/A18）与生产迁移仍待执行，发布动作未执行。
 - [ ] V0.11.4（2026-12-28 待发布；端口收敛 P04～P06、逐实例私网 HTTP 分享与迁移回滚）：实现逐实例 `httpShareScopes` 私网 HTTP 分享策略（仅允许已授权 LAN/Tailscale 子集，缺省保留、显式替换/空数组清空，损坏记录与非法范围拒绝）、别名分享口/根路径 `share_http` 专口与 `tls=off` 双协议路由（分享路由不进入 TLS SAN，纯分享变更不重签证书）；补齐逐监听 TLS/协议核实、HTTP 强制跳转拒绝、状态 `httpShare` 与 doctor 诊断，以及受监管 Caddy 有界故障恢复（故障分类、退避、中途停用、人工恢复复核，不回落 builtin）；新增加锁可续跑端口迁移与回滚 `lwa workspace port-migration-apply/rollback/status`，包含快照备份、临时目标保留与补偿、按依赖迁移后端/专口/容器映射/配置/端口池、预留/重建/重载/核实/提交逐阶段故障注入与幂等续跑、期间撤销授权不复活、旧全量明文显式 close、未清理监听保留风险与占用。版本号统一升至 `0.11.4`（`pyproject.toml`、`version_info.py`、`cli/__init__.py`、`uv.lock`、`test_version_info.py`、`lwa-update-runtime` SKILL、Agent 指南、`docs/agent-guide.md`、`docs/https.md`、`docs/release-checklist.md`）；登记 `0.11.4` 实机证据继承复核；相关自动化回归已通过，真实设备验收与生产迁移待执行。
-- [ ] V0.11.3（2026-12-28 待发布；端口收敛 P01～P03 与 BUG-1546 后端判定修复）：实现新装目标端口 17800/17843/17880/17943 与 18000～18999 千号池，保留旧配置缺省值并统一固定端口来源与校验；修复缺少 Caddy 时 Full/内部 HTTPS 降级与状态误报 builtin（BUG-1546）；完成用途化私网专口映射、双账本释放与合并容量报告；新增只读端口迁移预览 `lwa workspace port-migration-preview`。版本号统一升至 `0.11.3`（`pyproject.toml`、`version_info.py`、`cli/__init__.py`、`uv.lock`、`test_version_info.py`、`lwa-update-runtime` SKILL、Agent 指南、`docs/agent-guide.md`、`docs/https.md`、`docs/release-checklist.md`）；登记 `0.11.3` 实机证据继承复核。
+- [ ] V0.11.3（2026-12-28 待发布；提交 `789073c`；端口收敛 P01～P03 与 BUG-1546 后端判定修复）：实现新装目标端口 17800/17843/17880/17943 与 18000～18999 千号池，保留旧配置缺省值并统一固定端口来源与校验；修复缺少 Caddy 时 Full/内部 HTTPS 降级与状态误报 builtin（BUG-1546）；完成用途化私网专口映射、双账本释放与合并容量报告；新增只读端口迁移预览 `lwa workspace port-migration-preview`。版本号统一升至 `0.11.3`（`pyproject.toml`、`version_info.py`、`cli/__init__.py`、`uv.lock`、`test_version_info.py`、`lwa-update-runtime` SKILL、Agent 指南、`docs/agent-guide.md`、`docs/https.md`、`docs/release-checklist.md`）；登记 `0.11.3` 实机证据继承复核。
 - [x] V0.10.13-Build9614（2026-12-21，`b7699a6`）：实机补验缺陷收口（BUG-1508 路由标记覆盖渲染 `header >X-LWA-Route-Marker` 与单值探针守卫、BUG-1509 Tailscale IPv6 超时仅在同组有健康 HTTPS 入口时降级非阻断告警且连接拒绝/TLS/证书/唯一入口失败仍阻断、BUG-1510 撤回监听始终探测且混合公网路由按 `and` 聚合保持 fail-closed、BUG-1511 公网变更省略空 `lanNetworks` 覆盖保持久化网段、BUG-1512 已删除实例释放保留且新实例持 active grant 复用端口后不再误报残留）、明确首版支持范围与 18 项 `confirmed_deferred` 边界（47 项 = 19 整体通过 + 10 纯本地通过 + 18 确认延期；104 条自动化证据节点）、证据脱敏模块与全量用户/技能文档对齐。
 - [x] V0.10.12-Build9515（2026-12-19，`c7fb138`）：可见范围验收矩阵收尾、rollback 路由重建与失败补偿 `fail-closed` 保留、只读诊断防建库与全链路脱敏、`compact_checkpoint.py` 输出护栏与 SHA256 备份、并行门禁与串行嵌套验收隔离、用户文档与台账全量对齐。
 - [ ] V0.10.6-Build7913（2026-12-17，`7e33bff`）：可见范围首版（policy/schema v9、新工作区默认新模型与回环监听、实例身份与 port/alias 保留、回滚联动、Caddy 推荐与已有系统服务保护、统一路由编译/核实/安全回滚、管理面与 Agent 本机隔离）。
@@ -99,6 +100,31 @@
 - [ ] 管理 token 在绑定 `0.0.0.0` 时必须存在（`validate_manager_binding`）。
 - [ ] zip slip 防护在导入层与审计层双重生效。
 - [ ] 容器以非 root 用户运行（Dockerfile 模板确认）。
+
+## 端口收敛与 HTTP 分享交付（V0.11.3～V0.11.5）
+
+### 变更对照表
+
+| 项目 | 旧行为/旧默认 | 新装目标（V0.11.3+） | 旧工作区处理与回退 |
+| --- | --- | --- | --- |
+| 本机管理后端 | `17800`（部分旧模型通配） | `17800`，仅 `127.0.0.1` | 升级不改监听；迁移与远程管理前保持本机回环恢复通道 |
+| 网页 HTTPS | 别名 `8443`，默认 TLS off | 别名 `17843`，新装默认 `gatewayTls: internal` | 读取旧文件保留旧端口/缺省；显式迁移时换号并核实 TLS；回滚恢复旧端口与旧监听 |
+| 网页 HTTP 分享 | 旧 `staticGatewayPort`/`gatewayPlainPort` 全量明文，默认非逐实例授权 | `17880` 仅作为额外 HTTP 分享端口，逐实例 `httpShareScopes` 默认空且未授权不监听 | 旧全量明文不映射为分享授权；迁移须 `--legacy-plaintext-choice close` 显式关闭；回滚不复活已撤销分享 |
+| 管理 HTTPS | `9443` | `17943`，仅显式授权远程管理 | 旧工作区保持原值直到迁移；回滚恢复旧值并重新核实 |
+| 动态端口池 | `18000`～`19999`（2000 个） | `18000`～`18999`（1000 个，含首尾） | 越界/缺失对象由迁移预览列出保留/换号/冲突；回滚恢复旧登记、保留与未清理风险 |
+| 私网专口 | 用途未区分，旧无用途键 | 按实例身份/范围/地址族/用途区分；HTTPS 与 `share_http` 独立 | 旧键仅供已核实 HTTPS 主入口复用；关闭 HTTP 不释放 HTTPS/后端端口 |
+| 地址与默认入口 | 旧字段多为 `http`/别名入口 | HTTPS 主地址为默认链接；HTTP 分享另列为明文额外入口；列表/详情/CLI/API 统一 | 旧客户端字段保持可读；省略 `httpShareScopes` 保留合法交集，`[]` 才清空 |
+| 网关状态与诊断 | 仅运行/未运行及旧错误 | `gateway.state`（blocked/restricted_preview/recovering/not_running/unavailable/unverified/running）+ 恢复步骤；实例/顶层 `httpShare` 诊断 | 无实际证据不伪造实际结果；失败按分类退避与人工恢复，不回落 builtin |
+| 迁移与回滚 | 无端口收敛迁移 | `port-migration-preview/apply/rollback/status`：只读预览、摘要确认、快照、加锁续跑、逐阶段故障注入、回滚保留风险 | 执行前备份并核对摘要；生产迁移本轮未执行，保持待办 |
+
+### 检查项
+
+- [x] 自动化回归与隔离真实 Caddy 验证已完成：`tests/scripts/test_visibility_p08_e2e.py` 验证同别名 HTTPS + HTTP 分享、共享端口拒绝未声明/根路径、关闭单条路径、关闭最后一条后监听消失且 HTTPS 与进程不受影响；相关 P01～P07 套件、Chrome 用例与全量门禁结果记录在 `design/5-checkpoints/p08-final-20261228/REPORT.md`、`summary.json`、`results.tsv`。
+- [ ] 发布确认：确认目标版本 `0.11.5`、提交/tag 与发布时间，记录发布负责人；本轮仅完成代码与隔离验证，**发布动作未执行**。
+- [ ] 生产迁移确认：维护窗口前备份 `local-web.yml`、`registry/local-web.db`、`apps/<id>/data/` 与生成配置/服务状态；确认执行人、版本、时间；先 `lwa workspace port-migration-preview --json`，再按摘要 `--confirm` 执行；`--legacy-plaintext-choice close` 仅用于明确要关闭的旧全量明文；**本轮未执行生产迁移**。
+- [ ] 生产迁移后验收：逐项核对新端口监听、旧端口关闭、HTTPS 证书与信任、HTTP 分享开关/撤销、远端管理可达性、管理/公网无新增暴露、容器与后端进程未意外重建；失败时按快照回滚并记录未清理监听/授权风险。
+- [ ] 独立设备验收（A17/A18）仍待执行：在授权 LAN 设备、独立 Tailnet 节点及未授权来源分别验证无 CA 打开 HTTP 演示、关闭后失效、未授权拒绝与受信任 HTTPS 正常；当前环境无独立设备/Tailnet 节点，不得以本机或模拟结果代签。
+- [ ] 平台边界记录：本轮在 macOS 本机使用真实 Caddy 与真实 Chrome 验证隔离样本；WSL/原生 Linux/多网卡/真实 Tailnet ACL 与生产宿主防火墙仍属未验范围，按实际补证后再勾选。
 
 ## 发布动作
 

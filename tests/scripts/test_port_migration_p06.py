@@ -1375,3 +1375,166 @@ def test_migration_reservation_reasons_use_camel_case_operation_id(
     joined = " ".join(reasons)
     assert "op-reason" in joined
     assert "(None)" not in joined
+
+
+@pytest.mark.parametrize("rollback_mode", ["explicit", "auto"])
+def test_rollback_preserves_live_lan_networks_and_policy_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rollback_mode: str
+) -> None:
+    import local_webpage_access.port_migration as pm
+    from local_webpage_access.visibility_store import set_instance_policy
+
+    monkeypatch.setattr(pm, "_validate_recovery_channel", lambda *a, **k: None)
+    monkeypatch.setattr(pm, "_port_bindable", lambda *a: True)
+    monkeypatch.setattr(pm, "_migration_listener_state", lambda *a: "closed")
+    ws, reg, _ = _seed_workspace(tmp_path)
+    set_instance_policy(
+        reg,
+        "demo",
+        {
+            "private": ["lan"],
+            "lanNetworks": ["192.168.1.0/24"],
+            "httpShareScopes": ["lan"],
+        },
+    )
+    reg.close()
+    preview = _preview(ws)
+    route_states: list[dict] = []
+
+    def route_applier(_ws, _cfg):
+        current = Registry(ws.db_path)
+        current.open()
+        try:
+            route_states.append(get_instance_state(current, "demo") or {})
+        finally:
+            current.close()
+        return {"ok": True, "status": "verified"}
+
+    def narrow_live_policy() -> None:
+        current = Registry(ws.db_path)
+        current.open()
+        try:
+            set_instance_policy(
+                current,
+                "demo",
+                {
+                    "private": ["lan"],
+                    "lanNetworks": ["192.168.1.20/32"],
+                    "httpShareScopes": ["lan"],
+                },
+            )
+        finally:
+            current.close()
+
+    kwargs = {
+        "route_applier": route_applier,
+        "service_restarter": lambda *a: True,
+        "listeners": [],
+    }
+    rollback_kwargs = {key: value for key, value in kwargs.items() if key != "listeners"}
+    if rollback_mode == "auto":
+        def fault(stage: str):
+            if stage == "commit":
+                narrow_live_policy()
+                return RuntimeError("injected commit failure")
+            return None
+
+        with pytest.raises(PortMigrationError) as exc:
+            apply_port_migration(
+                ws,
+                preview_digest=preview["digest"],
+                confirmed=True,
+                operation_id=f"op-lan-{rollback_mode}",
+                fault_injector=fault,
+                **kwargs,
+            )
+        rollback = (exc.value.result or {}).get("rollback") or {}
+    else:
+        result = apply_port_migration(
+            ws,
+            preview_digest=preview["digest"],
+            confirmed=True,
+            operation_id=f"op-lan-{rollback_mode}",
+            **kwargs,
+        )
+        assert result["status"] == "completed"
+        narrow_live_policy()
+        rollback = rollback_port_migration(
+            ws, operation_id=f"op-lan-{rollback_mode}", **rollback_kwargs
+        )
+    assert rollback["status"] == "rolled_back"
+    assert route_states[-1]["lan_networks"] == ["192.168.1.20/32"]
+    assert route_states[-1]["policy_revision"] >= 3
+    reg = Registry(ws.db_path)
+    reg.open()
+    try:
+        final = get_instance_state(reg, "demo")
+        assert final is not None
+        assert final["lan_networks"] == ["192.168.1.20/32"]
+        assert final["policy_revision"] >= 3
+    finally:
+        reg.close()
+
+
+def test_running_container_is_recreated_for_new_and_rollback_ports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import local_webpage_access.port_migration as pm
+
+    monkeypatch.setattr(pm, "_validate_recovery_channel", lambda *a, **k: None)
+    monkeypatch.setattr(pm, "_port_bindable", lambda *a: True)
+    monkeypatch.setattr(pm, "_migration_listener_state", lambda *a: "closed")
+    ws, reg, _ = _seed_workspace(tmp_path, with_container=True)
+    manifest = InstanceManifest.load(ws.app_manifest_path("demo"))
+    manifest.desiredState = DesiredState.RUNNING
+    manifest.status = Status.RUNNING
+    manifest.save(ws.app_manifest_path("demo"))
+    reg.upsert_from_manifest(manifest)
+    reg.close()
+    recreate_calls: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        pm,
+        "_recreate_migrated_container",
+        lambda _ws, iid, port: recreate_calls.append((iid, port)),
+    )
+    preview = _preview(ws)
+    target = next(
+        item["targetPort"]
+        for item in preview["items"]
+        if item.get("kind") == "backend" and item.get("instance_id") == "demo"
+    )
+    kwargs = {
+        "route_applier": lambda *a: {"ok": True, "status": "verified"},
+        "service_restarter": lambda *a: True,
+        "listeners": [],
+    }
+    rollback_kwargs = {key: value for key, value in kwargs.items() if key != "listeners"}
+    result = apply_port_migration(
+        ws,
+        preview_digest=preview["digest"],
+        confirmed=True,
+        operation_id="op-running-container",
+        **kwargs,
+    )
+    assert result["status"] == "completed"
+    assert recreate_calls == [("demo", target)]
+    rollback = rollback_port_migration(
+        ws, operation_id="op-running-container", **rollback_kwargs
+    )
+    assert rollback["status"] == "rolled_back"
+    assert recreate_calls == [("demo", target), ("demo", 19000)]
+
+
+def test_stopped_container_runtime_recreate_does_not_call_docker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import local_webpage_access.port_migration as pm
+
+    ws, reg, _ = _seed_workspace(tmp_path, with_container=True)
+    reg.close()
+
+    def unexpected(*_args, **_kwargs):
+        raise AssertionError("stopped container must not invoke docker")
+
+    monkeypatch.setattr(pm.subprocess, "run", unexpected)
+    pm._recreate_migrated_container(ws, "demo", 18031)

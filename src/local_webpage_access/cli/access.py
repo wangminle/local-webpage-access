@@ -417,13 +417,18 @@ def access_show(
             text += "\n风险：公网入口可能仍未清理，请核实运行网关配置"
         for url in entry.get("recommendedUrls") or []:
             kind = str(url.get("kind") or "")
-            label = (
-                f"HTTP 分享 {kind[len('http-share-'):]}（明文）"
-                if kind.startswith("http-share-")
-                else kind
-            )
+            if kind.startswith("http-share-"):
+                label = f"HTTP 分享 {kind[len('http-share-'):]}（明文，额外入口）"
+            elif kind.startswith("private-"):
+                secure = str(url.get("url") or "").lower().startswith("https://")
+                prefix = "HTTPS 主地址" if secure else "HTTP 主地址（明文）"
+                label = f"{prefix} {kind[len('private-'):]}"
+            else:
+                label = kind
             text += f"\n可用地址（{label}）：{url['url']}"
         share_info = entry.get("httpShare") or {}
+        if isinstance(share_info, dict) and share_info.get("status"):
+            text += f"\nHTTP 分享状态：{share_info.get('status')}"
         for item in share_info.get("entries") or []:
             if isinstance(item, dict) and not item.get("verified"):
                 text += (

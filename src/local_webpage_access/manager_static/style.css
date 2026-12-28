@@ -1240,6 +1240,11 @@ table.instances th.th-address { padding-top: 6px; padding-bottom: 6px; }
 .network-badge-public { background: var(--gray-bg); color: var(--text); }
 .network-badge-risk { background: var(--red-bg); color: var(--red); }
 .network-badge-local, .network-badge-muted { background: var(--gray-bg); color: var(--text-muted); }
+.network-badge-http { background: var(--amber-bg); color: var(--amber); }
+.network-badge-http-pending { opacity: 0.82; }
+.network-badge-http-risk { background: var(--red-bg); color: var(--red); }
+.url-line-share { margin-top: 2px; overflow-wrap: anywhere; }
+.url-line-share a { color: var(--amber); }
 .address-note { font-style: normal; }
 .network-settings, .network-ops .btn:enabled { color: var(--primary); }
 .network-settings.has-risk { border-color: var(--red); }
@@ -1342,6 +1347,12 @@ body:has(.visibility-panel[open]) { overflow: hidden; }
 }
 .visibility-support-row:first-of-type { border-top: 0; }
 .visibility-support-row > div { width: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+.visibility-http-share-label { color: var(--amber); }
+.visibility-share-links { width: 100%; font-size: 12px; overflow-wrap: anywhere; }
+.visibility-share-info { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 4px 0; overflow-wrap: anywhere; }
+.visibility-manual-copy { margin: 6px 0 10px; padding: 8px; border: 1px solid var(--amber); border-radius: 6px; background: var(--amber-bg); color: var(--text); overflow-wrap: anywhere; }
+.visibility-manual-copy input { width: 100%; margin-top: 4px; padding: 4px 6px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--panel); color: var(--text); font-size: 12px; box-sizing: border-box; }
+.visibility-manual-copy-floating { position: fixed; right: 12px; bottom: 64px; z-index: 45; width: 420px; max-width: calc(100vw - 24px); margin: 0; box-shadow: var(--shadow-lg); }
 .visibility-preview { width: 100%; font-size: 12px; color: var(--text-muted); overflow-wrap: anywhere; }
 .visibility-preview p, .visibility-preview li { overflow-wrap: anywhere; }
 .visibility-digest, .visibility-preview code, .visibility-recommended, .visibility-recommended li {

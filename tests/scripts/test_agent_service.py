@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from local_webpage_access.agent.auth import M1_LOCAL_OWNER_SCOPES, Principal
@@ -123,6 +125,50 @@ def test_get_instance_includes_revision_and_missing_is_needs_input(
     with pytest.raises(AgentServiceError) as exc:
         svc.get_instance("missing")
     assert exc.value.code == "needs_input"
+
+
+def test_get_access_urls_orders_https_first_and_hides_unshared_http(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """HTTP 端口号更小时仍须 HTTPS 在前；未授权分享的 HTTP 路由不返回。"""
+    import local_webpage_access.visibility_store as store
+    from local_webpage_access.visibility_apply import _write_state, record_restart_sync
+    from local_webpage_access.visibility_policy import InstanceVisibilityPolicy
+    from local_webpage_access.visibility_routes import compile_workspace_routes_from_state
+    from tests.scripts.test_visibility_http_share_p04_p05 import _alias_ws
+
+    ws, reg, cfg, evidence = _alias_ws(tmp_path, monkeypatch)
+    try:
+        cfg = cfg.model_copy(update={"staticGatewayPort": 80})
+        store.set_instance_policy(
+            reg, "demo", InstanceVisibilityPolicy(private=["lan"], httpShareScopes=["lan"])
+        )
+        plan = compile_workspace_routes_from_state(ws, cfg, reg, lan_evidence=evidence)
+        record_restart_sync(ws, plan)
+        _write_state(ws, {"status": "verified", "applied_digest": plan.digest()})
+        service = _service(ws, reg, config=cfg)
+
+        def lan_protocols() -> list[str]:
+            result = service.get_access_urls(GetAccessUrlsInput(instanceId="demo"))
+            return [e.protocol for e in result.urls if e.audience == "lan"]
+
+        assert lan_protocols() == ["https", "http"]
+        detail = service.get_instance("demo")
+        assert detail.visibility["authorized"]["httpShareScopes"] == ["lan"]
+        assert detail.visibility["httpShare"]["authorizedScopes"] == ["lan"]
+
+        # 清单滞后于分享撤销（修订号仍匹配）时，明文入口不得再当作可用地址。
+        real_state = store.get_instance_state
+
+        def revoked(registry, instance_id):
+            state = dict(real_state(registry, instance_id))
+            state["http_share_scopes"] = []
+            return state
+
+        monkeypatch.setattr(store, "get_instance_state", revoked)
+        assert lan_protocols() == ["https"]
+    finally:
+        reg.close()
 
 
 # ---- 3. 访问 URL 观测时间，不探活 ----------------------------------------------

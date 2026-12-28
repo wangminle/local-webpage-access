@@ -1778,6 +1778,74 @@ def test_port_pool(manager_env: EnvBundle) -> None:
     assert "ports" in pp
 
 
+def test_bug1572_port_pool_conflicts_exclude_normal_allocations_and_reservations(
+    manager_env: EnvBundle, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BUG-1572：正常登记/保留端口不算冲突，仅系统占用/未知进入 conflicts。"""
+    manager_env.registry.allocate_port(manager_env.instance_id, 21000)
+    base = manager_env.client.get("/api/port-pool", headers=manager_env.auth_headers())
+    assert base.status_code == 200
+    pool = base.json()["portPool"]
+    assert pool["registryPorts"] == [21000]
+    assert pool["conflicts"] == []
+
+    from types import SimpleNamespace
+
+    import local_webpage_access.ports as ports_mod
+
+    def fake_capacity(*args: Any, **kwargs: Any) -> Any:
+        return SimpleNamespace(
+            reserved_ledger_error=None,
+            to_dict=lambda: {
+                "poolStart": 21000,
+                "poolEnd": 21050,
+                "total": 51,
+                "registryPorts": [21000],
+                "reservedPorts": [21001],
+                "occupiedPorts": [21000, 21001],
+                "bookedFree": 49,
+                "systemInUse": [21002],
+                "systemUnknown": [21003],
+                "bindable": 47,
+                "probeEnabled": True,
+                "reservedLedgerError": None,
+            },
+        )
+
+    monkeypatch.setattr(ports_mod, "inspect_port_pool_capacity", fake_capacity)
+    resp = manager_env.client.get("/api/port-pool?probe=1", headers=manager_env.auth_headers())
+    assert resp.status_code == 200
+    probed = resp.json()["portPool"]
+    assert probed["conflicts"] == [
+        {"port": 21002, "reasons": ["system_in_use"], "instanceId": None},
+        {"port": 21003, "reasons": ["system_unknown"], "instanceId": None},
+    ]
+    assert all(
+        reason not in ("registry_allocated", "reserved_ledger")
+        for item in probed["conflicts"]
+        for reason in item["reasons"]
+    )
+
+
+def test_bug1572_unreadable_ledger_is_reported_once_not_as_per_port_conflicts(
+    manager_env: EnvBundle, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BUG-1572：保留账本不可读只整体报错，不把每个候选端口都列为冲突。"""
+    import local_webpage_access.visibility_store as store_mod
+
+    def broken_ledger(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("ledger broken")
+
+    monkeypatch.setattr(store_mod, "reserved_ports", broken_ledger)
+    resp = manager_env.client.get("/api/port-pool", headers=manager_env.auth_headers())
+    assert resp.status_code == 200
+    pool = resp.json()["portPool"]
+    assert "ledger broken" in pool["reservedLedgerError"]
+    assert pool["bindable"] == 0
+    assert pool["occupancy"]["systemUnknown"]
+    assert pool["conflicts"] == []
+
+
 # ---- 操作（WBS-22.08）调用同一套 lifecycle --------------------------------
 
 

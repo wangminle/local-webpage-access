@@ -1280,9 +1280,11 @@ def test_port_migration_preview_blocks_unknown_owner_target_and_capacity(
             }
         ],
     )
-    assert result["blockers"]
-    assert any("unknown_owner" in b for b in result["blockers"])
-    assert any(item["classification"] == UNKNOWN_OWNER for item in result["items"])
+    assert not result["blockers"]
+    assert result["summary"]["blocked"] is False
+    assert any("unknown_owner" in w for w in result["warnings"])
+    unknown_items = [item for item in result["items"] if item["classification"] == UNKNOWN_OWNER]
+    assert unknown_items and unknown_items[0].get("blocked") is False
 
     # 固定目标端口被监听 → 冲突阻断
     result_fixed = preview_port_migration(
@@ -1616,6 +1618,63 @@ def test_audit_compose_port_entries_split_host_and_container(tmp_path: Path) -> 
         reg.close()
 
 
+def test_bug1570_unrelated_pool_listener_warns_without_blocking_no_renumber_workspace(
+    tmp_path: Path,
+) -> None:
+    """BUG-1570：无需换号时，池内无关监听仅告警并排除候选，不再阻断整次迁移。"""
+    from local_webpage_access.port_migration import UNKNOWN_OWNER, preview_port_migration
+
+    ws, reg = _registry_ws(tmp_path / "bug1570")
+    try:
+        _insert_instance(reg, "demo")
+        reg.allocate_port("demo", 18000)
+    finally:
+        reg.close()
+    ws.config_path.write_text(
+        """\
+managerPort: 17800
+managerHost: 127.0.0.1
+portPool:
+  start: 18000
+  end: 18999
+staticGateway: caddy
+staticGatewayPort: 17880
+gatewayTls: internal
+gatewayTlsPort: 17843
+managerTlsPort: 17943
+instanceBindHost: 127.0.0.1
+visibility:
+  version: 1
+  management:
+    scope: local
+  applicationDefault:
+    private: []
+  outlet:
+    enabled: false
+""",
+        encoding="utf-8",
+    )
+    result = preview_port_migration(
+        ws,
+        listeners=[
+            {
+                "host": "127.0.0.1",
+                "port": 18488,
+                "pid": 7777,
+                "process": "WorkBuddy",
+                "address_family": "ipv4",
+            }
+        ],
+    )
+    assert result["capacity"]["renumberNeeded"] == 0
+    assert result["summary"]["blocked"] is False
+    assert not result["blockers"]
+    assert any("unknown_owner" in w and "18488" in w for w in result["warnings"])
+    item = next(item for item in result["items"] if item.get("kind") == "listener")
+    assert item["classification"] == UNKNOWN_OWNER
+    assert item["blocked"] is False
+
+
 def test_audit_unknown_owner_listener_is_not_assigned_as_candidate(tmp_path: Path) -> None:
     """B8：目标池内归属未明的监听端口不得被分配给越界实例。"""
     from local_webpage_access.port_migration import preview_port_migration
@@ -1635,7 +1694,8 @@ def test_audit_unknown_owner_listener_is_not_assigned_as_candidate(tmp_path: Pat
             }
         ],
     )
-    assert any("unknown_owner" in b for b in result["blockers"])
+    assert not result["blockers"]
+    assert any("unknown_owner" in w and "18002" in w for w in result["warnings"])
     assigned = [
         item["targetPort"]
         for item in result["items"]

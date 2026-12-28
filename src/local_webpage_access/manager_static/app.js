@@ -565,10 +565,43 @@
       }
       var addressRows = "";
       if (structured) {
+        var primaryCopy = "";
+        var primaryUrl = String(addressState.url || "");
+        var primaryName = /^https:\/\//i.test(primaryUrl) ? "HTTPS 主入口"
+          : /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])[:\/]/i.test(primaryUrl) ? "本机"
+          : /^http:\/\//i.test(primaryUrl) ? "HTTP 明文" : "";
+        var primaryTitle = "访问地址" + (primaryName ? "（" + primaryName + "）" : "");
+        if (addressState.state === "ready" && addressState.url) {
+          primaryCopy = ' <button class="btn btn-sm" type="button" data-copy-url="' +
+            LWA.esc(addressState.url) + '" data-copy-label="' +
+            LWA.esc(primaryName || "链接") + '">复制</button>';
+        }
         addressRows +=
-          '<div class="detail-kv"><dt>访问地址</dt><dd>' +
+          '<div class="detail-kv"><dt>' + LWA.esc(primaryTitle) + '</dt><dd>' +
           LWA.urlHtml(addressInst, addressMode, tailscaleIp, addressState) +
-          "</dd></div>";
+          primaryCopy + "</dd></div>";
+        ["lan", "tailscale"].forEach(function (scope) {
+          if (typeof LWA.httpShareInfo !== "function") return;
+          var info = LWA.httpShareInfo(addressInst, scope, addressInst);
+          if (!info.authorized && !info.risk && !info.verified) return;
+          var title = info.label + " 分享（明文）";
+          if (info.verified && info.url) {
+            addressRows +=
+              '<div class="detail-kv" data-detail-http-share="' + LWA.esc(scope) + '"><dt>' +
+              LWA.esc(title) + '</dt><dd><span class="network-badge network-badge-http">' +
+              LWA.esc(info.label) + '</span> <a href="' + LWA.esc(info.url) +
+              '" target="_blank" rel="noopener">' + LWA.esc(info.url) +
+              '</a> <button class="btn btn-sm" type="button" data-copy-url="' +
+              LWA.esc(info.url) + '" data-copy-label="' + LWA.esc(info.label + " 分享") +
+              '">复制</button></dd></div>';
+          } else {
+            addressRows +=
+              '<div class="detail-kv" data-detail-http-share="' + LWA.esc(scope) + '"><dt>' +
+              LWA.esc(title) + '</dt><dd><span class="cell-muted" title="' +
+              LWA.esc(info.risk || "HTTP 分享入口尚未核实，不可复制") + '">' +
+              LWA.esc(info.risk || "已授权，入口待核实（不可复制）") + "</span></dd></div>";
+          }
+        });
         var routeCell;
         if (addressState.state === "ready") {
           routeCell = '<a href="' + LWA.esc(addressState.url) +
@@ -903,7 +936,16 @@
             outletError: "",
             outletSubmitting: false,
             outletConfirmStop: false,
+            dialogSeq: 0,
+            shareManual: { show: false, url: "", label: "" },
+            diagnostics: {
+              loading: false,
+              error: "",
+              capacity: null,
+              migration: null,
+            },
             instancePrivate: emptyVisMap(),
+            instanceHttpShare: emptyVisMap(),
             instanceLanNetworks: emptyVisMap(),
             instanceMode: emptyVisMap(),
             instanceHost: emptyVisMap(),
@@ -1059,14 +1101,63 @@
           });
           var review = this.visibilityReviewInstances();
           var blockReuse = this.visibilityHasBlockReuse();
+          var shareRiskInstances = entries.filter(function (inst) {
+            var share = inst && inst.httpShare;
+            return !!(
+              share &&
+              (share.corrupt || share.status === "risk" || share.status === "missing" || share.status === "unverified")
+            );
+          });
           return {
             publicInstances: publicInstances,
             publicIds: publicInstances.map(function (inst) { return inst.instanceId; }),
             reviewCount: review.length,
             reviewEntries: review,
             blockReuse: blockReuse,
-            hasRisk: !!(publicInstances.length || review.length || blockReuse),
+            shareRiskCount: shareRiskInstances.length,
+            shareRiskIds: shareRiskInstances.map(function (inst) { return inst.instanceId; }),
+            hasRisk: !!(publicInstances.length || review.length || blockReuse || shareRiskInstances.length),
           };
+        },
+        visibilityHttpShareRisks: function () {
+          var self = this;
+          var out = [];
+          if (typeof this.visibilityInstances !== "function") return out;
+          this.visibilityInstances().forEach(function (inst) {
+            if (!inst) return;
+            var share = inst.httpShare;
+            if (!share || !(share.corrupt || share.status === "risk" || share.status === "missing" || share.status === "unverified")) return;
+            if (share.corrupt) {
+              out.push({
+                key: inst.instanceId + ":record",
+                instanceId: inst.instanceId,
+                scope: "",
+                label: "HTTP 分享",
+                status: share.status || "risk",
+                authorized: false,
+                verified: false,
+                risk: "私网 HTTP 分享记录损坏或越权",
+              });
+              return;
+            }
+            ["lan", "tailscale"].forEach(function (scope) {
+              var info = LWA.httpShareInfo(inst, scope);
+              if (!info.authorized && !info.risk) return;
+              // 实例级状态由最差范围决定：已核实且无风险的范围不得跟着列为待处理。
+              if (info.verified && !info.risk) return;
+              out.push({
+                key: inst.instanceId + ":" + scope,
+                instanceId: inst.instanceId,
+                scope: scope,
+                label: info.label,
+                status: share.status || "risk",
+                authorized: info.authorized,
+                verified: info.verified,
+                risk: info.risk || (info.verified ? "" : "入口与授权不一致或待核实"),
+              });
+            });
+          });
+          return out;
         },
         networkSettingsRisk: function () {
           return this.visibilityRiskSummary.hasRisk;
@@ -1189,8 +1280,13 @@
         },
         statPortsText: function () {
           var pp = this.stats.portPool || {};
-          return (pp.allocated || 0) + " / " + (pp.total || 0) + " 已分配（" +
+          var base = (pp.allocated || 0) + " / " + (pp.total || 0) + " 已分配（" +
             (pp.start || 0) + "-" + (pp.end || 0) + "）";
+          if (typeof pp.bindable === "number") {
+            base += " · 可绑定 " + pp.bindable
+              + (typeof pp.bookedFree === "number" ? " / 账面余量 " + pp.bookedFree : "");
+          }
+          return base;
         },
         statTypesText: function () {
           var t = this.stats.typeDistribution || {};
@@ -1312,6 +1408,10 @@
           if (st.url) out.url = st.url;
           if (st.reason) out.reason = st.reason;
           out.readOnly = !inst || !this.visibilityIsWritableInstance(inst);
+          if (typeof LWA.httpShareInfo === "function") {
+            var shareInfo = LWA.httpShareInfo(inst, mode, row);
+            if (shareInfo.authorized || shareInfo.risk) out.share = shareInfo;
+          }
           if (st.state === "pending") {
             var bits = [];
             if (row.status === "stopped") bits.push("服务已停止");
@@ -1415,6 +1515,23 @@
           if (priv.indexOf("tailscale") >= 0) {
             badges.push({ label: "Tailscale", tone: "ts", title: source + "；网段覆盖：" + lanNet });
           }
+          ["lan", "tailscale"].forEach(function (scope) {
+            var shareInfo = LWA.httpShareInfo(inst, scope, row);
+            if (!shareInfo.authorized && !shareInfo.risk) return;
+            var shareTitle = shareInfo.label + " 明文分享";
+            if (shareInfo.verified && shareInfo.url) {
+              shareTitle += "（已核实：" + shareInfo.url + "）";
+            } else if (shareInfo.risk) {
+              shareTitle += "（待核实/风险：" + shareInfo.risk + "；不可复制）";
+            } else {
+              shareTitle += "（已授权，入口待核实；不可复制）";
+            }
+            badges.push({
+              label: shareInfo.label,
+              tone: shareInfo.authorized ? "http" : "http-risk",
+              title: shareTitle,
+            });
+          });
           var pub = inst.authorized && inst.authorized.public;
           if (pub && typeof pub === "object") {
             if (pub.mode === "direct") {
@@ -1586,6 +1703,8 @@
             openerInfo = { op: "network-settings", id: "" };
           }
           this._visOpener = openerInfo;
+          this.visibility.dialogSeq = (this.visibility.dialogSeq || 0) + 1;
+          this.visibility.shareManual = { show: false, url: "", label: "" };
           this.visibilityDialog = { kind: kind, id: id, identity: inst && inst.instanceIdentity };
           var self = this;
           this.$nextTick(function () {
@@ -1597,6 +1716,7 @@
                 self._focusVisibilitySupport = false;
                 self.focusVisibilitySupport();
               }
+              self.visibilityLoadDiagnostics();
             }
           });
         },
@@ -1607,13 +1727,21 @@
           var opener = this._visOpener;
           this._visOpener = null;
           if (this.$refs.visibilityPanel) this.$refs.visibilityPanel.close();
+          this.visibility.dialogSeq = (this.visibility.dialogSeq || 0) + 1;
           this.visibilityDialog = null;
+          this.visibility.shareManual = { show: false, url: "", label: "" };
           this.clearVisibilityDialogDrafts(dialog);
           this.restoreVisibilityFocus(opener);
         },
         visibilityUseDefaults: function (instanceId) {
           var defaults = this.visibility.snapshot.applicationDefault.private;
           mapSet(this.visibility.instancePrivate, instanceId, defaults.slice());
+          // 默认私网范围可能不含当前 HTTP 分享范围：同步收窄草稿，避免提交越权分享。
+          var shares = this.visibilityHttpShareList(instanceId).filter(function (scope) {
+            return defaults.indexOf(scope) >= 0;
+          });
+          mapSet(this.visibility.instanceHttpShare, instanceId, shares);
+          this.visibility.shareManual = { show: false, url: "", label: "" };
           this.visibilityInstancePrivateChanged(instanceId);
         },
         resetVisibilityDrafts: function () {
@@ -1623,6 +1751,8 @@
           this.visibility.outletPreview = null;
           this.visibility.outletConfirmStop = false;
           this.visibility.instancePrivate = emptyVisMap();
+          this.visibility.instanceHttpShare = emptyVisMap();
+          this.visibility.shareManual = { show: false, url: "", label: "" };
           this.visibility.instanceLanNetworks = emptyVisMap();
           this.visibility.instanceMode = emptyVisMap();
           this.visibility.instanceHost = emptyVisMap();
@@ -1745,6 +1875,17 @@
                 if (!isPlainObject(inst)) return;
                 if (inst.managed && Array.isArray(inst.lanNetworks)) {
                   mapSet(self.visibility.instanceLanNetworks, id, inst.lanNetworks.join(", "));
+                }
+                if (
+                  inst.managed &&
+                  inst.authorized &&
+                  Array.isArray(inst.authorized.httpShareScopes)
+                ) {
+                  mapSet(
+                    self.visibility.instanceHttpShare,
+                    id,
+                    inst.authorized.httpShareScopes.slice()
+                  );
                 }
                 // 恢复当前已保存的公网方式/监听地址/端口/地址族（含应用后与重开页面）。
                 var binding = inst.authorized && inst.authorized.public;
@@ -2039,21 +2180,43 @@
           // 网关启动被阻断（blocked）与受限预览（restricted）一样必须禁用全部可见范围写入口。
           return !!(snap && snap.gateway && (snap.gateway.restricted || snap.gateway.blocked));
         },
+        visibilityGatewayState: function () {
+          var snap = this.visibility && this.visibility.snapshot;
+          var gw = snap && snap.gateway;
+          if (!gw) return "unknown";
+          if (typeof gw.state === "string" && gw.state) return gw.state;
+          if (gw.blocked) return "blocked";
+          if (gw.restricted) return "restricted_preview";
+          var rec = gw.recovery || {};
+          if (rec.recoveryNextRetryAt) return "recovering";
+          if (gw.running === false) return "not_running";
+          if (gw.actualGateway) return "running";
+          return "unverified";
+        },
         visibilityGatewaySteps: function () {
           var snap = this.visibility && this.visibility.snapshot;
           var gw = snap && snap.gateway;
-          return (gw && Array.isArray(gw.steps) && gw.steps) || [];
+          var steps = (gw && Array.isArray(gw.steps) && gw.steps) ? gw.steps.slice() : [];
+          var rec = gw && gw.recovery;
+          if (rec && Array.isArray(rec.recoverySteps)) {
+            rec.recoverySteps.forEach(function (step) {
+              if (step && steps.indexOf(step) < 0) steps.push(step);
+            });
+          }
+          return steps;
         },
         visibilityGatewayText: function () {
           var snap = this.visibility && this.visibility.snapshot;
           var gw = snap && snap.gateway;
           if (!gw) return "";
           var expected = gw.expectedGateway || "";
+          var rec = gw.recovery || {};
           if (gw.blocked) {
             return "网关启动已阻断（期望 " + (expected || "未知") + "）：" +
               (gw.blockedReason || (gw.reasons || []).join("；") || "当前配置无法启动");
           }
-          if (gw.restricted) {
+          var state = this.visibilityGatewayState();
+          if (state === "restricted_preview" || gw.restricted) {
             var parts = (gw.reasons || []).concat(gw.restrictions || []).filter(function (item, idx, arr) {
               return !!item && arr.indexOf(item) === idx;
             });
@@ -2065,14 +2228,31 @@
             return "实际网关受限（" + actualGateway + "）：" +
               (parts.join("；") || "当前网关不支持远程可见范围");
           }
+          if (state === "recovering") {
+            var retry = rec.recoveryNextRetryAt ? ("；下次重试 " + rec.recoveryNextRetryAt) : "";
+            var cat = rec.failureCategory ? ("；失败类别 " + rec.failureCategory) : "";
+            return "网关恢复中（期望 " + (expected || "未知") + "；已尝试 " +
+              (rec.recoveryAttempts || 0) + " 次" + retry + cat + "；实际后端未确认）";
+          }
+          if (state === "not_running") {
+            return "网关未运行（期望 " + (expected || "未知") + "；已核实未运行，实际后端未核实）" +
+              (rec.failureCategory ? "；失败类别 " + rec.failureCategory : "") +
+              (rec.recoveryStoppedReason ? "；停止原因 " + rec.recoveryStoppedReason : "");
+          }
+          if (state === "unavailable") {
+            return "网关不可用（期望 " + (expected || "未知") + "；实际 " +
+              (gw.actualGateway || "未确认") + "；运行配置或恢复失败）" +
+              (rec.failureCategory ? "；失败类别 " + rec.failureCategory : "") +
+              (rec.recoveryStoppedReason ? "；停止原因 " + rec.recoveryStoppedReason : "");
+          }
           var actual = gw.actualGateway || "";
           if (!actual) {
-            return "实际网关未核实（期望：" + (expected || "未知") + "）";
+            return "实际网关未核实（期望：" + (expected || "未知") + "；状态待核实）";
           }
           if (expected && actual !== expected) {
             return "实际网关：" + actual + "（期望：" + expected + "）";
           }
-          return "实际网关：" + actual;
+          return "实际网关：" + actual + (gw.running === true ? "（运行中）" : "");
         },
         visibilityRecoveryUrl: function () {
           var pv = this.visibility && this.visibility.management && this.visibility.management.preview;
@@ -2153,6 +2333,15 @@
             }
             if (item.kind === "lan_network") return "LAN 网段 " + (item.network || item.scope || "");
             if (item.kind === "private") return "私网 " + (item.scope || "");
+            if (item.kind === "http_share") {
+              var shareLabel = LWA.httpShareScopeLabel(item.scope || "");
+              var actionLabel = item.action === "remove" ? "关闭/移除" : "新增";
+              var where = item.listen_host && item.listen_port
+                ? " " + item.listen_host + ":" + item.listen_port +
+                  (item.alias ? "/" + item.alias + "/" : "")
+                : "";
+              return shareLabel + "（" + actionLabel + "）" + where;
+            }
             return String(item.kind || JSON.stringify(item));
           }).join("、");
         },
@@ -2204,6 +2393,174 @@
         hasVisibilityPrivate: function (instanceId, scope) {
           return this.visibilityPrivateList(instanceId).indexOf(scope) >= 0;
         },
+        visibilityHttpShareSupported: function () {
+          var snap = this.visibility && this.visibility.snapshot;
+          if (!snap || snap.model !== "visibility-v1") return false;
+          if (isPlainObject(snap.httpShare) && snap.httpShare.status !== undefined) return true;
+          return this.visibilityInstanceEntries().some(function (entry) {
+            return !!(
+              entry.inst &&
+              entry.inst.authorized &&
+              Array.isArray(entry.inst.authorized.httpShareScopes)
+            );
+          });
+        },
+        visibilityInternalHttps: function () {
+          var snap = this.visibility && this.visibility.snapshot;
+          if (!snap) return false;
+          if (
+            isPlainObject(snap.httpShare) &&
+            typeof snap.httpShare.internalHttpsEnabled === "boolean"
+          ) {
+            return snap.httpShare.internalHttpsEnabled;
+          }
+          var tr = snap.managementTransport;
+          if (tr && tr.tlsMode) return tr.tlsMode === "internal";
+          return this.visibilityInstanceEntries().some(function (entry) {
+            var urls = (entry.inst && entry.inst.recommendedUrls) || [];
+            return urls.some(function (item) {
+              return (
+                item &&
+                typeof item.kind === "string" &&
+                item.kind.indexOf("private-") === 0 &&
+                /^https:\/\//i.test(String(item.url || ""))
+              );
+            });
+          });
+        },
+        visibilityHttpShareList: function (instanceId) {
+          var draft = mapGet(this.visibility.instanceHttpShare, instanceId);
+          if (Array.isArray(draft)) return draft.slice();
+          var inst = this.visibilityInstanceById(instanceId) || {};
+          var scopes = inst.authorized && inst.authorized.httpShareScopes;
+          return Array.isArray(scopes) ? scopes.slice() : [];
+        },
+        hasVisibilityHttpShare: function (instanceId, scope) {
+          return this.visibilityHttpShareList(instanceId).indexOf(scope) >= 0;
+        },
+        visibilityShareOpenReason: function (inst, scope) {
+          var v = this.visibility || {};
+          var snap = v.snapshot;
+          if (!inst) return "实例状态待核实";
+          if (!snap) return "可见范围状态待核实，请先刷新状态";
+          if (snap.model === "legacy") return "旧工作区不支持私网 HTTP 分享";
+          if (snap.model !== "visibility-v1") return "当前模型不支持私网 HTTP 分享";
+          if (v.stale || v.apiVersionError || v.apiContractError) {
+            return "可见范围状态待核实，请先刷新状态";
+          }
+          if (v.refreshingDrafts) return "正在读取可见范围，请稍候";
+          if (!this.visibilityHttpShareSupported()) {
+            return "当前版本不支持 HTTP 分享，请更新管理页/后端后重试";
+          }
+          if (!this.visibilityIsWritableInstance(inst)) {
+            return "实例身份或归属待核实，不能新开 HTTP 分享";
+          }
+          if (this.visibilityGatewayRestricted()) {
+            return "当前网关受限或启动阻断，不能新开 HTTP 分享；已开启的分享仍可关闭或进入风险恢复";
+          }
+          if (!this.visibilityInternalHttps()) {
+            return "未启用内部 HTTPS，不能新开 HTTP 分享";
+          }
+          if (
+            isPlainObject(snap.httpShare) &&
+            Object.prototype.hasOwnProperty.call(snap.httpShare, "sharePort") &&
+            !snap.httpShare.sharePort
+          ) {
+            return "未配置 HTTP 分享入口端口，不能新开 HTTP 分享";
+          }
+          if (
+            isPlainObject(snap.httpShare) &&
+            snap.httpShare.available === false &&
+            Array.isArray(snap.httpShare.reasons) &&
+            snap.httpShare.reasons.length
+          ) {
+            return snap.httpShare.reasons.join("；");
+          }
+          if (this.visibilityPrivateList(inst.instanceId).indexOf(scope) < 0) {
+            return "请先授权 " + (scope === "tailscale" ? "Tailscale" : "LAN") + " 私网访问";
+          }
+          var recommended = Array.isArray(inst.recommendedUrls) ? inst.recommendedUrls : [];
+          var hasHttpsPrimary = recommended.some(function (item) {
+            if (!item || item.kind !== "private-" + scope) return false;
+            return (
+              /^https:\/\//i.test(String(item.url || "")) ||
+              String(item.protocol || "").toLowerCase() === "https"
+            );
+          });
+          if (!hasHttpsPrimary) {
+            return "缺少可信网卡地址或 HTTPS 主入口尚未核实，不能新开 HTTP 分享";
+          }
+          return "";
+        },
+        visibilityShareScopeEnabled: function (inst, scope) {
+          if (!inst) return false;
+          if (this.visibilityActionsBlocked()) return false;
+          if (this.hasVisibilityHttpShare(inst.instanceId, scope)) return true;
+          return !this.visibilityShareOpenReason(inst, scope);
+        },
+        visibilityShareScopeHint: function (inst, scope) {
+          if (!inst) return "";
+          if (this.hasVisibilityHttpShare(inst.instanceId, scope)) {
+            var info = LWA.httpShareInfo(inst, scope);
+            if (info.authorized && !info.verified && info.risk) return info.risk;
+            if (this.visibilityGatewayRestricted()) {
+              return "网关受限/阻断：已开启的分享仍可取消勾选并确认关闭或进入风险恢复";
+            }
+            return "";
+          }
+          return this.visibilityShareOpenReason(inst, scope);
+        },
+        visibilityShareInfos: function (inst) {
+          if (!inst) return [];
+          var out = [];
+          var self = this;
+          ["lan", "tailscale"].forEach(function (scope) {
+            var info = LWA.httpShareInfo(inst, scope);
+            if (info.authorized || info.risk || self.hasVisibilityHttpShare(inst.instanceId, scope)) {
+              out.push(info);
+            }
+          });
+          return out;
+        },
+        visibilityPrimaryHttpsUrl: function (inst, scope) {
+          var recommended = (inst && Array.isArray(inst.recommendedUrls))
+            ? inst.recommendedUrls : [];
+          for (var i = 0; i < recommended.length; i++) {
+            var item = recommended[i];
+            if (
+              item &&
+              item.kind === "private-" + scope &&
+              /^https:\/\//i.test(String(item.url || ""))
+            ) {
+              return String(item.url);
+            }
+          }
+          for (var j = 0; j < recommended.length; j++) {
+            var first = recommended[j];
+            if (
+              first &&
+              first.kind === "private-" + scope &&
+              /^https?:\/\//i.test(String(first.url || ""))
+            ) {
+              return String(first.url);
+            }
+          }
+          return "";
+        },
+        visibilityPrimaryLabel: function (inst, scope) {
+          var name = scope === "tailscale" ? "Tailscale" : "局域网";
+          return /^http:\/\//i.test(this.visibilityPrimaryHttpsUrl(inst, scope))
+            ? name + " HTTP 主入口（明文）" : name + " HTTPS 主入口（默认）";
+        },
+        visibilityPrimaryCopyLabel: function (inst, scope) {
+          return /^http:\/\//i.test(this.visibilityPrimaryHttpsUrl(inst, scope))
+            ? "HTTP 主入口（明文）" : "HTTPS 主入口";
+        },
+        visibilityHasShareResidual: function (inst) {
+          return this.visibilityShareInfos(inst).some(function (info) {
+            return !info.authorized && !!info.risk;
+          });
+        },
         visibilityToggleInstancePrivate: function (instanceId, scope, checked) {
           invalidateRead(this.visibility, "private:" + instanceId);
           var list = this.visibilityPrivateList(instanceId).filter(function (item) {
@@ -2212,8 +2569,194 @@
           if (checked) list.push(scope);
           list.sort();
           mapSet(this.visibility.instancePrivate, instanceId, list);
+          if (!checked) {
+            // 取消私网范围授权时同步撤销该范围 HTTP 分享，重新授权不得恢复旧分享。
+            var shares = this.visibilityHttpShareList(instanceId).filter(function (item) {
+              return item !== scope;
+            });
+            mapSet(this.visibility.instanceHttpShare, instanceId, shares);
+          }
           mapSet(this.visibility.instancePrivatePreview, instanceId, null);
           mapSet(this.visibility.instancePrivateError, instanceId, "");
+          this.visibility.shareManual = { show: false, url: "", label: "" };
+        },
+        visibilityToggleInstanceHttpShare: function (instanceId, scope, checked) {
+          var inst = this.visibilityInstanceById(instanceId);
+          if (!inst) return Promise.resolve();
+          if (checked) {
+            var reason = this.visibilityShareOpenReason(inst, scope);
+            if (reason) {
+              mapSet(this.visibility.instancePrivateError, instanceId, reason);
+              this.visibilityFocusError(
+                "instance-private:" + instanceId,
+                '[data-instance-section="private"] [data-http-share="' + scope + '"]'
+              );
+              return Promise.resolve();
+            }
+          }
+          invalidateRead(this.visibility, "private:" + instanceId);
+          var list = this.visibilityHttpShareList(instanceId).filter(function (item) {
+            return item !== scope;
+          });
+          if (checked) list.push(scope);
+          list.sort();
+          mapSet(this.visibility.instanceHttpShare, instanceId, list);
+          mapSet(this.visibility.instancePrivatePreview, instanceId, null);
+          mapSet(this.visibility.instancePrivateError, instanceId, "");
+          this.visibility.shareManual = { show: false, url: "", label: "" };
+          // P07.01：勾选/取消 HTTP 分享自动只读预览；确认按钮仍须显式提交。
+          if (!this.visibilityActionsBlocked()) {
+            return this.visibilityPreviewInstancePrivate(instanceId);
+          }
+          return Promise.resolve();
+        },
+        visibilityPrivateDraftIsClosingOnly: function (inst) {
+          if (!inst) return false;
+          var currentPrivate = (inst.authorized && Array.isArray(inst.authorized.private))
+            ? inst.authorized.private.slice().sort() : [];
+          var currentShare = (inst.authorized && Array.isArray(inst.authorized.httpShareScopes))
+            ? inst.authorized.httpShareScopes.slice().sort() : [];
+          var draftPrivate = this.visibilityPrivateList(inst.instanceId).slice().sort();
+          var draftShare = this.visibilityHttpShareList(inst.instanceId).slice().sort();
+          var changed = !sameStringList(draftPrivate, currentPrivate) ||
+            !sameStringList(draftShare, currentShare);
+          // 授权未变但仍有未授权残留监听：清理属于关闭类操作。
+          if (!changed) return this.visibilityHasShareResidual(inst);
+          var adds = draftPrivate.some(function (s) { return currentPrivate.indexOf(s) < 0; }) ||
+            draftShare.some(function (s) { return currentShare.indexOf(s) < 0; });
+          return !adds;
+        },
+        visibilityPreviewIsClosingOnly: function (preview) {
+          if (!preview) return false;
+          if (!preview.changed) return false;
+          if (Array.isArray(preview.added) && preview.added.length > 0) return false;
+          var removed = Array.isArray(preview.removed) ? preview.removed : [];
+          if (removed.some(function (item) {
+            return item && (item.kind === "http_share" || item.kind === "private" || item.kind === "lan_network");
+          })) return true;
+          var current = preview.current_http_share_scopes || [];
+          var target = preview.target_http_share_scopes !== undefined
+            ? preview.target_http_share_scopes
+            : (preview.target_policy && preview.target_policy.httpShareScopes);
+          if (Array.isArray(current) && Array.isArray(target)) {
+            return target.every(function (scope) { return current.indexOf(scope) >= 0; }) &&
+              (target.length < current.length ||
+                (preview.effectiveMismatch === true || (preview.repair_actions || []).length > 0));
+          }
+          return false;
+        },
+        visibilityPrivatePreviewDisabled: function (inst) {
+          if (!inst || this.visibility.instancePrivateSubmitting[inst.instanceId] ||
+              this.visibilityActionsBlocked()) return true;
+          if (!this.visibilityGatewayRestricted()) return false;
+          // 网关受限时仅允许“关闭已有入口”的预览，禁止新开或扩大范围。
+          return !this.visibilityPrivateDraftIsClosingOnly(inst);
+        },
+        visibilityPrivateApplyDisabled: function (inst) {
+          if (!inst) return true;
+          var preview = mapGet(this.visibility.instancePrivatePreview, inst.instanceId);
+          if (!preview || preview.blocked || preview.changed === false) return true;
+          if (this.visibility.instancePrivateSubmitting[inst.instanceId] ||
+              this.visibilityActionsBlocked()) return true;
+          if (this.visibilityGatewayRestricted() && !this.visibilityPreviewIsClosingOnly(preview)) {
+            return true;
+          }
+          return false;
+        },
+        visibilityDismissManualCopy: function () {
+          this.visibility.shareManual = { show: false, url: "", label: "" };
+        },
+        visibilityMigrationLinks: function () {
+          var mig = this.visibility.diagnostics && this.visibility.diagnostics.migration;
+          var links = (mig && Array.isArray(mig.links)) ? mig.links : [];
+          return links.filter(function (link) {
+            return link && (link.oldUrl || link.newUrl || link.status !== "retain");
+          });
+        },
+        visibilityConflictReasonText: function (reasons) {
+          var labels = {
+            system_in_use: "系统已占用",
+            system_unknown: "系统占用未知",
+          };
+          return (Array.isArray(reasons) ? reasons : []).map(function (reason) {
+            return labels[reason] || String(reason || "");
+          }).filter(function (text) { return !!text; }).join("、");
+        },
+        visibilityCapacityText: function () {
+          var cap = this.visibility.diagnostics && this.visibility.diagnostics.capacity;
+          if (!cap) return "";
+          var occ = cap.occupancy || {};
+          var systemInUse = (occ.systemInUse || cap.systemInUse || []);
+          var systemUnknown = (occ.systemUnknown || cap.systemUnknown || []);
+          var parts = [
+            "端口池 " + (cap.start || 0) + "-" + (cap.end || 0) + "（总数 " + (cap.total || 0) + "）",
+            "已登记 " + (cap.allocated || 0),
+            "账面余量 " + (cap.bookedFree !== undefined && cap.bookedFree !== null ? cap.bookedFree : cap.free || 0),
+            "可绑定 " + (cap.bindable !== undefined && cap.bindable !== null ? cap.bindable : "待探测"),
+          ];
+          if (cap.probeEnabled) {
+            parts.push("系统已占用 " + systemInUse.length);
+            parts.push("系统未知 " + systemUnknown.length);
+          } else {
+            parts.push("系统端口未探测");
+          }
+          if (cap.reservedLedgerError) parts.push("保留账本错误：" + cap.reservedLedgerError);
+          return parts.join("；");
+        },
+        visibilityCloseShareDraft: function (instanceId, scope) {
+          invalidateRead(this.visibility, "private:" + instanceId);
+          var list = this.visibilityHttpShareList(instanceId).filter(function (item) {
+            return item !== scope;
+          });
+          mapSet(this.visibility.instanceHttpShare, instanceId, list);
+          mapSet(this.visibility.instancePrivatePreview, instanceId, null);
+          mapSet(this.visibility.instancePrivateError, instanceId, "");
+          this.visibility.shareManual = { show: false, url: "", label: "" };
+          if (!this.visibilityActionsBlocked()) {
+            return this.visibilityPreviewInstancePrivate(instanceId);
+          }
+          return Promise.resolve();
+        },
+        visibilitySharePreviewRemoved: function (preview) {
+          if (!preview || !Array.isArray(preview.removed)) return [];
+          return preview.removed.filter(function (item) {
+            return item && item.kind === "http_share";
+          });
+        },
+        visibilitySharePreviewAdded: function (preview) {
+          if (!preview || !Array.isArray(preview.added)) return [];
+          return preview.added.filter(function (item) {
+            return item && item.kind === "http_share";
+          });
+        },
+        visibilityPreviewCopyScopes: function (instanceId) {
+          var preview = mapGet(this.visibility.instancePrivatePreview, instanceId);
+          if (!preview || preview.blocked || preview.changed === false) return [];
+          var candidates = [];
+          this.visibilitySharePreviewAdded(preview).forEach(function (item) {
+            if (item && item.scope && candidates.indexOf(item.scope) < 0) candidates.push(item.scope);
+          });
+          var reportedAdded = Array.isArray(preview.http_share_added) ? preview.http_share_added : [];
+          reportedAdded.forEach(function (scope) {
+            if (scope && candidates.indexOf(scope) < 0) candidates.push(scope);
+          });
+          var draft = this.visibilityHttpShareList(instanceId);
+          return candidates.filter(function (scope) { return draft.indexOf(scope) >= 0; });
+        },
+        visibilityShareRemovedText: function (removed) {
+          if (!Array.isArray(removed) || !removed.length) return "";
+          return removed.map(function (item) {
+            if (!item || item.kind !== "http_share") return "";
+            var scope = LWA.httpShareScopeLabel(item.scope || "");
+            var where = "";
+            if (item.listen_host && item.listen_port) {
+              var host = String(item.listen_host);
+              if (host.indexOf(":") >= 0 && host.charAt(0) !== "[") host = "[" + host + "]";
+              where = " http://" + host + ":" + item.listen_port;
+              if (item.alias) where += "/" + item.alias + "/";
+            }
+            return scope + where;
+          }).filter(function (text) { return !!text; }).join("、");
         },
         visibilityInstanceLanNetworksBody: function (instanceId) {
           if (!hasOwn(this.visibility.instanceLanNetworks, instanceId)) return undefined;
@@ -2233,6 +2776,9 @@
         },
         visibilityPrivateBody: function (instanceId) {
           var body = { "private": this.visibilityPrivateList(instanceId) };
+          if (this.visibilityHttpShareSupported()) {
+            body.httpShareScopes = this.visibilityHttpShareList(instanceId);
+          }
           var lan = this.visibilityInstanceLanNetworksBody(instanceId);
           if (lan !== undefined) body.lanNetworks = lan;
           var rev = this.visibilityInstanceRevision(instanceId);
@@ -2242,6 +2788,7 @@
         visibilityCancelInstancePrivate: function (instanceId) {
           invalidateRead(this.visibility, "private:" + instanceId);
           mapDelete(this.visibility.instancePrivate, instanceId);
+          mapDelete(this.visibility.instanceHttpShare, instanceId);
           var inst = this.visibilityInstanceById(instanceId);
           if (inst && Array.isArray(inst.lanNetworks)) {
             mapSet(this.visibility.instanceLanNetworks, instanceId, inst.lanNetworks.join(", "));
@@ -2250,6 +2797,7 @@
           }
           mapSet(this.visibility.instancePrivatePreview, instanceId, null);
           mapSet(this.visibility.instancePrivateError, instanceId, "");
+          this.visibility.shareManual = { show: false, url: "", label: "" };
         },
         visibilityParseNetworks: function () {
           return parseNetworkText(this.visibility.management.networksText);
@@ -2793,8 +3341,12 @@
           var body = this.visibilityPrivateBody(instanceId);
           var requestSnapshot = JSON.stringify({
             "private": body["private"],
+            httpShareScopes: body.httpShareScopes === undefined ? null : body.httpShareScopes,
             lanNetworks: body.lanNetworks,
           });
+          var sessionSeq = this.visibility.dialogSeq || 0;
+          var instAtStart = this.visibilityInstanceById(instanceId);
+          var identityAtStart = instAtStart && instAtStart.instanceIdentity || null;
           mapSet(this.visibility.instancePrivatePreview, instanceId, null);
           var isCurrent = beginRead(this.visibility, "private:" + instanceId);
           return apiFetch(this, "/api/visibility/instances/" + encodeURIComponent(instanceId) + "/preview", {
@@ -2802,6 +3354,11 @@
             body: JSON.stringify(body),
           }).then(function (data) {
             if (!isCurrent()) return;
+            if ((self.visibility.dialogSeq || 0) !== sessionSeq) return;
+            if (identityAtStart) {
+              var currentInst = self.visibilityInstanceById(instanceId);
+              if (!currentInst || currentInst.instanceIdentity !== identityAtStart) return;
+            }
             var check = validatePreviewResponse(data, "实例私网预览", { requireArrays: true });
             if (!check.ok) {
               mapSet(self.visibility.instancePrivatePreview, instanceId, null);
@@ -2816,9 +3373,12 @@
             clearContractError(self);
             mapSet(self.visibility.instancePrivatePreview, instanceId, Object.assign({}, check.preview, {
               _requestBodyJson: requestSnapshot,
+              _sessionSeq: sessionSeq,
+              _instanceIdentity: identityAtStart,
             }));
           }).catch(function (e) {
             if (!isCurrent()) return;
+            if ((self.visibility.dialogSeq || 0) !== sessionSeq) return;
             mapSet(self.visibility.instancePrivateError, instanceId, writeErrorText(e, "实例私网预览"));
             if (e && e.status === 409) {
               mapSet(self.visibility.instancePrivatePreview, instanceId, null);
@@ -2830,7 +3390,7 @@
             );
           });
         },
-        visibilityApplyInstancePrivate: function (instanceId) {
+        visibilityApplyInstancePrivate: function (instanceId, copyScope) {
           var self = this;
           var preview = mapGet(this.visibility.instancePrivatePreview, instanceId);
           if (!preview || mapGet(this.visibility.instancePrivateSubmitting, instanceId)) return Promise.resolve();
@@ -2864,13 +3424,19 @@
           }
           var body = this.visibilityPrivateBody(instanceId);
           var targetPrivate = preview.target_policy && preview.target_policy["private"];
+          var targetHttpShare = preview.target_http_share_scopes !== undefined
+            ? preview.target_http_share_scopes
+            : (preview.target_policy && preview.target_policy.httpShareScopes);
           var currentPrivateSnapshot = JSON.stringify({
             "private": body["private"],
+            httpShareScopes: body.httpShareScopes === undefined ? null : body.httpShareScopes,
             lanNetworks: body.lanNetworks,
           });
           var privateChanged = preview._requestBodyJson !== undefined
             ? currentPrivateSnapshot !== preview._requestBodyJson
-            : !!(targetPrivate && !sameStringList(body["private"], targetPrivate));
+            : !!(targetPrivate && !sameStringList(body["private"], targetPrivate)) ||
+              !!(Array.isArray(targetHttpShare) && body.httpShareScopes !== undefined &&
+                !sameStringList(body.httpShareScopes, targetHttpShare));
           if (privateChanged) {
             mapSet(this.visibility.instancePrivatePreview, instanceId, null);
             mapSet(this.visibility.instancePrivateError, instanceId, "表单已变更，请重新预览后再确认");
@@ -2886,6 +3452,9 @@
             mapSet(this.visibility.instancePrivateError, instanceId, "私网预览缺少确认摘要，请重新预览");
             return Promise.resolve();
           }
+          var sessionSeq = preview._sessionSeq !== undefined
+            ? preview._sessionSeq : (this.visibility.dialogSeq || 0);
+          var activeSession = (this.visibility.dialogSeq || 0) === sessionSeq;
           body.previewDigest = digest;
           body.confirmed = true;
           body.operationId = preview._operationId || newOperationId("priv");
@@ -2899,14 +3468,23 @@
             validateOkResponse(data, "实例私网更新");
             mapSet(self.visibility.instancePrivateSubmitting, instanceId, false);
             mapSet(self.visibility.instancePrivatePreview, instanceId, null);
-            mapDelete(self.visibility.instancePrivate, instanceId);
-            mapDelete(self.visibility.instanceLanNetworks, instanceId);
+            if (activeSession && (self.visibility.dialogSeq || 0) === sessionSeq) {
+              mapDelete(self.visibility.instancePrivate, instanceId);
+              mapDelete(self.visibility.instanceHttpShare, instanceId);
+              mapDelete(self.visibility.instanceLanNetworks, instanceId);
+              self.visibility.shareManual = { show: false, url: "", label: "" };
+            }
             if (data && data.changed === false) {
               self.toast("实例 " + instanceId + " 私网范围未变化，未修改授权", "success");
             } else {
-              self.toast("实例 " + instanceId + " 私网范围已更新；地址切换未改授权", "success");
+              self.toast("实例 " + instanceId + " 私网范围已更新（含 HTTP 分享）；地址切换未改授权", "success");
             }
             self.visibilityInvalidateInstanceDerived(instanceId);
+            if (copyScope) {
+              return Promise.resolve(self.visibilityAfterWrite()).then(function () {
+                self.visibilityCopyShareUrl(instanceId, copyScope);
+              });
+            }
             self.visibilityAfterWrite();
           }).catch(function (e) {
             self.visibilityCheckInterruptedWrite(e);
@@ -3189,6 +3767,116 @@
           } else {
             self.toast("回环回源地址：" + origin, "success");
           }
+        },
+        visibilityCopyRawText: function (text, successMessage, label) {
+          var self = this;
+          var value = String(text || "");
+          if (!value) return;
+          var nav = (typeof navigator !== "undefined" && navigator) || null;
+          var showManual = function () {
+            self.visibility.shareManual = {
+              show: true,
+              url: value,
+              label: label || "链接",
+            };
+            self.toast("复制失败，请手动选择复制：" + value, "error");
+          };
+          if (nav && nav.clipboard && typeof nav.clipboard.writeText === "function") {
+            try {
+              return Promise.resolve(nav.clipboard.writeText(value)).then(function () {
+                self.visibility.shareManual = { show: false, url: "", label: "" };
+                self.toast(successMessage || "已复制", "success");
+              }).catch(showManual);
+            } catch (_) {
+              showManual();
+              return Promise.resolve();
+            }
+          }
+          showManual();
+          return Promise.resolve();
+        },
+        visibilityCopyShareUrl: function (instanceId, scope) {
+          var v = this.visibility || {};
+          if (!v.snapshot || v.stale || v.apiVersionError || v.apiContractError || v.refreshingDrafts) {
+            this.toast("HTTP 分享链接待核实，暂不可复制", "error");
+            return;
+          }
+          var inst = this.visibilityInstanceById(instanceId);
+          var info = LWA.httpShareInfo(inst, scope);
+          if (!inst || !info.verified || !info.url) {
+            mapSet(this.visibility.instancePrivateError, instanceId,
+              "HTTP 分享链接尚未核实，暂不可复制");
+            this.toast("HTTP 分享链接尚未核实，不可复制", "error");
+            return;
+          }
+          return this.visibilityCopyRawText(
+            info.url,
+            "已复制 " + info.label + " 分享链接（明文）",
+            info.label + " 明文分享"
+          );
+        },
+        visibilityCopyDetailUrl: function (url, label) {
+          var value = String(url || "");
+          if (!/^https?:\/\//i.test(value)) return;
+          return this.visibilityCopyRawText(value, "已复制" + (label || "访问地址"), label || "访问地址");
+        },
+        visibilityOpenCloseShare: function (instanceId, scope, opener) {
+          if (this.visibilityWritePending()) return;
+          this.openVisibilityDialog("private", instanceId, opener);
+          if (
+            this.visibilityDialog &&
+            this.visibilityDialog.kind === "private" &&
+            this.visibilityDialog.id === instanceId
+          ) {
+            return this.visibilityCloseShareDraft(instanceId, scope);
+          }
+          return Promise.resolve();
+        },
+        visibilityOpenShareRisk: function (instanceId, scope) {
+          if (this.visibilityWritePending()) return;
+          var self = this;
+          var opener = { op: "network-private", id: instanceId };
+          if (this.visibilityDialog) {
+            var prev = this.visibilityDialog;
+            this.clearVisibilityDialogDrafts(prev);
+            this.visibilityDialog = null;
+          }
+          this.$nextTick(function () {
+            if (self.visibilityDialog) return;
+            self.openVisibilityDialog("private", instanceId, opener);
+            if (
+              scope &&
+              self.visibilityDialog &&
+              self.visibilityDialog.kind === "private" &&
+              self.visibilityDialog.id === instanceId
+            ) {
+              self.visibilityCloseShareDraft(instanceId, scope);
+            }
+          });
+        },
+        visibilityLoadDiagnostics: function () {
+          var self = this;
+          var d = this.visibility.diagnostics;
+          if (d.loading) return Promise.resolve();
+          d.loading = true;
+          d.error = "";
+          var errors = [];
+          var capTask = apiFetch(this, "/api/port-pool?probe=1").then(function (data) {
+            d.capacity = (data && data.portPool) || data || null;
+          }).catch(function (e) {
+            d.capacity = null;
+            errors.push("端口容量加载失败：" + ((e && e.message) || "未知错误"));
+          });
+          var migTask = apiFetch(this, "/api/visibility/port-migration").then(function (data) {
+            d.migration = data || null;
+          }).catch(function (e) {
+            d.migration = null;
+            errors.push("迁移预览加载失败：" + ((e && e.message) || "未知错误"));
+          });
+          return Promise.all([capTask, migTask]).then(function () {
+            d.loading = false;
+            d.error = errors.join("；");
+          });
         },
         visibilityCancelRevoke: function (instanceId) {
           invalidateRead(this.visibility, "revoke:" + instanceId);
@@ -3677,15 +4365,25 @@
           var conflict = false;
           if (listed && Array.isArray(listed.visibilityPrivateScopes) &&
               Array.isArray(inst.visibilityPrivateScopes)) {
+            var listedShare = listed.visibilityHttpShare || {};
+            var detailShare = inst.visibilityHttpShare || {};
             var listedKey = JSON.stringify([
               listed.visibilityPrivateScopes.slice().sort(),
               (listed.visibilityPrivateUrls || {}).lan || "",
               (listed.visibilityPrivateUrls || {}).tailscale || "",
+              listedShare.status || "",
+              (listedShare.entries || []).map(function (e) {
+                return [e.scope, e.verified, e.url];
+              }),
             ]);
             var detailKey = JSON.stringify([
               inst.visibilityPrivateScopes.slice().sort(),
               (inst.visibilityPrivateUrls || {}).lan || "",
               (inst.visibilityPrivateUrls || {}).tailscale || "",
+              detailShare.status || "",
+              (detailShare.entries || []).map(function (e) {
+                return [e.scope, e.verified, e.url];
+              }),
             ]);
             conflict = listedKey !== detailKey;
           }
@@ -3969,6 +4667,16 @@
             var id = btn.getAttribute("data-id");
             if (op === "network-private" || op === "network-public" || op === "network-revoke") {
               this.openVisibilityDialog(op.slice("network-".length), id, btn);
+              return;
+            }
+            if (op === "network-copy-http") {
+              e.preventDefault();
+              this.visibilityCopyShareUrl(id, btn.getAttribute("data-scope") || "lan");
+              return;
+            }
+            if (op === "network-close-http") {
+              e.preventDefault();
+              this.visibilityOpenCloseShare(id, btn.getAttribute("data-scope") || "lan", btn);
               return;
             }
             if (op === "logs") { this.openLogs(id); return; }
@@ -4379,6 +5087,15 @@
 
         // S3-01：详情抽屉里的「回滚」按钮（v-html 注入，走事件委托）
         onDrawerClick: function (e) {
+          var copyBtn = e.target.closest ? e.target.closest("[data-copy-url]") : null;
+          if (copyBtn) {
+            e.preventDefault();
+            this.visibilityCopyDetailUrl(
+              copyBtn.getAttribute("data-copy-url"),
+              copyBtn.getAttribute("data-copy-label") || "访问地址"
+            );
+            return;
+          }
           var btn = e.target.closest ? e.target.closest("[data-rollback-build]") : null;
           if (!btn) return;
           e.preventDefault();
@@ -4956,13 +5673,14 @@
     // 实例列表
     '<main class="main">',
     '<template v-if="!visibilityDialog">',
-    '  <div class="capability-banner" v-if="visibility.snapshot && visibility.snapshot.gateway && (visibility.snapshot.gateway.restricted || visibility.snapshot.gateway.blocked)" role="status" data-overall="degraded" data-gateway-banner>{{ visibilityGatewayText() }}</div>',
+    '  <div class="capability-banner" v-if="visibility.snapshot && visibility.snapshot.gateway && (visibility.snapshot.gateway.restricted || visibility.snapshot.gateway.blocked || (visibilityGatewayState() !== \'running\' && visibilityGatewayState() !== \'unknown\'))" role="status" data-overall="degraded" data-gateway-banner :data-gateway-state="visibilityGatewayState()">{{ visibilityGatewayText() }}</div>',
     '  <div class="capability-banner" v-if="visibilityIsLegacy()" role="status" data-legacy-banner>当前是旧工作区（未启用可见范围新模型），不提供可编辑配置。请先运行 <code>lwa workspace visibility-migrate-preview</code> 预览迁移，再执行 <code>lwa workspace visibility-migrate-apply</code> 切换。</div>',
     `  <div class="capability-banner" role="alert" v-if="visibility.stale || visibility.apiVersionError || visibility.apiContractError">{{ visibilityBlockMessage() }} <button type="button" class="btn btn-sm" @click="openVisibilityDialog('workspace')">查看网络设置</button></div>`,
     `  <div class="capability-banner" role="alert" v-if="visibilityRiskSummary.hasRisk">`,
     '    <strong v-if="visibilityRiskSummary.publicInstances.length" class="visibility-public-risk">可能仍公开：{{ visibilityRiskSummary.publicIds.join("、") }}</strong>',
     '    <span v-if="visibilityRiskSummary.reviewCount">待复核实例 {{ visibilityRiskSummary.reviewCount }} 个</span>',
     '    <span v-if="visibilityRiskSummary.blockReuse">网关需要恢复</span>',
+    '    <strong v-if="visibilityRiskSummary.shareRiskCount" class="visibility-public-risk">HTTP 分享风险：{{ visibilityRiskSummary.shareRiskIds.join("、") }}</strong>',
     `    <button type="button" class="btn btn-sm" data-open-risks @click="openVisibilityRisks($event)">查看风险与恢复</button>`,
     '  </div>',
     '</template>',
@@ -4979,8 +5697,12 @@
     '  <p class="remove-dialog-error" role="alert" aria-live="polite" tabindex="-1" data-vis-error="api-version" v-if="visibility.apiVersionError">{{ visibility.apiVersionError }}</p>',
     '  <p class="remove-dialog-error" role="alert" aria-live="polite" tabindex="-1" data-vis-error="api-contract" v-if="visibility.apiContractError">{{ visibility.apiContractError }}</p>',
     '  <p class="capability-banner" role="alert" data-vis-stale v-if="visibility.stale">可见范围状态已过期或加载失败：请先点击“刷新状态”重新核实；当前预览与写操作已禁用。</p>',
-    '  <div class="capability-banner" v-if="visibility.snapshot && visibility.snapshot.gateway && (visibility.snapshot.gateway.restricted || visibility.snapshot.gateway.blocked)" role="status" data-overall="degraded" data-gateway-banner>{{ visibilityGatewayText() }}</div>',
-    '  <p class="detail-hint" v-if="visibility.snapshot && !visibilityGatewayRestricted()" data-gateway-status>{{ visibilityGatewayText() }}</p>',
+    '  <div class="visibility-manual-copy" v-if="visibility.shareManual.show" data-manual-copy role="alert">',
+    '    <label>{{ visibility.shareManual.label || "链接" }} 复制失败，请手动选择复制：<input type="text" readonly :value="visibility.shareManual.url" @focus="$event.target.select()" aria-label="手动复制地址" /></label>',
+    '    <button class="btn btn-sm btn-ghost" type="button" @click="visibilityDismissManualCopy">关闭提示</button>',
+    '  </div>',
+    '  <div class="capability-banner" v-if="visibility.snapshot && visibility.snapshot.gateway && (visibility.snapshot.gateway.restricted || visibility.snapshot.gateway.blocked)" role="status" data-overall="degraded" data-gateway-banner :data-gateway-state="visibilityGatewayState()">{{ visibilityGatewayText() }}</div>',
+    '  <p class="detail-hint" v-if="visibility.snapshot && !visibilityGatewayRestricted()" data-gateway-status :data-gateway-state="visibilityGatewayState()">{{ visibilityGatewayText() }}</p>',
     '  <ul class="detail-hint" v-if="visibilityGatewaySteps().length" aria-label="网关补装或切换指引"><li v-for="s in visibilityGatewaySteps()" :key="s">{{ s }}</li></ul>',
     '  <div class="capability-banner" v-if="visibilityIsLegacy()" role="status" data-legacy-banner>当前是旧工作区（未启用可见范围新模型），不提供可编辑配置。请先运行 <code>lwa workspace visibility-migrate-preview</code> 预览迁移，再执行 <code>lwa workspace visibility-migrate-apply</code> 切换。</div>',
     `  <template v-if="visibilityDialog.kind === 'workspace' && visibility.snapshot && !visibilityIsLegacy()">`,
@@ -5045,6 +5767,23 @@
     '    <p class="path-alias-error" role="alert" aria-live="polite" tabindex="-1" id="vis-outlet-error" data-vis-error="outlet" v-if="visibility.outletError">{{ visibility.outletError }}</p>',
     '    <p class="detail-hint">只检查自身网关能力；不检测、不登记任何上层代理/域名/凭据。空出口不公开应用，重新启用不复活旧授权。</p>',
     '  </fieldset>',
+    '  <fieldset class="visibility-fieldset" data-section="diagnostics"><legend>4. 端口池容量、迁移对照与风险恢复</legend>',
+    `    <button class="btn btn-sm" type="button" :disabled="visibility.diagnostics.loading" @click="visibilityLoadDiagnostics">{{ visibility.diagnostics.loading ? "加载中…" : "刷新容量与迁移预览" }}</button>`,
+    `    <button class="btn btn-sm" type="button" data-open-risks-from-diagnostics @click="openVisibilityRisks($event)">前往风险与恢复</button>`,
+    `    <p class="path-alias-error" role="alert" v-if="visibility.diagnostics.error" data-diagnostics-error>{{ visibility.diagnostics.error }}</p>`,
+    `    <p class="visibility-public-risk" role="alert" v-if="visibility.snapshot && visibility.snapshot.migrationRecovery && visibility.snapshot.migrationRecovery.message" data-migration-recovery>{{ visibility.snapshot.migrationRecovery.message }}<span v-if="visibility.snapshot.migrationRecovery.hint">；{{ visibility.snapshot.migrationRecovery.hint }}</span></p>`,
+    `    <div class="visibility-preview" v-if="visibility.diagnostics.capacity" data-port-capacity>`,
+    `      <p>{{ visibilityCapacityText() }}</p>`,
+    `      <ul v-if="(visibility.diagnostics.capacity.conflicts || []).length" data-port-conflicts><li v-for="c in visibility.diagnostics.capacity.conflicts" :key="'conflict-' + c.port">端口 {{ c.port }}：{{ visibilityConflictReasonText(c.reasons) }}<span v-if="c.instanceId">（实例 {{ c.instanceId }}）</span></li></ul>`,
+    `    </div>`,
+    `    <div class="visibility-preview" v-if="visibility.diagnostics.migration" data-port-migration>`,
+    `      <p>迁移预览（只读）· 模型 {{ visibility.diagnostics.migration.model || "未知" }} · 摘要 <code>{{ visibility.diagnostics.migration.digest || "无" }}</code></p>`,
+    `      <p v-if="visibility.diagnostics.migration.capacity">目标池 {{ visibility.diagnostics.migration.capacity.targetPoolStart }}-{{ visibility.diagnostics.migration.capacity.targetPoolEnd }}：总数 {{ visibility.diagnostics.migration.capacity.total }}，规划占用 {{ visibility.diagnostics.migration.capacity.occupiedAfterPlan }}，需换号 {{ visibility.diagnostics.migration.capacity.renumberNeeded }}，剩余 {{ visibility.diagnostics.migration.capacity.remainingFree }}（{{ visibility.diagnostics.migration.capacity.sufficient ? "容量足够" : "容量不足" }}）</p>`,
+    `      <p v-if="(visibility.diagnostics.migration.blockers || []).length" class="visibility-public-risk" data-migration-blockers>冲突/阻断：{{ visibility.diagnostics.migration.blockers.join("；") }}</p>`,
+    `      <ul v-if="visibilityMigrationLinks().length" data-migration-links><li v-for="(link, idx) in visibilityMigrationLinks()" :key="'mig-link-' + idx">{{ link.scope }}/{{ link.protocol }}：{{ link.oldUrl || "无" }} → {{ link.newUrl || "关闭/需重新确认" }} [{{ link.status }}]<span v-if="link.note">（{{ link.note }}）</span></li></ul>`,
+    `      <ul v-if="(visibility.diagnostics.migration.warnings || []).length" data-migration-warnings><li v-for="(w, idx) in visibility.diagnostics.migration.warnings" :key="'mig-warn-' + idx">提示：{{ w }}</li></ul>`,
+    `    </div>`,
+    '  </fieldset>',
     '  <details class="visibility-support" ref="visibilitySupport">',
     '    <summary>风险、复核与恢复 · 待释放资源 {{ visibilityReservationsList().length }}</summary>',
     `  <fieldset class="visibility-fieldset" data-section="support"><legend>风险与恢复</legend>`,
@@ -5057,6 +5796,10 @@
     `    <div class="visibility-support-row" v-if="visibilityWritablePublicRisks.length" data-support-public-risks>`,
     `      <p><strong>公网残留/未核实风险实例（{{ visibilityWritablePublicRisks.length }}）</strong></p>`,
     `      <ul><li v-for="inst in visibilityWritablePublicRisks" :key="'pubrisk-' + inst.instanceId" :data-support-public-risk="inst.instanceId"><strong>{{ inst.instanceId }}</strong> <span class="cell-muted">{{ inst.statusLabel || inst.status || "状态未知" }}</span>；{{ (inst.authorized && inst.authorized.public) ? "仍持有公网绑定（可在实例行撤回公网或停用出口）" : "公网授权已撤销，旧监听清理尚未核实（无需重复撤回配置，请核实旧监听关闭并结合下方受保护恢复/保留释放处理）" }}<span v-if="inst.reason">；{{ inst.reason }}</span><span class="visibility-public-risk">（可能仍公开）</span></li></ul>`,
+    `    </div>`,
+    `    <div class="visibility-support-row" v-if="visibilityHttpShareRisks.length" data-support-http-risks>`,
+    `      <p><strong>HTTP 分享待核实/残留风险（{{ visibilityHttpShareRisks.length }}）</strong></p>`,
+    `      <ul><li v-for="item in visibilityHttpShareRisks" :key="'share-risk-' + item.key" :data-support-http-risk="item.key"><strong>{{ item.instanceId }}</strong> · {{ item.label }} · 状态 {{ item.status }}<span v-if="item.risk">；{{ item.risk }}</span>；未核实链接不可复制 <button class="btn btn-sm" type="button" :data-open-share-risk="item.key" :disabled="visibilityActionsBlocked()" @click="visibilityOpenShareRisk(item.instanceId, item.scope)">{{ item.scope ? '打开私网设置处理' : '打开私网设置核对' }}</button></li></ul>`,
     `    </div>`,
     `    <div class="visibility-support-row" data-support-operator-row>`,
     `      <label>操作人/复核人 <input type="text" v-model="visibility.support.operator" data-support-operator :disabled="visibilityActionsBlocked()" aria-label="操作人或复核人" :aria-invalid="!!visibility.support.error" aria-describedby="vis-support-error" placeholder="必填：执行复核/恢复/释放的操作人" /></label>`,
@@ -5090,23 +5833,43 @@
     '  <template v-else-if="visibilityEditorTargets.length">',
     '  <template v-for="inst in visibilityEditorTargets" :key="inst.instanceIdentity || inst.instanceId">',
     '  <fieldset class="visibility-fieldset" data-section="instance-private" v-if="visibilityDialog.kind === \'private\'"><legend>允许访问的私网</legend>',
-    '    <p class="detail-hint">可多选。取消全部勾选后仅保留本机访问和已有的公网授权。</p>',
+    '    <p class="detail-hint">可多选。取消全部勾选后仅保留本机访问和已有的公网授权。HTTPS 主入口继续有效，HTTP 分享仅用于非敏感演示。</p>',
     '    <div class="visibility-instance-row" :data-instance-id="inst.instanceId" data-instance-section="private">',
     '      <div><span class="cell-muted" data-private-source>{{ visibilityInstanceSourceText(inst) }}</span>；已授权私网：{{ ((inst.authorized && inst.authorized["private"]) || []).join(", ") || "无" }}；可用别名：{{ (inst.availableAliases || []).join(", ") || "无" }}</div>',
     '      <div class="detail-hint" v-if="inst.noRouteReason && !(inst.addressWarnings || []).length">无路由原因：{{ inst.noRouteReason }}</div>',
     '      <label><input type="checkbox" :checked="hasVisibilityPrivate(inst.instanceId, \'lan\')" :disabled="visibilityGatewayRestricted() || visibilityActionsBlocked()" :aria-invalid="!!visibility.instancePrivateError[inst.instanceId]" :aria-describedby="\'vis-private-error-\' + inst.instanceId" @change="visibilityToggleInstancePrivate(inst.instanceId, \'lan\', $event.target.checked)" /> LAN</label>',
     '      <label><input type="checkbox" :checked="hasVisibilityPrivate(inst.instanceId, \'tailscale\')" :disabled="visibilityGatewayRestricted() || visibilityActionsBlocked()" :aria-invalid="!!visibility.instancePrivateError[inst.instanceId]" :aria-describedby="\'vis-private-error-\' + inst.instanceId" @change="visibilityToggleInstancePrivate(inst.instanceId, \'tailscale\', $event.target.checked)" /> Tailscale</label>',
+    `      <label class="visibility-http-share-label"><input type="checkbox" :data-http-share="'lan'" :checked="hasVisibilityHttpShare(inst.instanceId, 'lan')" :disabled="!visibilityShareScopeEnabled(inst, 'lan')" @change="visibilityToggleInstanceHttpShare(inst.instanceId, 'lan', $event.target.checked)" /> 局域网额外开启 HTTP 分享</label>`,
+    `      <label class="visibility-http-share-label"><input type="checkbox" :data-http-share="'tailscale'" :checked="hasVisibilityHttpShare(inst.instanceId, 'tailscale')" :disabled="!visibilityShareScopeEnabled(inst, 'tailscale')" @change="visibilityToggleInstanceHttpShare(inst.instanceId, 'tailscale', $event.target.checked)" /> Tailscale 额外开启 HTTP 分享</label>`,
+    `      <p class="detail-hint" v-if="visibilityShareScopeHint(inst, 'lan')" data-http-share-hint="lan">LAN HTTP：{{ visibilityShareScopeHint(inst, 'lan') }}</p>`,
+    `      <p class="detail-hint" v-if="visibilityShareScopeHint(inst, 'tailscale')" data-http-share-hint="tailscale">Tailscale HTTP：{{ visibilityShareScopeHint(inst, 'tailscale') }}</p>`,
+    `      <p class="detail-hint" v-if="!visibilityHttpShareSupported()" data-http-share-unsupported>当前版本不支持 HTTP 分享；已开启的分享仍可关闭或进入风险恢复。</p>`,
     '      <button type="button" class="btn btn-sm" :disabled="visibilityGatewayRestricted() || visibilityActionsBlocked()" @click="visibilityUseDefaults(inst.instanceId)">使用工作区默认值</button>',
     '      <span class="cell-muted">默认：{{ visibility.snapshot.applicationDefault.private.join(", ") || "仅本机" }}</span>',
     '      <label class="visibility-networks">实例 LAN 网段 <input type="text" v-model="visibility.instanceLanNetworks[inst.instanceId]" @input="visibilityInstancePrivateChanged(inst.instanceId)" :disabled="visibilityGatewayRestricted() || visibilityActionsBlocked()" placeholder="留空表示不使用 LAN 网段（显式清空）；逗号分隔 CIDR" :aria-label="\'实例 \' + inst.instanceId + \' 实例 LAN 网段\'" :aria-invalid="!!visibility.instancePrivateError[inst.instanceId]" :aria-describedby="\'vis-private-error-\' + inst.instanceId" /></label>',
-    '      <button class="btn btn-sm" type="button" :disabled="visibility.instancePrivateSubmitting[inst.instanceId] || visibilityGatewayRestricted() || visibilityActionsBlocked()" @click="visibilityPreviewInstancePrivate(inst.instanceId)">预览私网变更</button>',
-    '      <button class="btn btn-sm btn-primary" type="button" :disabled="!visibility.instancePrivatePreview[inst.instanceId] || !!(visibility.instancePrivatePreview[inst.instanceId] && (visibility.instancePrivatePreview[inst.instanceId].blocked || visibility.instancePrivatePreview[inst.instanceId].changed === false)) || visibility.instancePrivateSubmitting[inst.instanceId] || visibilityGatewayRestricted() || visibilityActionsBlocked()" @click="visibilityApplyInstancePrivate(inst.instanceId)">确认应用私网变更</button>',
+    '      <div class="visibility-share-links" data-share-links>',
+    `        <p v-if="hasVisibilityPrivate(inst.instanceId, 'lan')" data-primary-https="lan"><strong>{{ visibilityPrimaryLabel(inst, 'lan') }}</strong>：<template v-if="visibilityPrimaryHttpsUrl(inst, 'lan')"><a :href="visibilityPrimaryHttpsUrl(inst, 'lan')" target="_blank" rel="noopener">{{ visibilityPrimaryHttpsUrl(inst, 'lan') }}</a> <button class="btn btn-sm" type="button" @click="visibilityCopyDetailUrl(visibilityPrimaryHttpsUrl(inst, 'lan'), visibilityPrimaryCopyLabel(inst, 'lan'))">复制</button></template><span v-else class="cell-muted">HTTPS 入口待核实</span></p>`,
+    `        <p v-if="hasVisibilityPrivate(inst.instanceId, 'tailscale')" data-primary-https="tailscale"><strong>{{ visibilityPrimaryLabel(inst, 'tailscale') }}</strong>：<template v-if="visibilityPrimaryHttpsUrl(inst, 'tailscale')"><a :href="visibilityPrimaryHttpsUrl(inst, 'tailscale')" target="_blank" rel="noopener">{{ visibilityPrimaryHttpsUrl(inst, 'tailscale') }}</a> <button class="btn btn-sm" type="button" @click="visibilityCopyDetailUrl(visibilityPrimaryHttpsUrl(inst, 'tailscale'), visibilityPrimaryCopyLabel(inst, 'tailscale'))">复制</button></template><span v-else class="cell-muted">HTTPS 入口待核实</span></p>`,
+    `        <div v-for="info in visibilityShareInfos(inst)" :key="'share-info-' + info.scope" class="visibility-share-info" :data-http-share-info="info.scope">`,
+    `          <span class="network-badge network-badge-http">{{ info.label }}</span>`,
+    `          <template v-if="info.verified && info.url"><a :href="info.url" target="_blank" rel="noopener">{{ info.url }}</a> <button class="btn btn-sm" type="button" data-copy-http :data-scope="info.scope" :disabled="visibilityActionsBlocked()" @click="visibilityCopyShareUrl(inst.instanceId, info.scope)">复制</button></template>`,
+    `          <template v-else-if="info.authorized"><span class="cell-muted">已授权，入口待核实（不可复制）<template v-if="info.risk">：{{ info.risk }}</template></span></template>`,
+    `          <template v-else-if="info.risk"><span class="visibility-public-risk">未授权的残留风险（不可复制）：{{ info.risk }}</span> <button class="btn btn-sm btn-warn" type="button" data-clean-http :data-scope="info.scope" :disabled="visibilityPrivatePreviewDisabled(inst)" @click="visibilityPreviewInstancePrivate(inst.instanceId)">预览清理残留</button></template>`,
+    `          <template v-else><span class="cell-muted">尚未开启，确认应用后生效</span></template>`,
+    `          <button v-if="info.authorized" class="btn btn-sm btn-warn" type="button" data-close-http :data-scope="info.scope" :disabled="visibilityActionsBlocked() || visibility.instancePrivateSubmitting[inst.instanceId]" @click="visibilityCloseShareDraft(inst.instanceId, info.scope)">关闭分享</button>`,
+    `        </div>`,
+    '      </div>',
+    '      <button class="btn btn-sm" type="button" :disabled="visibilityPrivatePreviewDisabled(inst)" @click="visibilityPreviewInstancePrivate(inst.instanceId)">预览私网变更</button>',
+    '      <button class="btn btn-sm btn-primary" type="button" :disabled="visibilityPrivateApplyDisabled(inst)" @click="visibilityApplyInstancePrivate(inst.instanceId)">确认应用私网变更</button>',
+    `      <button class="btn btn-sm btn-primary" type="button" v-for="scope in visibilityPreviewCopyScopes(inst.instanceId)" :key="'apply-copy-' + scope" data-http-share-apply-copy :data-scope="scope" :disabled="visibilityPrivateApplyDisabled(inst)" @click="visibilityApplyInstancePrivate(inst.instanceId, scope)">确认开启并复制 {{ scope === "tailscale" ? "Tailscale" : "LAN" }} HTTP 链接</button>`,
     '      <button class="btn btn-sm btn-ghost" type="button" v-if="visibility.instancePrivatePreview[inst.instanceId]" @click="visibilityCancelInstancePrivate(inst.instanceId)">取消预览</button>',
     '      <div class="visibility-preview" v-if="visibility.instancePrivatePreview[inst.instanceId]">',
     '        <p v-if="visibility.instancePrivatePreview[inst.instanceId].blocked" class="visibility-public-risk">阻塞原因：{{ (visibility.instancePrivatePreview[inst.instanceId].blocked_reasons || visibility.instancePrivatePreview[inst.instanceId].blockedReasons || []).join("；") || "当前变更被阻止" }}</p>',
     '        <p>确认摘要：<code class="visibility-digest">{{ visibility.instancePrivatePreview[inst.instanceId].confirmation_digest || visibility.instancePrivatePreview[inst.instanceId].confirmationDigest }}</code>；变更：新增 {{ (visibility.instancePrivatePreview[inst.instanceId].added || []).length }} / 撤销 {{ (visibility.instancePrivatePreview[inst.instanceId].removed || []).length }}；已变更：{{ visibility.instancePrivatePreview[inst.instanceId].changed === false ? "否（无需应用）" : "是" }}；需要确认：{{ visibility.instancePrivatePreview[inst.instanceId].requires_confirmation ? "是" : "否" }}</p>',
     '        <p v-if="(visibility.instancePrivatePreview[inst.instanceId].added || []).length">新增入口：{{ visibilityEntryList(visibility.instancePrivatePreview[inst.instanceId].added) }}</p>',
     '        <p v-if="(visibility.instancePrivatePreview[inst.instanceId].removed || []).length">撤销入口：{{ visibilityEntryList(visibility.instancePrivatePreview[inst.instanceId].removed) }}</p>',
+    `        <p v-if="visibilitySharePreviewRemoved(visibility.instancePrivatePreview[inst.instanceId]).length" class="visibility-public-risk" data-share-close-warning>关闭后下列旧 HTTP 链接将失效：{{ visibilityShareRemovedText(visibility.instancePrivatePreview[inst.instanceId].removed) }}；HTTPS 主入口保留。</p>`,
+    `        <p v-if="visibility.instancePrivatePreview[inst.instanceId].effectiveMismatch || (visibility.instancePrivatePreview[inst.instanceId].repair_actions || []).length">核实修复：{{ (visibility.instancePrivatePreview[inst.instanceId].effectiveMismatchReasons || []).join("；") || "存在未核实的运行路由差异" }}<span v-if="(visibility.instancePrivatePreview[inst.instanceId].repair_actions || []).length">；{{ visibility.instancePrivatePreview[inst.instanceId].repair_actions.join("；") }}</span></p>`,
     '        <p v-if="visibility.instancePrivatePreview[inst.instanceId].current_public_binding">当前公网授权保持不变（不随私网变更撤回）：{{ visibilityEntryList([{kind: "public", mode: visibility.instancePrivatePreview[inst.instanceId].current_public_binding.mode, listen_host: visibility.instancePrivatePreview[inst.instanceId].current_public_binding.listen_host, listen_port: visibility.instancePrivatePreview[inst.instanceId].current_public_binding.listen_port}]) }}</p>',
     '        <p>LAN 网段：当前 {{ (visibility.instancePrivatePreview[inst.instanceId].current_lan_networks || []).join(", ") || "无" }} → 目标 {{ (visibility.instancePrivatePreview[inst.instanceId].target_lan_networks || []).join(", ") || "无" }}</p>',
     '      </div>',
@@ -5511,6 +6274,10 @@
     '  </div>',
     '</div>',
     // toast
+    '<div class="visibility-manual-copy visibility-manual-copy-floating" v-if="visibility.shareManual.show && !visibilityDialog" data-manual-copy-global role="alert">',
+    '  <label>{{ visibility.shareManual.label || "链接" }} 复制失败，请手动选择复制：<input type="text" readonly :value="visibility.shareManual.url" @focus="$event.target.select()" aria-label="手动复制地址" /></label>',
+    '  <button class="btn btn-sm btn-ghost" type="button" @click="visibilityDismissManualCopy">关闭提示</button>',
+    '</div>',
     '<div class="toast" role="status" aria-live="polite" aria-atomic="true" :hidden="!toastState.show || !!visibilityDialog" :class="toastState.kind ? \'toast toast-\' + toastState.kind : \'toast\'">{{ toastState.msg }}</div>',
   ].join("\n");
 

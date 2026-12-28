@@ -2909,11 +2909,11 @@ def _register_routes(app: FastAPI) -> None:
         failed = [s.to_dict() for s in statuses if s.status == Status.FAILED.value]
         return {"pending": pending, "failed": failed}
 
-    # ---- 端口池（WBS-22.10）----
+    # ---- 端口池（WBS-22.10 / P07.03 实际容量与冲突原因）----
     @app.get("/api/port-pool", dependencies=[api], tags=["port-pool"])
-    def get_port_pool() -> dict[str, Any]:
+    def get_port_pool(probe: bool = Query(False, description="探测宿主机系统端口占用")) -> dict[str, Any]:
         ctx = _Ctx(app)
-        return {"portPool": _port_pool_summary(ctx)}
+        return {"portPool": _port_pool_summary(ctx, probe_host=probe)}
 
     # ---- 浏览量统计（IMP-024 / DEV-061）----
     @app.get("/api/pageviews", dependencies=[api], tags=["pageviews"])
@@ -3056,18 +3056,77 @@ def _pageview_store(app: FastAPI) -> Any:
     return store
 
 
-def _port_pool_summary(ctx: _Ctx) -> dict[str, Any]:
-    """端口池占用摘要。"""
+def _port_pool_summary(ctx: _Ctx, *, probe_host: bool = False) -> dict[str, Any]:
+    """端口池占用与容量摘要（P02/P07：账面余量与可绑定数分开呈现）。"""
+    from local_webpage_access.ports import inspect_port_pool_capacity
+
     pool = ctx.config.portPool
     allocated = ctx.registry.allocated_ports()
     owners = {port: ctx.registry.port_owner(port) for port in allocated}
     total_in_range = max(0, pool.end - pool.start + 1)
+    try:
+        capacity = inspect_port_pool_capacity(
+            ctx.config,
+            ctx.registry,
+            probe_host=probe_host,
+        )
+        cap_dict = capacity.to_dict()
+        ledger_error = capacity.reserved_ledger_error
+    except Exception as exc:  # noqa: BLE001 — 容量读取失败不伪装为空闲
+        cap_dict = {
+            "poolStart": pool.start,
+            "poolEnd": pool.end,
+            "total": total_in_range,
+            "registryPorts": sorted(allocated),
+            "reservedPorts": [],
+            "occupiedPorts": sorted(allocated),
+            "bookedFree": 0,
+            "systemInUse": [],
+            "systemUnknown": [],
+            "bindable": 0,
+            "probeEnabled": False,
+            "reservedLedgerError": str(exc) or type(exc).__name__,
+        }
+        ledger_error = cap_dict["reservedLedgerError"]
+    system_in_use = set(cap_dict.get("systemInUse") or [])
+    # 保留账本不可读时，全部未占用候选都会记为未知；原因已由 reservedLedgerError
+    # 整体说明，不再逐号展开成上千条冲突（明细仍在 occupancy.systemUnknown）。
+    system_unknown = set() if ledger_error else set(cap_dict.get("systemUnknown") or [])
+    # 冲突只列需要处理的系统占用/未知项；正常登记与账本保留分开在 occupancy 展示。
+    conflicts: list[dict[str, Any]] = []
+    for port in sorted(system_in_use | system_unknown):
+        reasons: list[str] = []
+        if port in system_in_use:
+            reasons.append("system_in_use")
+        if port in system_unknown:
+            reasons.append("system_unknown")
+        conflicts.append(
+            {
+                "port": int(port),
+                "reasons": reasons,
+                "instanceId": owners.get(port),
+            }
+        )
     return {
         "start": pool.start,
         "end": pool.end,
         "total": total_in_range,
         "allocated": len(allocated),
         "free": max(0, total_in_range - len(allocated)),
+        "bookedFree": cap_dict.get("bookedFree"),
+        "bindable": cap_dict.get("bindable"),
+        "probeEnabled": bool(cap_dict.get("probeEnabled")),
+        "registryPorts": cap_dict.get("registryPorts", []),
+        "reservedPorts": cap_dict.get("reservedPorts", []),
+        "occupancy": {
+            "registry": cap_dict.get("registryPorts", []),
+            "reserved": cap_dict.get("reservedPorts", []),
+            "systemInUse": cap_dict.get("systemInUse", []),
+            "systemUnknown": cap_dict.get("systemUnknown", []),
+        },
+        "capacity": cap_dict,
+        "conflicts": conflicts,
+        "reservedLedgerError": ledger_error,
         "ports": [{"port": port, "instanceId": owners.get(port)} for port in allocated],
     }
 
