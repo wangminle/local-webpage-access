@@ -126,6 +126,7 @@ def test_model_defaults_and_roundtrip() -> None:
         "private": ["lan", "tailscale"],
         "public": None,
         "lanNetworks": None,
+        "httpShareScopes": [],
     }
     assert InstanceVisibilityPolicy.model_validate(dumped) == policy
 

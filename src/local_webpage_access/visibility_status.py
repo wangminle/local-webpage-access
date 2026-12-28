@@ -20,7 +20,7 @@ import re
 import socket
 from typing import Any, Callable
 
-from local_webpage_access.config import load_config
+from local_webpage_access.config import load_config, tls_enabled
 from local_webpage_access.visibility_apply import (
     _runtime_listener_present,
     read_apply_state,
@@ -245,6 +245,9 @@ def _route_dict(route: RouteEntry) -> dict[str, Any]:
         "listenHost": route.listen_host,
         "listenPort": route.listen_port,
         "protocol": route.protocol,
+        "tls": route.tls,
+        "pathPrefix": route.path_prefix,
+        "allowedSources": list(route.allowed_sources),
         "upstreamPort": route.upstream_port,
         "aliases": list(route.aliases),
         "policyRevision": route.policy_revision,
@@ -1819,6 +1822,12 @@ def _build_instance_materials(
         "pendingPublicGrant": pending_public_grant,
         "revokingPublicGrant": revoking_public_grant,
         "privateScopes": private_scopes,
+        "httpShareScopes": [
+            scope
+            for scope in (state.get("http_share_scopes") or [])
+            if scope in private_scopes
+        ],
+        "httpShareScopesCorrupt": bool(state.get("http_share_scopes_corrupt")),
         "ownerRoutes": owner_routes,
         "publicRoutes": public_routes,
         "privateRoutes": private_routes,
@@ -1904,24 +1913,48 @@ def _recommended_urls(entry: dict[str, Any]) -> list[dict[str, Any]]:
             mode = str(route.get("accessMode") or "")
             if not host or not port or mode not in ("lan", "tailscale"):
                 continue
-            scheme = "https" if str(route.get("protocol") or "http").lower() == "https" else "http"
+            protocol = str(route.get("protocol") or "http").lower()
+            is_http_share = bool(
+                entry.get("tlsEnabled")
+                and protocol == "http"
+                and mode in (entry.get("httpShareScopes") or [])
+            )
+            scheme = "https" if protocol == "https" else "http"
             host_text = f"[{host}]" if ":" in host else host
             aliases = [str(a) for a in (route.get("aliases") or []) if a]
             suffix = f"/{aliases[0]}/" if aliases else "/"
-            note = (
+            base_note = (
                 f"仅别名路径 /{aliases[0]}/ 可用，根路径 / 返回 404"
                 if aliases
                 else "私网专用入口（独立网关端口）"
             )
-            urls.append(
-                {
-                    "kind": f"private-{mode}",
-                    "url": f"{scheme}://{host_text}:{port}{suffix}",
-                    "authorized": True,
-                    "internet": False,
-                    "note": note,
-                }
-            )
+            if is_http_share:
+                note = "额外私网 HTTP 明文分享入口（HTTPS 主入口仍保留）；" + base_note
+                urls.append(
+                    {
+                        "kind": f"http-share-{mode}",
+                        "url": f"{scheme}://{host_text}:{port}{suffix}",
+                        "authorized": True,
+                        "internet": False,
+                        "protocol": "http",
+                        "scope": mode,
+                        "addressFamily": route.get("addressFamily"),
+                        "note": note,
+                    }
+                )
+            else:
+                urls.append(
+                    {
+                        "kind": f"private-{mode}",
+                        "url": f"{scheme}://{host_text}:{port}{suffix}",
+                        "authorized": True,
+                        "internet": False,
+                        "protocol": protocol,
+                        "scope": mode,
+                        "addressFamily": route.get("addressFamily"),
+                        "note": base_note,
+                    }
+                )
             continue
         if route.get("scope") == "public":
             host = str(route.get("listenHost") or "").strip("[]")
@@ -1963,6 +1996,15 @@ def _recommended_urls(entry: dict[str, Any]) -> list[dict[str, Any]]:
                         "note": note,
                     }
                 )
+    def _url_order(item: dict[str, Any]) -> int:
+        kind = str(item.get("kind") or "")
+        if kind == "loopback":
+            return 0
+        if kind.startswith("http-share-"):
+            return 2
+        return 1
+
+    urls.sort(key=_url_order)
     return urls
 
 
@@ -1994,6 +2036,7 @@ def _instance_snapshot_from_materials(
     operations_unavailable: bool,
     reservations_unavailable: bool | None = None,
     default_lan_networks: list[str] | None = None,
+    tls_enabled_flag: bool = False,
 ) -> dict[str, Any]:
     if reservations_unavailable is None:
         reservations_unavailable = bool(materials.get("reservationsUnavailable"))
@@ -2002,6 +2045,8 @@ def _instance_snapshot_from_materials(
     state = materials["state"]
     public_grant = materials["publicGrant"]
     private_scopes = materials["privateScopes"]
+    http_share_scopes = list(materials.get("httpShareScopes") or [])
+    http_share_corrupt = bool(materials.get("httpShareScopesCorrupt"))
     owner_routes = materials["ownerRoutes"]
     # 旧身份没有新持有者的路由。收窄诊断之前先独立核对每个复用端点。
     unverified_reuse = [
@@ -2361,9 +2406,21 @@ def _instance_snapshot_from_materials(
     visible_routes: list[dict[str, Any]] = []
     unverified_private: set[str] = set()
     active_private_scopes = set(private_scopes)
+
+    def _is_http_share_route(route: RouteEntry) -> bool:
+        # 内部 HTTPS 下所有私网 HTTP 路由都属于分享路由：即便没有同范围 HTTPS 主入口、
+        # 或私网已撤销，残留 HTTP 路由也必须参与未授权/残留核查，不得被当作主路由。
+        return (
+            tls_enabled_flag
+            and route.scope == "private"
+            and route.protocol == "http"
+        )
+
     for route in owner_routes:
         if route.scope == "private":
             if route.access_mode not in active_private_scopes:
+                continue
+            if _is_http_share_route(route) and route.access_mode not in http_share_scopes:
                 continue
             rt_state, _rt_detail = _runtime_status_for_endpoint(
                 runtime_evidence, route.listen_host, route.listen_port
@@ -2382,11 +2439,141 @@ def _instance_snapshot_from_materials(
                 and _route_matches_grant(route, public_grant, identity)
             ):
                 visible_routes.append(_route_dict(route))
+    # 逐范围核对额外私网 HTTP 分享的期望、实际与核实结果，绝不把授权当作已生效。
+    private_routes = [r for r in owner_routes if r.scope == "private"]
+    http_share_routes = [r for r in private_routes if _is_http_share_route(r)]
+    share_risk_reasons: list[str] = []
+    if http_share_corrupt:
+        share_risk_reasons.append("私网 HTTP 分享记录损坏或越权，已忽略并等待核实修复")
+    if not tls_enabled_flag and http_share_scopes:
+        share_risk_reasons.append("工作区未启用内部 HTTPS，私网 HTTP 分享未生效")
+    http_share_entries: list[dict[str, Any]] = []
+    all_share_verified = True
+    for scope in ("lan", "tailscale"):
+        if scope not in http_share_scopes:
+            continue
+        matching_routes = [r for r in http_share_routes if r.access_mode == scope]
+        https_primary = any(
+            r.access_mode == scope
+            and (r.protocol == "https" if tls_enabled_flag else r.protocol == "http")
+            for r in private_routes
+            if not (tls_enabled_flag and r.protocol == "http")
+        )
+        if not matching_routes:
+            all_share_verified = False
+            risk = "私网 HTTP 分享入口尚未生成或已失效"
+            share_risk_reasons.append(f"{scope}: {risk}")
+            http_share_entries.append(
+                {
+                    "scope": scope,
+                    "protocol": "http",
+                    "addressFamily": None,
+                    "listenHost": None,
+                    "listenPort": None,
+                    "aliases": [],
+                    "pathPrefix": "/",
+                    "expected": True,
+                    "actual": False,
+                    "verified": False,
+                    "httpsPreserved": https_primary,
+                    "url": None,
+                    "risk": risk,
+                }
+            )
+            continue
+        for route in matching_routes:
+            rt_state, rt_detail = _runtime_status_for_endpoint(
+                runtime_evidence, route.listen_host, route.listen_port
+            )
+            ls_state = _listener_status_for_endpoint(
+                listener_evidence, route.listen_host, route.listen_port
+            )
+            verified = rt_state == "matched" and ls_state == "ok"
+            risk = None
+            if not verified:
+                all_share_verified = False
+                if rt_state != "matched":
+                    risk = f"运行配置未核实（{rt_detail or rt_state}）"
+                elif ls_state != "ok":
+                    risk = f"实际监听未核实（{ls_state}）"
+                share_risk_reasons.append(f"{scope}: {risk}")
+            host = str(route.listen_host).strip("[]")
+            host_text = f"[{host}]" if ":" in host else host
+            aliases = [str(a) for a in (route.aliases or []) if a]
+            suffix = f"/{aliases[0]}/" if aliases else "/"
+            url = (
+                f"http://{host_text}:{route.listen_port}{suffix}"
+                if verified
+                else None
+            )
+            http_share_entries.append(
+                {
+                    "scope": scope,
+                    "protocol": "http",
+                    "addressFamily": route.address_family,
+                    "listenHost": route.listen_host,
+                    "listenPort": route.listen_port,
+                    "aliases": aliases,
+                    "pathPrefix": route.path_prefix,
+                    "expected": True,
+                    "actual": True,
+                    "verified": verified,
+                    "httpsPreserved": https_primary,
+                    "url": url,
+                    "risk": risk,
+                }
+            )
+    # 未授权或撤销残留的 HTTP 路由单独列为风险。
+    unauthorized_share_routes = [
+        r
+        for r in http_share_routes
+        if r.access_mode not in http_share_scopes
+    ]
+    for route in unauthorized_share_routes:
+        all_share_verified = False
+        risk = "未授权的私网 HTTP 分享路由或撤销残留"
+        share_risk_reasons.append(f"{route.access_mode}: {risk}")
+        aliases = [str(a) for a in (route.aliases or []) if a]
+        http_share_entries.append(
+            {
+                "scope": route.access_mode,
+                "protocol": "http",
+                "addressFamily": route.address_family,
+                "listenHost": route.listen_host,
+                "listenPort": route.listen_port,
+                "aliases": aliases,
+                "pathPrefix": route.path_prefix,
+                "expected": False,
+                "actual": True,
+                "verified": False,
+                "httpsPreserved": None,
+                "url": None,
+                "risk": risk,
+            }
+        )
+    if http_share_corrupt or unauthorized_share_routes:
+        http_share_status = "risk"
+    elif not http_share_scopes:
+        http_share_status = "disabled"
+    elif http_share_entries and all_share_verified:
+        http_share_status = "verified"
+    elif any(entry.get("expected") and not entry.get("actual") for entry in http_share_entries):
+        http_share_status = "missing"
+    else:
+        http_share_status = "unverified"
+
     backend_down = host_port_status == "missing"
     recommended = (
         []
         if backend_down
-        else _recommended_urls({"loopbackUrl": loopback_url, "routes": visible_routes})
+        else _recommended_urls(
+            {
+                "loopbackUrl": loopback_url,
+                "routes": visible_routes,
+                "tlsEnabled": tls_enabled_flag,
+                "httpShareScopes": http_share_scopes,
+            }
+        )
     )
     address_warnings: list[str] = []
     if backend_down:
@@ -2402,6 +2589,13 @@ def _instance_snapshot_from_materials(
         address_warnings.append("旧公网地址已撤回或未核实，不推荐作为链接")
     elif public_grant is not None and status != "effective":
         address_warnings.append("公网入口尚未核实生效，不推荐作为可用链接")
+    if not tls_enabled_flag or not http_share_scopes:
+        if any(entry.get("expected") and not entry.get("actual") for entry in http_share_entries):
+            address_warnings.append("私网 HTTP 分享入口尚未生成或已失效，不推荐作为链接")
+    if share_risk_reasons:
+        address_warnings.extend(
+            f"私网 HTTP 分享风险：{reason}" for reason in dict.fromkeys(share_risk_reasons)
+        )
     if private_scopes:
         missing_private = [
             scope
@@ -2464,6 +2658,7 @@ def _instance_snapshot_from_materials(
         "operationStage": state.get("operation_stage"),
         "authorized": {
             "private": private_scopes,
+            "httpShareScopes": http_share_scopes,
             "public": (
                 {
                     "mode": public_grant.get("public_mode"),
@@ -2519,6 +2714,20 @@ def _instance_snapshot_from_materials(
         "unfinishedOperations": [op.get("operation_id") for op in unfinished],
         "possiblyPublic": possibly_public,
         "publicListening": status == "effective",
+        "httpShareStatus": http_share_status,
+        "httpShare": {
+            "status": http_share_status,
+            "authorizedScopes": http_share_scopes,
+            "corrupt": http_share_corrupt,
+            "expected": bool(http_share_scopes),
+            "actual": bool(http_share_routes),
+            "verified": http_share_status == "verified",
+            "entries": http_share_entries,
+            "unverified": [
+                entry for entry in http_share_entries if not entry.get("verified")
+            ],
+            "riskReasons": list(dict.fromkeys(share_risk_reasons)),
+        },
         "recommendedUrls": recommended,
         "addressWarnings": address_warnings,
         "lanNetworks": lan_networks,
@@ -2796,6 +3005,7 @@ def instance_visibility_snapshot(
         operations_unavailable=operations_error is not None,
         reservations_unavailable=reservations_error is not None,
         default_lan_networks=_effective_default_lan_networks(config),
+        tls_enabled_flag=bool(config is not None and tls_enabled(config)),
     )
 
 
@@ -3229,6 +3439,7 @@ def collect_visibility_snapshot(
             workspace_root=workspace_root,
             required_listener_evidence=required_listener_evidence,
             default_lan_networks=_effective_default_lan_networks(cfg),
+            tls_enabled_flag=bool(tls_enabled(cfg)),
         )
     for key, group in orphan_groups.items():
         if not group["routes"] and not group["reservations"]:
@@ -3457,6 +3668,14 @@ def collect_visibility_snapshot(
         "notes": notes,
         "migrationRecovery": migration_recovery,
     }
+    if new_model:
+        share_summary = evaluate_http_share_doctor(snapshot, plan)
+        snapshot["httpShare"] = {
+            "status": share_summary.get("status"),
+            "detail": share_summary.get("detail"),
+            "hint": share_summary.get("hint"),
+            "verified": list(share_summary.get("verified") or []),
+        }
     if instance_id is not None:
         snapshot["recentOperationsInstanceId"] = instance_id
     return _redact_payload(snapshot, workspace_root)
@@ -3521,6 +3740,7 @@ def format_visibility_snapshot_text(snapshot: dict[str, Any]) -> str:
             public = auth.get("public")
             lines.append(
                 f"  授权：私网={','.join(auth.get('private') or []) or '无'} "
+                f"HTTP分享={','.join(auth.get('httpShareScopes') or []) or '无'} "
                 f"公网={public['mode'] + '@' + str(public.get('listenHost')) + ':' + str(public.get('listenPort')) if public else '无'}"
             )
         if entry.get("possiblyPublic") and entry.get("status") != "effective":
@@ -3528,7 +3748,13 @@ def format_visibility_snapshot_text(snapshot: dict[str, Any]) -> str:
         for warning in entry.get("addressWarnings") or []:
             lines.append(f"  地址提示：{warning}")
         for url in entry.get("recommendedUrls") or []:
-            lines.append(f"  可用地址（{url['kind']}）：{url['url']}")
+            kind = str(url.get("kind") or "")
+            label = (
+                f"HTTP 分享 {kind[len('http-share-'):]}（明文）"
+                if kind.startswith("http-share-")
+                else kind
+            )
+            lines.append(f"  可用地址（{label}）：{url['url']}")
     recent = snapshot.get("recentOperations")
     if isinstance(recent, list):
         status = snapshot.get("recentOperationsStatus") or {}
@@ -3569,6 +3795,103 @@ def _doctor_instance_status(
     if possibly_public and status != "effective":
         return "fail"
     return "unknown"
+
+
+def evaluate_http_share_doctor(
+    snapshot: dict[str, Any], plan: Any = None
+) -> dict[str, Any]:
+    """按授权/路由/监听证据评估私网 HTTP 分享诊断结论（不修改任何状态）。"""
+    fails: list[str] = []
+    warns: list[str] = []
+    verified: list[str] = []
+    gateway = snapshot.get("gateway") or {}
+    gateway_restricted = bool(gateway.get("restricted"))
+    runtime_status = str((snapshot.get("runtime") or {}).get("status") or "")
+    listeners_info = snapshot.get("listeners") or {}
+    for iid, entry in (snapshot.get("instances") or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        share = entry.get("httpShare")
+        if not isinstance(share, dict):
+            continue
+        if share.get("corrupt"):
+            warns.append(f"{iid}: 分享记录损坏或越权，待预览应用清理并重新核实")
+        for item in share.get("entries") or []:
+            if not isinstance(item, dict):
+                continue
+            scope = str(item.get("scope") or "")
+            endpoint = f"{item.get('listenHost') or '-'}:{item.get('listenPort') or '-'}"
+            path = str(item.get("pathPrefix") or "/")
+            if item.get("actual") and not item.get("expected"):
+                fails.append(f"{iid} {scope} 未授权或残留 HTTP 入口：{endpoint}{path}")
+            elif item.get("expected") and not item.get("actual"):
+                fails.append(f"{iid} {scope} 分享已授权但入口缺失：{endpoint}{path}")
+            elif item.get("expected") and item.get("actual") and not item.get("verified"):
+                reason = str(item.get("risk") or "入口未核实")
+                if (
+                    gateway_restricted
+                    or runtime_status in ("unknown", "not_configured", "not_running")
+                    or listeners_info.get("available") is False
+                ):
+                    warns.append(f"{iid} {scope} 分享入口待核实：{endpoint}{path}（{reason}）")
+                else:
+                    fails.append(f"{iid} {scope} 分享入口核实失败：{endpoint}{path}（{reason}）")
+            elif item.get("expected") and item.get("verified"):
+                verified.append(f"{iid}:{scope}@{endpoint}{path}")
+    for route in snapshot.get("orphanRoutes") or []:
+        if not isinstance(route, dict):
+            continue
+        if route.get("scope") == "private" and str(route.get("protocol")) == "http":
+            fails.append(
+                f"孤儿/残留 HTTP 路由：{route.get('listenHost')}:{route.get('listenPort')}"
+                f"{route.get('pathPrefix') or '/'}"
+            )
+    if plan is not None:
+        try:
+            for route in getattr(plan, "routes", ()):
+                if (
+                    getattr(route, "scope", None) == "management"
+                    and str(getattr(route, "protocol", "")) == "http"
+                    and str(getattr(route, "access_mode", "")) != "local"
+                ):
+                    fails.append(
+                        f"远程管理面明文入口：{route.listen_host}:{route.listen_port}"
+                    )
+        except Exception:  # noqa: BLE001
+            pass
+    if fails:
+        all_items = fails + warns
+        detail = "；".join(all_items[:8])
+        if len(all_items) > 8:
+            detail += f"；等 {len(all_items)} 项"
+        return {
+            "status": "fail",
+            "detail": detail,
+            "hint": "运行 `lwa access show --json` 核实入口与风险；"
+            "关闭未授权分享使用 `lwa access set <实例> --http-share none --preview`，"
+            "并确认旧 HTTP 监听和路径已关闭",
+            "verified": verified,
+        }
+    if warns:
+        return {
+            "status": "warn",
+            "detail": "；".join(warns[:8]),
+            "hint": "补齐运行配置与监听证据后重试 `lwa doctor`；已核实入口仍以快照为准",
+            "verified": verified,
+        }
+    if verified:
+        return {
+            "status": "ok",
+            "detail": f"已核实私网 HTTP 分享 {len(verified)} 个入口：" + ", ".join(verified[:6]),
+            "hint": None,
+            "verified": verified,
+        }
+    return {
+        "status": "ok",
+        "detail": "未开启私网 HTTP 分享；未发现未授权明文入口",
+        "hint": None,
+        "verified": [],
+    }
 
 
 def visibility_doctor_checks(
@@ -3805,6 +4128,13 @@ def visibility_doctor_checks(
             add("listeners", "unknown", detail)
     else:
         add("route_plan", "unknown", "尚未生成路由清单", advisory=new_model)
+    share_doctor = evaluate_http_share_doctor(snapshot, plan)
+    add(
+        "http_share",
+        share_doctor["status"],
+        share_doctor["detail"],
+        share_doctor.get("hint"),
+    )
     if registry is not None:
         ops_status = snapshot.get("recentOperationsStatus") or {}
         if ops_status.get("status") == "unavailable":
@@ -3962,6 +4292,7 @@ def visibility_doctor_checks(
 
 __all__ = [
     "STATUS_LABELS",
+    "evaluate_http_share_doctor",
     "build_visibility_probes",
     "collect_visibility_snapshot",
     "format_visibility_snapshot_text",

@@ -17,6 +17,7 @@ KeepAlive / JobRestart。纯函数无 IO 副作用。
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 from typing import Any
 
@@ -26,6 +27,148 @@ from local_webpage_access.logging import now_iso
 START_FAILURE_THRESHOLD = 3
 # 熔断冷却窗口：最近一次失败距今超过该秒数则放行再试一次（计数保留）。
 START_FAILURE_WINDOW_SECONDS = 24 * 3600
+
+# 网关故障分类（P05.04）：诊断与恢复指引共用同一闭集。
+FAILURE_MANUAL_STOP = "manual_stop"
+FAILURE_PROCESS_EXIT = "process_exit"
+FAILURE_BINARY_MISSING = "binary_missing"
+FAILURE_CONFIG_INVALID = "config_invalid"
+FAILURE_TLS_ERROR = "tls_error"
+FAILURE_RELOAD = "reload_failure"
+FAILURE_OWNERSHIP_CONFLICT = "ownership_conflict"
+FAILURE_BLOCKED = "blocked"
+FAILURE_ROUTE_VERIFY = "route_verify_failed"
+
+# 每类故障的自动重试上限策略（监督器读取）：永久性依赖/配置/归属问题不再盲目重试。
+PERMANENT_RECOVERY_CATEGORIES = frozenset(
+    {
+        FAILURE_BINARY_MISSING,
+        FAILURE_CONFIG_INVALID,
+        FAILURE_OWNERSHIP_CONFLICT,
+        FAILURE_BLOCKED,
+    }
+)
+
+_FAILURE_GUIDANCE: dict[str, tuple[str, ...]] = {
+    FAILURE_MANUAL_STOP: (
+        "网关已按用户意图停用，不自动启动；需要时运行 `lwa gateway on`",
+    ),
+    FAILURE_PROCESS_EXIT: (
+        "检查 `logs/caddy-runtime.log` 与 `lwa gateway status`；",
+        "确认无外部进程占用后运行 `lwa gateway on` 手动恢复；未安装监管器时不会自动重启",
+    ),
+    FAILURE_BINARY_MISSING: (
+        "安装 Caddy 并确认 `caddy version` 可用（或按 `lwa doctor` 指引修复 PATH），",
+        "然后运行 `lwa gateway on`；期间本机管理页仍可访问",
+    ),
+    FAILURE_CONFIG_INVALID: (
+        "运行 `lwa doctor` 检查 local-web.yml 与 static-gateway/Caddyfile 语法和端口配置，",
+        "修复后运行 `lwa gateway on`；不会回退到 builtin",
+    ),
+    FAILURE_TLS_ERROR: (
+        "检查 `logs/caddy-runtime.log` 与 `run/caddy-data/` 证书状态并运行 `lwa doctor`，",
+        "修复后运行 `lwa gateway on`；TLS 失败不会降级明文",
+    ),
+    FAILURE_RELOAD: (
+        "检查 Caddy admin 端口占用与 `lwa doctor`，确认进程归属后运行 `lwa gateway on`",
+    ),
+    FAILURE_OWNERSHIP_CONFLICT: (
+        "运行 `lwa gateway status` / `lwa doctor` 核对 Caddy admin 端口归属；",
+        "禁止接管外部进程或启动 builtin，需先停止冲突进程后手动 `lwa gateway on`",
+    ),
+    FAILURE_BLOCKED: (
+        "运行 `lwa doctor` 查看迁移/恢复阻断原因，修复配置或 registry 后重试 `lwa gateway on`",
+    ),
+    FAILURE_ROUTE_VERIFY: (
+        "恢复后路由/监听/证书核实未通过：运行 `lwa doctor` 与 `lwa access show --json` 核对；",
+        "已撤销的 HTTP 分享不会被复活，修复后重试 `lwa gateway on`",
+    ),
+}
+
+
+def classify_start_failure(message: str | None) -> str:
+    """把启动/恢复错误文本归类到固定故障类别（用于退避、停止条件与指引）。"""
+    text = str(message or "").lower()
+    if not text:
+        return FAILURE_PROCESS_EXIT
+    if any(
+        token in text
+        for token in (
+            "非本工作区",
+            "外部进程",
+            "归属",
+            "owner=",
+            "孤儿 master",
+            "认领",
+            "被非 lwa",
+            "拒绝停止 builtin",
+        )
+    ):
+        return FAILURE_OWNERSHIP_CONFLICT
+    if any(
+        token in text
+        for token in (
+            "path 中的 caddy",
+            "caddy 未找到",
+            "未找到 caddy",
+            "caddy 不存在",
+            "caddy 不可用",
+            "caddy 版本",
+            "no such file",
+            "not found",
+            "未安装 caddy",
+        )
+    ):
+        return FAILURE_BINARY_MISSING
+    if any(
+        token in text
+        for token in (
+            "caddyfile",
+            "配置校验",
+            "配置无效",
+            "语法",
+            "adapt",
+            "parse",
+            "validate",
+            "invalid",
+        )
+    ):
+        return FAILURE_CONFIG_INVALID
+    if any(
+        token in text
+        for token in (
+            "https 入口",
+            "tls",
+            "证书",
+            "certificate",
+            "ca 根",
+        )
+    ):
+        return FAILURE_TLS_ERROR
+    if any(token in text for token in ("reload", "重载")):
+        return FAILURE_RELOAD
+    if any(
+        token in text
+        for token in (
+            "recovery_required",
+            "迁移",
+            "阻断",
+            "blocked",
+            "工作区启动守卫",
+            "启动守卫",
+        )
+    ):
+        return FAILURE_BLOCKED
+    if any(token in text for token in ("路由核实", "探测", "监听", "probe")):
+        return FAILURE_ROUTE_VERIFY
+    return FAILURE_PROCESS_EXIT
+
+
+def start_failure_guidance(category: str | None) -> list[str]:
+    """返回指定故障类别的可执行恢复步骤；未知类别按进程退出处理。"""
+    key = category if category in _FAILURE_GUIDANCE else classify_start_failure(category)
+    return list(_FAILURE_GUIDANCE.get(key, _FAILURE_GUIDANCE[FAILURE_PROCESS_EXIT]))
+
 
 # last_start_error.source 闭集（§16.2）：谁触发了这次启动。
 START_FAILURE_SOURCES = frozenset({"manual", "update-restart", "reconcile", "autostart"})
@@ -90,12 +233,16 @@ def record_start_failure(
         at=now_iso(),
         source=source if source in START_FAILURE_SOURCES else "manual",
     )
+    with contextlib.suppress(Exception):
+        state.last_failure_category = classify_start_failure(message)
 
 
 def clear_start_failures(state: Any) -> None:
     """启动成功 / 用户级 off 时清零失败观测（064.02 / 064.06）。"""
     state.consecutive_start_failures = 0
     state.last_start_error = None
+    with contextlib.suppress(Exception):
+        state.last_failure_category = None
 
 
 def has_start_failures(state: Any) -> bool:
@@ -161,7 +308,18 @@ def failure_note(state: Any) -> str | None:
 
 
 __all__ = [
+    "FAILURE_BINARY_MISSING",
+    "FAILURE_BLOCKED",
+    "FAILURE_CONFIG_INVALID",
+    "FAILURE_MANUAL_STOP",
+    "FAILURE_OWNERSHIP_CONFLICT",
+    "FAILURE_PROCESS_EXIT",
+    "FAILURE_RELOAD",
+    "FAILURE_ROUTE_VERIFY",
+    "FAILURE_TLS_ERROR",
     "LastStartError",
+    "PERMANENT_RECOVERY_CATEGORIES",
+    "classify_start_failure",
     "START_FAILURE_SOURCES",
     "START_FAILURE_THRESHOLD",
     "START_FAILURE_WINDOW_SECONDS",
@@ -172,4 +330,5 @@ __all__ = [
     "parse_last_start_error",
     "record_start_failure",
     "start_failure_circuit_open",
+    "start_failure_guidance",
 ]

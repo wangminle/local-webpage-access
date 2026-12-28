@@ -416,7 +416,20 @@ def access_show(
         if entry.get("possiblyPublic") and entry.get("status") != "effective":
             text += "\n风险：公网入口可能仍未清理，请核实运行网关配置"
         for url in entry.get("recommendedUrls") or []:
-            text += f"\n可用地址（{url['kind']}）：{url['url']}"
+            kind = str(url.get("kind") or "")
+            label = (
+                f"HTTP 分享 {kind[len('http-share-'):]}（明文）"
+                if kind.startswith("http-share-")
+                else kind
+            )
+            text += f"\n可用地址（{label}）：{url['url']}"
+        share_info = entry.get("httpShare") or {}
+        for item in share_info.get("entries") or []:
+            if isinstance(item, dict) and not item.get("verified"):
+                text += (
+                    f"\nHTTP 分享风险（{item.get('scope')}）："
+                    f"{item.get('risk') or '未核实'}"
+                )
     else:
         payload = {"ok": True, **snapshot}
         text = format_visibility_snapshot_text(snapshot)
@@ -620,6 +633,11 @@ def access_set(
         None, help="私网预设：local / lan / tailscale / lan+tailscale；public 须配合 --mode"
     ),
     private: list[str] | None = typer.Option(None, "--private", help="私网范围（可重复：lan / tailscale）"),
+    http_share: str | None = typer.Option(
+        None,
+        "--http-share",
+        help="私网 HTTP 分享范围：lan / tailscale / lan,tailscale / none（省略则保留现有授权交集）",
+    ),
     lan_networks: list[str] | None = typer.Option(
         None, "--lan-network", help="实例 LAN 授权网段（可重复；省略则保留现有覆盖）"
     ),
@@ -642,6 +660,7 @@ def access_set(
         InstanceVisibilityPolicy,
         PublicGrant,
         parse_instance_visibility,
+        resolve_http_share_scopes,
     )
     from local_webpage_access.visibility_publish import apply_publish, preview_publish
     from local_webpage_access.visibility_service import (
@@ -665,6 +684,7 @@ def access_set(
                     f"实例 {instance_id} 缺少有效可见范围身份", code="visibility_blocked"
                 )
             current_private = list(state.get("private_scope") or [])
+            current_http_share = list(state.get("http_share_scopes") or [])
             gateway = _visibility_gateway(ws, config)
             private_presets = {"local", "lan", "tailscale", "lan+tailscale", "tailscale+lan"}
             if preset is not None and preset not in private_presets and preset != "public":
@@ -687,13 +707,44 @@ def access_set(
                 if mode:
                     target_private = list(private) if private is not None else current_private
                 else:
-                    if private is None and lan_networks is None:
-                        raise ValueError("请提供私网预设（local/lan/tailscale）、--private、--lan-network 或 public --mode")
+                    if private is None and lan_networks is None and http_share is None:
+                        raise ValueError(
+                            "请提供私网预设（local/lan/tailscale）、--private、--http-share、--lan-network 或 public --mode"
+                        )
                     target_private = list(private) if private is not None else current_private
             if private is not None:
                 for item in private:
                     if str(item) not in ("lan", "tailscale"):
                         raise ValueError("--private 仅允许 lan / tailscale")
+            if http_share is not None:
+                raw_share = http_share.strip()
+                if raw_share.lower() in ("", "none", "off", "无"):
+                    requested_share: list[str] = []
+                else:
+                    raw_parts = [part.strip() for part in raw_share.split(",")]
+                    if any(not part for part in raw_parts):
+                        # 纯逗号/空段不得被静默过滤（会误清空全部分享）；关闭请显式 none。
+                        raise ValueError(
+                            "--http-share 含空片段；请使用 lan / tailscale / lan,tailscale，"
+                            "关闭全部分享请显式传 none"
+                        )
+                    requested_share = raw_parts
+                    for item in requested_share:
+                        if item not in ("lan", "tailscale"):
+                            raise ValueError("--http-share 仅允许 lan / tailscale / none")
+                target_http_share = resolve_http_share_scopes(
+                    target_private,
+                    current=current_http_share,
+                    requested=requested_share,
+                    requested_provided=True,
+                )
+            else:
+                target_http_share = resolve_http_share_scopes(
+                    target_private,
+                    current=current_http_share,
+                    requested=None,
+                    requested_provided=False,
+                )
             if mode:
                 if listen_host is None or listen_port is None:
                     raise ValueError("公网申请必须提供 --listen-host 与 --listen-port")
@@ -707,6 +758,7 @@ def access_set(
                     address_family=address_family,
                     private=target_private,
                     lan_networks=lan_networks,
+                    http_share_scopes=target_http_share,
                     config=config,
                     gateway=gateway,
                     alias=alias,
@@ -735,6 +787,7 @@ def access_set(
                     address_family=address_family,
                     private=target_private,
                     lan_networks=lan_networks,
+                    http_share_scopes=target_http_share,
                     preview_digest=preview_digest,
                     confirmed=confirm,
                     gateway=gateway,
@@ -764,6 +817,7 @@ def access_set(
                         preserved_binding = dict(binding)
                 target = InstanceVisibilityPolicy(
                     private=target_private,
+                    httpShareScopes=target_http_share,
                     public=target_public,
                     **({"lanNetworks": list(lan_networks)} if lan_networks is not None else {}),
                 )

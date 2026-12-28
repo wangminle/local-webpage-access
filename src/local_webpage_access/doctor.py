@@ -3324,7 +3324,7 @@ def run_doctor(
             check_restart_resilience(ws, config),
             check_caddy_health(ws, config, runner=runner, registry=caddy_probe_registry),
             # HTTPS 首版交付（W10）：TLS 状态/根证书/明文收敛检查
-            check_gateway_tls(ws, config),
+            check_gateway_tls(ws, config, registry=caddy_probe_registry),
             CheckResult(
                 "lan_url_stale",
                 STATUS_SKIP,
@@ -3517,7 +3517,9 @@ def check_mcp_dependency() -> CheckResult:
 
 # ---- HTTPS 首版交付（W10）：TLS 状态检查 ----------------------------------------
 
-def check_gateway_tls(ws: Workspace, config: Config) -> CheckResult:
+def check_gateway_tls(
+    ws: Workspace, config: Config, *, registry: Registry | None = None
+) -> CheckResult:
     """gatewayTls=internal 部署的 TLS 健康检查。
 
     * 根证书存在 + 指纹可计算（客户端安装比对依据）；
@@ -3615,7 +3617,66 @@ def check_gateway_tls(ws: Workspace, config: Config) -> CheckResult:
                         notes.append(note)
                 worst = _worse(worst, STATUS_FAIL)
 
-    if config.gatewayPlainPort is None:
+    from local_webpage_access.visibility_runtime import uses_visibility_model
+
+    if uses_visibility_model(config):
+        # 新模型：不能仅凭 gatewayPlainPort/staticGatewayPort 判断是否在分享，
+        # 必须联合授权、路由清单、监听与探针证据。
+        share_snapshot: dict[str, Any] | None = None
+        share_error: str | None = None
+        owned_registry = False
+        reg = registry
+        if reg is None:
+            try:
+                reg = _open_registry_readonly(ws.db_path)
+                owned_registry = True
+            except Exception as exc:  # noqa: BLE001
+                share_error = f"registry 不可用：{exc}"
+        try:
+            if reg is not None:
+                from local_webpage_access.visibility_routes import load_route_manifest
+                from local_webpage_access.visibility_status import (
+                    collect_visibility_snapshot,
+                    evaluate_http_share_doctor,
+                )
+
+                share_snapshot = collect_visibility_snapshot(
+                    ws, config=config, registry=reg
+                )
+                try:
+                    plan_for_share = load_route_manifest(ws)
+                except Exception:  # noqa: BLE001
+                    plan_for_share = None
+                share_result = evaluate_http_share_doctor(
+                    share_snapshot, plan_for_share
+                )
+            else:
+                share_result = None
+        except Exception as exc:  # noqa: BLE001
+            share_result = None
+            share_error = f"无法核实私网 HTTP 分享状态：{exc}"
+        finally:
+            if owned_registry and reg is not None:
+                with contextlib.suppress(Exception):
+                    reg.close()
+        if share_result is None:
+            notes.append(share_error or "无法核实私网 HTTP 分享状态")
+            worst = _worse(worst, STATUS_WARN)
+        else:
+            share_status = str(share_result.get("status") or "warn")
+            if share_status == "fail":
+                notes.append("私网 HTTP 分享诊断失败：" + str(share_result.get("detail")))
+                worst = _worse(worst, STATUS_FAIL)
+            elif share_status == "warn":
+                notes.append("私网 HTTP 分享待核实：" + str(share_result.get("detail")))
+                worst = _worse(worst, STATUS_WARN)
+            else:
+                notes.append("私网 HTTP 分享：" + str(share_result.get("detail")))
+        if config.gatewayPlainPort is not None:
+            notes.append(
+                f"兼容配置 gatewayPlainPort=:{config.gatewayPlainPort}（是否分享以授权与核实结果为准）"
+            )
+    elif config.gatewayPlainPort is None:
         notes.append("明文入口已关闭（gatewayPlainPort 未设置）")
     else:
         notes.append(f"明文入口保留在 :{config.gatewayPlainPort}（非安全边界）")

@@ -1890,7 +1890,8 @@ def _private_plan(identity: str) -> object:
                 "address_family": "ipv4",
                 "listen_host": "192.168.1.10",
                 "listen_port": 8443,
-                "protocol": "http",
+                "protocol": "https",
+                "tls": "internal",
                 "upstream_port": 21001,
                 "instance_id": "demo",
                 "instance_identity": identity,
@@ -2894,7 +2895,8 @@ def test_round4_b05_status_only_shows_verified_private_urls_and_tailscale_fallba
                 "address_family": "ipv4",
                 "listen_host": "100.64.0.5",
                 "listen_port": 8443,
-                "protocol": "http",
+                "protocol": "https",
+                "tls": "internal",
                 "upstream_port": 21001,
                 "instance_id": "demo",
                 "instance_identity": identity,
@@ -3406,8 +3408,10 @@ def _private_route(
     return route
 
 
-def _server(host: str, port: int, iid: str, identity: str) -> dict:
-    return {
+def _server(
+    host: str, port: int, iid: str, identity: str, *, tls: bool = False
+) -> dict:
+    server = {
         "listen": [f"{host}:{port}"],
         "routes": [
             {
@@ -3430,6 +3434,9 @@ def _server(host: str, port: int, iid: str, identity: str) -> dict:
             },
         ],
     }
+    if tls:
+        server["tls_connection_policies"] = [{}]
+    return server
 
 
 def test_w08_b07_history_retracted_port_does_not_pollute_other_instance(
@@ -3558,8 +3565,8 @@ def test_w08_b07_single_instance_tls_fault_does_not_pollute_healthy_instance(
             "apps": {
                 "http": {
                     "servers": {
-                        "srv0": _server("192.168.1.10", 18443, "app-a", a_id),
-                        "srv1": _server("192.168.1.10", 18444, "app-b", b_id),
+                        "srv0": _server("192.168.1.10", 18443, "app-a", a_id, tls=True),
+                        "srv1": _server("192.168.1.10", 18444, "app-b", b_id, tls=True),
                     }
                 },
                 "tls": {
@@ -3812,8 +3819,8 @@ def test_scope_runtime_evidence_helper_isolates_other_listener() -> None:
         "apps": {
             "http": {
                 "servers": {
-                    "srv0": _server("192.168.1.11", 18443, "app-a", "a"),
-                    "srv1": _server("192.168.1.12", 18444, "app-b", "b"),
+                    "srv0": _server("192.168.1.11", 18443, "app-a", "a", tls=True),
+                    "srv1": _server("192.168.1.12", 18444, "app-b", "b", tls=True),
                 }
             },
             "tls": {

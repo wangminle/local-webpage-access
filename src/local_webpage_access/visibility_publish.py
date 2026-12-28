@@ -22,6 +22,7 @@ from local_webpage_access.visibility_policy import (
     VisibilityNotFoundError,
     VisibilityPolicyError,
     digest_payload,
+    resolve_http_share_scopes,
     validate_listen_target,
     validate_public_mode,
     workspace_visibility_revision,
@@ -1165,6 +1166,7 @@ def preview_publish(
     address_family: str | None = None,
     private: list[str] | None = None,
     lan_networks: list[str] | None = None,
+    http_share_scopes: list[str] | None = None,
     config: Any = None,
     gateway: Any = None,
     existing_instance_ports: Any = (),
@@ -1183,8 +1185,15 @@ def preview_publish(
     if state.get("state") != "active":
         raise VisibilityBlockedError(f"实例 {instance_id} 缺少有效可见范围身份")
     target_private = list(state.get("private_scope") or []) if private is None else list(private)
+    target_share = resolve_http_share_scopes(
+        target_private,
+        current=list(state.get("http_share_scopes") or []),
+        requested=http_share_scopes,
+        requested_provided=http_share_scopes is not None,
+    )
     target = InstanceVisibilityPolicy(
         private=target_private,
+        httpShareScopes=target_share,
         public=PublicGrant(mode=mode, protocol="http"),
         **({"lanNetworks": list(lan_networks)} if lan_networks is not None else {}),
     )
@@ -1274,6 +1283,7 @@ def apply_publish(
     address_family: str | None = None,
     private: list[str] | None = None,
     lan_networks: list[str] | None = None,
+    http_share_scopes: list[str] | None = None,
     preview_digest: str | None,
     confirmed: bool = False,
     gateway: Any,
@@ -1315,8 +1325,15 @@ def apply_publish(
             )
         )
     target_private = list(state.get("private_scope") or []) if private is None else list(private)
+    target_share = resolve_http_share_scopes(
+        target_private,
+        current=list(state.get("http_share_scopes") or []),
+        requested=http_share_scopes,
+        requested_provided=http_share_scopes is not None,
+    )
     target = InstanceVisibilityPolicy(
         private=target_private,
+        httpShareScopes=target_share,
         public=PublicGrant(mode=mode, protocol="http"),
         **({"lanNetworks": list(lan_networks)} if lan_networks is not None else {}),
     )
@@ -1375,7 +1392,9 @@ def preview_revoke_public(
     if state.get("state") != "active":
         raise VisibilityBlockedError(f"实例 {instance_id} 缺少有效可见范围身份")
     target = InstanceVisibilityPolicy(
-        private=list(state.get("private_scope") or []), public=None
+        private=list(state.get("private_scope") or []),
+        httpShareScopes=list(state.get("http_share_scopes") or []),
+        public=None,
     )
     return preview_instance_policy(
         registry,
@@ -1418,7 +1437,9 @@ def revoke_public_instance(
     old_binding = _current_public_binding(registry, instance_id, state["identity"])
     had_public = bool(old_binding is not None or state.get("public_mode"))
     target = InstanceVisibilityPolicy(
-        private=list(state.get("private_scope") or []), public=None
+        private=list(state.get("private_scope") or []),
+        httpShareScopes=list(state.get("http_share_scopes") or []),
+        public=None,
     )
     # 已成功撤回后当前授权为空；同 ID 重试仍需由通用提交逻辑校验原请求并重放。
     from local_webpage_access.visibility_store import get_operation

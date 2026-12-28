@@ -2202,6 +2202,7 @@ def compile_workspace_routes_from_state(
     *,
     override_instance_id: str | None = None,
     override_private: list[str] | None = None,
+    override_http_share: list[str] | None = None,
     override_public: dict[str, Any] | None | object = _KEEP,
     override_lan_networks: list[str] | None | object = _KEEP,
     override_route_version: int | None = None,
@@ -2288,7 +2289,11 @@ def compile_workspace_routes_from_state(
     elif scope == "lan" and management_networks:
         authorized_networks = list(management_networks)
     tls_mode = "internal" if getattr(config, "gatewayTls", "off") == "internal" else "off"
-    from local_webpage_access.config import MANAGER_TLS_PORT_DEFAULT, https_entry_port
+    from local_webpage_access.config import (
+        MANAGER_TLS_PORT_DEFAULT,
+        http_share_port,
+        https_entry_port,
+    )
 
     manager_port = int(getattr(config, "managerPort", 17800))
     manager_tls_port = int(getattr(config, "managerTlsPort", MANAGER_TLS_PORT_DEFAULT))
@@ -2374,8 +2379,12 @@ def compile_workspace_routes_from_state(
         raise RouteConflictError("网关入口端口未配置（staticGatewayPort/gatewayTlsPort 为空）")
     gateway_port = int(static_gateway_port)
     protocol = "https" if tls_mode == "internal" else "http"
+    configured_share_port = http_share_port(config)
+    share_gateway_port = int(configured_share_port) if configured_share_port is not None else None
     outlet_enabled = _effective_outlet_enabled(workspace, config)
     forbidden_ports: set[int] = {80, 443, int(ADMIN_DEFAULT_PORT), manager_port, gateway_port}
+    if share_gateway_port is not None:
+        forbidden_ports.add(share_gateway_port)
     for attr in ("managerTlsPort", "staticGatewayPort", "gatewayTlsPort", "gatewayPlainPort"):
         value = getattr(config, attr, None)
         if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 65535:
@@ -2496,13 +2505,49 @@ def compile_workspace_routes_from_state(
             warnings.append(
                 f"公网出口已停用：忽略实例 {instance_id} 的残留公网授权，不生成公开路由"
             )
+        from local_webpage_access.visibility_store import instance_http_share_scopes
+
+        http_share_scopes, _share_corrupt = instance_http_share_scopes(
+            registry, str(state["identity"]), private
+        )
         if instance_id == override_instance_id:
             if override_private is not None:
                 private = [item for item in override_private if item in ("lan", "tailscale")]
+                http_share_scopes = [
+                    item for item in http_share_scopes if item in set(private)
+                ]
+            if override_http_share is not None:
+                requested_share = [
+                    item
+                    for item in ("lan", "tailscale")
+                    if item in set(override_http_share)
+                ]
+                unknown = [
+                    item
+                    for item in override_http_share
+                    if item not in ("lan", "tailscale")
+                ]
+                if unknown:
+                    raise RouteConflictError(
+                        "HTTP 分享范围非法：" + ", ".join(map(str, unknown))
+                    )
+                out_of_scope = [item for item in requested_share if item not in set(private)]
+                if out_of_scope:
+                    raise RouteConflictError(
+                        "HTTP 分享范围必须属于已授权私网："
+                        + ", ".join(out_of_scope)
+                    )
+                http_share_scopes = requested_share
             if override_public is not _KEEP:
                 public = override_public  # type: ignore[assignment]
             if not outlet_enabled:
                 public = None
+        if tls_mode != "internal" and http_share_scopes:
+            warnings.append(
+                f"实例 {instance_id} 未启用内部 HTTPS，忽略 HTTP 分享范围："
+                + ", ".join(http_share_scopes)
+            )
+            http_share_scopes = []
         if override_alias is not None and instance_id == override_instance_id:
             # 别名必须持久化于实例配置；拒绝请求体临时覆盖造成预览/重启不一致。
             if str(override_alias) != str(alias or ""):
@@ -2617,6 +2662,39 @@ def compile_workspace_routes_from_state(
                         "alias": effective_alias,
                     }
                 )
+                if priv_scope in http_share_scopes:
+                    if effective_alias:
+                        if share_gateway_port is None:
+                            raise RouteConflictError(
+                                "已开启 HTTP 分享但未配置分享入口端口（staticGatewayPort/gatewayPlainPort）"
+                            )
+                        share_port = share_gateway_port
+                    else:
+                        share_port = _allocate_private_gateway_port(
+                            registry,
+                            config,
+                            instance_id,
+                            priv_scope,
+                            listen_host=addr,
+                            forbidden=forbidden_ports,
+                            instance_identity=str(state["identity"]),
+                            purpose=PRIVATE_PORT_PURPOSE_SHARE_HTTP,
+                        )
+                        forbidden_ports.add(share_port)
+                    private_routes.append(
+                        {
+                            "scope": priv_scope,
+                            "listenHost": addr,
+                            "listenPort": share_port,
+                            "addressFamily": "ipv6" if ":" in addr else "ipv4",
+                            "protocol": "http",
+                            "tls": "off",
+                            "tls_names": (),
+                            "allowed_sources": allowed_sources,
+                            "alias": effective_alias,
+                            "purpose": PRIVATE_PORT_PURPOSE_SHARE_HTTP,
+                        }
+                    )
         apps.append(
             {
                 "instance_id": instance_id,

@@ -47,12 +47,16 @@ from local_webpage_access.paths import Workspace
 from local_webpage_access.ports import lan_entry_port
 from local_webpage_access.registry import Registry
 from local_webpage_access.service_failures import (
+    FAILURE_ROUTE_VERIFY,
+    PERMANENT_RECOVERY_CATEGORIES,
     LastStartError,
+    classify_start_failure,
     clear_start_failures,
     has_start_failures,
     parse_consecutive_failures,
     parse_last_start_error,
     record_start_failure,
+    start_failure_guidance,
 )
 from local_webpage_access.static_gateway import StaticGateway
 from local_webpage_access.version_requirements import MIN_CADDY_VERSION
@@ -71,6 +75,11 @@ GATEWAY_START_LOCK_TIMEOUT = 5.0
 # 本常量仅作未分配工作区的回退，与 LEGACY_ADMIN_PORT 同值。
 ADMIN_PORT = 2019
 ENTRY_PORT_DEFAULT = 8080
+
+# P05.04：受监管 Caddy 的有界恢复参数（可由测试/调用方覆盖）。
+GATEWAY_RECOVERY_MAX_ATTEMPTS = 5
+GATEWAY_RECOVERY_BASE_DELAY_SECONDS = 1.0
+GATEWAY_RECOVERY_MAX_DELAY_SECONDS = 60.0
 
 
 def _admin_port(workspace: Workspace) -> int:
@@ -98,6 +107,11 @@ class GatewayState:
     consecutive_start_failures: int = 0
     bind_version: str | None = None
     bind_revision: str | None = None
+    # P05.04：故障分类与受监管恢复观测（不改变用户 enabled 意图）。
+    last_failure_category: str | None = None
+    recovery_attempts: int = 0
+    recovery_next_retry_at: str | None = None
+    recovery_stopped_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -134,6 +148,31 @@ def read_state(workspace: Workspace) -> GatewayState | None:
             consecutive_start_failures=parse_consecutive_failures(data),
             bind_version=str(data["bind_version"]) if data.get("bind_version") else None,
             bind_revision=str(data["bind_revision"]) if data.get("bind_revision") else None,
+            last_failure_category=(
+                str(data["last_failure_category"])
+                if isinstance(data.get("last_failure_category"), str)
+                and data.get("last_failure_category")
+                else None
+            ),
+            recovery_attempts=(
+                int(data["recovery_attempts"])
+                if isinstance(data.get("recovery_attempts"), int)
+                and not isinstance(data.get("recovery_attempts"), bool)
+                and data.get("recovery_attempts") > 0
+                else 0
+            ),
+            recovery_next_retry_at=(
+                str(data["recovery_next_retry_at"])
+                if isinstance(data.get("recovery_next_retry_at"), str)
+                and data.get("recovery_next_retry_at")
+                else None
+            ),
+            recovery_stopped_reason=(
+                str(data["recovery_stopped_reason"])
+                if isinstance(data.get("recovery_stopped_reason"), str)
+                and data.get("recovery_stopped_reason")
+                else None
+            ),
         )
     except (TypeError, ValueError):
         return None
@@ -1288,6 +1327,11 @@ def gateway_status(workspace: Workspace, config: Config) -> dict[str, Any]:
     configured_port = _effective_entry(config) or config.staticGatewayPort
     from local_webpage_access.service_failures import failure_note
 
+    failure_category = None
+    if state and state.last_start_error:
+        failure_category = state.last_failure_category or classify_start_failure(
+            state.last_start_error.message
+        )
     return {
         "running": running,
         "enabled": bool(state and state.enabled),
@@ -1307,6 +1351,11 @@ def gateway_status(workspace: Workspace, config: Config) -> dict[str, Any]:
             state.consecutive_start_failures if state else 0
         ),
         "lastStartErrorNote": failure_note(state) if state else None,
+        "lastFailureCategory": failure_category,
+        "recoveryAttempts": state.recovery_attempts if state else 0,
+        "recoveryNextRetryAt": state.recovery_next_retry_at if state else None,
+        "recoveryStoppedReason": state.recovery_stopped_reason if state else None,
+        "recoverySteps": start_failure_guidance(failure_category) if failure_category else [],
     }
 
 
@@ -1341,18 +1390,90 @@ def maybe_start_gateway(workspace: Workspace, config: Config) -> int | None:
         return None
 
 
+def _load_recovery_config(workspace: Workspace, fallback: Config) -> Config:
+    """恢复重试前从磁盘重读最新配置；读取失败保留上一次已知配置。"""
+    try:
+        from local_webpage_access.config import load_config
+
+        config_path = getattr(workspace, "config_path", None)
+        if config_path is not None and Path(config_path).is_file():
+            return load_config(workspace)
+    except Exception as exc:  # noqa: BLE001 — 配置损坏时交给启动校验报告，不能凭空切后端
+        log.warning("恢复前重读配置失败，使用上次配置并等待校验：%s", exc)
+    return fallback
+
+
+def _iso_after(seconds: float) -> str:
+    from datetime import datetime, timedelta, timezone
+
+    return (
+        datetime.now(timezone.utc) + timedelta(seconds=max(0.0, float(seconds)))
+    ).isoformat()
+
+
+def _verify_recovered_routes(workspace: Workspace, config: Config) -> str | None:
+    """恢复后按最新授权/路由重新核实并应用；禁止复活已撤销的 HTTP 分享。"""
+    from local_webpage_access.visibility_runtime import uses_visibility_model
+
+    if not uses_visibility_model(config):
+        return None
+    try:
+        from local_webpage_access.visibility_gateway_adapter import (
+            StaticVisibilityGateway,
+        )
+
+        adapter = StaticVisibilityGateway(workspace, config)
+        result = adapter.sync_workspace_routes()
+    except Exception as exc:  # noqa: BLE001 — 核实失败返回明确原因供记录与重试
+        return f"恢复后路由核实失败：{exc}"
+    if (
+        not isinstance(result, dict)
+        or result.get("ok") is not True
+        or result.get("status") != "verified"
+    ):
+        detail = result.get("error") if isinstance(result, dict) else type(result).__name__
+        return f"恢复后路由核实失败：{detail or '未通过'} "
+    if result.get("probesRun") and not result.get("targetsVerified"):
+        unverified = result.get("unverifiedRoutes") or []
+        return (
+            "恢复后目标探测未全部核实："
+            + (", ".join(str(item) for item in unverified[:5]) or "存在未覆盖入口")
+        )
+    return None
+
+
+def _degraded_fingerprint(workspace: Workspace) -> tuple[Any, ...]:
+    """降级监管期间用于判断“是否发生人工修复”的只读文件指纹。"""
+    paths = [
+        workspace.config_path,
+        Path(workspace.root) / "static-gateway" / "visibility-routes.json",
+        state_path(workspace),
+    ]
+    parts: list[Any] = []
+    for path in paths:
+        try:
+            stat = Path(path).stat()
+            parts.append((str(path), stat.st_mtime_ns, stat.st_size))
+        except OSError:
+            parts.append((str(path), None, None))
+    return tuple(parts)
+
+
 def run_gateway_foreground(
     workspace: Workspace,
     config: Config,
     *,
     poll_interval: float = 10.0,
+    max_recovery_attempts: int = GATEWAY_RECOVERY_MAX_ATTEMPTS,
+    recovery_backoff: float = GATEWAY_RECOVERY_BASE_DELAY_SECONDS,
+    recovery_max_backoff: float = GATEWAY_RECOVERY_MAX_DELAY_SECONDS,
 ) -> int:
-    """前台监管入口（IMP-030）：启动并持有 Caddy master，崩溃自愈，信号优雅退出。
+    """前台监管入口（IMP-030 + P05.04 有界恢复）。
 
-    供 systemd/launchd 作为 ``Type=simple`` 的 ``ExecStart`` 监管（030.c：Caddy 由
-    LWA 托管）。与 ``lwa gateway on`` 的 detached 启动不同：本函数前台常驻，周期
-    确认 admin :2019 在线，掉线则重启 master；收到 SIGTERM/SIGINT 时停止 master 后
-    退出（systemd ``Restart=on-failure`` 在异常退出时将其拉回）。
+    供 systemd/launchd 作为 ``Type=simple`` 的 ``ExecStart`` 监管。仅对
+    ``enabled=true`` 且归属明确的 Caddy master 进行受控重启：失败分类、退避、
+    重试上限；每次重试前重读用户意图与配置，中途主动停用立即终止重试；
+    缺依赖/配置/归属冲突不循环重启，更不会回退或接管 builtin/外部进程。
     """
     import signal
     import threading
@@ -1375,47 +1496,239 @@ def run_gateway_foreground(
             signal.signal(sig, _on_signal)
 
     workspace.ensure_workspace_dirs()
-    try:
-        start_gateway(workspace, config)
-    except LifecycleError as exc:
-        log.error("网关首次启动失败：%s", exc)
-        return 1
+    initial_state = read_state(workspace)
+    if initial_state is not None and not initial_state.enabled:
+        log.info("gateway 意图为 disabled，前台监管不自动启动")
+        return 0
 
-    # BUG-270：必须在 Caddy 启动成功后再采能力；启动前探测恒为 admin_unavailable，
-    # 会把 capability-gateway.json 冻成假红，且 probe 日志恒 WARNING。
-    # start_gateway 成功路径已刷新一次；此处再刷保证前台入口语义稳定（幂等）。
-    _refresh_gateway_capability(workspace, config)
+    max_attempts = max(1, int(max_recovery_attempts))
+    base_delay = max(0.0, float(recovery_backoff))
+    cap_delay = max(base_delay, float(recovery_max_backoff))
+    current_config = config
 
-    log.info(
-        "gateway 前台监管就绪（admin=127.0.0.1:%d），每 %ss 探活一次",
-        _admin_port(workspace),
-        poll_interval,
-    )
-    # 进程常驻期间周期刷新能力快照（默认约 5 分钟），覆盖权限/网络等静默变化。
+    def _wait_with_intent(seconds: float) -> str:
+        deadline = time.monotonic() + max(0.0, float(seconds))
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "timeout"
+            chunk = min(remaining, max(0.01, float(poll_interval)))
+            if stop_event.wait(timeout=chunk):
+                return "stopped"
+            state = read_state(workspace)
+            if state is not None and not state.enabled:
+                return "disabled"
+            latest = _load_recovery_config(workspace, current_config)
+            if latest.staticGateway != "caddy":
+                return "backend_changed"
+
+    started_once = False
+    recovery_attempts = 0
+    stop_requested = False
     polls_since_capability_refresh = 0
     capability_refresh_every_polls = max(1, int(300 / max(poll_interval, 0.1)))
-    while not stop_event.is_set():
-        # wait 既作轮询节拍又能在收到信号时立即唤醒。
-        if stop_event.wait(timeout=poll_interval):
-            break
-        if not is_gateway_running(workspace, config):
-            log.warning("Caddy master 掉线，尝试重启")
-            with contextlib.suppress(LifecycleError):
-                start_gateway(workspace, config)
-                # start_gateway 已刷新；重置周期计数
-                polls_since_capability_refresh = 0
-            continue
-        polls_since_capability_refresh += 1
-        if polls_since_capability_refresh >= capability_refresh_every_polls:
-            _refresh_gateway_capability(workspace, config)
+
+    while not stop_event.is_set() and not stop_requested:
+        state_before = read_state(workspace)
+        if state_before is not None and not state_before.enabled:
+            log.info("gateway 意图为 disabled，终止前台监管与恢复重试")
+            return 0
+        current_config = _load_recovery_config(workspace, current_config)
+        if current_config.staticGateway != "caddy":
+            log.info("staticGateway 已切换为非 caddy，终止 Caddy 监管（不启动 builtin）")
+            return 0
+
+        error_message: str | None = None
+        failure_category: str | None = None
+        try:
+            start_gateway(workspace, current_config)
+        except LifecycleError as exc:
+            error_message = str(exc)
+            failure_category = classify_start_failure(error_message)
+        else:
+            # 启动成功瞬间若用户已停用（并发 off），不得让 master 继续运行。
+            state_after = read_state(workspace)
+            if state_after is not None and not state_after.enabled:
+                with contextlib.suppress(Exception):  # noqa: BLE001
+                    stop_gateway_internal(workspace, current_config)
+                log.info("网关启动期间收到停用意图，已停止 master 并结束监管")
+                return 0
+            verify_error = _verify_recovered_routes(workspace, current_config)
+            if verify_error:
+                error_message = verify_error
+                failure_category = FAILURE_ROUTE_VERIFY
+                fail_state = read_state(workspace) or GatewayState(
+                    enabled=True,
+                    port=lan_entry_port(current_config),
+                    admin_port=_admin_port(workspace),
+                )
+                record_start_failure(fail_state, verify_error, source="autostart")
+                write_state(workspace, fail_state)
+
+        if error_message is None:
+            # ---- 正常监测阶段 ----
+            if started_once or recovery_attempts or state_before is not None:
+                ok_state = read_state(workspace)
+                if ok_state is not None and (
+                    ok_state.recovery_attempts
+                    or ok_state.recovery_next_retry_at
+                    or ok_state.recovery_stopped_reason
+                ):
+                    ok_state.recovery_attempts = 0
+                    ok_state.recovery_next_retry_at = None
+                    ok_state.recovery_stopped_reason = None
+                    write_state(workspace, ok_state)
+            started_once = True
+            recovery_attempts = 0
             polls_since_capability_refresh = 0
+            _refresh_gateway_capability(workspace, current_config)
+            log.info(
+                "gateway 前台监管就绪（admin=127.0.0.1:%d），每 %ss 探活一次",
+                _admin_port(workspace),
+                poll_interval,
+            )
+            while not stop_event.is_set():
+                if stop_event.wait(timeout=poll_interval):
+                    stop_requested = True
+                    break
+                monitor_state = read_state(workspace)
+                if monitor_state is not None and not monitor_state.enabled:
+                    log.info("网关意图已停用，前台监管退出（不重启）")
+                    return 0
+                current_config = _load_recovery_config(workspace, current_config)
+                if current_config.staticGateway != "caddy":
+                    log.info("staticGateway 已切换，前台监管退出（不启动 builtin）")
+                    return 0
+                if not is_gateway_running(workspace, current_config):
+                    log.warning("Caddy master 掉线，进入受控恢复")
+                    break
+                polls_since_capability_refresh += 1
+                if polls_since_capability_refresh >= capability_refresh_every_polls:
+                    _refresh_gateway_capability(workspace, current_config)
+                    polls_since_capability_refresh = 0
+            if stop_requested:
+                break
+            continue
+
+        # ---- 失败处理：分类 + 有界退避重试 ----
+        recovery_attempts += 1
+        fail_state = read_state(workspace) or GatewayState(
+            enabled=True,
+            port=lan_entry_port(current_config),
+            admin_port=_admin_port(workspace),
+        )
+        if not fail_state.enabled:
+            log.info("网关已停用，取消恢复重试")
+            return 0
+        fail_state.last_failure_category = failure_category
+        fail_state.recovery_attempts = recovery_attempts
+        permanent = failure_category in PERMANENT_RECOVERY_CATEGORIES
+        steps = "；".join(start_failure_guidance(failure_category))
+        if permanent or recovery_attempts >= max_attempts:
+            fail_state.recovery_next_retry_at = None
+            fail_state.recovery_stopped_reason = (
+                f"{failure_category}: {error_message[:200]}"
+            )
+            write_state(workspace, fail_state)
+            log.error(
+                "网关恢复停止（%s，第 %d/%d 次）：%s；下一步：%s",
+                failure_category,
+                recovery_attempts,
+                max_attempts,
+                error_message,
+                steps,
+            )
+            if not started_once:
+                return 1
+            # 已运行过的监管器保持存活等待人工修复/停用，避免 systemd 无限拉起循环。
+            stop_degraded = False
+            # P05.04 有界保证：降级等待期间不得周期性触发 sync/reload。仅在配置/路由清单/
+            # 网关状态发生变化（人工修复），或网关进程由未运行转为运行（人工拉起）时
+            # 才复核；复核自身写入的文件指纹被吸收，避免自触发循环。
+            degraded_fp = _degraded_fingerprint(workspace)
+            degraded_was_running = bool(is_gateway_running(workspace, current_config))
+            while not stop_event.is_set():
+                if stop_event.wait(timeout=poll_interval):
+                    stop_requested = True
+                    break
+                degraded_state = read_state(workspace)
+                if degraded_state is not None and not degraded_state.enabled:
+                    log.info("网关已停用，结束降级监管")
+                    return 0
+                latest = _load_recovery_config(workspace, current_config)
+                if latest.staticGateway != "caddy":
+                    log.info("staticGateway 已切换，结束 Caddy 降级监管")
+                    return 0
+                running_now = bool(is_gateway_running(workspace, latest))
+                fingerprint_now = _degraded_fingerprint(workspace)
+                should_recheck = running_now and (
+                    fingerprint_now != degraded_fp or not degraded_was_running
+                )
+                degraded_was_running = running_now
+                if should_recheck:
+                    verify_error = _verify_recovered_routes(workspace, latest)
+                    if verify_error is None:
+                        ok_state = read_state(workspace) or GatewayState(
+                            enabled=True,
+                            port=lan_entry_port(latest),
+                            admin_port=_admin_port(workspace),
+                        )
+                        ok_state.recovery_attempts = 0
+                        ok_state.recovery_next_retry_at = None
+                        ok_state.recovery_stopped_reason = None
+                        clear_start_failures(ok_state)
+                        write_state(workspace, ok_state)
+                        _refresh_gateway_capability(workspace, latest)
+                        log.info("检测到人工恢复的网关并已通过路由核实，恢复监管")
+                        current_config = latest
+                        recovery_attempts = 0
+                        stop_degraded = True
+                        break
+                    log.warning("检测到网关进程但恢复核实未通过：%s", verify_error)
+                    degraded_fp = _degraded_fingerprint(workspace)
+                elif fingerprint_now != degraded_fp:
+                    degraded_fp = fingerprint_now
+            if stop_requested:
+                break
+            if stop_degraded:
+                continue
+            continue
+
+        delay = min(base_delay * (2 ** min(max(recovery_attempts - 1, 0), 8)), cap_delay)
+        fail_state.recovery_next_retry_at = _iso_after(delay)
+        fail_state.recovery_stopped_reason = None
+        write_state(workspace, fail_state)
+        log.warning(
+            "网关恢复失败（%s，第 %d/%d 次），%.1fs 后重试：%s；下一步：%s",
+            failure_category,
+            recovery_attempts,
+            max_attempts,
+            delay,
+            error_message,
+            steps,
+        )
+        outcome = _wait_with_intent(delay)
+        if outcome == "stopped":
+            stop_requested = True
+            break
+        if outcome == "disabled":
+            log.info("重试等待期间网关被主动停用，终止重试")
+            return 0
+        if outcome == "backend_changed":
+            log.info("重试等待期间网关后端已切换，终止 Caddy 监管（不启动 builtin）")
+            return 0
+        latest_state = read_state(workspace)
+        if latest_state is not None and not latest_state.enabled:
+            log.info("重试前发现网关已停用，终止重试")
+            return 0
+        current_config = _load_recovery_config(workspace, current_config)
 
     log.info("gateway 前台进程退出，停止 master")
     # IMP-064.03b：前台监管退出（监督器 SIGTERM / 关机）改走内部停止——
     # 停 master、清 pid，但保留 enabled=True。此前调用户级 stop_gateway 会把
     # 用户意图翻成关，监督器拉回后意图/观测矛盾（CHK-232 遗漏 1）。
     with contextlib.suppress(Exception):  # noqa: BLE001
-        stop_gateway_internal(workspace, config)
+        stop_gateway_internal(workspace, current_config)
     return 0
 
 

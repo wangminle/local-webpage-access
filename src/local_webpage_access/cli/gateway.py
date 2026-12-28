@@ -254,6 +254,18 @@ def gateway_status_cmd() -> None:
 
             typer.echo(f"  别名入口：http://{format_http_host(lan_ip)}:{port}/<alias>/")
             _echo_wsl_nat_alias_note()
+        if st.get("lastStartErrorNote"):
+            typer.echo(f"  上次失败：{st['lastStartErrorNote']}")
+        if st.get("lastFailureCategory"):
+            typer.echo(f"  失败类别：{st['lastFailureCategory']}")
+        if st.get("recoveryStoppedReason"):
+            typer.echo(f"  恢复已停止：{st['recoveryStoppedReason']}")
+        elif st.get("recoveryNextRetryAt"):
+            typer.echo(
+                f"  恢复重试：第 {st.get('recoveryAttempts', 0)} 次，计划 {st.get('recoveryNextRetryAt')}"
+            )
+        for step in st.get("recoverySteps") or []:
+            typer.echo(f"  恢复指引：{step}")
         if not st["running"] and st["backend"] == "caddy":
             typer.echo("  启动：lwa gateway on")
     except LwaError as exc:

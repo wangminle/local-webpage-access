@@ -242,7 +242,11 @@ class AgentBridge:
                 # BUG-708：ctx 可能携带 ValueError 对象，JSON 安全化避免序列化失败
                 detail={"issues": json_safe_issues(exc.errors(include_url=False))},
             )
-        payload = parsed.model_dump(mode="json")
+        # 可见范围预览的 httpShareScopes 区分“省略”与“显式 null”（显式 null 必须被服务端拒绝），
+        # 因此只发送调用方实际提供的字段，避免把省略误发成 null。
+        payload = parsed.model_dump(
+            mode="json", exclude_unset=(name == "lwa_preview_visibility")
+        )
 
         base_url, base_error = self._loopback_base_url()
         if base_error is not None:

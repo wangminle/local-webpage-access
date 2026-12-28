@@ -99,10 +99,15 @@ def main_callback(
     token_args = list(ctx.meta.get("lwa_raw_args", []) or []) + list(sys.argv[1:])
     readonly_preview = any(
         name in token_args
-        for name in ("visibility-migrate-preview", "port-migration-preview")
+        for name in (
+            "visibility-migrate-preview",
+            "port-migration-preview",
+            "port-migration-status",
+        )
     ) or ctx.invoked_subcommand in (
         "visibility-migrate-preview",
         "port-migration-preview",
+        "port-migration-status",
     )
     bootstrap(
         "DEBUG" if verbose else "INFO",
@@ -133,7 +138,7 @@ def main_callback(
 
 @app.command()
 def version() -> None:
-    """显示版本号（与 Git commit 主题 ``V0.11.3-Build...`` 对齐）。"""
+    """显示版本号（与 Git commit 主题 ``V0.11.4-Build...`` 对齐）。"""
     from local_webpage_access.version_info import display_version
 
     typer.echo(display_version())

@@ -183,6 +183,59 @@ def _private_source_meta_key(identity: str) -> str:
     return f"visibility_private_source:{identity}"
 
 
+def _http_share_scopes_meta_key(identity: str) -> str:
+    return f"visibility_http_share_scopes:{identity}"
+
+
+def _safe_http_share_scopes(
+    raw: Any, private_scopes: Iterable[str] | None = None
+) -> tuple[list[str], bool]:
+    """解析持久化的分享集合；损坏或越权记录不生成新增入口并标记待核实。"""
+    if raw is None:
+        return [], False
+    if not isinstance(raw, list):
+        return [], True
+    if any(not isinstance(item, str) or item not in ("lan", "tailscale") for item in raw):
+        return [], True
+    if len(set(raw)) != len(raw):
+        return [], True
+    allowed = set(private_scopes) if private_scopes is not None else {"lan", "tailscale"}
+    if any(item not in allowed for item in raw):
+        return [], True
+    return [name for name in ("lan", "tailscale") if name in raw], False
+
+
+def _read_http_share_scopes_tx(
+    tx: Any, identity: str, private_scopes: Iterable[str]
+) -> tuple[list[str], bool]:
+    row = tx.execute(
+        "SELECT value FROM workspace_meta WHERE key = ?",
+        (_http_share_scopes_meta_key(identity),),
+    ).fetchone()
+    if row is None:
+        return [], False
+    return _safe_http_share_scopes(_decode_json(row["value"], None), private_scopes)
+
+
+def _read_http_share_scopes_registry(
+    registry: Any, identity: str, private_scopes: Iterable[str]
+) -> tuple[list[str], bool]:
+    row = registry._fetchone(
+        "SELECT value FROM workspace_meta WHERE key = ?",
+        (_http_share_scopes_meta_key(identity),),
+    )
+    if row is None:
+        return [], False
+    return _safe_http_share_scopes(_decode_json(row["value"], None), private_scopes)
+
+
+def instance_http_share_scopes(
+    registry: Any, identity: str, private_scopes: Iterable[str]
+) -> tuple[list[str], bool]:
+    """读取指定身份的私网 HTTP 分享集合（只读；返回 (scopes, corrupt)）。"""
+    return _read_http_share_scopes_registry(registry, identity, private_scopes)
+
+
 PRIVATE_SCOPE_SOURCE_LABELS = {
     "default": "应用默认值",
     "import": "导入参数",
@@ -224,6 +277,11 @@ def _instance_state_from_tx(tx: Any, instance_id: str) -> dict[str, Any] | None:
             if source_row is not None
             else "unknown"
         )
+        share_scopes, share_corrupt = _read_http_share_scopes_tx(
+            tx, identity, result.get("private_scope") or []
+        )
+        result["http_share_scopes"] = share_scopes
+        result["http_share_scopes_corrupt"] = share_corrupt
     return result
 
 
@@ -258,6 +316,11 @@ def get_instance_state(registry: Any, instance_id: str) -> dict[str, Any] | None
             if source_row is not None
             else "unknown"
         )
+        share_scopes, share_corrupt = _read_http_share_scopes_registry(
+            registry, identity, result.get("private_scope") or []
+        )
+        result["http_share_scopes"] = share_scopes
+        result["http_share_scopes_corrupt"] = share_corrupt
     return result
 
 
@@ -299,10 +362,11 @@ def ensure_instance_identity(
         if existing:
             old_identity = str(existing["identity"])
             tx.execute(
-                "DELETE FROM workspace_meta WHERE key IN (?, ?)",
+                "DELETE FROM workspace_meta WHERE key IN (?, ?, ?)",
                 (
                     _lan_networks_meta_key(old_identity),
                     _private_source_meta_key(old_identity),
+                    _http_share_scopes_meta_key(old_identity),
                 ),
             )
         tx.execute(
@@ -450,6 +514,16 @@ def set_instance_policy(
         now = now_iso()
         previous_private = sorted(str(item) for item in _decode_json(row["private_scope_json"], []))
         target_private = sorted(str(item) for item in parsed.private)
+        share_key = _http_share_scopes_meta_key(str(row["identity"]))
+        prev_share_row = tx.execute(
+            "SELECT value FROM workspace_meta WHERE key = ?", (share_key,)
+        ).fetchone()
+        previous_share = (
+            _decode_json(prev_share_row["value"], None) if prev_share_row is not None else []
+        )
+        target_share = list(parsed.httpShareScopes)
+        if not isinstance(previous_share, list):
+            previous_share = []
         network_key = _lan_networks_meta_key(str(row["identity"]))
         prev_net_row = tx.execute(
             "SELECT value FROM workspace_meta WHERE key = ?",
@@ -488,6 +562,10 @@ def set_instance_policy(
                 "INSERT OR REPLACE INTO workspace_meta(key, value) VALUES (?, ?)",
                 (network_key, canonical_json(parsed.lanNetworks)),
             )
+        tx.execute(
+            "INSERT OR REPLACE INTO workspace_meta(key, value) VALUES (?, ?)",
+            (share_key, canonical_json(target_share)),
+        )
         tx.execute(
             "UPDATE visibility_grants SET status = 'revoked', updated_at = ? "
             "WHERE instance_identity = ? AND status IN ('pending','active','revoking')",

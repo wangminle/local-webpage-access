@@ -265,11 +265,13 @@ def _instance_target_policy(
     private: list[str] | None,
     lan_networks: list[str] | None,
     preserve_public: bool,
+    http_share_scopes: list[str] | None = None,
 ) -> tuple[Any, dict[str, Any] | None]:
     """构造 set-private 目标策略：保留未提供的字段与既有公网绑定。"""
     from local_webpage_access.visibility_policy import (
         InstanceVisibilityPolicy,
         PublicGrant,
+        resolve_http_share_scopes,
     )
     from local_webpage_access.visibility_store import get_instance_state, list_grants
 
@@ -277,7 +279,17 @@ def _instance_target_policy(
     target_private = (
         list(private) if private is not None else list(state.get("private_scope") or [])
     )
-    data: dict[str, Any] = {"private": target_private, "public": None}
+    target_http_share = resolve_http_share_scopes(
+        target_private,
+        current=list(state.get("http_share_scopes") or []),
+        requested=http_share_scopes,
+        requested_provided=http_share_scopes is not None,
+    )
+    data: dict[str, Any] = {
+        "private": target_private,
+        "httpShareScopes": target_http_share,
+        "public": None,
+    }
     if lan_networks is not None:
         data["lanNetworks"] = list(lan_networks)
     elif state.get("lan_networks") is not None:
@@ -332,6 +344,7 @@ def agent_visibility_preview(
     address_family: str | None = None,
     enabled: bool | None = None,
     lan_networks: list[str] | None = None,
+    http_share_scopes: list[str] | None = None,
     alias: str | None = None,
     expected_revision: int | None = None,
     session_source: str | None = None,
@@ -371,6 +384,7 @@ def agent_visibility_preview(
             private=private,
             lan_networks=lan_networks,
             preserve_public=True,
+            http_share_scopes=http_share_scopes,
         )
         if target.public is not None:
             grant = target.public
@@ -384,6 +398,7 @@ def agent_visibility_preview(
                 address_family=grant.addressFamily,
                 private=list(target.private),
                 lan_networks=target.lanNetworks,
+                http_share_scopes=list(target.httpShareScopes),
                 config=config,
                 gateway=_gateway_for(workspace, config, gateway),
                 alias=alias,
@@ -415,6 +430,7 @@ def agent_visibility_preview(
             address_family=address_family,
             private=private,
             lan_networks=lan_networks,
+            http_share_scopes=http_share_scopes,
             config=config,
             gateway=_gateway_for(workspace, config, gateway),
             alias=alias,
@@ -488,6 +504,7 @@ def agent_visibility_apply(
     address_family: str | None = None,
     enabled: bool | None = None,
     lan_networks: list[str] | None = None,
+    http_share_scopes: list[str] | None = None,
     alias: str | None = None,
     expected_revision: int | None = None,
     session_source: str | None = None,
@@ -546,6 +563,7 @@ def agent_visibility_apply(
             private=private,
             lan_networks=lan_networks,
             preserve_public=True,
+            http_share_scopes=http_share_scopes,
         )
         if target.public is not None:
             grant = target.public
@@ -559,6 +577,7 @@ def agent_visibility_apply(
                 address_family=grant.addressFamily,
                 private=list(target.private),
                 lan_networks=target.lanNetworks,
+                http_share_scopes=list(target.httpShareScopes),
                 preview_digest=preview_digest,
                 confirmed=True,
                 gateway=gateway_obj,
@@ -595,6 +614,7 @@ def agent_visibility_apply(
             address_family=address_family,
             private=private,
             lan_networks=lan_networks,
+            http_share_scopes=http_share_scopes,
             preview_digest=preview_digest,
             confirmed=True,
             gateway=gateway_obj,

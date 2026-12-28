@@ -308,6 +308,18 @@ def _current_private_scopes(registry: Any, instance_id: str) -> list[str]:
     return list(state.get("private_scope") or [])
 
 
+def _current_http_share_scopes(registry: Any, instance_id: str) -> list[str]:
+    from local_webpage_access.visibility_store import get_instance_state
+
+    try:
+        state = get_instance_state(registry, instance_id)
+    except Exception:  # noqa: BLE001 — 兼容无 registry 的路由参数校验测试
+        return []
+    if not state:
+        return []
+    return list(state.get("http_share_scopes") or [])
+
+
 _DIGEST_KEYS = (
     "previewDigest",
     "preview_digest",
@@ -470,6 +482,8 @@ _INSTANCE_ALLOWED_FIELDS = frozenset(
         "private",
         "lanNetworks",
         "lan_networks",
+        "httpShareScopes",
+        "http_share_scopes",
         "requested",
         "alias",
         "preview",
@@ -570,7 +584,19 @@ def _parse_instance_payload(
 
     requested_present = "requested" in body and body.get("requested") is not None
     if requested_present:
-        shape_keys = sorted(set(body) & (_PUBLIC_TOP_FIELDS | {"private", "lanNetworks", "lan_networks"}))
+        shape_keys = sorted(
+            set(body)
+            & (
+                _PUBLIC_TOP_FIELDS
+                | {
+                    "private",
+                    "lanNetworks",
+                    "lan_networks",
+                    "httpShareScopes",
+                    "http_share_scopes",
+                }
+            )
+        )
         if shape_keys:
             raise ValueError(
                 "requested 与顶层策略字段不能同时使用：" + ", ".join(shape_keys)
@@ -583,9 +609,24 @@ def _parse_instance_payload(
             if "lanNetworks" in requested and requested["lanNetworks"] != requested["lan_networks"]:
                 raise ValueError("lanNetworks/lan_networks 字段存在冲突")
             requested["lanNetworks"] = requested.pop("lan_networks")
+        if "http_share_scopes" in requested:
+            if (
+                "httpShareScopes" in requested
+                and requested["httpShareScopes"] != requested["http_share_scopes"]
+            ):
+                raise ValueError("httpShareScopes/http_share_scopes 字段存在冲突")
+            requested["httpShareScopes"] = requested.pop("http_share_scopes")
+        share_provided = "httpShareScopes" in requested
+        raw_share = requested.get("httpShareScopes", _MISSING)
         binding: tuple[str, str, int, str | None] | None = None
         if "private" not in requested or requested.get("private") is None:
             requested["private"] = _current_private_scopes(registry, instance_id)
+        requested["httpShareScopes"] = _resolve_payload_http_share(
+            requested["private"],
+            current=_current_http_share_scopes(registry, instance_id),
+            requested=raw_share,
+            provided=share_provided,
+        )
         explicit_public = False
         raw_public = requested.get("public", _MISSING)
         if raw_public is False or raw_public is None:
@@ -624,6 +665,22 @@ def _parse_instance_payload(
         target_private = _current_private_scopes(registry, instance_id)
     else:
         target_private = list(private_arg)
+
+    if "httpShareScopes" in body and "http_share_scopes" in body:
+        if body["httpShareScopes"] != body["http_share_scopes"]:
+            raise ValueError("httpShareScopes/http_share_scopes 字段存在冲突")
+    share_provided = "httpShareScopes" in body or "http_share_scopes" in body
+    raw_share = (
+        body["httpShareScopes"]
+        if "httpShareScopes" in body
+        else body.get("http_share_scopes", _MISSING)
+    )
+    target_http_share = _resolve_payload_http_share(
+        target_private,
+        current=_current_http_share_scopes(registry, instance_id),
+        requested=raw_share,
+        provided=share_provided,
+    )
 
     lan_override: dict[str, Any] = {}
     if "lanNetworks" in body and "lan_networks" in body:
@@ -711,11 +768,35 @@ def _parse_instance_payload(
 
     policy_data: dict[str, Any] = {
         "private": target_private,
+        "httpShareScopes": target_http_share,
         "public": public_policy,
         **lan_override,
     }
     policy = parse_instance_visibility(policy_data)
     return policy, binding, bool(public_policy is not None and binding is not None), preserved_binding
+
+
+def _resolve_payload_http_share(
+    private: Any,
+    *,
+    current: list[str],
+    requested: Any,
+    provided: bool,
+) -> list[str]:
+    from local_webpage_access.visibility_policy import resolve_http_share_scopes
+
+    try:
+        private_list = list(private or [])
+    except TypeError:
+        private_list = []
+    return list(
+        resolve_http_share_scopes(
+            private_list,
+            current=current,
+            requested=None if requested is _MISSING else requested,
+            requested_provided=provided,
+        )
+    )
 
 
 def _finalize_public_binding(
@@ -969,6 +1050,7 @@ def register_visibility_routes(app: Any, api: Any) -> None:
                     address_family=family,
                     private=list(target.private),
                     lan_networks=target.lanNetworks,
+                    http_share_scopes=list(target.httpShareScopes),
                     config=config,
                     gateway=_api_gateway(ws, config),
                     alias=alias,
@@ -1031,6 +1113,7 @@ def register_visibility_routes(app: Any, api: Any) -> None:
                     address_family=family,
                     private=list(target.private),
                     lan_networks=target.lanNetworks,
+                    http_share_scopes=list(target.httpShareScopes),
                     preview_digest=digest,
                     confirmed=body.get("confirmed") is True,
                     gateway=gateway,

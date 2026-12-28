@@ -4695,3 +4695,133 @@ def test_w10_agent_validation_issues_are_redacted() -> None:
     serialized = json.dumps(issues)
     assert secret not in serialized
     assert "/Users/alice" not in serialized
+
+
+# ---- P04：逐实例 HTTP 分享策略（API / CLI 缺省保留、显式替换/清空、非法拒绝） ----
+
+
+def test_p04_http_share_api_preserves_on_omit_replaces_and_clears(api_env) -> None:
+    client, ws, _token, _gateway, _app = api_env
+
+    def preview_apply(body: dict) -> dict:
+        pv = client.post("/api/visibility/instances/demo/preview", json=body)
+        assert pv.status_code == 200, pv.text + str(body)
+        preview = pv.json()["preview"]
+        ap = client.post(
+            "/api/visibility/instances/demo/apply",
+            json={
+                **body,
+                "previewDigest": preview["confirmation_digest"],
+                "confirmed": True,
+            },
+        )
+        assert ap.status_code == 200, ap.text + str(body)
+        return preview
+
+    # 建立双私网授权，默认无 HTTP 分享
+    preview = preview_apply({"private": ["lan", "tailscale"]})
+    assert preview["target_policy"]["httpShareScopes"] == []
+    assert _api_state(ws)["http_share_scopes"] == []
+    # 显式开启 LAN 分享：需确认，预览给出新增项
+    preview = preview_apply(
+        {"private": ["lan", "tailscale"], "httpShareScopes": ["lan"]}
+    )
+    assert preview["requires_confirmation"] is True
+    assert preview["target_policy"]["httpShareScopes"] == ["lan"]
+    assert _api_state(ws)["http_share_scopes"] == ["lan"]
+    # 省略字段做无关/私网变更：保留合法分享交集
+    preview = preview_apply({"private": ["lan", "tailscale"], "lanNetworks": ["192.168.1.0/24"]})
+    assert preview["target_policy"]["httpShareScopes"] == ["lan"]
+    assert _api_state(ws)["http_share_scopes"] == ["lan"]
+    # 缩窄私网授权但省略分享：保留交集（tailscale 无分享、lan 仍在）
+    preview = preview_apply({"private": ["tailscale"]})
+    assert preview["target_policy"]["httpShareScopes"] == []
+    assert _api_state(ws)["http_share_scopes"] == []
+    preview_apply({"private": ["lan", "tailscale"], "httpShareScopes": ["lan", "tailscale"]})
+    assert _api_state(ws)["http_share_scopes"] == ["lan", "tailscale"]
+    # 显式替换为 tailscale
+    preview_apply({"private": ["lan", "tailscale"], "httpShareScopes": ["tailscale"]})
+    assert _api_state(ws)["http_share_scopes"] == ["tailscale"]
+    # 显式空数组清空
+    preview_apply({"private": ["lan", "tailscale"], "httpShareScopes": []})
+    assert _api_state(ws)["http_share_scopes"] == []
+    # 非法：null / 未知 / 越权 / 重复 / 冲突字段
+    for bad_body in (
+        {"private": ["lan"], "httpShareScopes": None},
+        {"private": ["lan"], "httpShareScopes": ["unknown"]},
+        {"private": ["lan"], "httpShareScopes": ["tailscale"]},
+        {"private": ["lan"], "httpShareScopes": ["lan", "lan"]},
+        {
+            "private": ["lan"],
+            "httpShareScopes": ["lan"],
+            "http_share_scopes": [],
+        },
+    ):
+        res = client.post("/api/visibility/instances/demo/preview", json=bad_body)
+        assert res.status_code == 400, (bad_body, res.status_code, res.text)
+    # alias 字段 http_share_scopes 在同一请求中生效与冲突拒绝
+    pv = client.post(
+        "/api/visibility/instances/demo/preview",
+        json={"private": ["lan"], "http_share_scopes": ["lan"]},
+    )
+    assert pv.status_code == 200, pv.text
+    assert pv.json()["preview"]["target_policy"]["httpShareScopes"] == ["lan"]
+    # 预览阶段不写入
+    assert _api_state(ws)["http_share_scopes"] == []
+
+
+def test_p04_cli_access_http_share_preview_confirm_and_none(cli_env) -> None:
+    runner, base, ws, _gateway = cli_env
+    res, payload = _run_json(
+        runner, [*base, "set", "demo", "--http-share", "lan", "--preview", "--json"]
+    )
+    assert res.exit_code == 0, res.output
+    assert payload["preview"]["target_policy"]["httpShareScopes"] == ["lan"]
+    assert _state(ws)["http_share_scopes"] == []
+    digest = payload["preview"]["confirmationDigest"]
+    res, payload = _run_json(
+        runner,
+        [
+            *base,
+            "set",
+            "demo",
+            "--http-share",
+            "lan",
+            "--preview-digest",
+            digest,
+            "--confirm",
+            "--json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert _state(ws)["http_share_scopes"] == ["lan"]
+    # 非法未授权范围拒绝且不写入
+    res, payload = _run_json(
+        runner,
+        [*base, "set", "demo", "--http-share", "tailscale", "--preview", "--json"],
+    )
+    assert res.exit_code == 1
+    assert payload and payload.get("ok") is False
+    assert _state(ws)["http_share_scopes"] == ["lan"]
+    # 显式 none 清空
+    res, payload = _run_json(
+        runner, [*base, "set", "demo", "--http-share", "none", "--preview", "--json"]
+    )
+    assert res.exit_code == 0, res.output
+    digest = payload["preview"]["confirmationDigest"]
+    res, payload = _run_json(
+        runner,
+        [
+            *base,
+            "set",
+            "demo",
+            "--http-share",
+            "none",
+            "--preview-digest",
+            digest,
+            "--confirm",
+            "--json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert _state(ws)["http_share_scopes"] == []

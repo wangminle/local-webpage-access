@@ -143,6 +143,44 @@ def validate_private_set(values: list[str]) -> list[str]:
     return [name for name in PRIVATE_NETWORKS if name in out]
 
 
+def resolve_http_share_scopes(
+    private_scopes: list[str] | tuple[str, ...],
+    *,
+    current: list[str] | tuple[str, ...] = (),
+    requested: Any = None,
+    requested_provided: bool = False,
+) -> list[str]:
+    """合并请求中的私网 HTTP 分享集合（P04 唯一写入契约）。
+
+    * 省略：原分享集合与变更后私网授权的交集；
+    * 显式空数组：关闭全部私网 HTTP；
+    * 显式非空数组：完整替换，仅允许已授权私网范围；
+    * null / 非列表 / 重复项 / 未知值 / 越权范围：拒绝。
+    """
+    target_private = validate_private_set(list(private_scopes))
+    if not requested_provided:
+        raw_current: list[str] = []
+        if isinstance(current, (list, tuple)):
+            raw_current = [str(item) for item in current if isinstance(item, str)]
+        return [
+            scope
+            for scope in PRIVATE_NETWORKS
+            if scope in raw_current and scope in target_private
+        ]
+    if requested is None:
+        raise ValueError("httpShareScopes 不能为 null；关闭全部 HTTP 分享请使用空数组 []")
+    if not isinstance(requested, list):
+        raise ValueError("httpShareScopes 必须是列表")
+    resolved = validate_private_set(list(requested))
+    unknown = [scope for scope in resolved if scope not in target_private]
+    if unknown:
+        raise ValueError(
+            "httpShareScopes 只能包含已授权私网范围；未授权："
+            + ", ".join(unknown)
+        )
+    return resolved
+
+
 def _canonical_host(value: str) -> str:
     text = value.strip()
     if text.startswith("[") and text.endswith("]"):
@@ -239,12 +277,18 @@ class PublicGrant(BaseModel):
 
 
 class InstanceVisibilityPolicy(BaseModel):
-    """单实例策略：``private=[]`` 即 local；公网必须显式方式。"""
+    """单实例策略：``private=[]`` 即 local；公网必须显式方式。
+
+    ``httpShareScopes`` 默认空，只能包含 ``private`` 已授权的范围；开启 HTTP
+    分享不会撤销对应的 HTTPS 主入口。请求层用 :func:`resolve_http_share_scopes`
+    区分字段省略（与现有私网取交集）与显式空数组（关闭全部私网 HTTP）。
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     version: int = VISIBILITY_VERSION
     private: list[PrivateNetwork] = Field(default_factory=list)
+    httpShareScopes: list[PrivateNetwork] = Field(default_factory=list)
     public: PublicGrant | None = None
     lanNetworks: list[str] | None = None
 
@@ -273,10 +317,25 @@ class InstanceVisibilityPolicy(BaseModel):
             raise ValueError("private 必须是列表")
         return validate_private_set(value)
 
+    @field_validator("httpShareScopes", mode="before")
+    @classmethod
+    def _check_http_share_scopes(cls, value: Any) -> list[str]:
+        if value is None:
+            raise ValueError("httpShareScopes 必须为列表；关闭全部 HTTP 分享请使用空数组 []")
+        if not isinstance(value, list):
+            raise ValueError("httpShareScopes 必须是列表")
+        return validate_private_set(value)
+
     @model_validator(mode="after")
     def _check_lan_network_scope(self) -> InstanceVisibilityPolicy:
         if self.lanNetworks is not None and "lan" not in self.private:
             raise ValueError("lanNetworks 仅在 private 包含 lan 时可用；private=tailscale/local 不得携带 LAN 网段")
+        unknown = [scope for scope in self.httpShareScopes if scope not in self.private]
+        if unknown:
+            raise ValueError(
+                "httpShareScopes 只能包含已授权私网范围；未授权："
+                + ", ".join(unknown)
+            )
         return self
 
     @property
@@ -612,6 +671,7 @@ __all__ = [
     "forbidden_port_reason",
     "normalize_lan_networks",
     "parse_instance_visibility",
+    "resolve_http_share_scopes",
     "parse_workspace_visibility",
     "validate_lan_cidr",
     "validate_listen_target",

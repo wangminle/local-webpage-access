@@ -211,14 +211,41 @@ class AgentService:
         from local_webpage_access.visibility_agent import agent_visibility_preview
 
         data: dict[str, Any] = {}
+        # httpShareScopes 写入契约：键存在与缺省必须区分（显式 null 拒绝、双键冲突拒绝）。
+        share_keys = ("httpShareScopes", "http_share_scopes")
+        share_values: dict[str, Any] = {}
         if isinstance(request, VisibilityPreviewInput):
             data.update(request.model_dump(exclude_none=True))
+            if "httpShareScopes" in request.model_fields_set:
+                share_values["httpShareScopes"] = request.httpShareScopes
         elif isinstance(request, dict):
             data.update(request)
+            for key in share_keys:
+                if key in request:
+                    share_values[key] = request[key]
         elif request is not None:
             raise AgentServiceError(
                 "可见范围预览参数无效", code=AgentErrorCode.needs_input.value
             )
+        for key in share_keys:
+            # 关键字参数形式（MCP 工具包装）以 None 表示“未提供”，与载荷中的显式 null 区分。
+            if kwargs.get(key) is not None:
+                share_values[key] = kwargs[key]
+        for key in share_keys:
+            data.pop(key, None)
+        if share_values:
+            if any(value is None for value in share_values.values()):
+                raise AgentServiceError(
+                    "httpShareScopes 不能为 null；关闭全部 HTTP 分享请使用空数组 []",
+                    code=AgentErrorCode.needs_input.value,
+                )
+            distinct = {json.dumps(value, sort_keys=True, default=str) for value in share_values.values()}
+            if len(distinct) > 1:
+                raise AgentServiceError(
+                    "httpShareScopes 与 http_share_scopes 同时提供且取值不一致",
+                    code=AgentErrorCode.needs_input.value,
+                )
+            data["httpShareScopes"] = next(iter(share_values.values()))
         for camel, snake in (
             ("instanceId", "instance_id"),
             ("listenHost", "listen_host"),
@@ -236,6 +263,8 @@ class AgentService:
             "enabled",
             "lanNetworks",
             "lan_networks",
+            "httpShareScopes",
+            "http_share_scopes",
             "alias",
             "expectedRevision",
             "expected_revision",
@@ -268,6 +297,9 @@ class AgentService:
                 address_family=data.get("addressFamily", data.get("address_family")),
                 enabled=data.get("enabled"),
                 lan_networks=data.get("lanNetworks", data.get("lan_networks")),
+                http_share_scopes=data.get(
+                    "httpShareScopes", data.get("http_share_scopes")
+                ),
                 alias=data.get("alias"),
                 expected_revision=data.get(
                     "expectedRevision", data.get("expected_revision")

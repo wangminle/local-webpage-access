@@ -998,12 +998,24 @@ def _validate_alias_arg(alias: Any) -> str | None:
     return alias
 
 
+def _effective_http_share_port(config: Any) -> int | None:
+    """解析后的 HTTP 分享入口端口（gatewayPlainPort 优先，其次 staticGatewayPort）。"""
+    try:
+        from local_webpage_access.config import http_share_port
+
+        return http_share_port(config)
+    except Exception:  # noqa: BLE001 — 非标准配置对象按未知处理，不影响摘要
+        return None
+
+
 def _instance_effective_route_mismatch(
     workspace: Any,
     instance_id: str,
     identity: str,
     current_public: dict[str, Any] | None,
     target_policy: InstanceVisibilityPolicy,
+    *,
+    config: Any = None,
 ) -> tuple[bool, list[str]]:
     """检查已保存策略与路由清单/最近应用状态是否失配，失配时必须允许重新应用修复。"""
     if workspace is None:
@@ -1093,6 +1105,31 @@ def _instance_effective_route_mismatch(
             reasons.append("路由清单仍残留未授权私网路由（" + ", ".join(extra_modes) + "）")
     if not target_private and private_routes:
         reasons.append("路由清单仍残留私网路由")
+    from local_webpage_access.config import tls_enabled
+
+    if config is not None and tls_enabled(config):
+        # 内部 HTTPS 下每个已授权私网范围都必须有 protocol=https 主入口；仅剩
+        # HTTP 分享路由不代表主入口生效。
+        manifest_https_modes = {
+            str(route.access_mode or "")
+            for route in private_routes
+            if route.protocol == "https"
+        }
+        for scope in sorted(target_private_set & {"lan", "tailscale"}):
+            if scope not in manifest_https_modes:
+                reasons.append(f"私网 HTTPS 主入口路由缺失：{scope}")
+        target_share = set(target_policy.httpShareScopes)
+        manifest_http_modes = {
+            str(route.access_mode or "")
+            for route in private_routes
+            if route.protocol == "http"
+        }
+        for scope in sorted(target_share):
+            if scope not in manifest_http_modes:
+                reasons.append(f"私网 HTTP 分享路由缺失：{scope}")
+        for scope in sorted(manifest_http_modes - target_share):
+            if scope in {"lan", "tailscale"}:
+                reasons.append(f"路由清单仍残留未授权私网 HTTP 分享：{scope}")
     return bool(reasons), reasons
 
 
@@ -1142,6 +1179,9 @@ def preview_instance_policy(
         )
         effective_alias = requested_alias
     current_private = list(state.get("private_scope") or [])
+    current_http_share = list(state.get("http_share_scopes") or [])
+    http_share_corrupt = bool(state.get("http_share_scopes_corrupt"))
+    target_http_share = list(policy.httpShareScopes)
     current_public = _current_public_binding(registry, instance_id, identity)
     public_lifecycle = _public_grant_lifecycle(registry, instance_id, identity)
     pending_public_retraction = any(
@@ -1171,9 +1211,21 @@ def preview_instance_policy(
         )
     target_block = _route_target_block_reason(registry, gateway, workspace, instance_id)
     adds_private_scope = any(scope not in current_private for scope in policy.private)
+    share_added_scopes = [scope for scope in target_http_share if scope not in current_http_share]
+    share_removed_scopes = [scope for scope in current_http_share if scope not in target_http_share]
+    share_changed = bool(share_added_scopes or share_removed_scopes)
     changes_public_binding = new_public is not None and not _same_binding(current_public, new_public)
-    if target_block and (adds_private_scope or changes_public_binding):
+    if target_block and (adds_private_scope or share_added_scopes or changes_public_binding):
         blocked_reasons.append(target_block)
+    if share_added_scopes:
+        from local_webpage_access.config import http_share_port, tls_enabled
+
+        if config is None or not tls_enabled(config) or getattr(config, "staticGateway", None) != "caddy":
+            blocked_reasons.append(
+                "仅启用内部 HTTPS 的 Caddy 工作区可开启私网 HTTP 分享"
+            )
+        elif effective_alias and http_share_port(config) is None:
+            blocked_reasons.append("未配置 HTTP 分享入口端口（staticGatewayPort/gatewayPlainPort）")
     try:
         from local_webpage_access.visibility_store import workspace_compile_guard
 
@@ -1217,6 +1269,65 @@ def preview_instance_policy(
         added.append({"kind": "lan_network", "network": net, "scope": net})
     for net in lan_removed:
         removed.append({"kind": "lan_network", "network": net, "scope": net})
+
+    # HTTP 分享差异：移除时列出旧清单中的每条 HTTP 入口，新增时列出范围与端口来源。
+    existing_share_routes: list[Any] = []
+    try:
+        from local_webpage_access.visibility_routes import load_route_manifest
+
+        manifest_for_diff = load_route_manifest(workspace)
+        if manifest_for_diff is not None:
+            existing_share_routes = [
+                route
+                for route in manifest_for_diff.routes
+                if route.scope == "private"
+                and route.protocol == "http"
+                and str(route.instance_id or "") == instance_id
+                and (
+                    not identity
+                    or not route.instance_identity
+                    or str(route.instance_identity) == identity
+                )
+            ]
+    except Exception:  # noqa: BLE001
+        existing_share_routes = []
+    for scope in share_removed_scopes:
+        matched = [
+            route for route in existing_share_routes if route.access_mode == scope
+        ]
+        if not matched:
+            removed.append(
+                {
+                    "kind": "http_share",
+                    "scope": scope,
+                    "protocol": "http",
+                    "action": "remove",
+                }
+            )
+        for route in matched:
+            removed.append(
+                {
+                    "kind": "http_share",
+                    "scope": scope,
+                    "protocol": "http",
+                    "action": "remove",
+                    "listen_host": route.listen_host,
+                    "listen_port": int(route.listen_port),
+                    "address_family": route.address_family,
+                    "alias": route.aliases[0] if route.aliases else None,
+                }
+            )
+    for scope in share_added_scopes:
+        added.append(
+            {
+                "kind": "http_share",
+                "scope": scope,
+                "protocol": "http",
+                "action": "add",
+                "alias": effective_alias,
+                "port_source": "shared_alias" if effective_alias else "dedicated_pool",
+            }
+        )
 
     blocked_reasons.extend(
         _private_scope_precheck_reasons(
@@ -1264,8 +1375,15 @@ def preview_instance_policy(
         if gw_reason:
             blocked_reasons.append(gw_reason)
 
+    repair_actions = (
+        ["私网 HTTP 分享记录损坏或越权，已忽略；需应用本次变更清理并重新核实"]
+        if http_share_corrupt
+        else []
+    )
     requires_confirmation = (
         bool(removed)
+        or share_changed
+        or http_share_corrupt
         or any(item.get("kind") == "public" for item in added)
         or (pending_public_retraction and policy.public is not None)
     )
@@ -1277,11 +1395,18 @@ def preview_instance_policy(
         identity,
         current_public,
         policy,
+        config=config,
     )
     _visibility_cfg = getattr(config, "visibility", None)
     route_config = {
         "gatewayTls": getattr(config, "gatewayTls", None),
         "staticGatewayPort": getattr(config, "staticGatewayPort", None),
+        # 分享端口来源与后端变化必须使旧摘要失效（第四稿 4.2 / WBS P04.02）。
+        "gatewayPlainPort": getattr(config, "gatewayPlainPort", None),
+        "staticGateway": getattr(config, "staticGateway", None),
+        "effectiveHttpSharePort": (
+            _effective_http_share_port(config) if config is not None else None
+        ),
         "managerPort": getattr(config, "managerPort", None),
         "gatewayTlsPort": getattr(config, "gatewayTlsPort", None),
         "managerTlsPort": getattr(config, "managerTlsPort", None),
@@ -1316,6 +1441,9 @@ def preview_instance_policy(
         "target_policy": policy.model_dump(mode="json"),
         "public_binding": new_public,
         "current_private": current_private,
+        "current_http_share_scopes": current_http_share,
+        "target_http_share_scopes": target_http_share,
+        "http_share_corrupt": http_share_corrupt,
         "current_lan_networks": current_lan_networks,
         "target_lan_networks": target_lan_networks,
         "current_public_binding": current_public,
@@ -1343,9 +1471,14 @@ def preview_instance_policy(
         "current_policy": {
             "version": policy.version,
             "private": current_private,
+            "httpShareScopes": current_http_share,
             "public": ({"mode": current_public["mode"]} if current_public is not None else None),
         },
         "current_public_binding": current_public,
+        "current_http_share_scopes": current_http_share,
+        "target_http_share_scopes": target_http_share,
+        "http_share_added": share_added_scopes,
+        "http_share_removed": share_removed_scopes,
         "current_lan_networks": current_lan_networks,
         "target_lan_networks": target_lan_networks,
         "target_policy": policy.model_dump(mode="json"),
@@ -1353,10 +1486,15 @@ def preview_instance_policy(
         "added": added,
         "removed": removed,
         "changed": bool(
-            added or removed or stale_identity_public_mode or effective_mismatch
+            added
+            or removed
+            or stale_identity_public_mode
+            or effective_mismatch
+            or http_share_corrupt
         ),
         "effectiveMismatch": effective_mismatch,
         "effectiveMismatchReasons": effective_mismatch_reasons,
+        "repair_actions": repair_actions,
         "requires_confirmation": requires_confirmation,
         "blocked": bool(blocked_reasons),
         "blocked_reasons": blocked_reasons,
@@ -1368,6 +1506,7 @@ def preview_instance_policy(
             "instance_id": instance_id,
             "instance_identity": identity,
             "private_scopes": target_private,
+            "http_share_scopes": target_http_share,
             "public": new_public,
         },
     }
@@ -1531,6 +1670,9 @@ def apply_policy_change(
             "removed": [],
             "public_binding": fresh["public_binding"],
             "private": list(fresh["target_policy"].get("private") or []),
+            "http_share_scopes": list(
+                fresh["target_policy"].get("httpShareScopes") or []
+            ),
             "verified": False,
             "gateway": None,
             "idempotent": False,
@@ -1683,7 +1825,9 @@ def apply_policy_change(
             )
             begin_public_retraction(registry, instance_id, operation_stage="retracting")
             retract_policy = InstanceVisibilityPolicy(
-                private=list(state.get("private_scope") or []), public=None
+                private=list(state.get("private_scope") or []),
+                httpShareScopes=list(state.get("http_share_scopes") or []),
+                public=None,
             )
             retract_plan = {
                 "operation_id": f"{op_id}:retract",
@@ -1764,6 +1908,8 @@ def apply_policy_change(
             and new_binding is None
             and not removed_private
             and set(current_private_scopes) == set(policy.private)
+            and list(policy.httpShareScopes)
+            == list(fresh.get("current_http_share_scopes") or [])
             and policy.lanNetworks is None
         ):
             # 纯公网撤回已在 retract 阶段实际移除并核实旧监听；不得再次下发
@@ -1979,6 +2125,7 @@ def apply_policy_change(
             "added": add,
             "removed": removed,
             "public_binding": new_binding,
+            "http_share_scopes": list(policy.httpShareScopes),
             "verified": verified,
             "gateway": gateway_result if isinstance(gateway_result, dict) else None,
             "idempotent": False,
@@ -2062,6 +2209,8 @@ def _change_summary(removed: list[dict[str, Any]], added: list[dict[str, Any]]) 
                 out.append(f"{prefix}私网 {item['scope']}")
             elif item.get("kind") == "lan_network":
                 out.append(f"{prefix}LAN 网段 {item.get('network') or item.get('scope')}")
+            elif item.get("kind") == "http_share":
+                out.append(f"{prefix}HTTP 分享 {item.get('scope')}")
             else:
                 out.append(
                     f"{prefix}公网 {item.get('mode')}@{item.get('listen_host')}:{item.get('listen_port')}"
@@ -2089,6 +2238,7 @@ def revoke_public_visibility(
         raise VisibilityBlockedError(f"实例 {instance_id} 缺少可见范围身份")
     target = InstanceVisibilityPolicy(
         private=list(state.get("private_scope") or []),
+        httpShareScopes=list(state.get("http_share_scopes") or []),
         public=None,
     )
     preview = preview_instance_policy(
@@ -2173,6 +2323,12 @@ def publish_public_visibility(
     target_private = list(state.get("private_scope") or []) if private is None else list(private)
     target = InstanceVisibilityPolicy(
         private=target_private,
+        httpShareScopes=[
+            scope
+            for scope in ("lan", "tailscale")
+            if scope in list(state.get("http_share_scopes") or [])
+            and scope in target_private
+        ],
         public=PublicGrant(mode=mode, protocol="http"),
         **({"lanNetworks": list(lan_networks)} if lan_networks is not None else {}),
     )

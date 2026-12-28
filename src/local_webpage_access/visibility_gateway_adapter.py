@@ -75,6 +75,10 @@ class StaticVisibilityGateway:
                 "override_route_version": int(plan.get("route_version") or 0),
                 "override_alias": plan.get("alias"),
             }
+            if "httpShareScopes" in target:
+                compile_kwargs["override_http_share"] = list(
+                    target.get("httpShareScopes") or []
+                )
             # 目标策略未显式给出 lanNetworks（None）时必须沿用已持久化的实例
             # LAN 网段；传 None 会被编译器当作“覆盖为空并回退自动探测网段”，
             # 导致发布公网/撤回阶段把既有 LAN allowed_sources 改窄或放大。
@@ -183,6 +187,10 @@ class StaticVisibilityGateway:
                 with conn.getresponse() as response:
                     from local_webpage_access.visibility_apply import _probe_status_ok
 
+                    if not is_https and 300 <= int(response.status) < 400:
+                        location = str(response.getheader("Location") or "").strip().lower()
+                        if location.startswith("https://"):
+                            return False
                     if not _probe_status_ok(probe, int(response.status)):
                         return False
                     expected_headers = {
@@ -441,6 +449,14 @@ class StaticVisibilityGateway:
                     ):
                         ok = False
             if ok:
+                from local_webpage_access.config import tls_enabled
+
+                expected_share = set(target.get("httpShareScopes") or [])
+                adapter_config = getattr(self, "config", None)
+                tls_internal = bool(
+                    adapter_config is not None and tls_enabled(adapter_config)
+                )
+                enforce_share = tls_internal and "httpShareScopes" in target
                 for scope in target.get("private") or []:
                     if scope not in ("lan", "tailscale"):
                         continue
@@ -455,6 +471,22 @@ class StaticVisibilityGateway:
                     if not candidates:
                         ok = False
                         break
+                    if tls_internal and not any(
+                        route.protocol == "https" for route in candidates
+                    ):
+                        # 内部 HTTPS 下仅剩 HTTP 分享路由不能代替 HTTPS 主入口。
+                        ok = False
+                        break
+                    if enforce_share:
+                        http_routes = [
+                            route for route in candidates if route.protocol == "http"
+                        ]
+                        if scope in expected_share and not http_routes:
+                            ok = False
+                            break
+                        if scope not in expected_share and http_routes:
+                            ok = False
+                            break
                     if scope == "lan" and target.get("lanNetworks") is not None:
                         from local_webpage_access.visibility_policy import normalize_lan_networks
 

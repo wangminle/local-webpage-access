@@ -450,6 +450,7 @@ class VisibilityPreviewInput(StrictModel):
     addressFamily: str | None = None
     enabled: StrictBool | None = None
     lanNetworks: list[str] | None = None
+    httpShareScopes: list[str] | None = None
     alias: str | None = None
     expectedRevision: StrictInt | None = None
 

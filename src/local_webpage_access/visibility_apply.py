@@ -837,6 +837,15 @@ def _listener_routes_mismatch(
     all_aliases: set[str],
 ) -> str | None:
     """核对单个监听上的分支/上游/别名/来源约束；匹配返回 None。"""
+    protocols = {str(route.protocol) for route in routes}
+    if len(protocols) > 1:
+        return f"监听 {listener} 同时声明多种协议：{sorted(protocols)}"
+    expected_tls = "https" in protocols
+    actual_tls = bool(server.get("tls_connection_policies"))
+    if expected_tls and not actual_tls:
+        return f"监听 {listener} 预期 HTTPS 但实际运行配置未启用 TLS 连接策略"
+    if not expected_tls and actual_tls:
+        return f"监听 {listener} 预期明文 HTTP 但实际运行配置启用了 TLS"
     info = _collect_server_info(server)
     expected_dials: list[str] = []
     expected_static = 0
@@ -1585,6 +1594,10 @@ def _default_probe(
         return False
     except Exception:  # noqa: BLE001
         return False
+    if parsed.scheme == "http" and 300 <= status < 400:
+        location = str(response_headers.get("Location") or "").strip().lower()
+        if location.startswith("https://"):
+            return False
     if not _probe_status_ok(probe, status):
         return False
     for name, expected in expected_headers.items():

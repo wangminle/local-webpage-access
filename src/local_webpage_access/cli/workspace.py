@@ -447,6 +447,118 @@ def workspace_port_migration_preview(
         raise typer.Exit(code=1)
 
 
+@app.command("port-migration-apply")
+def workspace_port_migration_apply(
+    preview_digest: str = typer.Option(
+        ..., "--preview-digest", help="port-migration-preview 返回的 digest"
+    ),
+    confirm: bool = typer.Option(
+        False, "--confirm", help="确认执行端口收敛迁移（必须显式提供）"
+    ),
+    operation_id: str | None = typer.Option(
+        None, "--operation-id", help="迁移操作标识；相同标识/摘要可幂等重试或续跑"
+    ),
+    legacy_plaintext_choice: str | None = typer.Option(
+        None,
+        "--legacy-plaintext-choice",
+        help="旧模型全量明文入口处理：仅支持 close（显式关闭）",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="输出 JSON"),
+) -> None:
+    """确认并执行端口收敛迁移（加锁复核摘要、快照、预留、切换、核实与提交）。"""
+    from local_webpage_access.paths import require_workspace
+    from local_webpage_access.port_migration import apply_port_migration
+
+    try:
+        ws = require_workspace()
+        result = apply_port_migration(
+            ws,
+            preview_digest=preview_digest,
+            confirmed=confirm,
+            operation_id=operation_id,
+            legacy_plaintext_choice=legacy_plaintext_choice,
+        )
+        payload = {"ok": True, **result}
+        lines = [
+            f"迁移状态：{result.get('status')}",
+            f"操作标识：{result.get('operationId')}",
+            f"摘要：{result.get('previewDigest')}",
+            f"快照：{result.get('snapshotDir')}",
+        ]
+        if result.get("idempotent"):
+            lines.append("检测到同操作已完成：本次未重复分配/切换")
+        for risk in result.get("risks") or []:
+            lines.append(f"风险：{risk.get('reason') or risk}")
+        _migration_emit(payload, json_output=json_output, text="\n".join(lines))
+    except Exception as exc:  # noqa: BLE001
+        _migration_error(exc, json_output=json_output)
+        raise typer.Exit(code=1) from exc
+
+
+@app.command("port-migration-rollback")
+def workspace_port_migration_rollback(
+    operation_id: str | None = typer.Option(
+        None, "--operation-id", help="仅回滚指定操作标识的迁移"
+    ),
+    reason: str | None = typer.Option(None, "--reason", help="回滚原因（审计记录）"),
+    json_output: bool = typer.Option(False, "--json", help="输出 JSON"),
+) -> None:
+    """回滚端口收敛迁移：恢复配置/端口/路由快照并保留期间授权撤销。"""
+    from local_webpage_access.paths import require_workspace
+    from local_webpage_access.port_migration import rollback_port_migration
+
+    try:
+        ws = require_workspace()
+        result = rollback_port_migration(
+            ws, operation_id=operation_id, reason=reason
+        )
+        payload = {"ok": result.get("status") != "rollback_failed", **result}
+        lines = [
+            f"回滚状态：{result.get('status')}",
+            f"操作标识：{result.get('operationId')}",
+        ]
+        for risk in result.get("risks") or []:
+            lines.append(f"风险：{risk.get('reason') or risk}")
+        _migration_emit(payload, json_output=json_output, text="\n".join(lines))
+        if result.get("status") == "rollback_failed":
+            raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        _migration_error(exc, json_output=json_output)
+        raise typer.Exit(code=1) from exc
+
+
+@app.command("port-migration-status")
+def workspace_port_migration_status(
+    json_output: bool = typer.Option(False, "--json", help="输出 JSON"),
+) -> None:
+    """只读查看最近一次端口迁移日志与快照存在状态。"""
+    from local_webpage_access.paths import require_workspace
+    from local_webpage_access.port_migration import port_migration_status
+
+    try:
+        ws = require_workspace()
+        result = port_migration_status(ws)
+        journal = result.get("journal") or {}
+        lines = [
+            f"迁移日志：{'存在' if result.get('present') else '无'}",
+            f"快照：{'存在' if result.get('snapshotPresent') else '无'}",
+        ]
+        if journal:
+            lines.extend(
+                [
+                    f"状态：{journal.get('status')}",
+                    f"阶段：{journal.get('stage')}",
+                    f"操作标识：{journal.get('operationId')}",
+                ]
+            )
+        _migration_emit({"ok": True, **result}, json_output=json_output, text="\n".join(lines))
+    except Exception as exc:  # noqa: BLE001
+        _migration_error(exc, json_output=json_output)
+        raise typer.Exit(code=1) from exc
+
+
 @app.command("visibility-migrate-apply")
 def workspace_visibility_migrate_apply(
     preview_digest: str = typer.Option(

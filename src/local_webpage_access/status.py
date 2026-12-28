@@ -425,6 +425,7 @@ def instance_status(
                 {
                     "visibilityPrivateScopes": net["visibility_private_scopes"],
                     "visibilityPrivateUrls": net.get("visibility_private_urls", {}),
+                    "visibilityHttpShare": net.get("visibility_http_share", {}),
                 }
                 if net.get("visibility_private_scopes") is not None
                 else {}
@@ -865,6 +866,7 @@ def _resolve_visibility_network_urls(
     # 即使快照不可用也标明新模型，禁止管理页回退到旧式主机名替换。
     result["visibility_private_scopes"] = []
     result["visibility_private_urls"] = {}
+    result["visibility_http_share"] = {}
     if registry is None:
         return result
     entry = visibility_entry
@@ -885,6 +887,10 @@ def _resolve_visibility_network_urls(
         for item in (entry.get("recommendedUrls") or [])
         if isinstance(item, dict) and item.get("url")
     ]
+    share_info = entry.get("httpShare")
+    result["visibility_http_share"] = (
+        dict(share_info) if isinstance(share_info, dict) else {}
+    )
     private_urls = [
         item
         for item in recommended
