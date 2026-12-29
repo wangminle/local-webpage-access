@@ -751,6 +751,9 @@
       typeof i.localhostUrl === "string" &&
       /^https?:\/\//i.test(i.localhostUrl)
     ) {
+      var portNoteHtml = i.portMappingLabel
+        ? '<span class="url-port-note">（映射 ' + LWA.esc(i.portMappingLabel) + "）</span>"
+        : "";
       lines.push(
         '<span class="url-line url-line-entry">' +
           addressTagPrefix("本机") +
@@ -761,6 +764,7 @@
           '">' +
           LWA.esc(formatPortLabel(i.localhostUrl)) +
           "</a>" +
+          portNoteHtml +
           copyUrlBtnHtml(i.localhostUrl, "本机链接") +
           "</span>"
       );
@@ -1274,13 +1278,12 @@
     var addressCell = '<td class="cell-url">' + LWA.urlHtml(i, addressMode, tailscaleIp, addressState) + "</td>";
     var networkCell = compact ? "" : '<td class="cell-net">' + networkBlock + "</td>";
     var tailCells =
-      "<td>" + LWA.portHtml(i) + "</td>" +
       "<td>" + LWA.pageviewHtml(i, pageviewMap) + "</td>" +
       '<td class="cell-muted cell-updated">' + LWA.updatedAtHtml(i.updatedAt) + "</td>" +
       '<td class="col-ops"><div class="ops">' + LWA.opsHtml(i) + "</div></td>";
     return (
       '<tr class="' + rowClass + '">' +
-      nameCell + statusCell + techCells + addressCell + networkCell + tailCells +
+      nameCell + statusCell + techCells + networkCell + addressCell + tailCells +
       "</tr>"
     );
   };

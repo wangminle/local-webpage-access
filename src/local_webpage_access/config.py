@@ -438,6 +438,9 @@ class Config(BaseModel):
     # （internal = Caddy 内嵌 CA 自动签发，根证书经 `lwa ca export` 分发）。
     # 读取层缺省保持历史值 off；新装由 new_workspace_config_text() 显式写入 internal。
     gatewayTls: str = GATEWAY_TLS_DEFAULT
+    # BUG-1648：切到 builtin 时被迫暂停的内部 HTTPS 原值；切回 caddy 自动恢复
+    # 并清空，避免网关回切后私网入口静默退化为明文 HTTP。
+    gatewayTlsSuspended: str | None = None
     # HTTPS 别名入口端口（gatewayTls=internal 时生效；证书 SAN 覆盖回环+LAN IP）
     gatewayTlsPort: int = Field(default=GATEWAY_TLS_PORT_DEFAULT, ge=1, le=65535)
     # 管理面独立 HTTPS origin 端口（独立端口而非同源 /manager/，CHK-352 修订 H1-B5）
@@ -536,6 +539,15 @@ class Config(BaseModel):
         if v not in allowed:
             raise ValueError(f"gatewayTls 必须是 {allowed} 之一，得到 {v!r}")
         return v
+
+    @field_validator("gatewayTlsSuspended", mode="before")
+    @classmethod
+    def _validate_gateway_tls_suspended(cls, v: Any) -> str | None:
+        if v in (None, ""):
+            return None
+        if v != "internal":
+            raise ValueError("gatewayTlsSuspended 只能为 null 或 internal")
+        return str(v)
 
     @field_validator("instanceBindHost")
     @classmethod
@@ -677,6 +689,9 @@ class Config(BaseModel):
         # 旧工作区不凭空写入 visibility 段（避免旧工作区被误判为新模型）。
         if data.get("visibility") is None:
             data.pop("visibility", None)
+        # BUG-1648：仅在被 builtin 暂停 TLS 时写入恢复标记，普通配置输出不变。
+        if data.get("gatewayTlsSuspended") is None:
+            data.pop("gatewayTlsSuspended", None)
         return yaml.safe_dump(data, allow_unicode=True, sort_keys=False, default_flow_style=False)
 
     def save(self, path: Path) -> None:

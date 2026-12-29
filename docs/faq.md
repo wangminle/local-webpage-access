@@ -976,8 +976,8 @@ lwa gateway switch builtin               # 降级 builtin（Caddy 坏掉时也�
 lwa gateway switch builtin --dry-run     # 只看将影响的实例
 ```
 
-- 切到 **builtin**：保留路径别名元数据（`routeHost`），但统一入口不可用；站点仍走各 hostPort。若当前开启了内部 HTTPS（`gatewayTls: internal`，V0.11.3+ 新装默认），切换会同步将 `gatewayTls` 置为 `off` 并降级为仅本机回环的受限预览（不会留下 `staticGateway=builtin` 与 `gatewayTls=internal` 冲突配置）。若存在**运行中**但 manifest 损坏/无法加载的静态实例，切换会 fail-closed 拒绝执行（`GATEWAY_MANIFEST_UNLOADABLE`，BUG-516）——这些实例切过去无进程承接会静默下线，请先修复或删除。
-- 切回 **caddy**：按 manifest 重建别名片段并 reload。若 Caddy master 启动失败，会把切换前停掉的 builtin 静态服务尽力原样拉回（`http.server`，BUG-517/523），不留下站点下线。
+- 切到 **builtin**：保留路径别名元数据（`routeHost`），但统一入口不可用；站点仍走各 hostPort。若当前开启了内部 HTTPS（`gatewayTls: internal`，V0.11.3+ 新装默认），切换会暂停内部 HTTPS（将 `gatewayTls` 置为 `off` 并在配置中暂存 `gatewayTlsSuspended: internal`），降级为仅本机回环的受限预览（不会留下 `staticGateway=builtin` 与 `gatewayTls=internal` 冲突配置）。若存在**运行中**但 manifest 损坏/无法加载的静态实例，切换会 fail-closed 拒绝执行（`GATEWAY_MANIFEST_UNLOADABLE`，BUG-516）——这些实例切过去无进程承接会静默下线，请先修复或删除。
+- 切回 **caddy**：按 manifest 重建别名片段并 reload；若配置中存在此前切到 `builtin` 时暂存的 `gatewayTlsSuspended: internal`，切回时自动恢复 `gatewayTls: internal` 并清空该暂存字段（原本为 `off` 时保持不变，BUG-1648）。若 Caddy master 启动失败，会把切换前停掉的 builtin 静态服务尽力原样拉回（`http.server`，BUG-517/523），不留下站点下线。
 - 切换事务全程持有跨进程锁 `run/gateway-switch.lock`（BUG-514）：CLI 与管理页并发切换时，后到者在锁上等待约 15s 后快速失败并提示稍后重试（`GATEWAY_SWITCH_LOCKED`），不会交错写 YAML/manifest。
 - 失败会回滚（含 manifest 与 registry `static_sites` 行，BUG-515）；若回滚也失败，结果带 `degraded` + `repairHint`，**不会**假报成功。
 - `--json` / `POST /api/gateway/switch` 返回中：`ok=true` 表示切换事务本身成功，但 **`ok` ≠ `fullyOk`**；`accessOk=false` 表示后端已切成功，但访问地址刷新或复核出错，或复核有 FAIL。只有 WARN（含 IMP-023 资源错位、IMP-055 API 路径错位）时 `accessOk` 与 `fullyOk` 仍为 `true`，要看复核明细。`fullyOk` 需切换成功未降级且复核无 FAIL。
@@ -986,7 +986,7 @@ lwa gateway switch builtin --dry-run     # 只看将影响的实例
 
 ### 如何开启 HTTPS / 浏览器报证书不受信任
 
-V0.9.0 起在 **Caddy** 网关下设置 `gatewayTls: internal`，别名走 `https://<LAN-IP>:8443/`、管理页走独立 origin `https://<LAN-IP>:9443/`（manager 本身仅回环）。builtin 网关无 TLS，配置会直接拒绝。完整步骤、根证书安装与真机验收见 [https.md](https.md)。
+V0.9.0 起在 **Caddy** 网关下设置 `gatewayTls: internal`，新装默认别名走 `https://<LAN-IP>:17843/`、管理页走独立 origin `https://<LAN-IP>:17943/`（旧工作区迁移前保留 `8443`/`9443`，manager 本身仅回环）。builtin 网关无 TLS，配置会直接拒绝。完整步骤、根证书安装与真机验收见 [https.md](https.md)。
 
 * 先 `lwa gateway on` 再 `lwa ca export`，按打印的 SHA-256 指纹把根证书装进客户端信任库——**不要**点穿浏览器告警。
 * TLS 失败会显式报错，**不会**静默回退明文。`lwa doctor` 有 `gateway_tls` 检查。

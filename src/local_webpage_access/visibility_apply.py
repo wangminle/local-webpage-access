@@ -777,6 +777,38 @@ def _collect_proxy_branches(routes: Any) -> list[dict[str, Any]]:
     return branches
 
 
+_CADDY_RESPONSE_HANDLERS = frozenset(
+    {"reverse_proxy", "file_server", "static_response", "error", "redir"}
+)
+
+
+def _caddy_node_serves_response(node: dict[str, Any]) -> bool:
+    """节点自身或其 handle/subroute 是否最终会响应请求。
+
+    纯 rewrite/vars/headers 等前置处理上的 path 条件只是改写条件，不构成
+    对外暴露路径；BUG-1653 的条件 strip_prefix 不能被当作残留别名路径。
+    """
+    if not isinstance(node, dict):
+        return False
+    handler = node.get("handler")
+    if handler in _CADDY_RESPONSE_HANDLERS:
+        return True
+    if handler == "subroute":
+        return any(
+            _caddy_node_serves_response(route)
+            for route in (node.get("routes") or [])
+            if isinstance(route, dict)
+        )
+    handle = node.get("handle")
+    if isinstance(handle, list):
+        return any(
+            _caddy_node_serves_response(item)
+            for item in handle
+            if isinstance(item, dict)
+        )
+    return False
+
+
 def _collect_server_info(server: dict[str, Any]) -> dict[str, Any]:
     dials: list[str] = []
     file_servers = 0
@@ -805,8 +837,9 @@ def _collect_server_info(server: dict[str, Any]) -> dict[str, Any]:
             for item in match:
                 if not isinstance(item, dict):
                     continue
-                for path in item.get("path") or []:
-                    paths.add(str(path))
+                if _caddy_node_serves_response(node):
+                    for path in item.get("path") or []:
+                        paths.add(str(path))
                 remote = item.get("remote_ip")
                 if isinstance(remote, dict):
                     for rng in remote.get("ranges") or []:

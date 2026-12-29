@@ -692,6 +692,26 @@ def _caddy_command_path(cmdline: str) -> str | None:
     return match[1].strip("\"'") if match else None
 
 
+def _darwin_process_executable(pid: int) -> str | None:
+    """macOS 上通过 libproc ``proc_pidpath`` 读取进程真实可执行文件路径。"""
+    if not sys.platform == "darwin":
+        return None
+    try:
+        import ctypes
+
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        proc_pidpath = getattr(lib, "proc_pidpath")
+        proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        proc_pidpath.restype = ctypes.c_int
+        buf = ctypes.create_string_buffer(4096)
+        if proc_pidpath(int(pid), buf, len(buf)) <= 0:
+            return None
+        decoded = buf.value.decode("utf-8", "surrogateescape")
+    except (OSError, AttributeError, ValueError):
+        return None
+    return decoded if decoded and os.path.isabs(decoded) else None
+
+
 def _running_caddy_binary(
     workspace_root: Path | None,
 ) -> tuple[int, str] | tuple[int, str, bool, str | None] | None:
@@ -715,15 +735,32 @@ def _running_caddy_binary(
             executable = os.readlink(f"/proc/{pid}/exe")
         except OSError:
             executable = None
+    if not executable:
+        # BUG-1652：macOS 的 ps 命令行可能只显示裸命令名 caddy；必须读取
+        # 进程自身可执行文件（或启动记录），不能按 doctor 自身的 PATH 解析。
+        executable = _darwin_process_executable(pid)
     if not executable and cmdline:
         executable = _caddy_command_path(cmdline)
     if not executable:
         return (pid, "", False, "无法识别 caddy.pid 对应可执行文件")
     if not os.path.isabs(executable):
-        resolved = shutil.which(executable)
-        if not resolved:
-            return (pid, executable, False, f"无法解析进程路径（{executable}）")
-        executable = resolved
+        # 裸命令名：优先使用本工作区启动时记录的二进制绝对路径（仍由下方
+        # 进程身份校验约束），不再用当前进程 PATH 猜测运行中的 Caddy。
+        metadata = read_caddy_runtime(root_path)
+        recorded = str(metadata.get("binaryPath") or "") if isinstance(metadata, dict) else ""
+        if (
+            recorded
+            and os.path.isabs(recorded)
+            and os.path.basename(recorded).lower() == os.path.basename(executable).lower()
+        ):
+            executable = recorded
+        else:
+            return (
+                pid,
+                executable,
+                False,
+                f"无法解析运行中 Caddy 进程的真实路径（裸命令名 {executable}）",
+            )
     verified, reason = _verify_caddy_process_identity(
         root_path, pid, executable, cmdline
     )

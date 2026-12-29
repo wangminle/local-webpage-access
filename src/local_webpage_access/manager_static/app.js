@@ -1349,7 +1349,7 @@
         tbodyHtml: function () {
           var self = this;
           var compact = this.compactTable !== false;
-          var colspan = compact ? 11 : 12;
+          var colspan = compact ? 10 : 11;
           if (!this.instances.length) {
             // BUG-289：加载失败与「真的没有实例」必须区分，否则空壳页面会被
             // 误读成「部署的站点不见了」。
@@ -6183,10 +6183,10 @@
     '    <table class="instances">',
     '      <thead>',
     '        <tr v-if="compactTable">',
-    '          <th>名称</th><th>状态</th><th>形态</th><th>族</th><th>运行层</th><th>技术栈</th><th>访问地址</th><th>端口</th><th>浏览量</th><th>更新时间</th><th class="col-ops">操作</th>',
+    '          <th>名称</th><th>状态</th><th>形态</th><th>族</th><th>运行层</th><th>技术栈</th><th>访问地址</th><th>浏览量</th><th>更新时间</th><th class="col-ops">操作</th>',
     '        </tr>',
     '        <tr v-else>',
-    '          <th>名称</th><th>状态</th><th>形态</th><th>族</th><th>运行层</th><th>技术栈</th>',
+    '          <th>名称</th><th>状态</th><th>形态</th><th>族</th><th>运行层</th><th>技术栈</th><th>网络范围</th>',
     '          <th class="th-address" @mouseenter="onAddressHeaderEnter($event)" @mouseleave="onAddressHeaderLeave"><div class="address-picker"><span class="th-address-label">访问地址</span>',
     '            <span class="address-modes" role="radiogroup" aria-label="显示哪种访问地址">',
     `              <label><input type="radio" name="address-mode" value="lan" :checked="addressMode === 'lan'" @change="selectAddressMode('lan', $event)"><span class="address-mode-option address-mode-lan">局域网</span></label>`,
@@ -6194,7 +6194,7 @@
     `              <label><input type="radio" name="address-mode" value="public" :checked="addressMode === 'public'" @change="selectAddressMode('public', $event)"><span class="address-mode-option address-mode-pub">公网</span></label>`,
     '            </span>',
     '          </div></th>',
-    '          <th>网络范围</th><th>端口</th><th>浏览量</th><th>更新时间</th><th class="col-ops">操作</th>',
+    '          <th>浏览量</th><th>更新时间</th><th class="col-ops">操作</th>',
     '        </tr>',
     '      </thead>',
     '      <tbody v-html="tbodyHtml" @click="onTableClick"></tbody>',

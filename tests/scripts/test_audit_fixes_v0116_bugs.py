@@ -1684,8 +1684,12 @@ def test_local_static_port_strips_alias_prefix_to_prevent_white_screen(
         assert len(local_routes) == 1
         assert local_routes[0].local_alias_prefixes == ("vp-app-demo-v3",)
         caddyfile = render_plan_config(plan)
-        assert "\turi strip_prefix /vp-app-demo-v3\n" in caddyfile
-        assert caddyfile.index("uri strip_prefix /vp-app-demo-v3") < caddyfile.index("file_server")
+        # BUG-1647：按路径段条件剥离并仅在原路径无真实文件时改写。
+        assert "\t\tpath /vp-app-demo-v3 /vp-app-demo-v3/*\n" in caddyfile
+        assert "\t\tnot file {path}\n" in caddyfile
+        assert "uri @lwa_alias_strip_" in caddyfile
+        assert "strip_prefix /vp-app-demo-v3" in caddyfile
+        assert caddyfile.index("strip_prefix /vp-app-demo-v3") < caddyfile.index("file_server")
         # 反序列化往返保留 local_alias_prefixes 且摘要一致
         roundtrip = RoutePlan.from_dict(plan.to_dict())
         assert roundtrip.digest() == plan.digest()

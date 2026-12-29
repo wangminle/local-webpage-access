@@ -166,7 +166,7 @@ lwa 的静态站点 / 路径别名由"静态网关"承载，两种后端二选�
 
 **Caddy 版本与升级（V0.11.6）**：
 
-- 最低兼容版本为 **2.10.0**；建议安全版本为 **2.11.9**（2.11.4 及以下受 GHSA-78xx-29qj-496p 影响，2.11.5 起修复）。`lwa doctor` 对 2.10.0～2.11.8 给出 `WARN`，并核对 PATH 中的 `caddy` 与工作区 `run/caddy.pid` 实际运行二进制；两者不一致或实际运行版本过旧也会告警。
+- 最低兼容版本为 **2.10.0**；建议安全版本为 **2.11.9**（2.11.4 及以下受 GHSA-78xx-29qj-496p 影响，2.11.5 起修复）。`lwa doctor` 对 2.10.0～2.11.8 给出 `WARN`，并核对 PATH 中的 `caddy` 与工作区 `run/caddy.pid` 实际运行二进制（Linux 读 `/proc/<pid>/exe`，macOS 优先经 `proc_pidpath` 读取真实路径，裸命令名回退 `caddy-runtime.json`，不再按 `doctor` 自身 `PATH` 误猜）；两者不一致或实际运行版本过旧也会告警。
 - `lwa setup` / 安装脚本始终校验必需 Caddy 模块（`file_server`、`reverse_proxy`、`encode`、`gzip`、`filter`）并要求版本 ≥ 2.10.0，低于建议安全版本 2.11.9 时告警。Linux GitHub Release 回退默认固定 `LWA_CADDY_RELEASE_VERSION=2.11.9`，并用内置官方 SHA-256 校验（可用 `LWA_CADDY_TARBALL_SHA256` 显式覆盖；自定义版本/架构未提供摘要时拒绝安装）。Homebrew、Cloudsmith apt 与 Fedora dnf 渠道安装各自仓库当前提供的版本，**不固定 2.11.9**，包完整性由对应包管理器校验，安装后仍须核对版本与模块。
 - 升级前备份旧二进制、配置、`static-gateway/visibility-routes.json` 与原 CA 数据；在维护窗口受控重启受管进程并复验进程版本、证书、授权/拒绝、访问统计与日志。普通 `caddy reload` 只会重载配置，**不会替换运行中的二进制**；失败时恢复原二进制与匹配配置并核实监听，不要通过放宽 builtin 绑定范围绕过失败。
 - 2.11.6+ 默认收紧请求头上限至 16 KiB，并增加按实际读写进展计算的 1 分钟停滞保护；保留默认防护，确有需要再按路由评估超时。真实 LAN/Tailscale 设备、HTTP/3 回退、超过 60 秒的安静 SSE、WebSocket 重连和慢上传需在目标网络单独验收。
@@ -187,8 +187,8 @@ lwa gateway switch caddy --json       # 机器可读结果（含 accessOk / full
 
 事务内会：停旧后端 → 写 `staticGateway` → 启新后端 → 批量回写
 `manifest.static.gateway` / registry → access refresh（默认 review）。切到
-builtin 时**保留** `routeHost` 元数据但别名入口未激活；切回 caddy 按 manifest
-重建别名片段。失败会回滚 YAML/进程/manifest/registry；回滚失败标 `degraded`
+builtin 时**保留** `routeHost` 元数据但别名入口未激活，若原为 `gatewayTls: internal` 则暂存 `gatewayTlsSuspended: internal` 并将 `gatewayTls` 置为 `off`；切回 caddy 按 manifest
+重建别名片段，并自动恢复被暂存的 `gatewayTls: internal`（随后清空暂存字段，BUG-1648）。失败会回滚 YAML/进程/manifest/registry；回滚失败标 `degraded`
 并给出修复提示（不假绿）。
 幂等：目标与当前相同则 noop，不重启。`--json` 中 `ok` 表示切换事务成功；
 `accessOk` 表示访问复核通过；`fullyOk` 需二者皆真（`ok=true` 且 `accessOk=false`

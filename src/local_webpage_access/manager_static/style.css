@@ -393,7 +393,7 @@ table.instances tbody tr:hover { background: var(--gray-bg); }
 table.instances th:first-child,
 table.instances td:first-child { padding-left: 16px; }
 .empty-row td { text-align: center; color: var(--text-muted); padding: 32px; }
-.col-ops { min-width: 360px; } /* ADJ-064：更新时间 (UTC+8) 换行让渡 ~60px 给操作列 */
+.col-ops { min-width: 420px; } /* ADJ-064/070：让渡更新时间与移除端口列的一半宽度（+60px）给操作列 */
 .updated-lines { display: flex; flex-direction: column; align-items: flex-start; line-height: 1.35; }
 .updated-tz { font-size: 11px; color: var(--text-muted); }
 
@@ -535,14 +535,15 @@ table.instances td:first-child { padding-left: 16px; }
 .cell-name-btn:focus-visible {
   text-decoration: underline;
 }
+.cell-url, table.instances th.th-address { min-width: 320px; } /* ADJ-070：移除端口列的另一半宽度（+60px）并入访问地址列 */
 .cell-url a { color: var(--primary); text-decoration: none; }
 .cell-url a:hover { text-decoration: underline; }
-/* 访问地址两行排版（与 .stack-tags 同思路）：每行块级堆叠，单元格内蕴宽度
-   取两行中较宽者——第一行「端口 · 本机」为宽度下限，最长路径别名为上限。 */
+/* 访问地址多行排版：浅灰标签 + 冒号 + 紧凑地址 + 图标复制按钮。 */
 .url-lines { display: block; }
 .url-line { display: block; }
 .url-line + .url-line { margin-top: 3px; }
 .url-line-entry { display: flex; flex-wrap: wrap; align-items: center; row-gap: 2px; overflow-wrap: anywhere; }
+.url-port-note { color: var(--text-muted); font-size: 11px; margin-left: 4px; white-space: nowrap; }
 .url-tag {
   display: inline-block;
   padding: 1px 6px;
@@ -1010,6 +1011,7 @@ table.instances td:first-child { padding-left: 16px; }
   .panel-head { padding: 10px 12px; }
   table.instances th,
   table.instances td { padding: 8px 10px; }
+  .cell-url, table.instances th.th-address { min-width: 0; }
 }
 
 /* ---- 浏览量（IMP-024 / DEV-061）------------------------------------------- */

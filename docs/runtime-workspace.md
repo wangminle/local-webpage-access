@@ -108,7 +108,7 @@ runtime/                      ← 工作区根（Runtime 根目录）
 - **Caddy 网关生命周期（IMP-010）**：`lwa gateway on/off/status` 管理工作区 Caddy master
   （以 `run/admin-port` 登记的工作区独立 admin 端口探活为存活信据，旧工作区兼容 `:2019`）；
   `lwa manager on` 在满足启动前提时按配置按需联动 `maybe_start_gateway` 拉起网关（不绕过可见范围与恢复守卫）。
-  **default** 档在未启用内部 HTTPS 时无 Caddy 可回退 `builtin`（新模型下仅限本机回环预览）；V0.11.3+ 新装默认开启 `gatewayTls: internal`，缺 Caddy 时不会静默降级明文，需安装 Caddy、或显式执行 `lwa gateway switch builtin`（同步关闭内部 HTTPS 切至受限本机预览）或使用 `lwa init --static-gateway builtin`；**Full** 档要求 Caddy 严格可用，不静默降级。
+  **default** 档在未启用内部 HTTPS 时无 Caddy 可回退 `builtin`（新模型下仅限本机回环预览）；V0.11.3+ 新装默认开启 `gatewayTls: internal`，缺 Caddy 时不会静默降级明文，需安装 Caddy、或显式执行 `lwa gateway switch builtin`（暂停内部 HTTPS 并通过 `gatewayTlsSuspended: internal` 暂存，切回 `caddy` 时自动恢复，切至受限本机预览）或使用 `lwa init --static-gateway builtin`；**Full** 档要求 Caddy 严格可用，不静默降级。
 - **daemon 自愈（DEV-042 / IMP-033）**：watcher 启动时与每 `DEFAULT_SUPERVISE_INTERVAL`（60s）
   执行一次 `reconcile()`，恢复 `desired=running` 但状态偏离（stopped/failed/gateway_down
   等）的实例——builtin 静态进程死了重新 spawn、容器走轻量 start。观测失败
@@ -198,13 +198,13 @@ v2 及更早的基线没有记录 `.env.local`，即使升级时没有修改该�
 
 ## 与端口、访问地址的关系
 
-| 服务 | 默认端口 | 新模型（含 `visibility` 段）说明 |
+| 服务 | 新装默认端口（旧配置兼容） | 新模型（含 `visibility` 段）说明 |
 | --- | --- | --- |
-| 管理页（本机后端） | 17800 | `local-web.yml` → `managerPort`；新模板固定仅监听 `127.0.0.1` |
-| 管理页（远程内部 HTTPS） | 9443 | `local-web.yml` → `managerTlsPort`；授权管理面 `lan`/`tailscale` 且启用内部 HTTPS 后对外提供 |
-| Caddy Admin 接口 | `run/admin-port`（旧工作区 2019） | 仅监听 `127.0.0.1`，供工作区独立重载与探活，禁止对外暴露 |
-| 受限网关入口 | 8080 / 8443 | 路径别名入口/私网网关入口（Caddy 模式；`gatewayTls: internal` 时为 8443） |
-| 实例后端 | 18000–19999 | `portPool` 内分配，每实例一个 hostPort；新模型固定仅本机回环（`instanceBindHost: 127.0.0.1`） |
+| 管理页（本机后端） | `17800` | `local-web.yml` → `managerPort`；新模板固定仅监听 `127.0.0.1` |
+| 管理页（远程内部 HTTPS） | `17943`（旧 `9443`） | `local-web.yml` → `managerTlsPort`；授权管理面 `lan`/`tailscale` 且启用内部 HTTPS 后对外提供 |
+| Caddy Admin 接口 | `run/admin-port`（旧工作区 `2019`） | 仅监听 `127.0.0.1`，供工作区独立重载与探活，禁止对外暴露 |
+| 受限网关入口 | HTTPS `17843` / HTTP 分享 `17880`（旧 `8443` / `8080`） | 路径别名/私网网关入口；`gatewayTls: internal` 时默认 HTTPS，HTTP 分享端口无逐实例授权时不监听 |
+| 实例后端 | `18000–18999`（旧 `18000–19999`） | `portPool` 内分配，每实例一个 hostPort；新模型固定仅本机回环（`instanceBindHost: 127.0.0.1`） |
 | 私网访问入口 | 别名 `/<alias>/` 或受限网关专用端口 | 按实例私网范围（LAN/Tailscale）授权后生效；无别名实例由网关分配专用端口，不暴露后端 hostPort |
 | 公网专用入口 | 按发布预览确认的专用端口 | 每实例显式选择 `direct` 或 `loopback` 方式后生成；回环方式只提供本机 `127.0.0.1` 入口 |
 

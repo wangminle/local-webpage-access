@@ -1022,10 +1022,26 @@ def _render_static_directives(
             instance_id=entry.instance_id, instance_identity=entry.instance_identity
         )
     )
-    for prefix in entry.local_alias_prefixes:
+    for index, prefix in enumerate(entry.local_alias_prefixes):
         clean = str(prefix).strip().strip("/")
-        if clean:
-            lines.append(f"\turi strip_prefix /{clean}")
+        if not clean:
+            continue
+        # BUG-1647：仅在按路径段匹配 /<alias>/* 且原路径没有真实文件时才剥离，
+        # 避免 /app.js 被 /app 误剥，以及经网关 handle_path 反代后二次剥离。
+        digest = hashlib.sha1(
+            f"{entry.entry_id}:{entry.instance_id}:{index}".encode("utf-8")
+        ).hexdigest()[:10]
+        matcher = f"@lwa_alias_strip_{digest}"
+        lines.extend(
+            [
+                f"\t{matcher} {{",
+                # BUG-1653：仅匹配精确 /<alias> 或 /<alias>/*，不误伤 /<alias>-other。
+                f"\t\tpath /{clean} /{clean}/*",
+                "\t\tnot file {path}",
+                "\t}",
+                f"\turi {matcher} strip_prefix /{clean}",
+            ]
+        )
     if entry.spa_fallback:
         lines.append("\ttry_files {path} /index.html")
     lines.extend(

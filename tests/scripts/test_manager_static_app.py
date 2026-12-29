@@ -138,7 +138,7 @@ def test_instance_table_matches_v069_layout_except_two_line_name_clamp() -> None
         line.startswith("min-width: 200px") for line in name_cell_declarations
     )
     # ADJ-050 → ADJ-064：更新时间 (UTC+8) 折到第二行，省出的宽度让渡给操作列（300→360px）
-    assert "min-width: 360px" in ops_column_rule
+    assert "min-width: 420px" in ops_column_rule
     assert "width: 240px" not in ops_column_rule
     assert "display: -webkit-box" in name_button_rule
     assert "max-width: 100%" in name_button_rule
@@ -2230,19 +2230,21 @@ const legacyTs = LWA.rowHtml(legacyRow, {{}}, "tailscale", "100.64.0.1", Object.
 assert.ok(legacyTs.includes("100.64.0.1:18000/old/"), legacyTs);
 setup(true);
 
-// 宽屏 12 列 / 窄屏 11 列；遵循「技术方案 → 网络访问（访问地址·网络范围·端口）→ 操作」，移除「期望」「资源」列
-const albumRow = s.instances.find(r => r.id === "album");
+// 宽屏 11 列 / 窄屏 10 列；遵循「技术方案 → 网络范围 → 访问地址 → 统计与操作」，移除独立「端口」列，容器映射并入本机行
+const albumRow = Object.assign({{}}, s.instances.find(r => r.id === "album"), {{ portMappingLabel: "8000→18000" }});
 const albumOpts = s.visibilityRowOptions("album");
 const wideHtml = LWA.rowHtml(albumRow, {{}}, "lan", null, Object.assign({{}}, albumOpts, {{ compact: false }}));
 const compactHtml = LWA.rowHtml(albumRow, {{}}, "lan", null, Object.assign({{}}, albumOpts, {{ compact: true }}));
-assert.strictEqual((wideHtml.match(/<td/g) || []).length, 12);
-assert.strictEqual((compactHtml.match(/<td/g) || []).length, 11);
+assert.strictEqual((wideHtml.match(/<td/g) || []).length, 11);
+assert.strictEqual((compactHtml.match(/<td/g) || []).length, 10);
 function tds(html) {{ return html.split("<td").slice(1); }}
 assert.ok(tds(wideHtml)[1].includes("badge-running"), wideHtml);
-assert.ok(tds(wideHtml)[6].includes("cell-url"), wideHtml);
-assert.ok(tds(wideHtml)[7].includes("cell-net"), wideHtml);
+assert.ok(tds(wideHtml)[6].includes("cell-net"), wideHtml);
+assert.ok(tds(wideHtml)[7].includes("cell-url"), wideHtml);
 assert.ok(!tds(wideHtml)[0].includes("network-ops"), wideHtml);
-assert.ok(tds(wideHtml)[7].includes("network-ops"), wideHtml);
+assert.ok(tds(wideHtml)[6].includes("network-ops"), wideHtml);
+assert.ok(tds(wideHtml)[7].includes('18000</a><span class="url-port-note">（映射 8000→18000）</span><button'), wideHtml);
+assert.ok(tds(wideHtml)[7].includes('data-url="http://127.0.0.1:18000/album/"'), wideHtml);
 assert.ok(tds(compactHtml)[1].includes("badge-running"), compactHtml);
 assert.ok(tds(compactHtml)[6].includes("cell-url"), compactHtml);
 assert.ok(tds(compactHtml)[0].includes("network-ops"), compactHtml);
@@ -2281,32 +2283,32 @@ assert.ok(tpl.includes('name="address-mode"'));
 assert.ok(tpl.includes("网络范围"));
 assert.ok(!tpl.includes('role="switch"'));
 assert.ok(!tpl.includes("address-toggle"));
-// 宽屏表头 12 列 / 窄屏表头 11 列；移除「期望」「资源」列
+// 宽屏表头 11 列 / 窄屏表头 10 列；移除「期望」「资源」「端口」列，网络范围置于访问地址之前
 const compactHead = tpl.split('<tr v-if="compactTable">')[1].split("</tr>")[0];
 const wideHead = tpl.split("<tr v-else>")[1].split("</tr>")[0];
-assert.strictEqual((compactHead.match(/<th\\b/g) || []).length, 11);
-assert.strictEqual((wideHead.match(/<th\\b/g) || []).length, 12);
-assert.ok(!wideHead.includes("<th>期望</th>") && !wideHead.includes("<th>资源</th>"), wideHead);
-assert.ok(!compactHead.includes("<th>期望</th>") && !compactHead.includes("<th>资源</th>"), compactHead);
-assert.ok(wideHead.indexOf("<th>技术栈</th>") < wideHead.indexOf('class="th-address"'), wideHead);
-assert.ok(wideHead.indexOf('class="th-address"') < wideHead.indexOf("<th>网络范围</th>"), wideHead);
-assert.ok(wideHead.indexOf("<th>网络范围</th>") < wideHead.indexOf("<th>端口</th>"), wideHead);
+assert.strictEqual((compactHead.match(/<th\\b/g) || []).length, 10);
+assert.strictEqual((wideHead.match(/<th\\b/g) || []).length, 11);
+assert.ok(!wideHead.includes("<th>期望</th>") && !wideHead.includes("<th>资源</th>") && !wideHead.includes("<th>端口</th>"), wideHead);
+assert.ok(!compactHead.includes("<th>期望</th>") && !compactHead.includes("<th>资源</th>") && !compactHead.includes("<th>端口</th>"), compactHead);
+assert.ok(wideHead.indexOf("<th>技术栈</th>") < wideHead.indexOf("<th>网络范围</th>"), wideHead);
+assert.ok(wideHead.indexOf("<th>网络范围</th>") < wideHead.indexOf('class="th-address"'), wideHead);
+assert.ok(wideHead.indexOf('class="th-address"') < wideHead.indexOf("<th>浏览量</th>"), wideHead);
 
 // 空表 / 无匹配 / 加载失败列数与布局一致
 const tbody = root.computed.tbodyHtml;
 s.compactTable = true;
 s.instances = []; s.loadError = "";
-assert.ok(tbody.call(s).includes('colspan="11"'));
+assert.ok(tbody.call(s).includes('colspan="10"'));
 s.loadError = "加载失败";
-assert.ok(tbody.call(s).includes('colspan="11"'));
+assert.ok(tbody.call(s).includes('colspan="10"'));
 s.compactTable = false;
-assert.ok(tbody.call(s).includes('colspan="12"'));
+assert.ok(tbody.call(s).includes('colspan="11"'));
 s.loadError = "";
-assert.ok(tbody.call(s).includes('colspan="12"'));
-s.instances = [albumRow]; s.filteredInstances = []; s.compactTable = true;
 assert.ok(tbody.call(s).includes('colspan="11"'));
+s.instances = [albumRow]; s.filteredInstances = []; s.compactTable = true;
+assert.ok(tbody.call(s).includes('colspan="10"'));
 s.compactTable = false;
-assert.ok(tbody.call(s).includes('colspan="12"'));
+assert.ok(tbody.call(s).includes('colspan="11"'));
 
 // 顶栏：出口状态、待核实、风险红点与统一摘要
 setup(true);

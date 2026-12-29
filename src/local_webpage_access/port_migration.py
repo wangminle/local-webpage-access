@@ -2292,8 +2292,67 @@ def _render_yaml_scalar(value: Any) -> str:
     return json.dumps(str(value), ensure_ascii=False)
 
 
+_CONFIG_DELETE = object()
+
+
+def _apply_config_updates_to_dict(
+    data: dict[str, Any], updates: list[tuple[tuple[str, ...], Any]]
+) -> dict[str, Any]:
+    import copy
+
+    result = copy.deepcopy(data)
+    for keys, value in updates:
+        if len(keys) == 1:
+            if value is _CONFIG_DELETE:
+                result.pop(keys[0], None)
+            else:
+                result[keys[0]] = value
+        elif len(keys) == 2:
+            top = keys[0]
+            if value is _CONFIG_DELETE:
+                sub = result.get(top)
+                if isinstance(sub, dict):
+                    sub.pop(keys[1], None)
+                    if not sub:
+                        result.pop(top, None)
+            else:
+                if not isinstance(result.get(top), dict):
+                    result[top] = {}
+                result[top][keys[1]] = value
+    return result
+
+
+def _rewrite_config_values_with_deletes(
+    path: Path, updates: list[tuple[tuple[str, ...], Any]]
+) -> str:
+    """含键删除的配置回写：按当前现场 YAML 合并后校验并原子替换。"""
+    from local_webpage_access.atomic_io import atomic_write_text
+
+    try:
+        original = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError) as exc:
+        raise PortMigrationError(f"配置读取失败：{exc}", code="config_invalid") from exc
+    if not isinstance(original, dict):
+        raise PortMigrationError("配置文件顶层不是映射", code="config_invalid")
+    updated_data = _apply_config_updates_to_dict(original, updates)
+    try:
+        Config.from_dict(dict(updated_data))
+    except Exception as exc:  # noqa: BLE001
+        raise PortMigrationError(f"配置回写后未通过校验：{exc}", code="config_invalid") from exc
+    updated = yaml.safe_dump(
+        updated_data,
+        allow_unicode=True,
+        sort_keys=False,
+        default_flow_style=False,
+    )
+    atomic_write_text(path, updated)
+    return updated
+
+
 def _rewrite_config_values(path: Path, updates: list[tuple[tuple[str, ...], Any]]) -> str:
     """保格式写入配置端口字段；无法安全定位时回退 YAML 安全序列化并逐项校验。"""
+    if any(value is _CONFIG_DELETE for _keys, value in updates):
+        return _rewrite_config_values_with_deletes(path, updates)
     from local_webpage_access.atomic_io import atomic_write_text
     from local_webpage_access.config_edit import (
         apply_edits,
@@ -3169,11 +3228,14 @@ def _default_route_applier(
                         continue
                     public_dir = root / "apps" / iid / "public"
                     if public_dir.is_dir() and (running or gw.site_config_path(iid).is_file()):
+                        entry_cfg = getattr(manifest, "entry", None)
                         gw.generate_site_config(
                             iid,
                             int(static_cfg.hostPort),
                             public_dir,
-                            spa_fallback=bool(getattr(static_cfg, "spaFallback", False)),
+                            # BUG-1651：StaticConfig 无 spaFallback 字段；与其他路径一致，
+                            # 前端构建 SPA 依据 manifest.entry.build 判定。
+                            spa_fallback=bool(getattr(entry_cfg, "build", None)),
                             precompressed=bool(getattr(static_cfg, "precompressed", False)),
                         )
                     if getattr(static_cfg, "routeHost", None) and (running or has_alias):
@@ -3672,6 +3734,41 @@ _PORT_CONFIG_RESTORE_KEYS: tuple[tuple[str, ...], ...] = (
     ("portPool", "end"),
 )
 
+def _config_field_state(data: dict[str, Any], keys: tuple[str, ...]) -> tuple[bool, Any]:
+    cursor: Any = data
+    for key in keys:
+        if not isinstance(cursor, dict) or key not in cursor:
+            return False, None
+        cursor = cursor[key]
+    return True, cursor
+
+
+def _config_field_states_from_dict(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    states: dict[str, dict[str, Any]] = {}
+    for keys in _PORT_CONFIG_RESTORE_KEYS:
+        present, value = _config_field_state(data, keys)
+        states["/".join(keys)] = {"present": present, "value": value}
+    return states
+
+
+def _config_field_states_from_path(path: Path) -> dict[str, dict[str, Any]] | None:
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return None
+    return _config_field_states_from_dict(data) if isinstance(data, dict) else None
+
+
+def _record_migrated_config_states(workspace: Any, journal: dict[str, Any]) -> None:
+    """记录本次迁移写入后的端口字段状态，供回滚区分迁移改动与迁移后的人工更新。"""
+    root = Path(getattr(workspace, "root", workspace))
+    cfg_path = Path(getattr(workspace, "config_path", root / "local-web.yml"))
+    states = _config_field_states_from_path(cfg_path)
+    if states is not None:
+        journal["migratedConfigFields"] = states
+        _write_journal(workspace, journal)
+
+
 _LIVE_SERVICE_STATE_FILES: frozenset[str] = frozenset(
     {
         "run/gateway.json",
@@ -3722,42 +3819,146 @@ def _validate_snapshot_for_journal(
     return snap_dir, manifest
 
 
+_INSTANCE_STABLE_COLUMNS: tuple[str, ...] = (
+    "name",
+    "version",
+    "kind",
+    "runtime",
+    "serving_mode",
+    "resource_profile",
+    "stack_json",
+    "has_database",
+    "database_type",
+    "database_json",
+    "app_path",
+    "source_zip_path",
+)
+
+# 运行期观测/自愈为了刷新状态会改写这些字段；不视为迁移后用户对实例的实质更新。
+_MANIFEST_VOLATILE_KEYS: frozenset[str] = frozenset(
+    {
+        "updatedAt",
+        "status",
+        "desiredState",
+        "lastStartedAt",
+        "lastHealthCheckAt",
+        "lastError",
+        "lastOperation",
+        "aliasLiveVerifiedAt",
+        "aliasLiveVerifiedFor",
+        "aliasGuardCheckedAt",
+        "aliasGuardResult",
+        "aliasGuardError",
+        "aliasProbeCoverage",
+        "consecutiveReconcileFailures",
+        "reconcileNextRetryAt",
+        "reconcileCircuitManual",
+    }
+)
+
+
+_NETWORK_VOLATILE_KEYS: frozenset[str] = frozenset(
+    {
+        "hostPort",
+        "localhostUrl",
+        "lanUrl",
+        "routeUrl",
+        "hostLanUrl",
+        "healthUrl",
+        "externalLanObservation",
+    }
+)
+
+
+def _manifest_compare_view(data: Any) -> Any:
+    """扣除迁移改写的 hostPort 与运行期观测/派生 URL 字段后，返回可比较的 manifest 视图。"""
+    if not isinstance(data, dict):
+        return data
+    cleaned: dict[str, Any] = {
+        key: value for key, value in data.items() if key not in _MANIFEST_VOLATILE_KEYS
+    }
+    for section in ("static", "container", "network"):
+        block = cleaned.get(section)
+        if isinstance(block, dict):
+            block = dict(block)
+            block.pop("hostPort", None)
+            if section == "network":
+                for volatile_key in _NETWORK_VOLATILE_KEYS:
+                    block.pop(volatile_key, None)
+            cleaned[section] = block
+    return cleaned
+
+
 def _check_no_post_migration_instances(
     workspace: Any, snap_dir: Path, manifest: dict[str, Any]
 ) -> None:
-    """检测迁移后在现场新增的实例；若存在则拒绝整库回滚覆盖，避免删除新增实例。"""
+    """检测迁移后对现场实例的新增/删除/重建或配置更新；存在则拒绝整库回滚覆盖。"""
     root = Path(getattr(workspace, "root", workspace))
     db_path = Path(getattr(workspace, "db_path", root / "registry" / "local-web.db"))
     db_snapshot = snap_dir / str(manifest.get("dbFile") or "registry.db")
-    def instance_keys(path: Path) -> dict[str, tuple[str, str | None]]:
+    stable_select = ", ".join(f"i.{col}" for col in _INSTANCE_STABLE_COLUMNS)
+
+    def instance_states(path: Path) -> dict[str, tuple[Any, ...]]:
         conn = _connect_ro(path)
         if conn is None:
             raise FileNotFoundError(path)
         with contextlib.closing(conn):
-            # 单次读取实例与可见范围身份。旧版 Registry 没有身份表时以创建时间区分重建。
+            # 单次读取实例身份与稳定配置列。旧版 Registry 没有身份表时以创建时间区分重建。
             if _table_exists(conn, "visibility_identities"):
                 query = (
-                    "SELECT i.id, i.created_at, v.identity FROM instances i "
+                    f"SELECT i.id, i.created_at, v.identity, {stable_select} "
+                    "FROM instances i "
                     "LEFT JOIN visibility_identities v ON i.id = v.instance_id"
                 )
             else:
-                query = "SELECT id, created_at, NULL FROM instances"
-            return {iid: (created, identity) for iid, created, identity in conn.execute(query)}
+                query = f"SELECT i.id, i.created_at, NULL, {stable_select} FROM instances i"
+            return {str(row[0]): tuple(row[1:]) for row in conn.execute(query)}
 
     try:
-        snapshot = instance_keys(db_snapshot)
-        live = instance_keys(db_path)
+        snapshot = instance_states(db_snapshot)
+        live = instance_states(db_path)
     except (sqlite3.Error, OSError) as exc:
         raise PortMigrationError(
             f"无法比对现场与快照的实例身份，拒绝整库回滚：{exc}",
             code="rollback_failed",
             stage="rollback",
         ) from exc
-    changed = sorted(iid for iid in live.keys() | snapshot.keys() if live.get(iid) != snapshot.get(iid))
-    if changed:
+    changed = {
+        iid for iid in live.keys() | snapshot.keys() if live.get(iid) != snapshot.get(iid)
+    }
+
+    # BUG-1649：仅比对 id/created_at/identity 会漏掉迁移后的重命名、版本/配置更新，
+    # 整库回滚会静默覆盖这些实例数据；同时检查 manifest 的稳定配置字段。
+    files = manifest.get("files") if isinstance(manifest.get("files"), dict) else {}
+    for iid in live.keys() & snapshot.keys():
+        rel = files.get(f"apps/{iid}/local-web.json")
+        snap_manifest = snap_dir / str(rel) if rel else None
+        live_manifest = root / "apps" / iid / "local-web.json"
+        snap_exists = bool(snap_manifest and snap_manifest.is_file())
+        live_exists = live_manifest.is_file()
+        if snap_exists != live_exists:
+            changed.add(iid)
+            continue
+        if not snap_exists or snap_manifest is None:
+            continue
+        try:
+            snap_view = _manifest_compare_view(
+                json.loads(snap_manifest.read_text(encoding="utf-8"))
+            )
+            live_view = _manifest_compare_view(
+                json.loads(live_manifest.read_text(encoding="utf-8"))
+            )
+        except (OSError, ValueError):
+            changed.add(iid)
+            continue
+        if snap_view != live_view:
+            changed.add(iid)
+
+    ordered = sorted(changed)
+    if ordered:
         raise PortMigrationError(
-            "检测到迁移后新增、删除或重建的实例（"
-            + ", ".join(changed[:5])
+            "检测到迁移后新增、删除、重建或更新的实例（"
+            + ", ".join(ordered[:5])
             + "），拒绝整库回滚覆盖迁移外数据",
             code="post_migration_writes_detected",
             stage="rollback",
@@ -3779,8 +3980,14 @@ def _strip_port_config_fields(data: dict[str, Any]) -> dict[str, Any]:
     return copied
 
 
-def _restore_config_port_fields_from_snapshot(snap_cfg_path: Path, live_cfg_path: Path) -> None:
-    """回滚 local-web.yml 时只还原端口相关字段，保留迁移后收紧的可见范围与工作区配置。"""
+def _restore_config_port_fields_from_snapshot(
+    snap_cfg_path: Path,
+    live_cfg_path: Path,
+    *,
+    migrated_fields: dict[str, Any] | None = None,
+    preserve_tightened: bool = True,
+) -> None:
+    """回滚 local-web.yml 时只还原端口相关字段，保留迁移后修改的非端口配置与安全收紧。"""
     if not live_cfg_path.is_file():
         _copy_atomic_bytes(snap_cfg_path, live_cfg_path)
         return
@@ -3793,37 +4000,67 @@ def _restore_config_port_fields_from_snapshot(snap_cfg_path: Path, live_cfg_path
     if not isinstance(snap_data, dict) or not isinstance(live_data, dict):
         _copy_atomic_bytes(snap_cfg_path, live_cfg_path)
         return
-    # 若非端口配置与快照一致（如迁移途中自动回滚），直接按快照原字节还原以保持格式完全一致。
-    if _strip_port_config_fields(snap_data) == _strip_port_config_fields(live_data):
+    if snap_data == live_data:
+        # 数据完全一致（如迁移途中自动回滚），按快照原字节还原以保留格式/注释。
         _copy_atomic_bytes(snap_cfg_path, live_cfg_path)
         return
+
+    def migrated_state(keys: tuple[str, ...]) -> tuple[bool, Any] | None:
+        if not isinstance(migrated_fields, dict):
+            return None
+        entry = migrated_fields.get("/".join(keys))
+        if not isinstance(entry, dict) or "present" not in entry:
+            return None
+        return bool(entry.get("present")), entry.get("value")
+
     updates: list[tuple[tuple[str, ...], Any]] = []
     for keys in _PORT_CONFIG_RESTORE_KEYS:
-        cursor: Any = snap_data
-        present = True
-        for key in keys:
-            if not isinstance(cursor, dict) or key not in cursor:
-                present = False
-                break
-            cursor = cursor[key]
-        live_cursor: Any = live_data
-        live_present = True
-        for key in keys:
-            if not isinstance(live_cursor, dict) or key not in live_cursor:
-                live_present = False
-                break
-            live_cursor = live_cursor[key]
-        if present:
-            if not live_present or live_cursor != cursor:
-                updates.append((keys, cursor))
-        elif len(keys) == 1 and keys[0] in ("staticGatewayPort", "gatewayPlainPort") and live_present:
-            updates.append((keys, None))
+        snap_present, snap_value = _config_field_state(snap_data, keys)
+        live_present, live_value = _config_field_state(live_data, keys)
+        if keys == ("managerHost",) and preserve_tightened:
+            # BUG-1650：回滚不得把迁移后收紧的管理监听地址放宽回 0.0.0.0。
+            snap_host = str(snap_value) if snap_present and snap_value is not None else "0.0.0.0"
+            live_host = str(live_value) if live_present and live_value is not None else "0.0.0.0"
+            if "127.0.0.1" in (snap_host, live_host):
+                target_present, target_value = True, "127.0.0.1"
+            else:
+                target_present, target_value = snap_present, snap_value
+        else:
+            migrated = migrated_state(keys)
+            if migrated is not None and (live_present, live_value) != migrated:
+                # 该字段在迁移后又被人为修改：保留现场值，不回退覆盖。
+                continue
+            target_present, target_value = snap_present, snap_value
+        if target_present:
+            if not live_present or live_value != target_value:
+                updates.append((keys, target_value))
+        elif live_present:
+            # 快照缺省该键：删除迁移新增键，让读取层默认值生效；绝不写成 null。
+            updates.append((keys, _CONFIG_DELETE))
     if not updates:
         return
+    merged = _apply_config_updates_to_dict(live_data, updates)
+    if merged == snap_data:
+        _copy_atomic_bytes(snap_cfg_path, live_cfg_path)
+        return
+    try:
+        Config.from_dict(dict(merged))
+    except Exception:  # noqa: BLE001 — 无法通过校验时仍尝试按现场数据保守回写
+        pass
     try:
         _rewrite_config_values(live_cfg_path, updates)
-    except Exception:  # noqa: BLE001 — 仅当现场配置无法局部改写时回退整文件
-        _copy_atomic_bytes(snap_cfg_path, live_cfg_path)
+    except Exception:  # noqa: BLE001 — 局部改写失败也不能用整份快照覆盖迁移后的非端口配置
+        from local_webpage_access.atomic_io import atomic_write_text
+
+        atomic_write_text(
+            live_cfg_path,
+            yaml.safe_dump(
+                merged,
+                allow_unicode=True,
+                sort_keys=False,
+                default_flow_style=False,
+            ),
+        )
 
 
 def _preserve_stopped_instance_states(workspace: Any, live_auth: dict[str, Any]) -> None:
@@ -3886,7 +4123,14 @@ def _preserve_stopped_instance_states(workspace: Any, live_auth: dict[str, Any])
             reg.close()
 
 
-def _restore_snapshot_files(workspace: Any, snap_dir: Path, manifest: dict[str, Any]) -> None:
+def _restore_snapshot_files(
+    workspace: Any,
+    snap_dir: Path,
+    manifest: dict[str, Any],
+    *,
+    journal: dict[str, Any] | None = None,
+    preserve_tightened: bool = True,
+) -> None:
     root = Path(getattr(workspace, "root", workspace))
     files = manifest.get("files") if isinstance(manifest.get("files"), dict) else {}
     for rel, snap_rel in files.items():
@@ -3899,7 +4143,14 @@ def _restore_snapshot_files(workspace: Any, snap_dir: Path, manifest: dict[str, 
             )
         if rel_norm == "local-web.yml":
             # 仅还原端口迁移涉及的字段，保留迁移后收紧的可见范围与工作区配置。
-            _restore_config_port_fields_from_snapshot(src, dst)
+            _restore_config_port_fields_from_snapshot(
+                src,
+                dst,
+                migrated_fields=(
+                    journal.get("migratedConfigFields") if isinstance(journal, dict) else None
+                ),
+                preserve_tightened=preserve_tightened,
+            )
             continue
         if rel_norm in _LIVE_SERVICE_STATE_FILES and dst.is_file():
             # 保留现场服务启停意图与当前 PID，不把旧 PID 或已停服务的 enabled=true 覆盖回来。
@@ -3967,6 +4218,7 @@ def _rollback_runtime_and_files(
     route_applier: Any = None,
     gateway: Any = None,
     service_restarter: Any = None,
+    preserve_tightened: bool = False,
 ) -> dict[str, Any]:
     snap_dir, manifest = _validate_snapshot_for_journal(workspace, journal)
     _check_no_post_migration_instances(workspace, snap_dir, manifest)
@@ -3975,7 +4227,13 @@ def _rollback_runtime_and_files(
     # 2) 捕获现场授权撤销与实例停止意图，恢复快照后保留撤销与停止优先
     live_auth = _capture_live_auth_state(workspace)
     snap_default_lan = _snapshot_default_lan_networks(workspace, snap_dir)
-    _restore_snapshot_files(workspace, snap_dir, manifest)
+    _restore_snapshot_files(
+        workspace,
+        snap_dir,
+        manifest,
+        journal=journal,
+        preserve_tightened=preserve_tightened,
+    )
     _preserve_stopped_instance_states(workspace, live_auth)
     revocations = _preserve_live_revocations(
         workspace, live_auth, snapshot_default_lan=snap_default_lan
@@ -4752,6 +5010,7 @@ def apply_port_migration(
                         code="config_write_failed",
                         stage="config_written",
                     ) from exc
+                _record_migrated_config_states(workspace, journal)
                 journal["stage"] = "config_written"
                 _write_journal(workspace, journal)
                 current_stage = "config_written"
@@ -4818,6 +5077,7 @@ def apply_port_migration(
                         code="config_write_failed",
                         stage="pool_committed",
                     ) from exc
+                _record_migrated_config_states(workspace, journal)
                 journal["stage"] = "pool_committed"
                 _write_journal(workspace, journal)
                 current_stage = "pool_committed"
@@ -4928,6 +5188,7 @@ def rollback_port_migration(
         # 在改写日志状态或释放保留前，先校验快照归属/摘要及是否存在迁移外新增写入。
         snap_dir, _snap_manifest = _validate_snapshot_for_journal(workspace, journal)
         _check_no_post_migration_instances(workspace, snap_dir, _snap_manifest)
+        was_completed = str(journal.get("status") or "") == "completed"
         journal["status"] = "rolling_back"
         _write_journal(workspace, journal)
         try:
@@ -4937,6 +5198,7 @@ def rollback_port_migration(
                 route_applier=route_applier,
                 gateway=gateway,
                 service_restarter=service_restarter,
+                preserve_tightened=was_completed,
             )
             manifest = json.loads(
                 (snap_dir / "snapshot.json").read_text(encoding="utf-8")

@@ -6373,7 +6373,7 @@ def test_real_browser_visibility_non_restricted_preview_confirm_refresh(tmp_path
                 page.keyboard.press("Escape")
                 demo_private.click()
                 assert private.get_by_label("LAN", exact=True).is_checked()
-                private.locator('input[type="checkbox"]').nth(1).check()
+                private.get_by_label("Tailscale", exact=True).check()
                 private.get_by_role("button", name="预览私网变更").click()
                 private.locator(".visibility-preview").wait_for(timeout=10000)
                 assert not any(
@@ -6503,10 +6503,10 @@ def test_real_browser_visibility_non_restricted_preview_confirm_refresh(tmp_path
                 priv_other_2 = page2.locator(
                     '[data-section="instance-private"] [data-instance-id="other"]'
                 )
-                priv_other_1.locator('input[type="checkbox"]').nth(1).check()
+                priv_other_1.get_by_label("Tailscale", exact=True).check()
                 priv_other_1.get_by_role("button", name="预览私网变更").click()
                 priv_other_1.locator(".visibility-preview").wait_for(timeout=10000)
-                priv_other_2.locator('input[type="checkbox"]').nth(1).check()
+                priv_other_2.get_by_label("Tailscale", exact=True).check()
                 priv_other_2.get_by_role("button", name="预览私网变更").click()
                 priv_other_2.locator(".visibility-preview").wait_for(timeout=10000)
                 priv_other_1.get_by_role("button", name="确认应用私网变更").click()
