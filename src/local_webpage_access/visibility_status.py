@@ -2944,15 +2944,22 @@ def _synthetic_route(
 
 
 def _effective_default_lan_networks(config: Any) -> list[str]:
-    visibility = getattr(config, "visibility", None)
-    if visibility is None:
+    if config is None or getattr(config, "visibility", None) is None:
         return []
-    if hasattr(visibility, "application_lan_networks"):
-        try:
-            return list(visibility.application_lan_networks())
-        except Exception:  # noqa: BLE001
-            return []
-    return list(getattr(visibility, "lanNetworks", None) or [])
+    from local_webpage_access.visibility_routes import (
+        resolve_effective_default_lan_networks,
+    )
+
+    try:
+        return resolve_effective_default_lan_networks(config)
+    except Exception:  # noqa: BLE001
+        visibility = getattr(config, "visibility", None)
+        if hasattr(visibility, "application_lan_networks"):
+            try:
+                return list(visibility.application_lan_networks())
+            except Exception:  # noqa: BLE001
+                return []
+        return list(getattr(visibility, "lanNetworks", None) or [])
 
 
 def instance_visibility_snapshot(

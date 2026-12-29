@@ -1084,12 +1084,18 @@ class StaticGateway:
                 updated = redact_legacy_format_json(content)
                 if updated == content:
                     continue
+                backup_path = path.with_name(f"{path.name}.bak")
+                if not backup_path.exists():
+                    try:
+                        atomic_write_text(backup_path, content)
+                    except OSError as exc:
+                        log.warning("旧站点日志迁移备份写入失败（%s）：%s", backup_path, exc)
                 try:
                     atomic_write_text(path, updated)
                 except OSError as exc:
                     log.warning("旧站点日志脱敏迁移写入失败（%s）：%s", path, exc)
                     continue
-                log.info("已迁移旧 Caddy 站点日志脱敏配置：%s", path)
+                log.info("已迁移旧 Caddy 站点日志脱敏配置：%s（备份：%s）", path, backup_path)
 
     def remove_site_config(self, instance_id: str) -> None:
         self._visibility_site_overrides.pop(instance_id, None)

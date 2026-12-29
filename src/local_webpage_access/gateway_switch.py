@@ -342,6 +342,10 @@ def plan_switch(
 
     if to_backend == "builtin":
         plan.notes.append("切到 builtin：保留 routeHost 元数据，别名入口未激活")
+        if getattr(config, "gatewayTls", "off") == "internal":
+            plan.notes.append(
+                "切到 builtin 将同步关闭内部 HTTPS（gatewayTls=off），仅提供受限本机回环预览"
+            )
     else:
         plan.notes.append("切到 caddy：按 manifest 重建 name 模式别名片段")
     return plan
@@ -387,6 +391,10 @@ def _backup_yml(workspace: Workspace, yml_text: str | None) -> Path | None:
 
 def _write_config_backend(workspace: Workspace, config: Config, backend: str) -> Config:
     config.staticGateway = backend
+    if backend == "builtin" and getattr(config, "gatewayTls", "off") == "internal":
+        # builtin 后端不支持内部 HTTPS；显式切到 builtin 时同步关闭 gatewayTls，
+        # 避免写入 staticGateway=builtin + gatewayTls=internal 触发配置校验失败。
+        config.gatewayTls = "off"
     config.save(workspace.config_path)
     return load_config(workspace)
 

@@ -3325,19 +3325,28 @@ def test_port_probe_detects_ipv6_and_manager_port_without_pid_state(
     tmp_path: Path,
 ) -> None:
     ws = _legacy_workspace__visibility_w09_reopen_fixes(tmp_path)
-    try:
-        sock6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-        sock6.bind(("::1", 0))
-        sock6.listen(1)
-    except OSError:
-        sock6 = None
-    if sock6 is not None:
-        port6 = int(sock6.getsockname()[1])
+    # 探针会检查所有本机地址。只在 ::1 取空闲端口可能撞上 IPv4 常驻服务。
+    for _ in range(16):
+        port6 = free_loopback_ports(1)[0]
+        if _timed_tcp_open(port6):
+            continue
         try:
-            assert _timed_tcp_open(port6) is True
-        finally:
-            sock6.close()
+            with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock6:
+                sock6.bind(("::1", port6))
+                sock6.listen(1)
+                assert _timed_tcp_open(port6) is True
+        except OSError as exc:
+            import errno
+
+            if exc.errno == errno.EADDRINUSE:
+                continue
+            if exc.errno in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL):
+                break
+            raise
         assert _timed_tcp_open(port6) is False
+        break
+    else:
+        pytest.fail("未找到 IPv4、IPv6 均空闲的本机端口")
 
     port = free_loopback_ports(1)[0]
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

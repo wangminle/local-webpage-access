@@ -1850,13 +1850,13 @@ assert.strictEqual(lanLan.state, "ready");
 const lanHtml = h.urlHtml(lanRow, "lan", null, lanLan);
 assert.ok(lanHtml.includes('href="http://192.168.1.10:18000/demo/"'), lanHtml);
 assert.ok(lanHtml.includes("本机"), lanHtml);
-// 附加元信息（端口/推荐/别名守卫）排在第二行（.url-line-meta），不挤占第一排宽度
+// 附加元信息（推荐/别名守卫）排在最后一行（.url-line-meta），不挤占地址行且不再重复显示“端口 xxx”
 const guardedRow = row({{ aliasGuardResult: "failed(transient)" }});
 const guardedHtml = h.urlHtml(guardedRow, "lan", null, lanLan);
 assert.ok(guardedHtml.includes('class="url-line url-line-meta"'), guardedHtml);
 const [firstUrlPart, metaUrlPart] = guardedHtml.split('class="url-line url-line-meta"');
 assert.ok(!firstUrlPart.includes("failed(transient)"), guardedHtml);
-assert.ok(metaUrlPart.includes("failed(transient)") && metaUrlPart.includes("端口 18000"), guardedHtml);
+assert.ok(metaUrlPart.includes("failed(transient)") && !guardedHtml.includes("端口 18000"), guardedHtml);
 
 // A02：同一列混合 LAN / Tailscale / 双授权 / 仅本机 / 公网直连 / 回环回源
 const cases = {{
@@ -1895,8 +1895,8 @@ for (const key of Object.keys(cases)) {{
   const tsHtml2 = h.urlHtml(c.row, "tailscale", "100.64.0.9", ts);
   assert.ok(lanHtml2.includes(c.lanText), key + " LAN: " + lanHtml2);
   assert.ok(tsHtml2.includes(c.tsText), key + " TS: " + tsHtml2);
-  if (c.lanPort) assert.ok(lanHtml2.includes("端口 " + c.lanPort), key + " LAN port: " + lanHtml2);
-  if (c.tsPort) assert.ok(tsHtml2.includes("端口 " + c.tsPort), key + " TS port: " + tsHtml2);
+  if (c.lanPort) assert.ok(lanHtml2.includes(":" + c.lanPort + "/") && !lanHtml2.includes("端口 " + c.lanPort), key + " LAN port: " + lanHtml2);
+  if (c.tsPort) assert.ok(tsHtml2.includes(":" + c.tsPort + "/") && !tsHtml2.includes("端口 " + c.tsPort), key + " TS port: " + tsHtml2);
   assert.ok(tsHtml2.indexOf("本机") === -1, key + " TS 不得显示本机: " + tsHtml2);
   assert.strictEqual(h.urlHtml(c.row, "lan", "100.64.0.9", lan), lanHtml2, key + " 切回 LAN 逐字一致");
 }}
@@ -1937,8 +1937,11 @@ const dualRow = row({{ id: "books", routeHost: "books", visibilityPrivateScopes:
   visibilityPrivateUrls: {{ lan: "https://192.168.1.10:8443/books/", tailscale: "http://[fd7a:115c:a1e0::1]:9443/" }} }});
 const dualLan = h.urlHtml(dualRow, "lan", null, h.privateAddressState(dualRow, dualInst, "lan", true));
 assert.ok(dualLan.includes('href="https://192.168.1.10:8443/books/"'), dualLan);
+assert.ok(dualLan.includes("LAN-HTTPS"), dualLan);
+assert.ok(dualLan.includes(">18000</a>"), dualLan);
 assert.ok(dualLan.includes(">/books/</a>"), dualLan);
-assert.ok(dualLan.includes("端口 8443"), dualLan);
+assert.ok(dualLan.includes('data-op="copy-url"'), dualLan);
+assert.ok(!dualLan.includes("端口 8443"), dualLan);
 assert.ok(!dualLan.includes("fd7a"), dualLan);
 // 别名入口保留「推荐」标记；本机端口直达链接保留白屏提示
 assert.ok(dualLan.includes("alias-preferred"), dualLan);
@@ -1946,7 +1949,8 @@ assert.ok(dualLan.includes("推荐"), dualLan);
 assert.ok(dualLan.includes("端口直达会白屏"), dualLan);
 const dualTs = h.urlHtml(dualRow, "tailscale", null, h.privateAddressState(dualRow, dualInst, "tailscale", true));
 assert.ok(dualTs.includes('href="http://[fd7a:115c:a1e0::1]:9443/"'), dualTs);
-assert.ok(dualTs.includes(">私网入口</a>"), dualTs);
+assert.ok(dualTs.includes("TS-HTTP"), dualTs);
+assert.ok(dualTs.includes(">9443</a>"), dualTs);
 assert.ok(!dualTs.includes(">/books/</a>"), dualTs);
 assert.ok(!dualTs.includes("192.168.1.10"), dualTs);
 assert.ok(!dualTs.includes("//</a>"), dualTs);
@@ -2015,7 +2019,22 @@ const pubDirect = h.publicAddressState(pubDirectRow, pubDirectInst, true);
 assert.strictEqual(pubDirect.state, "ready");
 const pubDirectHtml = h.urlHtml(pubDirectRow, "public", null, pubDirect);
 assert.ok(pubDirectHtml.includes('href="http://203.0.113.1:8080/"'), pubDirectHtml);
+assert.ok(pubDirectHtml.includes("公网-HTTP"), pubDirectHtml);
 assert.ok(pubDirectHtml.includes("公网直连"), pubDirectHtml);
+// 4 行顺序：本机 -> LAN-HTTPS -> LAN-HTTP（无“明文”）-> 推荐/守卫
+const shareState = Object.assign({{}}, h.privateAddressState(dualRow, dualInst, "lan", true), {{
+  share: {{ verified: true, authorized: true, url: "http://192.168.1.10:17880/books/", risk: "" }},
+}});
+const fourLine = h.urlHtml(Object.assign({{}}, dualRow, {{ aliasGuardResult: "passed" }}), "lan", null, shareState);
+assert.ok(!fourLine.includes("明文") && !fourLine.includes("端口 8443"), fourLine);
+assert.ok(fourLine.includes(">18000</a>") && fourLine.includes('data-url="http://127.0.0.1:18000/"'), fourLine);
+assert.ok(fourLine.includes('data-url="https://192.168.1.10:8443/books/"'), fourLine);
+assert.ok(fourLine.includes('data-url="http://192.168.1.10:17880/books/"'), fourLine);
+const iLocal = fourLine.indexOf(">本机<");
+const iHttps = fourLine.indexOf(">LAN-HTTPS<");
+const iHttp = fourLine.indexOf(">LAN-HTTP<");
+const iMeta = fourLine.indexOf('class="url-line url-line-meta"');
+assert.ok(iLocal >= 0 && iLocal < iHttps && iHttps < iHttp && iHttp < iMeta, fourLine);
 const pubLoopInst = inst({{ instanceId: "loop", authorized: {{ private: [], public: {{ mode: "loopback", listenHost: "127.0.0.1", listenPort: 42000 }} }},
   recommendedUrls: [{{ kind: "public-loopback", url: "http://127.0.0.1:42000/" }}] }});
 const pubLoopRow = row({{ id: "loop", visibilityPrivateScopes: [], visibilityPrivateUrls: {{}} }});
@@ -3093,4 +3112,190 @@ async function run() {{
   assert.equal(s.visibility.instancePrivatePreview.demo, null, "迟到私网预览不得写回");
 }}
 run().catch(e => {{console.error(e);process.exitCode=1;}});
+""")
+
+
+def test_token_dialog_has_top_right_close_button_and_esc_dismiss() -> None:
+    """token 输入弹窗右上角提供关闭按钮且支持 Esc 关闭，关闭后放弃输入并复位状态。"""
+    app_js = APP_JS.read_text(encoding="utf-8")
+    style_css = STYLE_CSS.read_text(encoding="utf-8")
+    assert '<div class="modal-header token-header">' in app_js
+    assert 'class="btn btn-ghost token-close-btn"' in app_js
+    assert '@click="closeTokenDialog"' in app_js
+    assert 'aria-label="关闭 token 输入"' in app_js
+    assert ".token-header" in style_css
+    assert ".token-close-btn" in style_css
+    _run(f"""
+const assert = require("node:assert");
+const ctx = {{ window: {{}}, console, URL, setTimeout, clearTimeout, setInterval, clearInterval }};
+ctx.window = ctx;
+vm.runInNewContext({_load_helpers_body()}, ctx);
+let root = null;
+const vue = {{ createApp(r) {{ root = r; return {{ mount() {{ return r; }} }}; }} }};
+const doc = {{ addEventListener() {{}}, removeEventListener() {{}}, getElementById() {{ return null; }}, hidden: false }};
+vm.runInNewContext({_load_app_body()}, ctx);
+ctx.LWA.createManagerApp(vue, {{ document: doc, location: {{ hostname: "127.0.0.1", search: "" }} }});
+const state = Object.assign({{}}, root.data(), root.methods);
+state.needToken = true;
+state.tokenVisible = true;
+state.tokenInput = "draft-secret";
+state.closeTokenDialog();
+assert.strictEqual(state.needToken, false);
+assert.strictEqual(state.tokenVisible, false);
+assert.strictEqual(state.tokenInput, "");
+
+state.needToken = true;
+state.tokenInput = "draft-2";
+state.onKeydown({{ key: "Escape" }});
+assert.strictEqual(state.needToken, false);
+assert.strictEqual(state.tokenInput, "");
+""")
+
+
+def test_token_submit_restores_visibility_dialog_draft_and_reruns_preview() -> None:
+    """输入正确 token 后恢复之前的可见范围弹窗与勾选草稿，并自动续跑只读预览；错 token 不丢上下文；点关闭彻底放弃；写操作只恢复不静默提交。"""
+    _run(f"""
+const assert = require("node:assert/strict");
+const ctx = {{ window: {{}}, console, URL, setTimeout: fn => fn(), clearTimeout: () => {{}}, setInterval: () => 0, clearInterval: () => {{}} }};
+ctx.window = ctx;
+vm.runInNewContext({_load_helpers_body()}, ctx);
+vm.runInNewContext({_load_app_body()}, ctx);
+let root = null;
+const vue = {{ createApp(r) {{ root = r; return {{ mount() {{ return r; }} }}; }} }};
+const doc = {{ addEventListener() {{}}, removeEventListener() {{}}, getElementById() {{ return null; }}, hidden: false }};
+const store = {{}};
+const storage = {{
+  getItem: k => Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null,
+  setItem: (k, v) => {{ store[k] = String(v); }},
+  removeItem: k => {{ delete store[k]; }},
+}};
+const previewCalls = [];
+const applyCalls = [];
+const demoInst = {{
+  instanceId: "demo",
+  instanceIdentity: "id-demo",
+  managed: true,
+  identityState: "active",
+  status: "not_published",
+  authorized: {{ private: ["lan"], httpShareScopes: [], public: null }},
+  recommendedUrls: [{{ kind: "private-lan", url: "https://10.0.0.2:17843/demo/", protocol: "https", scope: "lan" }}],
+  httpShare: {{ status: "disabled", authorizedScopes: [], entries: [] }},
+  policyRevision: 1,
+}};
+const snapPayload = {{
+  ok: true,
+  model: "visibility-v1",
+  workspaceRevision: 1,
+  gateway: {{ expected: "caddy", allowed: "caddy", actual: "caddy", running: true, restricted: false, blocked: false }},
+  httpShare: {{ status: "disabled", available: true, sharePort: 17880, internalHttpsEnabled: true, reasons: [] }},
+  management: {{ scope: "local", networks: [] }},
+  managementTransport: {{ tlsMode: "internal" }},
+  applicationDefault: {{ private: [] }},
+  outlet: {{ enabled: false, dependencies: [] }},
+  instances: {{ demo: demoInst }},
+}};
+const reply = (data, status = 200) => ({{
+  ok: status >= 200 && status < 300,
+  status,
+  statusText: status === 403 ? "Forbidden" : (status === 401 ? "Unauthorized" : "OK"),
+  headers: {{ get: k => k.toLowerCase().includes("api-version") ? "1" : null }},
+  json: async () => data,
+}});
+const fetchStub = async (path, opts) => {{
+  const auth = opts && opts.headers && opts.headers.Authorization;
+  if (path === "/api/visibility/instances/demo/apply") {{
+    applyCalls.push({{ auth: auth || null, body: JSON.parse(opts.body) }});
+  }}
+  if (auth && auth !== "Bearer valid-token") {{
+    return reply({{ error: {{ code: "unauthorized", message: "invalid token" }} }}, 401);
+  }}
+  if (path === "/api/visibility/instances/demo/preview") {{
+    previewCalls.push({{ auth: !!auth, body: JSON.parse(opts.body) }});
+    if (!auth) return reply({{ error: {{ code: "csrf_forbidden", message: "need token" }} }}, 403);
+    return reply({{
+      ok: true,
+      preview: {{
+        changed: true,
+        blocked: false,
+        blockedReasons: [],
+        added: [{{ kind: "http_share", scope: "lan", routes: [{{ scope: "lan", listen_host: "10.0.0.2", listen_port: 17880 }}] }}],
+        removed: [],
+        confirmationDigest: "DIGEST-HTTP-SHARE",
+        requiresConfirmation: true,
+      }},
+    }});
+  }}
+  if (path === "/api/visibility/instances/demo/apply") {{
+    if (!auth) return reply({{ error: {{ code: "csrf_forbidden", message: "need token" }} }}, 403);
+    return reply({{ ok: true }});
+  }}
+  if (path === "/api/visibility") return reply(snapPayload);
+  if (path === "/api/instances") return reply({{ instances: [] }});
+  if (path === "/api/health") return reply({{ ok: true, version: "V0.11.6", apiVersion: "1" }});
+  return reply({{}});
+}};
+ctx.LWA.createManagerApp(vue, {{
+  document: doc,
+  location: {{ hostname: "127.0.0.1", search: "" }},
+  sessionStorage: storage,
+  fetch: fetchStub,
+}});
+const s = Object.assign({{}}, root.data(), root.methods, {{
+  $nextTick: fn => fn && fn(),
+  $refs: {{ visibilityPanel: {{ open: false, showModal() {{ this.open = true; }}, close() {{ this.open = false; }} }} }},
+}});
+s.visibility.snapshot = snapPayload;
+s.visibility.instanceMap = {{ demo: demoInst }};
+async function main() {{
+  // 场景 1：勾选 HTTP 分享触发 403 -> 先输错 token -> 不丢上下文 -> 再输正确 token -> 回到私网弹窗、保持勾选并自动完成预览
+  s.openVisibilityDialog("private", "demo");
+  await s.visibilityToggleInstanceHttpShare("demo", "lan", true);
+  assert.equal(s.needToken, true);
+  root.watch.needToken.call(s, true);
+  assert.equal(s.visibilityDialog, null, "弹 token 时先收起原生 dialog 避免顶层遮挡");
+  assert.ok(s._pendingTokenResume && s._pendingTokenResume.action.type === "preview-private");
+
+  s.tokenInput = "wrong-token";
+  await s.submitToken();
+  assert.equal(s.needToken, true, "错误 token 不得关闭弹窗");
+  assert.equal(store["lwa-token"], undefined, "错误 token 须立即清出 sessionStorage");
+  assert.ok(s._pendingTokenResume, "输错 token 不得丢失待恢复上下文");
+
+  s.tokenInput = "valid-token";
+  await s.submitToken();
+  assert.equal(s.needToken, false);
+  assert.equal(s.visibilityDialog.kind, "private");
+  assert.equal(s.visibilityDialog.id, "demo");
+  assert.equal(s.hasVisibilityHttpShare("demo", "lan"), true, "勾选状态必须恢复");
+  assert.equal(s.visibility.instancePrivatePreview.demo.confirmationDigest, "DIGEST-HTTP-SHARE");
+  assert.equal(previewCalls.length, 2);
+  assert.equal(previewCalls[1].auth, true);
+  assert.deepEqual(previewCalls[1].body.httpShareScopes, ["lan"]);
+
+  // 场景 2：写操作（确认应用）遇 401 -> 弹 token 框 -> 输正确 token -> 只恢复弹窗与勾选，绝不静默执行 apply
+  store["lwa-token"] = "expired-token";
+  await s.visibilityApplyInstancePrivate("demo");
+  assert.equal(s.needToken, true);
+  root.watch.needToken.call(s, true);
+  assert.ok(s._pendingTokenResume && s._pendingTokenResume.action === null);
+  s.tokenInput = "valid-token";
+  await s.submitToken();
+  assert.equal(s.needToken, false);
+  assert.equal(s.visibilityDialog.kind, "private");
+  assert.equal(s.visibilityDialog.id, "demo");
+  assert.equal(s.hasVisibilityHttpShare("demo", "lan"), true, "写操作被拦后也应保留用户勾选草稿");
+  assert.equal(applyCalls.length, 1, "只应有被 401 拒绝的那 1 次，token 验证后绝不可自动提交写操作");
+
+  // 场景 3：再次触发需要 token 后点关闭按钮 -> 彻底放弃，不恢复也不续跑
+  delete store["lwa-token"];
+  await s.visibilityToggleInstanceHttpShare("demo", "lan", false);
+  assert.equal(s.needToken, true);
+  root.watch.needToken.call(s, true);
+  assert.ok(s._pendingTokenResume);
+  s.closeTokenDialog();
+  assert.equal(s.needToken, false);
+  assert.equal(s._pendingTokenResume, null);
+  assert.equal(s.visibilityDialog, null);
+}}
+main().catch(e => {{ console.error(e); process.exitCode = 1; }});
 """)

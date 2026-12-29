@@ -230,8 +230,14 @@ def _parse_private_mapping(raw: Any) -> list[dict[str, Any]]:
 
 def _detect_listeners_lsof() -> list[dict[str, Any]]:
     """best-effort 用 lsof 读取 TCP LISTEN 快照；不可用返回空列表。"""
+    listeners, _ok, _err = _detect_listeners_lsof_with_status()
+    return listeners
+
+
+def _detect_listeners_lsof_with_status() -> tuple[list[dict[str, Any]], bool, str | None]:
+    """用 lsof 读取 TCP LISTEN 快照，返回 (列表, 探测可用, 错误原因)。"""
     if shutil.which("lsof") is None:
-        return []
+        return [], False, "缺少 lsof 命令"
     try:
         proc = subprocess.run(
             ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"],
@@ -240,10 +246,10 @@ def _detect_listeners_lsof() -> list[dict[str, Any]]:
             timeout=5,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
-        return []
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [], False, f"执行 lsof 失败：{exc}"
     if proc.returncode not in (0, 1):
-        return []
+        return [], False, f"lsof 退出码异常（{proc.returncode}）"
     results: list[dict[str, Any]] = []
     pid: int | None = None
     command = ""
@@ -279,7 +285,65 @@ def _detect_listeners_lsof() -> list[dict[str, Any]]:
                 }
             )
     results.sort(key=lambda r: (int(r["port"]), str(r["host"]), str(r.get("pid") or "")))
-    return results
+    return results, True, None
+
+
+def _detect_listeners_ss_with_status() -> tuple[list[dict[str, Any]], bool, str | None]:
+    """Linux 缺 lsof 时回退 ss 读取 TCP LISTEN 快照。"""
+    if shutil.which("ss") is None:
+        return [], False, "缺少 ss 命令"
+    try:
+        proc = subprocess.run(
+            ["ss", "-H", "-ltnp"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [], False, f"执行 ss 失败：{exc}"
+    if proc.returncode != 0:
+        return [], False, f"ss 退出码异常（{proc.returncode}）"
+    results: list[dict[str, Any]] = []
+    for line in proc.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        local_addr = parts[3]
+        if ":" not in local_addr:
+            continue
+        host_raw, _, port_raw = local_addr.rpartition(":")
+        try:
+            port = int(port_raw)
+        except ValueError:
+            continue
+        host = host_raw.strip()
+        if host.startswith("["):
+            host = host.strip("[]")
+        if host in ("*", ""):
+            host = "0.0.0.0" if ":" not in host_raw else "::"
+        results.append(
+            {
+                "host": host,
+                "port": port,
+                "pid": None,
+                "process": "",
+                "address_family": "ipv6" if ":" in host else "ipv4",
+            }
+        )
+    results.sort(key=lambda r: (int(r["port"]), str(r["host"]), str(r.get("pid") or "")))
+    return results, True, None
+
+
+def _detect_listeners_with_status() -> tuple[list[dict[str, Any]], bool, str | None]:
+    """依次尝试 lsof / ss 读取本机监听；全部不可用时显式返回失败，绝不静默跳过。"""
+    listeners, ok, err = _detect_listeners_lsof_with_status()
+    if ok:
+        return listeners, True, None
+    ss_listeners, ss_ok, ss_err = _detect_listeners_ss_with_status()
+    if ss_ok:
+        return ss_listeners, True, None
+    return [], False, f"本机监听探测不可用（{err}；{ss_err}）"
 
 
 def _parse_compose_port_entry(entry: Any) -> tuple[int | None, int | None]:
@@ -479,8 +543,16 @@ def preview_port_migration(
         host_reservations, host_error = _read_host_reservations()
         if host_error:
             blockers.append(host_error)
+    listener_probe_available = True
+    listener_probe_error: str | None = None
     if listeners is None:
-        listeners = _detect_listeners_lsof()
+        listeners, listener_probe_available, listener_probe_error = (
+            _detect_listeners_with_status()
+        )
+        if not listener_probe_available:
+            reason = listener_probe_error or "缺少 lsof/ss，无法检测本机监听占用"
+            warnings.append(f"listener_probe_unavailable: {reason}")
+            blockers.append(f"listener_probe_unavailable: {reason}")
     listener_port_numbers = {int(item.get("port") or 0) for item in listeners}
     routes, route_error = _load_route_entries(workspace)
     if route_error:
@@ -624,13 +696,15 @@ def preview_port_migration(
             int(target) in listener_port_numbers
             or any(
                 int(r.get("port") or 0) == int(target)
-                and str(r.get("workspace_id") or "") == workspace_id
+                and (
+                    not str(r.get("workspace_id") or "")
+                    or str(r.get("workspace_id") or "") == workspace_id
+                )
                 for r in (registry.get("reservations") or [])
             )
-            # 其他工作区的主机账本保留同样占用目标固定端口。
+            # 本工作区或其他工作区的主机账本保留同样占用目标固定端口。
             or any(
                 int(r.get("port") or 0) == int(target)
-                and str(r.get("workspace_id") or "") != workspace_id
                 for r in (host_reservations or [])
             )
         ):
@@ -666,8 +740,13 @@ def preview_port_migration(
             blockers.append(f"port_conflict: 后端端口 {port} 被多个实例登记")
 
     # 专口项（按实例身份、范围、地址族、用途逐项）
+    known_instance_ids = {
+        str(i.get("id") or "") for i in instances if str(i.get("id") or "")
+    }
     dedicated_items: dict[str, dict[str, Any]] = {}
     for entry in dedicated:
+        entry_iid = str(entry["instance_id"] or "")
+        is_orphan = bool(entry_iid) and entry_iid not in known_instance_ids
         item = add_item(
             {
                 "id": f"dedicated:{entry['key']}",
@@ -685,7 +764,20 @@ def preview_port_migration(
             }
         )
         dedicated_items[entry["key"]] = item
-        if entry["legacy_key"]:
+        if is_orphan:
+            item["classification"] = UNKNOWN_OWNER
+            item["blocked"] = True
+            item["orphan"] = True
+            item["targetPort"] = None
+            item["reason"] = (
+                f"专口映射所属实例 {entry_iid} 已删除（残留映射），禁止纳入换号，"
+                f"请先执行 `lwa access release-orphan-port --port {entry['port']}` 清理"
+            )
+            blockers.append(
+                f"orphan_dedicated_port: 专口 {entry['port']} 属于已删除实例 {entry_iid}，"
+                f"清理命令 lwa access release-orphan-port --port {entry['port']}"
+            )
+        elif entry["legacy_key"]:
             item["reason"] = "无用途旧键：仅按原主入口兼容语义处理，不自动转为 HTTP 分享授权"
 
     # registry ports 未归属到后端/专口：视为未明用途登记
@@ -879,26 +971,40 @@ def preview_port_migration(
                 )
             ] = int(item["targetPort"])
 
-    share_meta_early = registry.get("share_scopes_meta") or {}
+    share_meta = registry.get("share_scopes_meta") or {}
+    active_identities = {
+        (item["instance_id"], item["identity"]): item
+        for item in registry.get("identities") or []
+        if item.get("state") == "active" and item.get("identity")
+    }
 
-    def _explicit_share_scopes(route: dict[str, Any]) -> list[str]:
-        """路由所属实例身份的逐实例 HTTP 分享显式授权范围（与 shares 判定同源）。"""
-        iid_local = str(route.get("instance_id") or "")
-        identity_local = str(route.get("instance_identity") or identity_by_id.get(iid_local, ""))
-        raw = share_meta_early.get(identity_local)
-        if not raw:
+    def _explicit_share_scopes(iid: str, identity: str) -> list[str]:
+        # 链接和分享汇总共用同一判定。孤立元数据不能代替当前实例的私网授权。
+        current = active_identities.get((iid, identity))
+        if not current:
             return []
         try:
-            parsed = json.loads(raw) if isinstance(raw, str) else raw
+            private = json.loads(current["private_scope_json"])
+            scopes = json.loads(share_meta.get(identity, "[]"))
         except (TypeError, ValueError):
             return []
-        return [str(x) for x in parsed] if isinstance(parsed, list) else []
+        if not isinstance(scopes, list) or not isinstance(private, list):
+            return []
+        return [scope for scope in ("lan", "tailscale") if scope in private and scope in scopes]
+
+    is_internal_tls = gateway_tls == "internal"
+
+    def _route_explicit_share_authorized(route: dict[str, Any]) -> bool:
+        return route.get("access_mode") in _explicit_share_scopes(
+            str(route.get("instance_id") or ""), str(route.get("instance_identity") or "")
+        )
 
     def map_route_target(route: dict[str, Any]) -> tuple[int | None, str]:
         scope = str(route.get("scope") or "")
         protocol = str(route.get("protocol") or "http")
         port = int(route.get("listen_port") or 0)
         iid = str(route.get("instance_id") or "")
+        route_identity = str(route.get("instance_identity") or "")
         if scope == "public":
             return port, "独立公网授权端口不变"
         if scope == "management":
@@ -915,20 +1021,36 @@ def preview_port_migration(
                     if port == NEW_GATEWAY_TLS_PORT:
                         return port, "已是目标 HTTPS 共享入口"
                     return NEW_GATEWAY_TLS_PORT, f"HTTPS 共享别名入口收敛到 {NEW_GATEWAY_TLS_PORT}"
-                # HTTP 共享路径：仅保留显式分享，旧全量明文不自动转为分享
+                # 旧全量明文不自动转为分享
                 if item_is_legacy_plain(route):
                     return None, "旧全量明文不自动转为 HTTP 分享授权，需重新确认"
                 if share_port_current is None:
-                    return None, "HTTP 分享入口已禁用（未配置端口），明文入口关闭"
-                if not _explicit_share_scopes(route):
-                    # 与 shares 结论保持一致：无逐实例显式授权即关闭，不宣称迁移。
-                    return None, "当前无逐实例 HTTP 分享授权，HTTP 入口关闭"
+                    return None, "HTTP 入口已禁用（未配置端口），明文入口关闭"
+                if new_model and not is_internal_tls:
+                    # gatewayTls=off 下私网 HTTP 为实际主入口，而非额外 HTTP 分享。
+                    if port == NEW_HTTP_SHARE_PORT:
+                        return port, "已是目标私网 HTTP 主入口端口"
+                    return (
+                        NEW_HTTP_SHARE_PORT,
+                        f"gatewayTls=off 私网 HTTP 主入口收敛到 {NEW_HTTP_SHARE_PORT}",
+                    )
+                if not _route_explicit_share_authorized(route):
+                    # 按实例身份与网络范围逐项核对：未授权范围必须关闭。
+                    return None, "当前网络范围无逐实例 HTTP 分享授权，HTTP 入口关闭"
+                if port == NEW_HTTP_SHARE_PORT:
+                    return port, "已是目标 HTTP 分享共享入口"
                 return NEW_HTTP_SHARE_PORT, f"HTTP 分享共享入口收敛到 {NEW_HTTP_SHARE_PORT}"
-            # 根路径专口：按实例身份、范围、地址族、用途匹配
-            # 优先匹配当前端口对应的专口项（可能是 share_http 专口）
+            # 根路径专口：内部 HTTPS 下的 HTTP 专口须校验实例身份与网络范围授权
+            if protocol == "http" and is_internal_tls:
+                if item_is_legacy_plain(route):
+                    return None, "旧全量明文不自动转为 HTTP 分享授权，需重新确认"
+                if not _route_explicit_share_authorized(route):
+                    return None, "当前网络范围无逐实例 HTTP 分享授权，HTTP 专口关闭"
             for item in dedicated_items.values():
+                item_identity = str(item.get("instance_identity") or "")
                 if (
                     str(item.get("instance_id") or "") == iid
+                    and (not route_identity or not item_identity or item_identity == route_identity)
                     and str(item.get("scope") or "")
                     == str(route.get("access_mode") or "")
                     and str(item.get("address_family") or "") == family
@@ -1013,68 +1135,104 @@ def preview_port_migration(
         )
     )
 
-    # 分享状态（按实例身份列出：保留 / 关闭 / 必须重新确认）
+    # 分享状态（按实例身份与网络范围分别列出：保留 / 关闭 / 必须重新确认）
     shares: list[dict[str, Any]] = []
-    share_meta = registry.get("share_scopes_meta") or {}
-    identity_by_instance = {k: v for k, v in identity_by_id.items()}
-    http_routes = [
-        r
-        for r in routes
-        if str(r.get("scope") or "") == "private"
-        and str(r.get("protocol") or "") == "http"
-    ]
-    share_instances: dict[str, dict[str, Any]] = {}
+    http_routes = (
+        [
+            r
+            for r in routes
+            if str(r.get("scope") or "") == "private"
+            and str(r.get("protocol") or "") == "http"
+        ]
+        if (is_internal_tls or legacy_plaintext_detected)
+        else []
+    )
+    share_instances: dict[tuple[str, str], dict[str, Any]] = {}
     for route in http_routes:
         iid = str(route.get("instance_id") or "")
         if not iid:
             continue
+        r_ident = str(route.get("instance_identity") or "")
+        key_pair = (iid, r_ident)
         entry = share_instances.setdefault(
-            iid,
+            key_pair,
             {
                 "instance_id": iid,
-                "instance_identity": str(route.get("instance_identity") or identity_by_instance.get(iid, "")),
+                "instance_identity": r_ident,
                 "scopes": set(),
-                "paths": [],
+                "paths_by_scope": {},
                 "legacyPlaintext": item_is_legacy_plain(route),
             },
         )
-        entry["scopes"].add(str(route.get("access_mode") or ""))
-        entry["paths"].append(_route_path(route))
-    for iid, entry in sorted(share_instances.items()):
-        identity = str(entry["instance_identity"])
-        explicit_raw = share_meta.get(identity)
-        explicit_scopes: list[str] = []
-        if explicit_raw:
-            try:
-                parsed = json.loads(explicit_raw) if isinstance(explicit_raw, str) else explicit_raw
-                if isinstance(parsed, list):
-                    explicit_scopes = [str(x) for x in parsed]
-            except (TypeError, ValueError):
-                explicit_scopes = []
-        if entry["legacyPlaintext"] and not explicit_scopes:
-            status = "reconfirm_required"
-            reason = "旧全量明文配置不推导为逐实例 HTTP 分享授权"
-        elif share_port_current is None:
-            status = "closed"
-            reason = "HTTP 分享入口已禁用（未配置端口），HTTP 入口关闭"
-        elif explicit_scopes:
-            status = "retain"
-            reason = "存在逐实例显式分享授权，按最新授权保留"
-        else:
-            status = "closed"
-            reason = "当前无逐实例 HTTP 分享授权，HTTP 入口关闭"
-        shares.append(
-            {
-                "instance_id": iid,
-                "instance_identity": identity,
-                "scopes": sorted(entry["scopes"]),
-                "authorizedScopes": sorted(explicit_scopes),
-                "paths": sorted(set(entry["paths"])),
-                "status": status,
-                "reason": reason,
-                "source": "workspace_meta" if explicit_scopes else "route_manifest",
-            }
-        )
+        mode_s = str(route.get("access_mode") or "")
+        entry["scopes"].add(mode_s)
+        entry["paths_by_scope"].setdefault(mode_s, []).append(_route_path(route))
+    for (iid, identity), entry in sorted(share_instances.items()):
+        explicit_scopes = _explicit_share_scopes(iid, identity)
+        all_scopes = sorted(entry["scopes"])
+        authorized_hit = [s for s in all_scopes if s in explicit_scopes]
+        unauthorized_hit = [s for s in all_scopes if s not in explicit_scopes]
+
+        def _paths_for(scope_list: list[str]) -> list[str]:
+            collected: list[str] = []
+            for sc in scope_list:
+                collected.extend(entry["paths_by_scope"].get(sc) or [])
+            return sorted(set(collected))
+
+        if entry["legacyPlaintext"] and not authorized_hit:
+            shares.append(
+                {
+                    "instance_id": iid,
+                    "instance_identity": identity,
+                    "scopes": all_scopes,
+                    "authorizedScopes": sorted(explicit_scopes),
+                    "paths": _paths_for(all_scopes),
+                    "status": "reconfirm_required",
+                    "reason": "旧全量明文配置不推导为逐实例 HTTP 分享授权",
+                    "source": "route_manifest",
+                }
+            )
+            continue
+        if share_port_current is None:
+            shares.append(
+                {
+                    "instance_id": iid,
+                    "instance_identity": identity,
+                    "scopes": all_scopes,
+                    "authorizedScopes": sorted(explicit_scopes),
+                    "paths": _paths_for(all_scopes),
+                    "status": "closed",
+                    "reason": "HTTP 分享入口已禁用（未配置端口），HTTP 入口关闭",
+                    "source": "workspace_meta" if explicit_scopes else "route_manifest",
+                }
+            )
+            continue
+        if authorized_hit:
+            shares.append(
+                {
+                    "instance_id": iid,
+                    "instance_identity": identity,
+                    "scopes": authorized_hit,
+                    "authorizedScopes": sorted(explicit_scopes),
+                    "paths": _paths_for(authorized_hit),
+                    "status": "retain",
+                    "reason": "存在逐实例显式分享授权，按最新授权保留",
+                    "source": "workspace_meta",
+                }
+            )
+        if unauthorized_hit:
+            shares.append(
+                {
+                    "instance_id": iid,
+                    "instance_identity": identity,
+                    "scopes": unauthorized_hit,
+                    "authorizedScopes": sorted(explicit_scopes),
+                    "paths": _paths_for(unauthorized_hit),
+                    "status": "closed",
+                    "reason": "未授权范围或身份不匹配的 HTTP 分享残留入口关闭",
+                    "source": "route_manifest",
+                }
+            )
 
     # 容器映射核对
     container_mapping_items: list[dict[str, Any]] = []
@@ -1191,13 +1349,15 @@ def preview_port_migration(
         if legacy_plaintext_detected
         else []
     )
-    # 已授权明文分享（逐实例）
+    # 已授权明文分享（仅收录已按实例身份与网络范围核准保留/换号的逐实例 HTTP 分享）
     explicit_share_links = [
         link
         for link in links
         if link["scope"] == "private"
         and link["protocol"] == "http"
+        and is_internal_tls
         and not legacy_plaintext_detected
+        and link.get("status") in ("retain", "renumber")
     ]
 
     inventory = {
@@ -1228,6 +1388,10 @@ def preview_port_migration(
                 str(listener.get("pid") or ""),
             ),
         ),
+        "listenerProbe": {
+            "available": listener_probe_available,
+            "error": listener_probe_error,
+        },
         "reservations": {
             "workspace": [
                 {
@@ -1596,6 +1760,17 @@ def _create_snapshot(
 
     root = Path(getattr(workspace, "root", workspace))
     snap_dir = _snapshot_root(workspace)
+    existing_journal = read_port_migration_journal(workspace)
+    if (
+        snap_dir.exists()
+        and existing_journal
+        and str(existing_journal.get("status") or "") in ("rolling_back", "rollback_failed")
+    ):
+        raise PortMigrationError(
+            "上次迁移回滚未完成，禁止覆盖唯一迁移前快照",
+            code="rollback_incomplete",
+            stage="backup",
+        )
     tmp_dir = snap_dir.with_name(snap_dir.name + ".tmp-" + uuid.uuid4().hex[:8])
     try:
         tmp_dir.mkdir(parents=True, exist_ok=False)
@@ -1674,10 +1849,26 @@ def _create_snapshot(
 
 
 def _capture_live_auth_state(workspace: Any) -> dict[str, Any]:
-    """回滚前读取当前授权/分享状态，用于保留迁移期间发生的撤销。"""
+    """回滚前读取当前授权/分享与实例启停状态，用于保留迁移期间发生的撤销与停止意图。"""
     root = Path(getattr(workspace, "root", workspace))
     db_path = Path(getattr(workspace, "db_path", root / "registry" / "local-web.db"))
-    captured: dict[str, Any] = {"identities": {}}
+    captured: dict[str, Any] = {"identities": {}, "instanceStates": {}}
+    # 采集磁盘 manifest 中的启停意图（避免回滚覆盖 local-web.json 后重新拉起已停容器）
+    apps_dir = root / "apps"
+    if apps_dir.is_dir():
+        for app_dir in sorted(p for p in apps_dir.iterdir() if p.is_dir()):
+            mpath = app_dir / "local-web.json"
+            if not mpath.is_file():
+                continue
+            try:
+                mdata = json.loads(mpath.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(mdata, dict):
+                captured["instanceStates"][app_dir.name] = {
+                    "desiredState": mdata.get("desiredState"),
+                    "status": mdata.get("status"),
+                }
     try:
         conn = _connect_ro(db_path)
         if conn is None:
@@ -1687,6 +1878,18 @@ def _capture_live_auth_state(workspace: Any) -> dict[str, Any]:
                 str(r[0])
                 for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
             }
+            if "instances" in tables:
+                for irow in conn.execute(
+                    "SELECT id, desired_state, status FROM instances"
+                ).fetchall():
+                    iid_k = str(irow["id"] or "")
+                    if not iid_k:
+                        continue
+                    slot = captured["instanceStates"].setdefault(iid_k, {})
+                    slot.setdefault("desiredState", irow["desired_state"])
+                    slot.setdefault("status", irow["status"])
+                    slot["db_desired_state"] = irow["desired_state"]
+                    slot["db_status"] = irow["status"]
             if "visibility_identities" not in tables:
                 return captured
             metas: dict[str, str] = {}
@@ -1697,6 +1900,16 @@ def _capture_live_auth_state(workspace: Any) -> dict[str, Any]:
                     (_SHARE_SCOPE_META_PREFIX + "%", "visibility_lan_networks:%"),
                 ).fetchall():
                     metas[str(row["key"])] = str(row["value"])
+            public_grants_by_identity: dict[str, list[dict[str, Any]]] = {}
+            if "visibility_grants" in tables:
+                for grow in conn.execute(
+                    "SELECT * FROM visibility_grants "
+                    "WHERE scope = 'public' AND status IN ('pending','active','revoking')"
+                ).fetchall():
+                    gdict = dict(grow)
+                    public_grants_by_identity.setdefault(
+                        str(gdict.get("instance_identity") or ""), []
+                    ).append(gdict)
             for row in conn.execute("SELECT * FROM visibility_identities").fetchall():
                 item = dict(row)
                 identity = str(item.get("identity") or "")
@@ -1737,6 +1950,8 @@ def _capture_live_auth_state(workspace: Any) -> dict[str, Any]:
                     "lan_networks_key_present": lan_key_present,
                     "lan_networks": lan_networks,
                     "public_mode": item.get("public_mode"),
+                    "operation_stage": item.get("operation_stage"),
+                    "public_grants": public_grants_by_identity.get(identity, []),
                 }
         finally:
             conn.close()
@@ -1763,7 +1978,53 @@ def _common_lan_networks(snapshot: list[str], live: list[str]) -> list[str]:
     ))
 
 
-def _preserve_live_revocations(workspace: Any, live: dict[str, Any]) -> list[str]:
+def _public_grant_binding_key(grant: dict[str, Any]) -> tuple[str, str, str, str, int]:
+    return (
+        str(grant.get("public_mode") or ""),
+        str(grant.get("protocol") or "http"),
+        str(grant.get("address_family") or ""),
+        str(grant.get("listen_host") or ""),
+        int(grant.get("listen_port") or 0),
+    )
+
+
+def _snapshot_default_lan_networks(workspace: Any, snap_dir: Path | None = None) -> list[str]:
+    """读取快照配置对应的默认有效 LAN 网段，用于钳制迁移后的实例级放宽覆盖。"""
+    from local_webpage_access.visibility_routes import (
+        resolve_effective_default_lan_networks,
+    )
+
+    cfg_obj: Any = None
+    if snap_dir is not None:
+        snap_yml = snap_dir / "files" / "local-web.yml"
+        if snap_yml.is_file():
+            try:
+                raw = yaml.safe_load(snap_yml.read_text(encoding="utf-8")) or {}
+                if isinstance(raw, dict):
+                    cfg_obj = Config.from_dict(raw)
+            except Exception:  # noqa: BLE001
+                cfg_obj = None
+    if cfg_obj is None:
+        with contextlib.suppress(Exception):
+            cfg_obj = load_config(workspace)
+    if cfg_obj is None:
+        return []
+    try:
+        return resolve_effective_default_lan_networks(cfg_obj)
+    except Exception:  # noqa: BLE001
+        vis = getattr(cfg_obj, "visibility", None)
+        if vis is not None and hasattr(vis, "application_lan_networks"):
+            with contextlib.suppress(Exception):
+                return list(vis.application_lan_networks())
+        return []
+
+
+def _preserve_live_revocations(
+    workspace: Any,
+    live: dict[str, Any],
+    *,
+    snapshot_default_lan: list[str] | None = None,
+) -> list[str]:
     """在恢复快照后应用迁移期间撤销：分享/私网/公网授权不得被回滚复活。"""
     from local_webpage_access.registry import Registry
     from local_webpage_access.visibility_store import _http_share_scopes_meta_key
@@ -1863,17 +2124,39 @@ def _preserve_live_revocations(workspace: Any, live: dict[str, Any]) -> list[str
                         restored_lan_networks = None
                 live_lan_present = bool(live_row.get("lan_networks_key_present"))
                 live_lan_networks = list(live_row.get("lan_networks") or [])
-                # 未设置覆盖与显式空集合不同。两侧都有覆盖时不能整组择一。
+                # 未设置覆盖与显式空集合不同。两侧都有覆盖时求交；
+                # 若快照未设置实例级覆盖，用快照默认有效 LAN 网段钳制，避免回滚保留更宽覆盖。
                 if restored_lan_row is not None and live_lan_present:
-                    live_lan_networks = _common_lan_networks(
+                    clamped_lan = _common_lan_networks(
                         restored_lan_networks or [], live_lan_networks
                     )
-                if live_lan_present and live_lan_networks != restored_lan_networks:
-                    tx.execute(
-                        "INSERT OR REPLACE INTO workspace_meta(key, value) VALUES (?, ?)",
-                        (lan_key, json.dumps(live_lan_networks, ensure_ascii=False)),
+                    if clamped_lan != restored_lan_networks:
+                        tx.execute(
+                            "INSERT OR REPLACE INTO workspace_meta(key, value) VALUES (?, ?)",
+                            (lan_key, json.dumps(clamped_lan, ensure_ascii=False)),
+                        )
+                        applied.append(f"{iid}: live LAN network restrictions preserved")
+                elif restored_lan_row is None and live_lan_present:
+                    base_default = (
+                        list(snapshot_default_lan)
+                        if snapshot_default_lan is not None
+                        else _snapshot_default_lan_networks(workspace)
                     )
-                    applied.append(f"{iid}: live LAN network restrictions preserved")
+                    if not live_lan_networks:
+                        # 现场显式设为空列表（拒绝 LAN）：必须保留。
+                        tx.execute(
+                            "INSERT OR REPLACE INTO workspace_meta(key, value) VALUES (?, ?)",
+                            (lan_key, "[]"),
+                        )
+                        applied.append(f"{iid}: live empty LAN network restriction preserved")
+                    elif base_default:
+                        clamped_lan = _common_lan_networks(base_default, live_lan_networks)
+                        if clamped_lan != base_default:
+                            tx.execute(
+                                "INSERT OR REPLACE INTO workspace_meta(key, value) VALUES (?, ?)",
+                                (lan_key, json.dumps(clamped_lan, ensure_ascii=False)),
+                            )
+                            applied.append(f"{iid}: live LAN network narrowing preserved")
                 changed_private = kept_private != restored_private
                 changed_share = kept_share != restored_share
                 if changed_private:
@@ -1905,24 +2188,86 @@ def _preserve_live_revocations(workspace: Any, live: dict[str, Any]) -> list[str
                             f"{iid}: revoked HTTP share scopes kept revoked: "
                             + (", ".join(sorted(set(restored_share) - set(kept_share))) or "all")
                         )
-                if (
-                    row["public_mode"] is not None
-                    and live_row.get("public_mode") is None
-                ):
+                # 比较完整有效公网绑定（mode/protocol/family/host/port），避免回滚
+                # 复活已被撤销或已被 loopback 替代的旧 direct 公网直连授权。
+                live_public_grants = [
+                    g for g in (live_row.get("public_grants") or []) if isinstance(g, dict)
+                ]
+                live_bindings = {
+                    _public_grant_binding_key(g): g for g in live_public_grants
+                    if g.get("public_mode") == live_row.get("public_mode")
+                }
+                restored_public_rows = tx.execute(
+                    "SELECT * FROM visibility_grants "
+                    "WHERE instance_identity = ? AND scope = 'public' "
+                    "AND status IN ('pending','active','revoking')",
+                    (identity,),
+                ).fetchall()
+                revoked_any_public = False
+                kept_public_modes: list[str] = []
+                for prow in restored_public_rows:
+                    pdict = dict(prow)
+                    current = live_bindings.get(_public_grant_binding_key(pdict))
+                    if current is None:
+                        tx.execute(
+                            "UPDATE visibility_grants SET status = 'revoked', "
+                            "updated_at = datetime('now') WHERE grant_id = ?",
+                            (pdict["grant_id"],),
+                        )
+                        revoked_any_public = True
+                        continue
+                    # 撤回尚未核实关闭时，旧绑定只可用于重试，不能重新编译为活动路由。
+                    if current.get("status") == "revoking":
+                        tx.execute(
+                            "UPDATE visibility_grants SET status='revoking', updated_at=datetime('now') "
+                            "WHERE grant_id=?", (pdict["grant_id"],),
+                        )
+                        applied.append(f"{iid}: public retraction in progress preserved")
+                    kept_public_modes.append(str(pdict.get("public_mode") or ""))
+                if any(g.get("status") == "revoking" for g in live_bindings.values()):
                     tx.execute(
-                        "UPDATE visibility_identities SET public_mode = NULL, "
+                        "UPDATE visibility_identities SET operation_stage=? WHERE instance_id=?",
+                        (live_row.get("operation_stage") or "retracting", iid),
+                    )
+                if (
+                    revoked_any_public
+                    or (row["public_mode"] is not None and live_row.get("public_mode") is None)
+                    or (
+                        row["public_mode"] == "direct"
+                        and live_row.get("public_mode") == "loopback"
+                    )
+                ):
+                    live_loopback_grants = [
+                        g
+                        for g in live_bindings.values()
+                        if g.get("public_mode") == "loopback"
+                    ]
+                    if live_loopback_grants and row["public_mode"] == "direct":
+                        # direct 已被收紧替换为 loopback：撤销旧 direct，保留更安全的 loopback。
+                        for lgrant in live_loopback_grants:
+                            cols = [k for k in lgrant.keys()]
+                            placeholders = ",".join("?" for _ in cols)
+                            tx.execute(
+                                f"INSERT OR REPLACE INTO visibility_grants({','.join(cols)}) "
+                                f"VALUES ({placeholders})",
+                                tuple(lgrant[c] for c in cols),
+                            )
+                        new_public_mode: str | None = "loopback"
+                        applied.append(
+                            f"{iid}: direct public grant replaced by loopback kept revoked"
+                        )
+                    elif kept_public_modes:
+                        new_public_mode = kept_public_modes[0] or None
+                        applied.append(f"{iid}: superseded public grant kept revoked")
+                    else:
+                        new_public_mode = None
+                        applied.append(f"{iid}: revoked public grant kept revoked")
+                    tx.execute(
+                        "UPDATE visibility_identities SET public_mode = ?, "
                         "policy_revision = policy_revision + 1, updated_at = datetime('now') "
                         "WHERE instance_id = ?",
-                        (iid,),
+                        (new_public_mode, iid),
                     )
-                    tx.execute(
-                        "UPDATE visibility_grants SET status = 'revoked', "
-                        "updated_at = datetime('now') "
-                        "WHERE instance_identity = ? AND scope = 'public' "
-                        "AND status IN ('pending','active','revoking')",
-                        (identity,),
-                    )
-                    applied.append(f"{iid}: revoked public grant kept revoked")
                 tx.execute(
                     "UPDATE visibility_identities SET "
                     "policy_revision = MAX(policy_revision, ?), "
@@ -1993,39 +2338,32 @@ def _rewrite_config_values(path: Path, updates: list[tuple[tuple[str, ...], Any]
             else:
                 edits.append(replace_span_edit(child[1], _render_yaml_scalar(value)))
     updated = apply_edits(text, edits) if edits else text
-    # 缺失的顶层字段：flow 根用 flow 插入；块状根追加到文档末尾（避免多文档）。
+    # 缺失字段补齐：行内 flow 根映射或缺失 portPool 子键时，必须基于已应用 edits
+    # 后的解析结果补键并统一序列化，绝不拿 original 旧值覆盖或混拼块状语法。
     if missing_top or missing_pool:
-        if root is not None and root.flow_style and missing_top:
-            payload = dict(original)
+        is_flow_root = bool(root is not None and root.flow_style)
+        if is_flow_root or missing_pool:
+            parsed_now = _yaml.safe_load(updated) or {}
+            if not isinstance(parsed_now, dict):
+                raise PortMigrationError("迁移配置改写后不是映射", code="config_invalid")
             for key, value in missing_top:
-                payload[key] = value
+                parsed_now[key] = value
+            if missing_pool:
+                current_pool = parsed_now.get("portPool")
+                base_pool = dict(current_pool) if isinstance(current_pool, dict) else {}
+                base_pool.update(missing_pool)
+                parsed_now["portPool"] = base_pool
             updated = _yaml.safe_dump(
-                payload, allow_unicode=True, sort_keys=False, default_flow_style=True
+                parsed_now,
+                allow_unicode=True,
+                sort_keys=False,
+                default_flow_style=is_flow_root,
             )
-            missing_top = []
-        if missing_top:
+        else:
             addition = "".join(
                 f"{key}: {_render_yaml_scalar(value)}\n" for key, value in missing_top
             )
             updated = updated.rstrip("\n") + "\n" + addition
-        if missing_pool:
-            current_pool = original.get("portPool")
-            base_pool = dict(current_pool) if isinstance(current_pool, dict) else {}
-            base_pool.update(missing_pool)
-            if "portPool" not in original:
-                updated = (
-                    updated.rstrip("\n")
-                    + "\nportPool:\n"
-                    + f"  start: {base_pool.get('start', 18000)}\n"
-                    + f"  end: {base_pool.get('end', 18999)}\n"
-                )
-            else:
-                # 嵌套键缺失：改编整体 portPool 段（安全回退，仍保留其他顶层键）
-                parsed_now = _yaml.safe_load(updated) or {}
-                parsed_now["portPool"] = base_pool
-                updated = _yaml.safe_dump(
-                    parsed_now, allow_unicode=True, sort_keys=False, default_flow_style=False
-                )
     try:
         reparsed = _yaml.safe_load(updated) or {}
     except _yaml.YAMLError as exc:
@@ -2452,6 +2790,30 @@ def _recreate_migrated_container(workspace: Any, instance_id: str, expected_port
         )
     compose_path = root / "apps" / instance_id / "docker" / "compose.yaml"
     env_path = root / "apps" / instance_id / "docker" / ".env"
+    # 与 hosting.py 重建路径一致：force-recreate 替换旧容器前先执行可写层数据救援。
+    try:
+        from local_webpage_access.docker_runtime import DockerRuntime
+        from local_webpage_access.hosting import _rescue_container_data_before_rebuild
+        from local_webpage_access.paths import Workspace
+        from local_webpage_access.registry import Registry
+
+        ws_obj = workspace if isinstance(workspace, Workspace) else Workspace(root)
+        db_path = Path(getattr(ws_obj, "db_path", root / "registry" / "local-web.db"))
+        rescue_reg: Any = None
+        if db_path.is_file():
+            rescue_reg = Registry(db_path)
+            rescue_reg.open()
+        try:
+            runtime = DockerRuntime(ws_obj, rescue_reg)
+            _rescue_container_data_before_rebuild(ws_obj, manifest, instance_id, runtime)
+        finally:
+            if rescue_reg is not None:
+                rescue_reg.close()
+    except Exception as exc:  # noqa: BLE001 — 救援失败必须中止，避免丢库
+        raise PortMigrationError(
+            f"实例 {instance_id} 容器重建前数据救援失败：{exc}",
+            code="backend_recreate_failed",
+        ) from exc
     base = ["docker", "compose"]
     if env_path.is_file():
         base += ["--env-file", str(env_path)]
@@ -2769,13 +3131,72 @@ def _default_route_applier(
         )
 
         return StaticVisibilityGateway(workspace, config).sync_workspace_routes()
+    from local_webpage_access.models import InstanceManifest
+    from local_webpage_access.registry import Registry
     from local_webpage_access.static_gateway import StaticGateway
 
     gw = StaticGateway(workspace, config)
+    root = Path(getattr(workspace, "root", workspace))
+    db_path = Path(getattr(workspace, "db_path", root / "registry" / "local-web.db"))
+    # 旧模型迁移必须按新配置/新端口重新生成站点与别名片段，避免残留旧端口监听。
+    if db_path.is_file():
+        reg = Registry(db_path)
+        reg.open()
+        try:
+            for row in reg.list_instances():
+                iid = str(row.get("id") or "")
+                if not iid:
+                    continue
+                mpath = root / "apps" / iid / "local-web.json"
+                if not mpath.is_file():
+                    continue
+                try:
+                    manifest = InstanceManifest.load(mpath)
+                except Exception:  # noqa: BLE001
+                    continue
+                # 迁移只改端口，不改启停状态：已停止/未确认的实例不得借此上线。
+                status = str(row.get("status") or manifest.status.value)
+                desired = str(row.get("desired_state") or manifest.desiredState.value)
+                stopped = desired == "stopped" or status in ("stopped", "pending")
+                running = not stopped and status == "running"
+                has_alias = workspace.app_alias_config(iid).is_file()
+                static_cfg = getattr(manifest, "static", None)
+                if static_cfg is not None and static_cfg.hostPort:
+                    if stopped:
+                        # 与 StaticGateway.disable 一致，连同残留片段一起移除。
+                        gw.remove_site_config(iid)
+                        gw.remove_alias_config(iid)
+                        continue
+                    public_dir = root / "apps" / iid / "public"
+                    if public_dir.is_dir() and (running or gw.site_config_path(iid).is_file()):
+                        gw.generate_site_config(
+                            iid,
+                            int(static_cfg.hostPort),
+                            public_dir,
+                            spa_fallback=bool(getattr(static_cfg, "spaFallback", False)),
+                            precompressed=bool(getattr(static_cfg, "precompressed", False)),
+                        )
+                    if getattr(static_cfg, "routeHost", None) and (running or has_alias):
+                        gw.generate_alias_config(
+                            iid, str(static_cfg.routeHost), int(static_cfg.hostPort)
+                        )
+                container_cfg = getattr(manifest, "container", None)
+                if (
+                    container_cfg is not None
+                    and container_cfg.hostPort
+                    and getattr(container_cfg, "routeHost", None)
+                    # 容器停止时别名片段按既定语义保留，仅更新已有片段的端口。
+                    and (running or has_alias)
+                ):
+                    gw.generate_alias_config(
+                        iid, str(container_cfg.routeHost), int(container_cfg.hostPort)
+                    )
+        finally:
+            reg.close()
     gw.write_main_config()
     if gw._admin_alive():
-        with contextlib.suppress(Exception):
-            gw.reload_all()
+        # 旧模型重载错误绝不能静默吞掉，必须上抛触发回滚。
+        gw.reload_all()
     return {"ok": True, "status": "verified", "legacy": True}
 
 
@@ -2838,7 +3259,8 @@ def _default_service_restarter(name: str, workspace: Any, config: Config) -> boo
 
         state = ms.read_state(workspace)
         if state is not None and state.enabled:
-            ms.stop_manager_internal(workspace)
+            if not ms.stop_manager_internal(workspace):
+                return False
             ms.start_manager(workspace, config)
         return True
     return True
@@ -2857,7 +3279,12 @@ def _switch_services(
         (fixed.get("manager") or {}).get("classification") == RENUMBER
         or (fixed.get("managerHttps") or {}).get("classification") == RENUMBER
     )
-    if needs_manager and "manager" not in restarted:
+    if needs_manager and not journal.get("servicesSwitched"):
+        # restartedServices 记录回滚责任，只有 servicesSwitched 能证明切换已完成。
+        if "manager" not in restarted:
+            restarted.append("manager")
+            journal["restartedServices"] = restarted
+            _write_journal(workspace, journal)
         if callable(service_restarter):
             result = service_restarter("manager", workspace, config)
         else:
@@ -2871,8 +3298,6 @@ def _switch_services(
                 code="service_switch_failed",
                 stage="commit",
             )
-        restarted.append("manager")
-        journal["restartedServices"] = restarted
     return restarted
 
 
@@ -3036,6 +3461,40 @@ def _check_old_listeners_closed(plan: dict[str, Any]) -> list[str]:
             old_candidates.append(("127.0.0.1", int(old)))
         elif item.get("kind") == "private_dedicated" and item.get("listen_host"):
             old_candidates.append((str(item.get("listen_host")), int(old)))
+    # 旧模型或固定端口变更/关闭时，独立核查旧固定端口（如旧明文 8080、旧 TLS 8443/9443）。
+    fixed_ports = ((plan.get("config") or {}).get("fixedPorts") or {})
+    new_fixed_ports: set[int] = set()
+    for fname in ("manager", "gatewayHttps", "gatewayPlain", "managerHttps"):
+        fitem = fixed_ports.get(fname) or {}
+        tport = fitem.get("targetPort")
+        if isinstance(tport, int) and tport > 0:
+            new_fixed_ports.add(int(tport))
+    legacy_plain_detected = bool(
+        ((plan.get("config") or {}).get("legacyPlaintext") or {}).get("detected")
+    )
+    for fname in ("manager", "gatewayHttps", "gatewayPlain", "managerHttps"):
+        fitem = fixed_ports.get(fname) or {}
+        cport = fitem.get("currentPort")
+        tport = fitem.get("targetPort")
+        if not isinstance(cport, int) or cport <= 0:
+            continue
+        closing_plain = (
+            fname == "gatewayPlain" and legacy_plain_detected and plan.get("model") == "legacy"
+        )
+        if cport in new_fixed_ports and not closing_plain:
+            continue
+        if (
+            fitem.get("classification") == RENUMBER
+            or tport is None
+            or (fname == "gatewayPlain" and legacy_plain_detected)
+        ):
+            old_candidates.append(("127.0.0.1", int(cport)))
+            # 旧网关可能仅绑定某个私网 IP，回环连接被拒绝不能证明该监听也已关闭。
+            for listener in (plan.get("inventory") or {}).get("listeners") or []:
+                if listener.get("port") == cport:
+                    host = str(listener.get("host") or "").strip("[]")
+                    if host and host != "*":
+                        old_candidates.append((host, cport))
     for host, old_port in old_candidates:
         key = (host, int(old_port))
         if key in new_endpoints or key in checked:
@@ -3202,16 +3661,249 @@ def _cleanup_old_resources(workspace: Any, journal: dict[str, Any]) -> dict[str,
     return cleanup
 
 
+_PORT_CONFIG_RESTORE_KEYS: tuple[tuple[str, ...], ...] = (
+    ("managerPort",),
+    ("managerHost",),
+    ("gatewayTlsPort",),
+    ("managerTlsPort",),
+    ("staticGatewayPort",),
+    ("gatewayPlainPort",),
+    ("portPool", "start"),
+    ("portPool", "end"),
+)
+
+_LIVE_SERVICE_STATE_FILES: frozenset[str] = frozenset(
+    {
+        "run/gateway.json",
+        "run/manager.json",
+        "run/daemon.json",
+    }
+)
+
+
+def _validate_snapshot_for_journal(
+    workspace: Any, journal: dict[str, Any]
+) -> tuple[Path, dict[str, Any]]:
+    """校验本次操作确实完成了备份且快照与当前 operationId / previewDigest 严格匹配。"""
+    if journal.get("backupFailed") or not _stage_done(journal, "backup"):
+        raise PortMigrationError(
+            "本次迁移尚未完成备份，拒绝使用其他操作的快照执行回滚",
+            code="snapshot_mismatch",
+            stage="rollback",
+        )
+    snap_dir = Path(str(journal.get("snapshotDir") or _snapshot_root(workspace)))
+    manifest_path = snap_dir / "snapshot.json"
+    if not manifest_path.is_file():
+        raise PortMigrationError("迁移快照缺失，无法回滚", code="rollback_failed", stage="rollback")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise PortMigrationError(
+            f"迁移快照清单损坏：{exc}", code="rollback_failed", stage="rollback"
+        ) from exc
+    if not isinstance(manifest, dict):
+        raise PortMigrationError("迁移快照清单格式无效", code="rollback_failed", stage="rollback")
+    expected_op = str(journal.get("operationId") or "")
+    actual_op = str(manifest.get("operationId") or "")
+    expected_digest = str(journal.get("previewDigest") or "")
+    actual_digest = str(manifest.get("previewDigest") or "")
+    if not expected_op or actual_op != expected_op:
+        raise PortMigrationError(
+            f"迁移快照操作标识不匹配（期望 {expected_op}，快照为 {actual_op or '空'}），拒绝使用异操作快照",
+            code="snapshot_mismatch",
+            stage="rollback",
+        )
+    if not expected_digest or actual_digest != expected_digest:
+        raise PortMigrationError(
+            "迁移快照预览摘要不匹配，拒绝使用异操作快照",
+            code="snapshot_mismatch",
+            stage="rollback",
+        )
+    return snap_dir, manifest
+
+
+def _check_no_post_migration_instances(
+    workspace: Any, snap_dir: Path, manifest: dict[str, Any]
+) -> None:
+    """检测迁移后在现场新增的实例；若存在则拒绝整库回滚覆盖，避免删除新增实例。"""
+    root = Path(getattr(workspace, "root", workspace))
+    db_path = Path(getattr(workspace, "db_path", root / "registry" / "local-web.db"))
+    db_snapshot = snap_dir / str(manifest.get("dbFile") or "registry.db")
+    def instance_keys(path: Path) -> dict[str, tuple[str, str | None]]:
+        conn = _connect_ro(path)
+        if conn is None:
+            raise FileNotFoundError(path)
+        with contextlib.closing(conn):
+            # 单次读取实例与可见范围身份。旧版 Registry 没有身份表时以创建时间区分重建。
+            if _table_exists(conn, "visibility_identities"):
+                query = (
+                    "SELECT i.id, i.created_at, v.identity FROM instances i "
+                    "LEFT JOIN visibility_identities v ON i.id = v.instance_id"
+                )
+            else:
+                query = "SELECT id, created_at, NULL FROM instances"
+            return {iid: (created, identity) for iid, created, identity in conn.execute(query)}
+
+    try:
+        snapshot = instance_keys(db_snapshot)
+        live = instance_keys(db_path)
+    except (sqlite3.Error, OSError) as exc:
+        raise PortMigrationError(
+            f"无法比对现场与快照的实例身份，拒绝整库回滚：{exc}",
+            code="rollback_failed",
+            stage="rollback",
+        ) from exc
+    changed = sorted(iid for iid in live.keys() | snapshot.keys() if live.get(iid) != snapshot.get(iid))
+    if changed:
+        raise PortMigrationError(
+            "检测到迁移后新增、删除或重建的实例（"
+            + ", ".join(changed[:5])
+            + "），拒绝整库回滚覆盖迁移外数据",
+            code="post_migration_writes_detected",
+            stage="rollback",
+        )
+
+
+def _strip_port_config_fields(data: dict[str, Any]) -> dict[str, Any]:
+    copied = dict(data)
+    for keys in _PORT_CONFIG_RESTORE_KEYS:
+        if len(keys) == 1:
+            copied.pop(keys[0], None)
+        elif len(keys) == 2 and isinstance(copied.get(keys[0]), dict):
+            sub = dict(copied[keys[0]])
+            sub.pop(keys[1], None)
+            if sub:
+                copied[keys[0]] = sub
+            else:
+                copied.pop(keys[0], None)
+    return copied
+
+
+def _restore_config_port_fields_from_snapshot(snap_cfg_path: Path, live_cfg_path: Path) -> None:
+    """回滚 local-web.yml 时只还原端口相关字段，保留迁移后收紧的可见范围与工作区配置。"""
+    if not live_cfg_path.is_file():
+        _copy_atomic_bytes(snap_cfg_path, live_cfg_path)
+        return
+    try:
+        snap_data = yaml.safe_load(snap_cfg_path.read_text(encoding="utf-8"))
+        live_data = yaml.safe_load(live_cfg_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        _copy_atomic_bytes(snap_cfg_path, live_cfg_path)
+        return
+    if not isinstance(snap_data, dict) or not isinstance(live_data, dict):
+        _copy_atomic_bytes(snap_cfg_path, live_cfg_path)
+        return
+    # 若非端口配置与快照一致（如迁移途中自动回滚），直接按快照原字节还原以保持格式完全一致。
+    if _strip_port_config_fields(snap_data) == _strip_port_config_fields(live_data):
+        _copy_atomic_bytes(snap_cfg_path, live_cfg_path)
+        return
+    updates: list[tuple[tuple[str, ...], Any]] = []
+    for keys in _PORT_CONFIG_RESTORE_KEYS:
+        cursor: Any = snap_data
+        present = True
+        for key in keys:
+            if not isinstance(cursor, dict) or key not in cursor:
+                present = False
+                break
+            cursor = cursor[key]
+        live_cursor: Any = live_data
+        live_present = True
+        for key in keys:
+            if not isinstance(live_cursor, dict) or key not in live_cursor:
+                live_present = False
+                break
+            live_cursor = live_cursor[key]
+        if present:
+            if not live_present or live_cursor != cursor:
+                updates.append((keys, cursor))
+        elif len(keys) == 1 and keys[0] in ("staticGatewayPort", "gatewayPlainPort") and live_present:
+            updates.append((keys, None))
+    if not updates:
+        return
+    try:
+        _rewrite_config_values(live_cfg_path, updates)
+    except Exception:  # noqa: BLE001 — 仅当现场配置无法局部改写时回退整文件
+        _copy_atomic_bytes(snap_cfg_path, live_cfg_path)
+
+
+def _preserve_stopped_instance_states(workspace: Any, live_auth: dict[str, Any]) -> None:
+    """保留迁移后已被主动停止的实例状态，避免回滚覆盖 manifest 后把已停容器重新拉起。"""
+    from local_webpage_access.atomic_io import atomic_write_text
+    from local_webpage_access.registry import Registry
+
+    instance_states = (
+        live_auth.get("instanceStates") if isinstance(live_auth, dict) else None
+    )
+    if not isinstance(instance_states, dict) or not instance_states:
+        return
+    root = Path(getattr(workspace, "root", workspace))
+    stopped_ids: dict[str, dict[str, Any]] = {}
+    for iid, st in instance_states.items():
+        if not isinstance(st, dict):
+            continue
+        desired = str(st.get("desiredState") or "").lower()
+        status = str(st.get("status") or "").lower()
+        db_desired = str(st.get("db_desired_state") or "").lower()
+        db_status = str(st.get("db_status") or "").lower()
+        if desired == "stopped" or status == "stopped" or db_desired == "stopped" or db_status == "stopped":
+            stopped_ids[str(iid)] = st
+    if not stopped_ids:
+        return
+    for iid, st in stopped_ids.items():
+        mpath = root / "apps" / iid / "local-web.json"
+        if mpath.is_file():
+            try:
+                mdata = json.loads(mpath.read_text(encoding="utf-8"))
+                if isinstance(mdata, dict):
+                    if str(st.get("desiredState") or "").lower() == "stopped":
+                        mdata["desiredState"] = "stopped"
+                    if str(st.get("status") or "").lower() == "stopped":
+                        mdata["status"] = "stopped"
+                    atomic_write_text(
+                        mpath,
+                        json.dumps(mdata, ensure_ascii=False, indent=2) + "\n",
+                    )
+            except (OSError, ValueError):
+                pass
+    db_path = Path(getattr(workspace, "db_path", root / "registry" / "local-web.db"))
+    if db_path.is_file():
+        reg = Registry(db_path)
+        reg.open()
+        try:
+            with reg.txn() as tx:
+                for iid, st in stopped_ids.items():
+                    if str(st.get("db_desired_state") or st.get("desiredState") or "").lower() == "stopped":
+                        tx.execute(
+                            "UPDATE instances SET desired_state = 'stopped' WHERE id = ?",
+                            (iid,),
+                        )
+                    if str(st.get("db_status") or st.get("status") or "").lower() == "stopped":
+                        tx.execute(
+                            "UPDATE instances SET status = 'stopped' WHERE id = ?",
+                            (iid,),
+                        )
+        finally:
+            reg.close()
+
+
 def _restore_snapshot_files(workspace: Any, snap_dir: Path, manifest: dict[str, Any]) -> None:
     root = Path(getattr(workspace, "root", workspace))
     files = manifest.get("files") if isinstance(manifest.get("files"), dict) else {}
     for rel, snap_rel in files.items():
+        rel_norm = str(rel).replace("\\", "/")
         src = snap_dir / str(snap_rel)
         dst = root / str(rel)
         if not src.is_file():
             raise PortMigrationError(
                 f"快照缺少文件 {rel}，无法回滚", code="rollback_failed"
             )
+        if rel_norm == "local-web.yml":
+            # 仅还原端口迁移涉及的字段，保留迁移后收紧的可见范围与工作区配置。
+            _restore_config_port_fields_from_snapshot(src, dst)
+            continue
+        if rel_norm in _LIVE_SERVICE_STATE_FILES and dst.is_file():
+            # 保留现场服务启停意图与当前 PID，不把旧 PID 或已停服务的 enabled=true 覆盖回来。
+            continue
         _copy_atomic_bytes(src, dst)
     db_snapshot = snap_dir / str(manifest.get("dbFile") or "registry.db")
     db_path = Path(getattr(workspace, "db_path", root / "registry" / "local-web.db"))
@@ -3276,17 +3968,18 @@ def _rollback_runtime_and_files(
     gateway: Any = None,
     service_restarter: Any = None,
 ) -> dict[str, Any]:
-    snap_dir = Path(str(journal.get("snapshotDir") or _snapshot_root(workspace)))
-    manifest_path = snap_dir / "snapshot.json"
-    if not manifest_path.is_file():
-        raise PortMigrationError("迁移快照缺失，无法回滚", code="rollback_failed")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    snap_dir, manifest = _validate_snapshot_for_journal(workspace, journal)
+    _check_no_post_migration_instances(workspace, snap_dir, manifest)
     # 1) 释放本次新建的临时保留（旧保留从未释放，保持原样）
     temp_issues = _release_tracked_reservations(workspace, journal)
-    # 2) 捕获现场授权撤销，恢复快照后保留撤销优先
+    # 2) 捕获现场授权撤销与实例停止意图，恢复快照后保留撤销与停止优先
     live_auth = _capture_live_auth_state(workspace)
+    snap_default_lan = _snapshot_default_lan_networks(workspace, snap_dir)
     _restore_snapshot_files(workspace, snap_dir, manifest)
-    revocations = _preserve_live_revocations(workspace, live_auth)
+    _preserve_stopped_instance_states(workspace, live_auth)
+    revocations = _preserve_live_revocations(
+        workspace, live_auth, snapshot_default_lan=snap_default_lan
+    )
     _close_legacy_plaintext_after_restore(workspace, journal)
     restored_config = load_config(workspace)
     container_risks: list[dict[str, Any]] = []
@@ -3339,7 +4032,8 @@ def _rollback_runtime_and_files(
                 else:
                     result = _default_service_restarter(name, workspace, restored_config)
                 if result is False or (
-                    isinstance(result, dict) and result.get("ok") is False
+                    isinstance(result, dict)
+                    and (result.get("ok") is False or result.get("verified") is False)
                 ):
                     service_risks.append(
                         {"service": name, "reason": "回滚后服务切换旧端口失败"}
@@ -3617,8 +4311,9 @@ def _auto_rollback(
 
 def _preview_has_effective_work(preview: dict[str, Any]) -> bool:
     summary = preview.get("summary") or {}
-    if summary.get("blocked"):
-        return False
+    if summary.get("blocked") or preview.get("blockers"):
+        # 存在阻断项绝不视为“无变更”，必须交给调用方按阻断/过期路径报错。
+        return True
     for key in (
         "backendRenumber",
         "dedicatedRenumber",
@@ -3723,6 +4418,17 @@ def apply_port_migration(
             else:
                 resuming = True
                 journal = existing
+        elif existing and existing.get("status") in ("rolling_back", "rollback_failed"):
+            raise PortMigrationError(
+                "上次端口迁移回滚未完成或失败，禁止发起新迁移以免删除唯一迁移前快照；请先完成回滚恢复",
+                code="rollback_incomplete",
+                stage="preflight",
+                result={
+                    "status": existing.get("status"),
+                    "operationId": existing.get("operationId"),
+                    "stage": existing.get("stage"),
+                },
+            )
         elif existing and existing.get("status") == "completed":
             same_op = bool(
                 op_input_id and str(existing.get("operationId")) == op_input_id
@@ -3754,8 +4460,11 @@ def apply_port_migration(
                 )
             except Exception:  # noqa: BLE001
                 current_preview = None
-            if current_preview is not None and not _preview_has_effective_work(
-                current_preview
+            if (
+                current_preview is not None
+                and str(current_preview.get("digest") or "") == preview_digest
+                and not current_preview.get("blockers")
+                and not _preview_has_effective_work(current_preview)
             ):
                 result = dict(existing.get("result") or {})
                 result["idempotent"] = True
@@ -3906,6 +4615,87 @@ def apply_port_migration(
             journal["snapshotDir"] = str(snap_dir)
             journal["stage"] = "backup"
             _write_journal(workspace, journal)
+
+        if resuming:
+            # prepared 阶段（备份前）中断后续跑：必须重新预检核实摘要与阻断并完成首次备份，
+            # 绝不能跳过备份直接进入写入阶段；已完成备份的续跑也须核实本次操作快照有效。
+            if not _stage_done(journal, "backup"):
+                fresh = preview_port_migration(
+                    workspace,
+                    config=config,
+                    listeners=listeners,
+                    host_reservations=host_reservations,
+                )
+                fresh_digest = str(fresh.get("digest"))
+                if fresh_digest != preview_digest:
+                    raise PortMigrationError(
+                        "迁移预览在中断期间已过期，请重新预览确认",
+                        code="stale_preview",
+                        stage="preflight",
+                        result={
+                            "status": "stale_preview",
+                            "expectedDigest": preview_digest,
+                            "actualDigest": fresh_digest,
+                            "blockers": list(fresh.get("blockers") or []),
+                            "preview": fresh,
+                        },
+                    )
+                if fresh.get("blockers"):
+                    raise PortMigrationError(
+                        "迁移预览存在阻断项，禁止继续执行："
+                        + "；".join(str(b) for b in (fresh.get("blockers") or [])[:5]),
+                        code="blocked",
+                        stage="preflight",
+                        result={
+                            "status": "blocked",
+                            "blockers": list(fresh.get("blockers") or []),
+                            "previewDigest": fresh_digest,
+                        },
+                    )
+                op_id_resume = str(journal.get("operationId") or "")
+                try:
+                    snap_dir, _manifest = _create_snapshot(
+                        workspace, config or load_config(workspace), fresh, op_id_resume
+                    )
+                except Exception as exc:
+                    journal["status"] = "aborted"
+                    journal["error"] = str(exc)
+                    journal["failedStage"] = "backup"
+                    journal["backupFailed"] = True
+                    _write_journal(workspace, journal)
+                    code = (
+                        exc.code
+                        if isinstance(exc, PortMigrationError) and exc.code
+                        else "backup_failed"
+                    )
+                    result = {
+                        "status": "aborted",
+                        "stage": "backup",
+                        "code": code,
+                        "detail": str(exc),
+                        "operationId": op_id_resume,
+                        "rollback": {
+                            "status": "not_needed",
+                            "reason": "备份阶段未做变更",
+                        },
+                    }
+                    if isinstance(exc, PortMigrationError):
+                        exc.stage = "backup"
+                        exc.code = code
+                        exc.result = result
+                        raise
+                    raise PortMigrationError(
+                        f"迁移备份失败：{exc}",
+                        code="backup_failed",
+                        stage="backup",
+                        result=result,
+                    ) from exc
+                journal["plan"] = fresh
+                journal["snapshotDir"] = str(snap_dir)
+                journal["stage"] = "backup"
+                _write_journal(workspace, journal)
+            else:
+                _validate_snapshot_for_journal(workspace, journal)
 
         plan = journal.get("plan") or {}
         op_id = str(journal.get("operationId") or "")
@@ -4135,13 +4925,9 @@ def rollback_port_migration(
             "rolled_back_with_risk",
         ):
             return dict(journal.get("rollback") or {"status": journal.get("status")})
-        snap_dir = Path(
-            str(journal.get("snapshotDir") or _snapshot_root(workspace))
-        )
-        if not (snap_dir / "snapshot.json").is_file():
-            raise PortMigrationError(
-                "迁移快照缺失，无法回滚", code="rollback_failed"
-            )
+        # 在改写日志状态或释放保留前，先校验快照归属/摘要及是否存在迁移外新增写入。
+        snap_dir, _snap_manifest = _validate_snapshot_for_journal(workspace, journal)
+        _check_no_post_migration_instances(workspace, snap_dir, _snap_manifest)
         journal["status"] = "rolling_back"
         _write_journal(workspace, journal)
         try:

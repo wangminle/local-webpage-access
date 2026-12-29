@@ -328,7 +328,7 @@ def test_check_caddy_running_binary_mismatch_warns(env, monkeypatch) -> None:
     monkeypatch.setattr("local_webpage_access.doctor._pid_alive_local", lambda _pid: True)
     monkeypatch.setattr(
         "local_webpage_access.daemon.read_pid_cmdline",
-        lambda _pid: "/opt/old-caddy/caddy run --config /tmp/Caddyfile",
+        lambda _pid: f"/opt/old-caddy/caddy run --config {_ws.static_gateway}/Caddyfile",
     )
     pid_path = _ws.root / "run" / "caddy.pid"
     pid_path.parent.mkdir(parents=True, exist_ok=True)
@@ -354,7 +354,7 @@ def test_check_caddy_running_matches_path_ok(env, monkeypatch, tmp_path) -> None
     monkeypatch.setattr("local_webpage_access.doctor._pid_alive_local", lambda _pid: True)
     monkeypatch.setattr(
         "local_webpage_access.daemon.read_pid_cmdline",
-        lambda _pid: f"{bin_path} run --config /tmp/Caddyfile",
+        lambda _pid: f"{bin_path} run --config {_ws.static_gateway}/Caddyfile",
     )
     pid_path = _ws.root / "run" / "caddy.pid"
     pid_path.parent.mkdir(parents=True, exist_ok=True)
@@ -381,7 +381,7 @@ def test_check_caddy_running_same_path_without_metadata_warns(
     monkeypatch.setattr("local_webpage_access.doctor._pid_alive_local", lambda _pid: True)
     monkeypatch.setattr(
         "local_webpage_access.daemon.read_pid_cmdline",
-        lambda _pid: f"{bin_path} run --config /tmp/Caddyfile",
+        lambda _pid: f"{bin_path} run --config {_ws.static_gateway}/Caddyfile",
     )
     pid_path = _ws.root / "run" / "caddy.pid"
     pid_path.parent.mkdir(parents=True, exist_ok=True)
@@ -406,7 +406,7 @@ def test_check_caddy_running_same_path_binary_replaced_warns(
     monkeypatch.setattr("local_webpage_access.doctor._pid_alive_local", lambda _pid: True)
     monkeypatch.setattr(
         "local_webpage_access.daemon.read_pid_cmdline",
-        lambda _pid: f"{bin_path} run --config /tmp/Caddyfile",
+        lambda _pid: f"{bin_path} run --config {_ws.static_gateway}/Caddyfile",
     )
     pid_path = _ws.root / "run" / "caddy.pid"
     pid_path.parent.mkdir(parents=True, exist_ok=True)

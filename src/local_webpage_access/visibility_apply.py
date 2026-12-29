@@ -127,6 +127,7 @@ def rebase_apply_state_after_move(
     if rewritten.get("status") == "verified" and not rewritten.get("block_reuse"):
         rewritten["applied_plan"] = plan.to_dict()
         rewritten["applied_digest"] = plan.digest()
+        rewritten["source_digest"] = None
     rewritten["updated_at"] = now_iso()
     if rewritten != state:
         _write_state(workspace, rewritten)
@@ -163,6 +164,7 @@ def record_restart_sync(workspace: Any, plan: Any) -> dict[str, Any]:
             "status": "verified" if still_verified else "restart_unverified",
             "stage": state.get("stage") if still_verified else "restart",
             "applied_digest": digest,
+            "source_digest": state.get("source_digest") if still_verified else None,
             "applied_plan": plan.to_dict(),
             "block_reuse": False,
             "error": (
@@ -1915,6 +1917,7 @@ def apply_route_plan(
     caddy_bin: str = "caddy",
     timeout: float = 30.0,
     _allow_tailscale_ipv6_prune: bool = True,
+    _source_digest: str | None = None,
     _recovery_confirmed_by: str | None = None,
     _recovery_reason: str | None = None,
 ) -> dict[str, Any]:
@@ -2136,6 +2139,7 @@ def apply_route_plan(
                                     caddy_bin=caddy_bin,
                                     timeout=timeout,
                                     _allow_tailscale_ipv6_prune=True,
+                                    _source_digest=_source_digest or plan.digest(),
                                 )
                         failure_stage = "listener"
                         failure_detail = str(check)
@@ -2191,6 +2195,7 @@ def apply_route_plan(
                                         caddy_bin=caddy_bin,
                                         timeout=timeout,
                                         _allow_tailscale_ipv6_prune=True,
+                                        _source_digest=_source_digest or plan.digest(),
                                     )
                             failure_stage = "probe"
                             failure_detail = (
@@ -2226,6 +2231,7 @@ def apply_route_plan(
                                         "status": "verified",
                                         "stage": "verified",
                                         "applied_digest": plan.digest(),
+                                        "source_digest": _source_digest,
                                         "applied_plan": plan.to_dict(),
                                         "error": None,
                                         "block_reuse": False,
@@ -2338,8 +2344,17 @@ def apply_route_plan(
             if target_probes:
                 rollback_probes = _probes_for_plan(rollback_plan, target_probes)
                 rollback_probe_runner = probe_runner or _default_probe
+                # 回滚恢复的是此前已授权的路由，某实例后端停机不是网关故障。
+                # 是否豁免由探针执行器按响应与上游监听逐条判定，不按"主应用
+                # 阶段失败过"整批跳过，否则来源限制失效也会记为已回滚。
                 failed_rollback = [
-                    probe for probe in rollback_probes if not rollback_probe_runner(probe)
+                    probe
+                    for probe in rollback_probes
+                    if not rollback_probe_runner(
+                        {**probe, "allow_stopped_backend": True}
+                        if probe.get("backend_upstream_port")
+                        else probe
+                    )
                 ]
                 uncovered_rollback = _uncovered_routes(rollback_plan, rollback_probes)
                 if failed_rollback or uncovered_rollback:
@@ -2403,6 +2418,7 @@ def apply_route_plan(
                 "stage": "rolled_back",
                 "error": failure_detail,
                 "applied_digest": rollback_plan.digest(),
+                "source_digest": None,
                 "applied_plan": rollback_plan.to_dict(),
                 "block_reuse": False,
                 "updated_at": now_iso(),

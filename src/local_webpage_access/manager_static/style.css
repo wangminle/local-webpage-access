@@ -541,7 +541,49 @@ table.instances td:first-child { padding-left: 16px; }
    取两行中较宽者——第一行「端口 · 本机」为宽度下限，最长路径别名为上限。 */
 .url-lines { display: block; }
 .url-line { display: block; }
-.url-line + .url-line { margin-top: 2px; }
+.url-line + .url-line { margin-top: 3px; }
+.url-line-entry { display: flex; flex-wrap: wrap; align-items: center; row-gap: 2px; overflow-wrap: anywhere; }
+.url-tag {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  background: var(--panel-2);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.url-tag-sep { color: var(--text-muted); margin: 0 4px 0 2px; flex-shrink: 0; }
+.btn-url-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: 4px;
+  padding: 0;
+  width: 22px;
+  height: 22px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+}
+.btn-url-copy:hover,
+.btn-url-copy:focus-visible {
+  color: var(--text);
+  border-color: var(--border);
+  background: var(--panel-2);
+}
+.btn-url-copy .icon-copy { display: block; pointer-events: none; }
+.btn-url-copy .icon-check { display: none; pointer-events: none; }
+.btn-url-copy.copied { color: var(--green); }
+.btn-url-copy.copied .icon-copy { display: none; }
+.btn-url-copy.copied .icon-check { display: block; }
 .url-line-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; font-size: 12px; }
 .cell-muted { color: var(--text-muted); }
 
@@ -840,16 +882,33 @@ table.instances td:first-child { padding-left: 16px; }
 }
 
 /* ---- token 登录 ---- */
+.token-modal {
+  z-index: 60;
+}
 .token-box {
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: 28px;
-  max-width: 380px;
+  padding: 20px 24px 24px;
+  max-width: 400px;
   width: 100%;
   box-shadow: var(--shadow-lg);
 }
-.token-box h2 { font-size: 16px; margin-bottom: 4px; }
+.token-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 10px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+.token-box .token-header h2 { font-size: 16px; margin: 0; }
+.token-close-btn {
+  padding: 4px 8px;
+  line-height: 1;
+  flex-shrink: 0;
+}
 .token-box p {
   margin: 0 0 4px;
   font-size: 13px;
@@ -1243,8 +1302,7 @@ table.instances th.th-address { padding-top: 6px; padding-bottom: 6px; }
 .network-badge-http { background: var(--amber-bg); color: var(--amber); }
 .network-badge-http-pending { opacity: 0.82; }
 .network-badge-http-risk { background: var(--red-bg); color: var(--red); }
-.url-line-share { margin-top: 2px; overflow-wrap: anywhere; }
-.url-line-share a { color: var(--amber); }
+.url-line-share { overflow-wrap: anywhere; }
 .address-note { font-style: normal; }
 .network-settings, .network-ops .btn:enabled { color: var(--primary); }
 .network-settings.has-risk { border-color: var(--red); }
@@ -1347,6 +1405,34 @@ body:has(.visibility-panel[open]) { overflow: hidden; }
 }
 .visibility-support-row:first-of-type { border-top: 0; }
 .visibility-support-row > div { width: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+.visibility-defaults-row {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.visibility-scope-rows {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.visibility-scope-row {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 16px;
+}
+.visibility-scope-primary {
+  min-width: 92px;
+  font-weight: 500;
+}
+.visibility-scope-hint {
+  flex-basis: 100%;
+  margin: 0 0 0 20px;
+}
 .visibility-http-share-label { color: var(--amber); }
 .visibility-share-links { width: 100%; font-size: 12px; overflow-wrap: anywhere; }
 .visibility-share-info { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 4px 0; overflow-wrap: anywhere; }
@@ -1368,6 +1454,8 @@ body:has(.visibility-panel[open]) { overflow: hidden; }
   .visibility-networks input { flex-basis: 100%; }
   .visibility-fieldset { align-items: stretch; flex-direction: column; }
   .visibility-fieldset label { width: 100%; }
+  .visibility-scope-primary { min-width: 0; }
+  .visibility-scope-hint { margin-left: 0; }
   .visibility-fieldset input[type="text"],
   .visibility-fieldset input[type="number"],
   .visibility-fieldset select,

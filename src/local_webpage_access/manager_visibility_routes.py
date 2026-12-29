@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from pathlib import Path
 from typing import Any
 
 from fastapi import HTTPException, Request, status
@@ -925,23 +926,35 @@ def register_visibility_routes(app: Any, api: Any) -> None:
     def _verified_snapshot(
         ws: Any, config: Any, registry: Any, *, instance_id: str | None = None
     ) -> dict[str, Any]:
+        from local_webpage_access.visibility_service import visibility_operation_lock
         from local_webpage_access.visibility_status import build_visibility_probes
 
-        probes = build_visibility_probes(ws, config, registry, include_platform=True)
-        return collect_visibility_snapshot(
-            ws,
-            config,
-            registry,
-            runtime_loader=probes.get("runtime_loader"),
-            listener_checker=probes.get("listener_checker"),
-            host_ports=probes.get("host_ports"),
-            host_port_checker=probes.get("host_port_checker"),
-            gateway_running=probes.get("gateway_running"),
-            docker_checker=probes.get("docker_checker"),
-            wsl_checker=probes.get("wsl_checker"),
-            auto_detect_gateway=False,
-            instance_id=instance_id,
-        )
+        def _collect() -> dict[str, Any]:
+            probes = build_visibility_probes(ws, config, registry, include_platform=True)
+            return collect_visibility_snapshot(
+                ws,
+                config,
+                registry,
+                runtime_loader=probes.get("runtime_loader"),
+                listener_checker=probes.get("listener_checker"),
+                host_ports=probes.get("host_ports"),
+                host_port_checker=probes.get("host_port_checker"),
+                gateway_running=probes.get("gateway_running"),
+                docker_checker=probes.get("docker_checker"),
+                wsl_checker=probes.get("wsl_checker"),
+                auto_detect_gateway=False,
+                instance_id=instance_id,
+            )
+
+        run_dir = getattr(ws, "run", None)
+        if run_dir is not None and Path(run_dir).is_dir():
+            try:
+                with visibility_operation_lock(ws, timeout=5.0):
+                    return _collect()
+            except (VisibilityPolicyError, OSError):
+                # 锁超时或只读/测试工作区目录降级无锁读取，避免阻断诊断快照。
+                return _collect()
+        return _collect()
 
     _read_errors = (
         LwaError,

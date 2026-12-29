@@ -222,6 +222,131 @@ def _insert_format_lines(lines: list[str], close_index: int, indent: str) -> int
     return close_index + len(rendered)
 
 
+_FORMAT_FILTER_OPEN_RE = re.compile(
+    r"^([ \t]*)format[ \t]+filter[ \t]*\{[ \t]*(?:#.*)?$"
+)
+
+_REQUIRED_FIELD_DELETE_RULES: tuple[str, ...] = (
+    "request>headers>X-Lwa-Token delete",
+    "request>headers>Referer delete",
+    "resp_headers>Location delete",
+)
+
+
+def _merge_redacted_format_filter(
+    lines: list[str], start: int, end: int, indent: str
+) -> int | None:
+    """对已有 ``format filter { ... }`` 增量补齐缺失脱敏规则，保留用户自定义规则。
+
+    返回替换后的结束下标；若结构不是可安全合并的 ``format filter { ... }``，
+    返回 None 交由调用方整块替换。
+    """
+    first_code, first_ending = _line_code_and_ending(lines[start])
+    if _FORMAT_FILTER_OPEN_RE.match(first_code) is None:
+        return None
+    block = list(lines[start:end])
+    if len(block) < 2:
+        return None
+    _, last_ending = _line_code_and_ending(block[-1])
+    newline = first_ending or last_ending or "\n"
+    trailing_newline = "" if not block[-1].endswith(("\n", "\r")) else newline
+    inner_indent = _child_indent(block, 1, len(block) - 1, indent)
+
+    has_wrap = False
+    fields_open: int | None = None
+    fields_close: int | None = None
+    depth = 0
+    for idx, line in enumerate(block):
+        code, _ = _line_code_and_ending(line)
+        stripped = " ".join(_code_part(code).split())
+        if depth == 1:
+            if stripped == "wrap" or stripped.startswith("wrap "):
+                has_wrap = True
+            elif stripped == "fields {":
+                fields_open = idx
+                fields_close = _find_block_end(block, idx)
+        depth += _brace_delta(code)
+
+    if fields_open is not None and fields_close is not None:
+        field_indent = _child_indent(
+            block,
+            fields_open + 1,
+            fields_close,
+            block[fields_open][
+                : len(block[fields_open]) - len(block[fields_open].lstrip(" \t"))
+            ],
+        )
+        existing_directives: set[str] = set()
+        query_open: int | None = None
+        query_close: int | None = None
+        fdepth = 0
+        for idx in range(fields_open, fields_close + 1):
+            code, _ = _line_code_and_ending(block[idx])
+            stripped = " ".join(_code_part(code).split())
+            if fdepth == 1:
+                existing_directives.add(stripped.removesuffix(" {"))
+                if stripped == "request>uri query {" and query_open is None:
+                    query_open = idx
+                    query_close = _find_block_end(block, idx)
+            fdepth += _brace_delta(code)
+
+        if query_open is not None and query_close is not None:
+            query_lines = [
+                " ".join(_code_part(_line_code_and_ending(item)[0]).split())
+                for item in block[query_open + 1 : query_close]
+            ]
+            if "delete token" not in query_lines:
+                q_base = block[query_open][
+                    : len(block[query_open]) - len(block[query_open].lstrip(" \t"))
+                ]
+                q_child = _child_indent(block, query_open + 1, query_close, q_base)
+                block.insert(query_close, f"{q_child}delete token{newline}")
+                fields_close += 1
+        else:
+            query_block = [
+                f"{field_indent}request>uri query {{{newline}",
+                f"{field_indent}\tdelete token{newline}",
+                f"{field_indent}}}{newline}",
+            ]
+            block[fields_close:fields_close] = query_block
+            fields_close += len(query_block)
+
+        missing_rules = [
+            f"{field_indent}{rule}{newline}"
+            for rule in _REQUIRED_FIELD_DELETE_RULES
+            if rule not in existing_directives
+        ]
+        if missing_rules:
+            block[fields_close:fields_close] = missing_rules
+            fields_close += len(missing_rules)
+    else:
+        fields_block = [
+            f"{inner_indent}fields {{{newline}",
+            f"{inner_indent}\trequest>uri query {{{newline}",
+            f"{inner_indent}\t\tdelete token{newline}",
+            f"{inner_indent}\t}}{newline}",
+            *(
+                f"{inner_indent}\t{rule}{newline}"
+                for rule in _REQUIRED_FIELD_DELETE_RULES
+            ),
+            f"{inner_indent}}}{newline}",
+        ]
+        block[len(block) - 1 : len(block) - 1] = fields_block
+
+    if not has_wrap:
+        block.insert(1, f"{inner_indent}wrap json{newline}")
+
+    if block and not trailing_newline:
+        code_last, _ = _line_code_and_ending(block[-1])
+        block[-1] = code_last
+
+    merged_text = "".join(block)
+    if not _format_is_redacted(merged_text):
+        return None
+    lines[start:end] = block
+    return start + len(block)
+
+
 def _normalize_log_blocks(lines: list[str]) -> list[str]:
     index = 0
     while index < len(lines):
@@ -281,9 +406,15 @@ def _normalize_log_blocks(lines: list[str]) -> list[str]:
         block_text = "".join(lines[format_start:format_end])
         if not _format_is_redacted(block_text):
             indent = format_indent if format_indent is not None else f"{log_indent}\t"
-            new_end = _replace_with_redacted_format(
+            merged_end = _merge_redacted_format_filter(
                 lines, format_start, format_end, indent
             )
+            if merged_end is not None:
+                new_end = merged_end
+            else:
+                new_end = _replace_with_redacted_format(
+                    lines, format_start, format_end, indent
+                )
             close += new_end - format_end
         index = close + 1
     return lines

@@ -123,6 +123,10 @@ class RouteEntry:
     spa_fallback: bool = False
     # 静态构建产物启用 Caddy file_server precompressed（默认关闭）。
     precompressed: bool = False
+    # 本机静态端口直达兼容：按路径别名构建的 SPA（VITE_BASE=/<alias>/）在
+    # 127.0.0.1:<port> 访问时会请求 /<alias>/assets/...，通过 uri strip_prefix
+    # 剥离该前缀避免白屏，同时不影响经由网关反代已剥离前缀的根路径请求。
+    local_alias_prefixes: tuple[str, ...] = ()
 
     def excludes_self(self) -> bool:
         address = ipaddress.ip_address(self.listen_host.strip("[]"))
@@ -136,6 +140,10 @@ class RouteEntry:
         data["hosts"] = list(self.hosts)
         data["tls_names"] = list(self.tls_names)
         data["allowed_sources"] = list(self.allowed_sources)
+        if self.local_alias_prefixes:
+            data["local_alias_prefixes"] = list(self.local_alias_prefixes)
+        else:
+            data.pop("local_alias_prefixes", None)
         return data
 
     def listen_key(self) -> tuple[str, str, int, str]:
@@ -200,6 +208,7 @@ class RoutePlan:
             data["hosts"] = tuple(data.get("hosts") or ())
             data["tls_names"] = tuple(data.get("tls_names") or ())
             data["allowed_sources"] = tuple(data.get("allowed_sources") or ())
+            data["local_alias_prefixes"] = tuple(data.get("local_alias_prefixes") or ())
             allowed_fields = set(RouteEntry.__dataclass_fields__)
             routes.append(RouteEntry(**{k: v for k, v in data.items() if k in allowed_fields}))
         return cls(
@@ -625,6 +634,13 @@ def compile_workspace_plan(
         if local_static and host_port > 0:
             root = str(local_static.get("root") or "")
             if root:
+                raw_local_alias = str(app.get("alias") or "").strip().strip("/")
+                local_prefixes: tuple[str, ...] = ()
+                if raw_local_alias:
+                    try:
+                        local_prefixes = (_normalize_alias(raw_local_alias),)
+                    except Exception:  # noqa: BLE001 — 非法别名不写入 strip_prefix
+                        local_prefixes = ()
                 entries.append(
                     RouteEntry(
                         entry_id=f"local:{instance_id}",
@@ -648,6 +664,7 @@ def compile_workspace_plan(
                         root=root,
                         spa_fallback=bool(local_static.get("spa_fallback", False)),
                         precompressed=bool(local_static.get("precompressed", False)),
+                        local_alias_prefixes=local_prefixes,
                     )
                 )
         identity = app.get("instance_identity")
@@ -1005,6 +1022,10 @@ def _render_static_directives(
             instance_id=entry.instance_id, instance_identity=entry.instance_identity
         )
     )
+    for prefix in entry.local_alias_prefixes:
+        clean = str(prefix).strip().strip("/")
+        if clean:
+            lines.append(f"\turi strip_prefix /{clean}")
     if entry.spa_fallback:
         lines.append("\ttry_files {path} /index.html")
     lines.extend(
@@ -1837,16 +1858,28 @@ def _allocate_private_gateway_port(
             )
         return True
 
+    existing_reusable = (
+        existing is not None
+        and start <= existing <= end
+        and existing not in forbidden
+        and registry.port_owner(existing) in (None, instance_id)
+    )
+
     if confirmed_port is not None:
-        # 提交只能认领已确认号码。已有映射允许网关自身占用，新增映射必须可绑定。
-        reusable = existing == confirmed_port
+        # 提交只能认领已确认号码。有效已有映射允许网关自身占用；
+        # 若旧映射不存在或已失效（越界/禁口/被其他实例占用），允许认领预览改选的新专口。
+        reusable = existing_reusable and existing == confirmed_port
         if (
             start <= confirmed_port <= end
             and confirmed_port not in forbidden
-            and (reusable or (
-                existing is None and confirmed_port not in busy
-                and not _private_gateway_port_in_use(confirmed_port, listen_host)
-            ))
+            and (
+                reusable
+                or (
+                    not existing_reusable
+                    and confirmed_port not in busy
+                    and not _private_gateway_port_in_use(confirmed_port, listen_host)
+                )
+            )
         ):
             try:
                 if not persist or claim(confirmed_port):
@@ -1855,12 +1888,11 @@ def _allocate_private_gateway_port(
                 raise ShareCandidateChanged("HTTP 分享专口被占用，请重新预览") from exc
         raise ShareCandidateChanged("HTTP 分享专口已变化，请重新预览")
 
-    if existing is not None and start <= existing <= end and existing not in forbidden:
+    if existing_reusable:
+        assert existing is not None
         if not persist:
-            owner = registry.port_owner(existing)
-            if owner is None or owner == instance_id:
-                return existing
-        elif claim(existing):
+            return existing
+        if claim(existing):
             return existing
 
     digest = hashlib.sha256(key.encode("utf-8")).digest()
@@ -1949,22 +1981,55 @@ def release_private_gateway_port(
             )
     canonical_host = bound_host
 
-    from local_webpage_access.visibility_store import (
-        _host_connect,
-        get_instance_state,
-        now_iso,
-    )
+    from local_webpage_access.visibility_store import get_instance_state
 
     state = get_instance_state(registry, instance_id) or {}
-    workspace_id = str(state.get("workspace_id") or "") or None
+    _drop_private_port_mapping(
+        registry,
+        key,
+        entry,
+        port=port,
+        family=family,
+        listen_host=canonical_host,
+        instance_id=instance_id,
+        workspace_id=str(state.get("workspace_id") or "") or None,
+        confirmed_by=str(confirmed_by),
+        release_reason=release_reason,
+    )
+    return {
+        "released": True,
+        "port": port,
+        "purpose": purpose,
+        "scope": scope,
+        "instance_id": instance_id,
+        "address_family": family,
+        "listen_host": canonical_host,
+    }
+
+
+def _drop_private_port_mapping(
+    registry: Any,
+    key: str,
+    entry: dict[str, Any],
+    *,
+    port: int,
+    family: str,
+    listen_host: str,
+    instance_id: str,
+    workspace_id: str | None,
+    confirmed_by: str,
+    release_reason: str,
+) -> None:
+    """删除一条已核实关闭的专口映射及其两级保留与端口登记。"""
+    from local_webpage_access.visibility_store import _host_connect, now_iso
+
+    identity = str(entry.get("instance_identity") or "") or None
     now = now_iso()
-    removed = False
     # 固定加锁顺序：先工作区注册表、后主机保留账本，与分配路径一致，避免跨
     # 工作区并发申请/释放时形成环路。
     with registry.txn() as tx:
         current = _load_private_gateway_ports(registry)
-        current_entry = current.get(key)
-        if current_entry != entry:
+        if current.get(key) != entry:
             raise RouteConflictError("私网专口映射已发生变化，请重新核实")
         del current[key]
         _save_private_gateway_ports(registry, current)
@@ -1974,16 +2039,7 @@ def release_private_gateway_port(
             "WHERE port = ? AND address_family = ? AND listen_host = ? AND alias = '' "
             "AND instance_id = ? AND instance_identity IS ? AND purpose = 'private_dedicated' "
             "AND state = 'reserved'",
-            (
-                now,
-                confirmed_by,
-                release_reason,
-                port,
-                family,
-                canonical_host,
-                instance_id,
-                stored_identity or None,
-            ),
+            (now, confirmed_by, release_reason, port, family, listen_host, instance_id, identity),
         )
         tx.execute(
             "DELETE FROM ports WHERE port = ? AND instance_id = ?",
@@ -2004,22 +2060,77 @@ def release_private_gateway_port(
                         release_reason,
                         port,
                         family,
-                        canonical_host,
+                        listen_host,
                         workspace_id,
                         instance_id,
-                        stored_identity or None,
+                        identity,
                     ),
                 )
-        removed = True
-    return {
-        "released": removed,
-        "port": port,
-        "purpose": purpose,
-        "scope": scope,
-        "instance_id": instance_id,
-        "address_family": family,
-        "listen_host": canonical_host,
-    }
+
+
+def release_orphan_private_gateway_ports(
+    registry: Any,
+    *,
+    port: int,
+    confirmed_by: str | None,
+    release_reason: str,
+    listener_check: Any = None,
+) -> list[dict[str, Any]]:
+    """清理指定端口上属于已删除实例的残留专口映射。
+
+    仅处理实例已不在 Registry 的映射；监听未核实关闭时保留占用并抛出错误。
+    """
+    if not confirmed_by or not str(confirmed_by).strip():
+        raise RouteConflictError("释放私网专口必须记录确认人")
+    if not release_reason or not str(release_reason).strip():
+        raise RouteConflictError("释放私网专口必须记录原因")
+    known = {str(row.get("id") or "") for row in registry.list_instances()}
+    orphans = [
+        (key, entry)
+        for key, entry in _load_private_gateway_ports(registry).items()
+        if int(entry.get("port") or 0) == port
+        and str(entry.get("instance_id") or "")
+        and str(entry.get("instance_id")) not in known
+    ]
+    if not orphans:
+        raise RouteConflictError(f"端口 {port} 上没有已删除实例的残留专口映射")
+    if callable(listener_check):
+        check_fn = listener_check
+    else:
+        from local_webpage_access.visibility_apply import listener_socket_state
+
+        check_fn = listener_socket_state
+    hosts = [
+        str(entry.get("listen_host") or "").strip().strip("[]") or "127.0.0.1"
+        for _key, entry in orphans
+    ]
+    for host in hosts:
+        socket_state = str(check_fn(host, port))
+        if socket_state != "closed":
+            raise RouteConflictError(
+                f"端口 {host}:{port} 仍未核实关闭（探测结果：{socket_state}），保留占用"
+            )
+    workspace_id = str(registry.get_or_create_workspace_id() or "") or None
+    released: list[dict[str, Any]] = []
+    for (key, entry), host in zip(orphans, hosts):
+        family = _private_mapping_family(entry)
+        instance_id = str(entry.get("instance_id"))
+        _drop_private_port_mapping(
+            registry,
+            key,
+            entry,
+            port=port,
+            family=family,
+            listen_host=host,
+            instance_id=instance_id,
+            workspace_id=workspace_id,
+            confirmed_by=str(confirmed_by),
+            release_reason=release_reason,
+        )
+        released.append(
+            {"port": port, "instance_id": instance_id, "listen_host": host, "address_family": family}
+        )
+    return released
 
 
 def _effective_outlet_enabled(workspace: Any, config: Any) -> bool:
@@ -2233,6 +2344,78 @@ def manifest_target_fingerprint(workspace: Any, instance_id: str) -> dict[str, A
         return {"unreadable": True, "mtime_ns": manifest_path.stat().st_mtime_ns if manifest_path.exists() else None}
 
 
+def resolve_effective_default_lan_networks(
+    config: Any,
+    lan_evidence: Any = None,
+) -> list[str]:
+    """解析工作区级默认应用 LAN 授权网段（编译器、预览与状态核实统一口径）。
+
+    优先显式 ``visibility.lanNetworks``；未配置时按本机可信物理 LAN 接口推导。
+    仅当旧配置 ``management.scope=lan`` 的网段与真实接口匹配且完全落入可信网段
+    或全为 /32 客户端限制时保留其作为来源许可，管理面网段不匹配时绝不绑到应用。
+    """
+    from local_webpage_access import visibility_sources
+
+    visibility = getattr(config, "visibility", None)
+    if visibility is None:
+        return []
+    management_policy = getattr(visibility, "management", None)
+    scope = getattr(management_policy, "scope", "local")
+    networks = list(getattr(management_policy, "networks", []) or [])
+    try:
+        management_networks = normalize_lan_networks(networks) if networks else []
+    except ValueError:
+        management_networks = []
+    explicit_app_lan: list[str] = []
+    try:
+        raw_explicit = getattr(visibility, "lanNetworks", None)
+        if raw_explicit:
+            explicit_app_lan = normalize_lan_networks(list(raw_explicit))
+    except ValueError:
+        explicit_app_lan = []
+    if explicit_app_lan:
+        return explicit_app_lan
+    lan_candidates_snapshot = lan_evidence
+    if lan_candidates_snapshot is None:
+        try:
+            from local_webpage_access.lan_network import lan_candidates
+
+            lan_candidates_snapshot = lan_candidates()
+        except Exception:  # noqa: BLE001
+            lan_candidates_snapshot = None
+    candidate_list = list(lan_candidates_snapshot or [])
+    trusted_app_networks: list[str] = []
+    try:
+        trusted_app_networks = visibility_sources.trusted_lan_networks(candidate_list)
+    except Exception:  # noqa: BLE001
+        trusted_app_networks = []
+    if trusted_app_networks:
+        use_management_legacy = False
+        if scope == "lan" and management_networks:
+            try:
+                mgmt_nets = [ipaddress.IPv4Network(item) for item in management_networks]
+                trusted_nets = [
+                    ipaddress.IPv4Network(item) for item in trusted_app_networks
+                ]
+                if all(
+                    any(m.overlaps(t) for t in trusted_nets) for m in mgmt_nets
+                ) and (
+                    all(m.prefixlen == 32 for m in mgmt_nets)
+                    or all(m in trusted_nets for m in mgmt_nets)
+                ):
+                    use_management_legacy = True
+            except ValueError:
+                use_management_legacy = False
+        return (
+            list(management_networks)
+            if use_management_legacy
+            else trusted_app_networks
+        )
+    if scope == "lan" and management_networks:
+        return list(management_networks)
+    return []
+
+
 def compile_workspace_routes_from_state(
     workspace: Any,
     config: Any,
@@ -2279,17 +2462,6 @@ def compile_workspace_routes_from_state(
         management_networks = normalize_lan_networks(networks) if networks else []
     except ValueError:
         management_networks = []
-    # 应用 LAN 授权与管理面范围解耦：优先显式 lanNetworks；否则由本机可信物理
-    # LAN 接口推导。仅当旧配置 management.scope=lan 的网段与真实接口匹配且完全
-    # 落入可信网段/为 /32 客户端限制时，保留其作为来源许可（兼容旧单一来源语
-    # 义），管理面范围不匹配时不得把应用入口绑到管理网段。
-    explicit_app_lan: list[str] = []
-    try:
-        raw_explicit = getattr(visibility, "lanNetworks", None)
-        if raw_explicit:
-            explicit_app_lan = normalize_lan_networks(list(raw_explicit))
-    except ValueError:
-        explicit_app_lan = []
     lan_candidates_snapshot = lan_evidence
     if lan_candidates_snapshot is None:
         try:
@@ -2299,35 +2471,7 @@ def compile_workspace_routes_from_state(
         except Exception:  # noqa: BLE001
             lan_candidates_snapshot = None
     candidate_list = list(lan_candidates_snapshot or [])
-    trusted_app_networks: list[str] = []
-    if not explicit_app_lan:
-        try:
-            trusted_app_networks = visibility_sources.trusted_lan_networks(candidate_list)
-        except Exception:  # noqa: BLE001
-            trusted_app_networks = []
-    authorized_networks: list[str] = []
-    if explicit_app_lan:
-        authorized_networks = explicit_app_lan
-    elif trusted_app_networks:
-        use_management_legacy = False
-        if scope == "lan" and management_networks:
-            try:
-                mgmt_nets = [ipaddress.IPv4Network(item) for item in management_networks]
-                trusted_nets = [ipaddress.IPv4Network(item) for item in trusted_app_networks]
-                if all(
-                    any(m.overlaps(t) for t in trusted_nets) for m in mgmt_nets
-                ) and (
-                    all(m.prefixlen == 32 for m in mgmt_nets)
-                    or all(m in trusted_nets for m in mgmt_nets)
-                ):
-                    use_management_legacy = True
-            except ValueError:
-                use_management_legacy = False
-        authorized_networks = (
-            list(management_networks) if use_management_legacy else trusted_app_networks
-        )
-    elif scope == "lan" and management_networks:
-        authorized_networks = list(management_networks)
+    authorized_networks = resolve_effective_default_lan_networks(config, candidate_list)
     tls_mode = "internal" if getattr(config, "gatewayTls", "off") == "internal" else "off"
     from local_webpage_access.config import (
         MANAGER_TLS_PORT_DEFAULT,
@@ -2415,14 +2559,14 @@ def compile_workspace_routes_from_state(
     if callable(get_ws_id):
         workspace_id = str(get_ws_id())
     static_gateway_port = https_entry_port(config)
-    if static_gateway_port is None:
-        raise RouteConflictError("网关入口端口未配置（staticGatewayPort/gatewayTlsPort 为空）")
-    gateway_port = int(static_gateway_port)
+    gateway_port = int(static_gateway_port) if static_gateway_port is not None else None
     protocol = "https" if tls_mode == "internal" else "http"
     configured_share_port = http_share_port(config)
     share_gateway_port = int(configured_share_port) if configured_share_port is not None else None
     outlet_enabled = _effective_outlet_enabled(workspace, config)
-    forbidden_ports: set[int] = {80, 443, int(ADMIN_DEFAULT_PORT), manager_port, gateway_port}
+    forbidden_ports: set[int] = {80, 443, int(ADMIN_DEFAULT_PORT), manager_port}
+    if gateway_port is not None:
+        forbidden_ports.add(gateway_port)
     if share_gateway_port is not None:
         forbidden_ports.add(share_gateway_port)
     for attr in ("managerTlsPort", "staticGatewayPort", "gatewayTlsPort", "gatewayPlainPort"):
@@ -2676,6 +2820,10 @@ def compile_workspace_routes_from_state(
                     continue
             for addr in addresses:
                 if effective_alias:
+                    if gateway_port is None:
+                        raise RouteConflictError(
+                            "网关入口端口未配置（staticGatewayPort/gatewayTlsPort 为空）"
+                        )
                     port = gateway_port
                 else:
                     port = _allocate_private_gateway_port(

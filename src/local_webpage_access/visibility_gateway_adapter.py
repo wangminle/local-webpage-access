@@ -100,7 +100,10 @@ class StaticVisibilityGateway:
 
     @staticmethod
     def _target_probes(
-        route_plan: RoutePlan, *, include_management: bool = True
+        route_plan: RoutePlan,
+        *,
+        include_management: bool = True,
+        allow_stopped_backend: bool = False,
     ) -> list[dict[str, Any]]:
         probes: list[dict[str, Any]] = []
         seen: set[str] = set()
@@ -125,6 +128,16 @@ class StaticVisibilityGateway:
                     "instance_identity": route.instance_identity,
                     "scope": route.scope,
                 }
+                if (
+                    route.scope != "management"
+                    and route.serve == "proxy"
+                    and route.upstream_port
+                ):
+                    # 上游信息总是携带，回滚核实据此判定后端停机；是否放宽由标志决定。
+                    probe["backend_upstream_host"] = route.upstream_host or "127.0.0.1"
+                    probe["backend_upstream_port"] = int(route.upstream_port)
+                    if allow_stopped_backend:
+                        probe["allow_stopped_backend"] = True
                 if route.scope == "private" and route.excludes_self():
                     # 本机不是获准客户端，必须实际收到拒绝，并另行检查回环上游。
                     probe["expected_status"] = 403
@@ -155,6 +168,14 @@ class StaticVisibilityGateway:
                 probes.append(probe)
         return probes
 
+    @staticmethod
+    def _backend_upstream_listening(host: str, port: int) -> bool:
+        try:
+            with socket.create_connection((host or "127.0.0.1", int(port)), timeout=0.15):
+                return True
+        except OSError:
+            return False
+
     def _run_target_probe(self, probe: dict[str, Any]) -> bool:
         import json
         import http.client
@@ -165,7 +186,8 @@ class StaticVisibilityGateway:
         url = str(probe.get("url") or "")
         is_https = url.lower().startswith("https://")
         expect_json_ok = bool(probe.get("expect_json_ok"))
-        if not is_https and not expect_json_ok and not probe.get("upstream_url"):
+        allow_stopped = bool(probe.get("allow_stopped_backend"))
+        if not is_https and not expect_json_ok and not probe.get("upstream_url") and not allow_stopped:
             return _default_probe(probe)
         # 直接核实指定入口，不能经环境代理或沿重定向跳到另一个健康服务。
         parsed = urllib.parse.urlsplit(url)
@@ -196,7 +218,23 @@ class StaticVisibilityGateway:
                         location = str(response.getheader("Location") or "").strip().lower()
                         if location.startswith("https://"):
                             return False
-                    if not _probe_status_ok(probe, int(response.status)):
+                    status_ok = _probe_status_ok(probe, int(response.status))
+                    if not status_ok:
+                        # 网关恢复同步时：若上游实例后端本就未运行，Caddy 命中反代
+                        # 路由后会返回 502/503/504，证明网关监听与路由本身已生效，
+                        # 不应把单个停机后端当成网关路由故障锁死整座工作区。
+                        if (
+                            allow_stopped
+                            # 应 403 的请求走到反代说明来源限制未生效，不能豁免。
+                            and int(probe.get("expected_status") or 200) != 403
+                            and int(response.status) in (502, 503, 504)
+                            and probe.get("backend_upstream_port")
+                            and not self._backend_upstream_listening(
+                                str(probe.get("backend_upstream_host") or "127.0.0.1"),
+                                int(probe["backend_upstream_port"]),
+                            )
+                        ):
+                            return True
                         return False
                     expected_headers = {
                         str(k).lower(): str(v)
@@ -220,6 +258,15 @@ class StaticVisibilityGateway:
                 if not isinstance(payload, dict) or payload.get("ok") is not True:
                     return False
             if probe.get("upstream_url"):
+                if (
+                    allow_stopped
+                    and probe.get("backend_upstream_port")
+                    and not self._backend_upstream_listening(
+                        str(probe.get("backend_upstream_host") or "127.0.0.1"),
+                        int(probe["backend_upstream_port"]),
+                    )
+                ):
+                    return True
                 return _default_probe(
                     {"url": probe["upstream_url"], "accept_any_status": True}
                 )
@@ -239,13 +286,19 @@ class StaticVisibilityGateway:
             return False
 
     def _apply_with_probes(
-        self, route_plan: RoutePlan, *, include_management: bool = True
+        self,
+        route_plan: RoutePlan,
+        *,
+        include_management: bool = True,
+        allow_stopped_backend: bool = False,
     ) -> dict[str, Any]:
         return apply_route_plan(
             self.static,
             route_plan,
             target_probes=self._target_probes(
-                route_plan, include_management=include_management
+                route_plan,
+                include_management=include_management,
+                allow_stopped_backend=allow_stopped_backend,
             ),
             probe_runner=self._run_target_probe,
         )
@@ -262,7 +315,11 @@ class StaticVisibilityGateway:
             route_plan = compile_workspace_routes_from_state(self.ws, fresh, reg)
         finally:
             reg.close()
-        result = self._apply_with_probes(route_plan, include_management=False)
+        result = self._apply_with_probes(
+            route_plan,
+            include_management=False,
+            allow_stopped_backend=True,
+        )
         return {
             "applied": True,
             "planDigest": result.get("digest") or route_plan.digest(),

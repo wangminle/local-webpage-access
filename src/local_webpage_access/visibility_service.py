@@ -841,7 +841,7 @@ def _private_scope_precheck_reasons(
         return []
     reasons: list[str] = []
     check_lan = "lan" in target_private and (
-        "lan" not in current_private or lan_networks_changed or explicit_lan_networks
+        "lan" not in current_private or lan_networks_changed
     )
     check_tailscale = "tailscale" in target_private and "tailscale" not in current_private
     if not check_lan and not check_tailscale:
@@ -1320,14 +1320,17 @@ def preview_instance_policy(
         if scope not in target_private:
             removed.append({"kind": "private", "scope": scope})
 
-    # LAN 网段覆盖：按有效网段计算差异；收缩/替换旧网段必须重新确认。
+    # LAN 网段覆盖：按与编译器一致的有效网段计算差异；收缩/替换旧网段必须重新确认。
     from local_webpage_access.visibility_policy import normalize_lan_networks
+    from local_webpage_access.visibility_routes import (
+        resolve_effective_default_lan_networks,
+    )
 
     cfg_visibility = getattr(config, "visibility", None)
-    if cfg_visibility is not None and hasattr(cfg_visibility, "application_lan_networks"):
-        default_lan_networks = list(cfg_visibility.application_lan_networks())
+    if cfg_visibility is not None:
+        default_lan_networks = resolve_effective_default_lan_networks(config)
     else:
-        default_lan_networks = list(getattr(cfg_visibility, "lanNetworks", None) or [])
+        default_lan_networks = []
     current_lan_raw = state.get("lan_networks")
     current_lan_networks = normalize_lan_networks(
         list(current_lan_raw) if current_lan_raw is not None else default_lan_networks
@@ -1364,18 +1367,25 @@ def preview_instance_policy(
                 "listenPort": new_public.get("listen_port"),
             }
         try:
+            compile_kwargs: dict[str, Any] = {
+                "override_instance_id": instance_id,
+                "override_private": target_private,
+                "override_http_share": target_http_share,
+                "override_public": expected_public,
+                "override_route_version": int(state["route_version"]) + 1,
+                "override_alias": effective_alias,
+                "persist_private_ports": False,
+            }
+            # 与提交侧 visibility_gateway_adapter._build_plan 保持同口径：仅在策略
+            # 显式给出 lanNetworks 时传 override_lan_networks；缺省时沿用持久化覆盖或
+            # 工作区默认有效网段，避免把默认空列表当成显式覆盖导致预览/提交候选不一致。
+            if policy.lanNetworks is not None:
+                compile_kwargs["override_lan_networks"] = target_lan_networks
             expected_plan = compile_workspace_routes_from_state(
                 workspace,
                 config,
                 registry,
-                override_instance_id=instance_id,
-                override_private=target_private,
-                override_http_share=target_http_share,
-                override_public=expected_public,
-                override_lan_networks=target_lan_networks,
-                override_route_version=int(state["route_version"]) + 1,
-                override_alias=effective_alias,
-                persist_private_ports=False,
+                **compile_kwargs,
             )
             expected_private_routes = [
                 route
@@ -1478,7 +1488,7 @@ def preview_instance_policy(
             target_private=target_private,
             current_private=current_private,
             target_lan_networks=target_lan_networks,
-            lan_networks_changed=bool(lan_added or lan_removed),
+            lan_networks_changed=bool(lan_added),
             explicit_lan_networks=policy.lanNetworks is not None,
         )
     )

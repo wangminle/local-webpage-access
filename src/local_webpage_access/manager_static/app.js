@@ -103,6 +103,8 @@
       ) {
         opts.headers["Content-Type"] = "application/json";
       }
+      var resumeAction = opts._tokenResumeAction || null;
+      if ("_tokenResumeAction" in opts) delete opts._tokenResumeAction;
       var snapshotSeq = self.visibility && self.visibility.loadSeq;
       return fetchFn(path, opts).then(function (resp) {
         try {
@@ -117,8 +119,21 @@
           throw responseContractError("可见范围", "API 版本 " + apiHeader);
         }
         if (resp.status === 401) {
-          if (isLocalhostAccess()) throw new Error("unauthorized");
+          if (isLocalhostAccess()) {
+            if (storage) storage.removeItem(TOKEN_KEY);
+            if (!self.needToken) {
+              if (typeof self.captureTokenResumeContext === "function") {
+                self.captureTokenResumeContext(resumeAction);
+              }
+              self.needToken = true;
+            }
+            self.toast("token 无效或已过期，请重新输入", "error");
+            throw new Error("unauthorized");
+          }
           if (storage) storage.removeItem(TOKEN_KEY);
+          if (typeof self.captureTokenResumeContext === "function") {
+            self.captureTokenResumeContext(resumeAction);
+          }
           // IMP-046：提示可能因 token 自动轮换导致旧 token 失效
           self.toast("token 无效或已过期（可能已自动轮换），请重新输入", "error");
           // 评审-组9#3：401 后停轮询，避免 15s×3 重复 401/toast 刷屏；
@@ -141,6 +156,9 @@
               // 保留完整错误体供 409 部分失败等场景读取 possiblyPublic/failed 等字段。
               err.body = body || null;
               if (err.code === "csrf_forbidden" && isLocalhostAccess() && !getToken()) {
+                if (typeof self.captureTokenResumeContext === "function") {
+                  self.captureTokenResumeContext(resumeAction);
+                }
                 self.needToken = true;
               }
               throw err;
@@ -516,7 +534,8 @@
       return html + "</dl>";
     }
 
-    function renderDetailHtml(data, addressMode, tailscaleIp, addressState, addressRow) {
+    function renderDetailHtml(data, addressMode, tailscaleIp, addressState, addressRow, visInst) {
+      var hasVisInstArg = arguments.length >= 6;
       var inst = data.instance || {};
       var addressInst = addressRow || inst;
       var manifest = data.manifest || {};
@@ -580,9 +599,14 @@
           '<div class="detail-kv"><dt>' + LWA.esc(primaryTitle) + '</dt><dd>' +
           LWA.urlHtml(addressInst, addressMode, tailscaleIp, addressState) +
           primaryCopy + "</dd></div>";
+        var shareSnapshotInvalid =
+          addressState.state === "unknown" || (hasVisInstArg && !visInst);
         ["lan", "tailscale"].forEach(function (scope) {
           if (typeof LWA.httpShareInfo !== "function") return;
-          var info = LWA.httpShareInfo(addressInst, scope, addressInst);
+          if (shareSnapshotInvalid) return;
+          var shareInst = hasVisInstArg ? visInst : addressInst;
+          var shareRow = hasVisInstArg ? null : addressInst;
+          var info = LWA.httpShareInfo(shareInst, scope, shareRow);
           if (!info.authorized && !info.risk && !info.verified) return;
           var title = info.label + " 分享（明文）";
           if (info.verified && info.url) {
@@ -1078,7 +1102,20 @@
       },
       watch: {
         needToken: function (required) {
-          if (required && this.visibilityDialog) this.closeVisibilityDialog();
+          if (required) {
+            if (this.visibilityDialog) {
+              if (!this._pendingTokenResume && typeof this.captureTokenResumeContext === "function") {
+                this.captureTokenResumeContext(null);
+              }
+              this.closeVisibilityDialog();
+            }
+            setTimeoutFn(function () {
+              var el = doc && typeof doc.getElementById === "function"
+                ? doc.getElementById("token-input")
+                : null;
+              if (el && typeof el.focus === "function") el.focus();
+            }, 0);
+          }
         },
         networkSettingsRisk: function (hasRisk) {
           if (hasRisk && this.visibilityDialog && this.visibilityDialog.kind === "workspace") {
@@ -1448,9 +1485,15 @@
           var possibly = (inst.possiblyPublic && inst.status !== "effective") ||
             (!v.outletEnabled && authorizedPublic);
           if (possibly) {
+            var isRetractedResidual =
+              inst.status === "residual_public" ||
+              inst.status === "retracted_pending" ||
+              inst.status === "retract_failed";
             var riskTitle = authorizedPublic
               ? "公网入口清理或核实尚未完成，请撤回公网或刷新状态"
-              : "公网授权已撤销，但旧端口或监听可能仍在运行；请核实旧监听并在右上角「网络设置 → 风险与恢复」中处理";
+              : isRetractedResidual
+                ? "公网授权已撤销，但旧端口或监听可能仍在运行；请核实旧监听并在右上角「网络设置 → 风险与恢复」中处理"
+                : (inst.reason || "当前无法核实公网监听状态，不能确认未公开；请刷新并在右上角「网络设置 → 风险与恢复」中核查");
             badges.push({
               label: "可能仍公开",
               tone: "risk",
@@ -1515,23 +1558,6 @@
           if (priv.indexOf("tailscale") >= 0) {
             badges.push({ label: "Tailscale", tone: "ts", title: source + "；网段覆盖：" + lanNet });
           }
-          ["lan", "tailscale"].forEach(function (scope) {
-            var shareInfo = LWA.httpShareInfo(inst, scope, row);
-            if (!shareInfo.authorized && !shareInfo.risk) return;
-            var shareTitle = shareInfo.label + " 明文分享";
-            if (shareInfo.verified && shareInfo.url) {
-              shareTitle += "（已核实：" + shareInfo.url + "）";
-            } else if (shareInfo.risk) {
-              shareTitle += "（待核实/风险：" + shareInfo.risk + "；不可复制）";
-            } else {
-              shareTitle += "（已授权，入口待核实；不可复制）";
-            }
-            badges.push({
-              label: shareInfo.label,
-              tone: shareInfo.authorized ? "http" : "http-risk",
-              title: shareTitle,
-            });
-          });
           var pub = inst.authorized && inst.authorized.public;
           if (pub && typeof pub === "object") {
             if (pub.mode === "direct") {
@@ -1719,6 +1745,22 @@
               self.visibilityLoadDiagnostics();
             }
           });
+        },
+        onVisibilityDialogClose: function () {
+          var dialog = this.visibilityDialog;
+          if (!dialog) return;
+          if (!this.needToken && this.visibilityWritePending()) {
+            // 提交进行中连按两次 Esc 时 Chromium 会绕过 cancel 强制关闭 <dialog>，
+            // 必须重新 showModal() 防止弹窗消失但 Vue 仍停留在弹窗态而卡住。
+            var el = this.$refs.visibilityPanel;
+            if (el && !el.open && typeof el.showModal === "function") {
+              try {
+                el.showModal();
+              } catch (_) {}
+            }
+            return;
+          }
+          this.closeVisibilityDialog();
         },
         closeVisibilityDialog: function () {
           var dialog = this.visibilityDialog;
@@ -2843,6 +2885,7 @@
           return apiFetch(this, "/api/visibility/management/preview", {
             method: "POST",
             body: JSON.stringify(body),
+            _tokenResumeAction: { type: "preview-management" },
           }).then(function (data) {
             if (!isCurrent()) return;
             var check = validatePreviewResponse(data, "管理范围预览", { requireTarget: true });
@@ -3004,6 +3047,7 @@
           return apiFetch(this, "/api/visibility/defaults/preview", {
             method: "POST",
             body: JSON.stringify(body),
+            _tokenResumeAction: { type: "preview-defaults" },
           }).then(function (data) {
             if (!isCurrent()) return;
             var check = validatePreviewResponse(data, "应用默认值预览", { requireTarget: true });
@@ -3125,6 +3169,7 @@
           return apiFetch(this, "/api/visibility/outlet/preview", {
             method: "POST",
             body: JSON.stringify(body),
+            _tokenResumeAction: { type: "preview-outlet", enabled: !!enabled },
           }).then(function (data) {
             if (!isCurrent()) return;
             var check = validatePreviewResponse(data, "出口预览", {
@@ -3352,6 +3397,7 @@
           return apiFetch(this, "/api/visibility/instances/" + encodeURIComponent(instanceId) + "/preview", {
             method: "POST",
             body: JSON.stringify(body),
+            _tokenResumeAction: { type: "preview-private", instanceId: instanceId },
           }).then(function (data) {
             if (!isCurrent()) return;
             if ((self.visibility.dialogSeq || 0) !== sessionSeq) return;
@@ -3589,6 +3635,7 @@
           return apiFetch(this, "/api/visibility/instances/" + encodeURIComponent(instanceId) + "/preview", {
             method: "POST",
             body: JSON.stringify(body),
+            _tokenResumeAction: { type: "preview-public", instanceId: instanceId },
           }).then(function (data) {
             if (!isCurrent()) return;
             var check = validatePreviewResponse(data, "公网发布预览", { requireMode: true });
@@ -3780,20 +3827,20 @@
               label: label || "链接",
             };
             self.toast("复制失败，请手动选择复制：" + value, "error");
+            return false;
           };
           if (nav && nav.clipboard && typeof nav.clipboard.writeText === "function") {
             try {
               return Promise.resolve(nav.clipboard.writeText(value)).then(function () {
                 self.visibility.shareManual = { show: false, url: "", label: "" };
                 self.toast(successMessage || "已复制", "success");
+                return true;
               }).catch(showManual);
             } catch (_) {
-              showManual();
-              return Promise.resolve();
+              return Promise.resolve(showManual());
             }
           }
-          showManual();
-          return Promise.resolve();
+          return Promise.resolve(showManual());
         },
         visibilityCopyShareUrl: function (instanceId, scope) {
           var v = this.visibility || {};
@@ -3904,6 +3951,7 @@
           return apiFetch(this, "/api/visibility/instances/" + encodeURIComponent(instanceId) + "/revoke", {
             method: "POST",
             body: JSON.stringify(body),
+            _tokenResumeAction: { type: "preview-revoke", instanceId: instanceId },
           }).then(function (data) {
             if (!isCurrent()) return;
             var check = validatePreviewResponse(data, "撤回预览");
@@ -4394,12 +4442,29 @@
           } else {
             addressState = row && row.id ? this.visibilityAddressFor(row, this.addressMode) : null;
           }
+          var detailVisInst = null;
+          if (
+            !conflict &&
+            listed &&
+            row &&
+            row.id &&
+            this.visibility &&
+            this.visibility.snapshot &&
+            !this.visibility.stale &&
+            !this.visibility.apiVersionError &&
+            !this.visibility.apiContractError &&
+            !this.visibility.refreshingDrafts &&
+            this.visibility.snapshot.model === "visibility-v1"
+          ) {
+            detailVisInst = this.visibilityInstanceById(row.id) || null;
+          }
           this.drawer.body = renderDetailHtml(
             this._detailData,
             this.addressMode,
             (this.networkContext || {}).selectedIp,
             addressState,
-            row
+            row,
+            detailVisInst
           );
         },
         acceptNetworkContext: function (data, elapsedMs) {
@@ -4473,16 +4538,128 @@
             if (el) el.focus();
           }, 0);
         },
+        captureTokenResumeContext: function (action) {
+          var dialog = this.visibilityDialog;
+          if (!dialog || !dialog.kind) return;
+          var prev = this._pendingTokenResume;
+          var effectiveAction = action || (
+            prev && prev.dialog && prev.dialog.kind === dialog.kind && prev.dialog.id === (dialog.id || null)
+              ? prev.action
+              : null
+          );
+          var drafts = {};
+          var v = this.visibility || {};
+          if (dialog.kind === "private" && dialog.id) {
+            drafts.instancePrivate = this.visibilityPrivateList(dialog.id).slice();
+            drafts.instanceHttpShare = this.visibilityHttpShareList(dialog.id).slice();
+            var lanDraft = mapGet(v.instanceLanNetworks, dialog.id);
+            if (typeof lanDraft === "string") {
+              drafts.instanceLanNetworks = lanDraft;
+            }
+          } else if (dialog.kind === "public" && dialog.id) {
+            drafts.instanceMode = mapGet(v.instanceMode, dialog.id) || "";
+            drafts.instanceHost = mapGet(v.instanceHost, dialog.id) || "";
+            drafts.instancePort = mapGet(v.instancePort, dialog.id) || "";
+            drafts.instanceAddressFamily = mapGet(v.instanceAddressFamily, dialog.id) || "";
+          } else if (dialog.kind === "workspace") {
+            drafts.management = {
+              scope: (v.management && v.management.scope) || "local",
+              networksText: (v.management && v.management.networksText) || "",
+            };
+            drafts.defaultsPrivate = (v.defaults && Array.isArray(v.defaults["private"]))
+              ? v.defaults["private"].slice()
+              : [];
+            drafts.outletConfirmStop = !!v.outletConfirmStop;
+          }
+          this._pendingTokenResume = {
+            dialog: { kind: dialog.kind, id: dialog.id || null },
+            drafts: drafts,
+            action: effectiveAction,
+          };
+        },
+        restoreAfterTokenSubmit: function (resume) {
+          if (!resume || !resume.dialog) return;
+          if (!this.visibility || !this.visibility.snapshot || this.visibilityIsLegacy()) return;
+          var kind = resume.dialog.kind;
+          var id = resume.dialog.id;
+          if (id && !this.visibilityInstanceById(id)) return;
+          this.openVisibilityDialog(kind, id);
+          if (!this.visibilityDialog) return;
+          var drafts = resume.drafts || {};
+          var v = this.visibility;
+          if (kind === "private" && id) {
+            if (Array.isArray(drafts.instancePrivate)) {
+              mapSet(v.instancePrivate, id, drafts.instancePrivate.slice());
+            }
+            if (Array.isArray(drafts.instanceHttpShare)) {
+              mapSet(v.instanceHttpShare, id, drafts.instanceHttpShare.slice());
+            }
+            if (typeof drafts.instanceLanNetworks === "string") {
+              mapSet(v.instanceLanNetworks, id, drafts.instanceLanNetworks);
+            }
+          } else if (kind === "public" && id) {
+            if (typeof drafts.instanceMode === "string") mapSet(v.instanceMode, id, drafts.instanceMode);
+            if (typeof drafts.instanceHost === "string") mapSet(v.instanceHost, id, drafts.instanceHost);
+            if (typeof drafts.instancePort === "string") mapSet(v.instancePort, id, drafts.instancePort);
+            if (typeof drafts.instanceAddressFamily === "string") {
+              mapSet(v.instanceAddressFamily, id, drafts.instanceAddressFamily);
+            }
+          } else if (kind === "workspace") {
+            if (drafts.management && v.management) {
+              v.management.scope = drafts.management.scope;
+              v.management.networksText = drafts.management.networksText;
+            }
+            if (Array.isArray(drafts.defaultsPrivate) && v.defaults) {
+              v.defaults["private"] = drafts.defaultsPrivate.slice();
+            }
+            if (typeof drafts.outletConfirmStop === "boolean") {
+              v.outletConfirmStop = drafts.outletConfirmStop;
+            }
+          }
+          var action = resume.action;
+          if (action && !this.visibilityActionsBlocked()) {
+            if (action.type === "preview-private" && action.instanceId) {
+              return this.visibilityPreviewInstancePrivate(action.instanceId);
+            }
+            if (action.type === "preview-public" && action.instanceId) {
+              return this.visibilityPreviewInstance(action.instanceId);
+            }
+            if (action.type === "preview-revoke" && action.instanceId) {
+              return this.visibilityPreviewRevoke(action.instanceId);
+            }
+            if (action.type === "preview-management") {
+              return this.visibilityPreviewManagement();
+            }
+            if (action.type === "preview-defaults") {
+              return this.visibilityPreviewDefaults();
+            }
+            if (action.type === "preview-outlet") {
+              return this.visibilityPreviewOutlet(!!action.enabled);
+            }
+          } else if (!action) {
+            this.toast("token 验证通过，请预览并确认操作", "info");
+          }
+        },
         submitToken: function () {
           var val = this.tokenInput.trim();
           if (!val) return;
           if (storage) storage.setItem(TOKEN_KEY, val);
           // BUG-289：先证明 token 能用再关弹窗；否则失败时只剩一个空壳页面。
           var self = this;
-          apiFetch(this, "/api/instances")
+          return apiFetch(this, "/api/instances")
             .then(function () {
+              var resume = self._pendingTokenResume || null;
+              self._pendingTokenResume = null;
               self.needToken = false;
+              self.tokenVisible = false;
+              self.tokenInput = "";
               self.bootstrap();
+              if (resume) {
+                var waitVis = self._visibilityLoadPromise || Promise.resolve();
+                return Promise.resolve(waitVis).then(function () {
+                  return self.restoreAfterTokenSubmit(resume);
+                });
+              }
             })
             .catch(function (e) {
               if (e && e.message === "unauthorized") return; // 已由 apiFetch 提示
@@ -4492,6 +4669,12 @@
         },
         toggleTokenVisibility: function () {
           this.tokenVisible = !this.tokenVisible;
+        },
+        closeTokenDialog: function () {
+          this.needToken = false;
+          this.tokenVisible = false;
+          this.tokenInput = "";
+          this._pendingTokenResume = null;
         },
 
         // ---- 启动 ----
@@ -4665,6 +4848,27 @@
           if (btn) {
             var op = btn.getAttribute("data-op");
             var id = btn.getAttribute("data-id");
+            if (op === "copy-url") {
+              e.preventDefault();
+              var targetUrl = btn.getAttribute("data-url") || "";
+              if (targetUrl) {
+                Promise.resolve(
+                  this.visibilityCopyDetailUrl(
+                    targetUrl,
+                    btn.getAttribute("data-copy-label") || "访问地址"
+                  )
+                ).then(function (copied) {
+                  if (!copied || !btn || !btn.classList) return;
+                  btn.classList.add("copied");
+                  if (btn._copiedTimer) clearTimeoutFn(btn._copiedTimer);
+                  btn._copiedTimer = setTimeoutFn(function () {
+                    if (btn && btn.classList) btn.classList.remove("copied");
+                    btn._copiedTimer = null;
+                  }, 1600);
+                });
+              }
+              return;
+            }
             if (op === "network-private" || op === "network-public" || op === "network-revoke") {
               this.openVisibilityDialog(op.slice("network-".length), id, btn);
               return;
@@ -5507,7 +5711,8 @@
             return;
           }
           if (e.key !== "Escape") return;
-          if (this.removeDialog.open) this.closeRemoveDialog();
+          if (this.needToken) this.closeTokenDialog();
+          else if (this.removeDialog.open) this.closeRemoveDialog();
           else if (this.buildProxy.open) this.closeBuildProxy();
           else if (this.redundantDialog.open) this.closeRedundantDialog();
           else if (this.folderImport.open) this.closeFolderImport();
@@ -5684,7 +5889,7 @@
     `    <button type="button" class="btn btn-sm" data-open-risks @click="openVisibilityRisks($event)">查看风险与恢复</button>`,
     '  </div>',
     '</template>',
-    '<dialog class="visibility-panel" ref="visibilityPanel" data-visibility-panel v-if="visibilityDialog" aria-labelledby="network-title" @cancel.prevent="closeVisibilityDialog">',
+    '<dialog class="visibility-panel" ref="visibilityPanel" data-visibility-panel v-if="visibilityDialog" aria-labelledby="network-title" @cancel.prevent="closeVisibilityDialog" @close="onVisibilityDialogClose">',
     '  <div class="panel-head">',
     `    <h2 id="network-title">{{ visibilityDialogTitle }}</h2>`,
     '    <span v-if="visibilityWritePending()" role="status">正在提交，请稍候…</span>',
@@ -5837,15 +6042,23 @@
     '    <div class="visibility-instance-row" :data-instance-id="inst.instanceId" data-instance-section="private">',
     '      <div><span class="cell-muted" data-private-source>{{ visibilityInstanceSourceText(inst) }}</span>；已授权私网：{{ ((inst.authorized && inst.authorized["private"]) || []).join(", ") || "无" }}；可用别名：{{ (inst.availableAliases || []).join(", ") || "无" }}</div>',
     '      <div class="detail-hint" v-if="inst.noRouteReason && !(inst.addressWarnings || []).length">无路由原因：{{ inst.noRouteReason }}</div>',
-    '      <label><input type="checkbox" :checked="hasVisibilityPrivate(inst.instanceId, \'lan\')" :disabled="visibilityGatewayRestricted() || visibilityActionsBlocked()" :aria-invalid="!!visibility.instancePrivateError[inst.instanceId]" :aria-describedby="\'vis-private-error-\' + inst.instanceId" @change="visibilityToggleInstancePrivate(inst.instanceId, \'lan\', $event.target.checked)" /> LAN</label>',
-    '      <label><input type="checkbox" :checked="hasVisibilityPrivate(inst.instanceId, \'tailscale\')" :disabled="visibilityGatewayRestricted() || visibilityActionsBlocked()" :aria-invalid="!!visibility.instancePrivateError[inst.instanceId]" :aria-describedby="\'vis-private-error-\' + inst.instanceId" @change="visibilityToggleInstancePrivate(inst.instanceId, \'tailscale\', $event.target.checked)" /> Tailscale</label>',
-    `      <label class="visibility-http-share-label"><input type="checkbox" :data-http-share="'lan'" :checked="hasVisibilityHttpShare(inst.instanceId, 'lan')" :disabled="!visibilityShareScopeEnabled(inst, 'lan')" @change="visibilityToggleInstanceHttpShare(inst.instanceId, 'lan', $event.target.checked)" /> 局域网额外开启 HTTP 分享</label>`,
-    `      <label class="visibility-http-share-label"><input type="checkbox" :data-http-share="'tailscale'" :checked="hasVisibilityHttpShare(inst.instanceId, 'tailscale')" :disabled="!visibilityShareScopeEnabled(inst, 'tailscale')" @change="visibilityToggleInstanceHttpShare(inst.instanceId, 'tailscale', $event.target.checked)" /> Tailscale 额外开启 HTTP 分享</label>`,
-    `      <p class="detail-hint" v-if="visibilityShareScopeHint(inst, 'lan')" data-http-share-hint="lan">LAN HTTP：{{ visibilityShareScopeHint(inst, 'lan') }}</p>`,
-    `      <p class="detail-hint" v-if="visibilityShareScopeHint(inst, 'tailscale')" data-http-share-hint="tailscale">Tailscale HTTP：{{ visibilityShareScopeHint(inst, 'tailscale') }}</p>`,
+    '      <div class="visibility-defaults-row" data-private-defaults-row>',
+    '        <button type="button" class="btn btn-sm" :disabled="visibilityGatewayRestricted() || visibilityActionsBlocked()" @click="visibilityUseDefaults(inst.instanceId)">使用工作区默认值</button>',
+    '        <span class="cell-muted">默认：{{ visibility.snapshot.applicationDefault.private.join(", ") || "仅本机" }}</span>',
+    '      </div>',
+    '      <div class="visibility-scope-rows" data-private-scope-rows>',
+    '        <div class="visibility-scope-row" data-private-scope-row="lan">',
+    '          <label class="visibility-scope-primary"><input type="checkbox" :checked="hasVisibilityPrivate(inst.instanceId, \'lan\')" :disabled="visibilityGatewayRestricted() || visibilityActionsBlocked()" :aria-invalid="!!visibility.instancePrivateError[inst.instanceId]" :aria-describedby="\'vis-private-error-\' + inst.instanceId" @change="visibilityToggleInstancePrivate(inst.instanceId, \'lan\', $event.target.checked)" /> LAN</label>',
+    `          <label v-if="hasVisibilityPrivate(inst.instanceId, 'lan') || hasVisibilityHttpShare(inst.instanceId, 'lan')" class="visibility-http-share-label"><input type="checkbox" :data-http-share="'lan'" :checked="hasVisibilityHttpShare(inst.instanceId, 'lan')" :disabled="!visibilityShareScopeEnabled(inst, 'lan')" @change="visibilityToggleInstanceHttpShare(inst.instanceId, 'lan', $event.target.checked)" /> 局域网额外开启 HTTP 分享</label>`,
+    `          <p class="detail-hint visibility-scope-hint" v-if="(hasVisibilityPrivate(inst.instanceId, 'lan') || hasVisibilityHttpShare(inst.instanceId, 'lan')) && visibilityShareScopeHint(inst, 'lan')" data-http-share-hint="lan">LAN HTTP：{{ visibilityShareScopeHint(inst, 'lan') }}</p>`,
+    '        </div>',
+    '        <div class="visibility-scope-row" data-private-scope-row="tailscale">',
+    '          <label class="visibility-scope-primary"><input type="checkbox" :checked="hasVisibilityPrivate(inst.instanceId, \'tailscale\')" :disabled="visibilityGatewayRestricted() || visibilityActionsBlocked()" :aria-invalid="!!visibility.instancePrivateError[inst.instanceId]" :aria-describedby="\'vis-private-error-\' + inst.instanceId" @change="visibilityToggleInstancePrivate(inst.instanceId, \'tailscale\', $event.target.checked)" /> Tailscale</label>',
+    `          <label v-if="hasVisibilityPrivate(inst.instanceId, 'tailscale') || hasVisibilityHttpShare(inst.instanceId, 'tailscale')" class="visibility-http-share-label"><input type="checkbox" :data-http-share="'tailscale'" :checked="hasVisibilityHttpShare(inst.instanceId, 'tailscale')" :disabled="!visibilityShareScopeEnabled(inst, 'tailscale')" @change="visibilityToggleInstanceHttpShare(inst.instanceId, 'tailscale', $event.target.checked)" /> Tailscale 额外开启 HTTP 分享</label>`,
+    `          <p class="detail-hint visibility-scope-hint" v-if="(hasVisibilityPrivate(inst.instanceId, 'tailscale') || hasVisibilityHttpShare(inst.instanceId, 'tailscale')) && visibilityShareScopeHint(inst, 'tailscale')" data-http-share-hint="tailscale">Tailscale HTTP：{{ visibilityShareScopeHint(inst, 'tailscale') }}</p>`,
+    '        </div>',
+    '      </div>',
     `      <p class="detail-hint" v-if="!visibilityHttpShareSupported()" data-http-share-unsupported>当前版本不支持 HTTP 分享；已开启的分享仍可关闭或进入风险恢复。</p>`,
-    '      <button type="button" class="btn btn-sm" :disabled="visibilityGatewayRestricted() || visibilityActionsBlocked()" @click="visibilityUseDefaults(inst.instanceId)">使用工作区默认值</button>',
-    '      <span class="cell-muted">默认：{{ visibility.snapshot.applicationDefault.private.join(", ") || "仅本机" }}</span>',
     '      <label class="visibility-networks">实例 LAN 网段 <input type="text" v-model="visibility.instanceLanNetworks[inst.instanceId]" @input="visibilityInstancePrivateChanged(inst.instanceId)" :disabled="visibilityGatewayRestricted() || visibilityActionsBlocked()" placeholder="留空表示不使用 LAN 网段（显式清空）；逗号分隔 CIDR" :aria-label="\'实例 \' + inst.instanceId + \' 实例 LAN 网段\'" :aria-invalid="!!visibility.instancePrivateError[inst.instanceId]" :aria-describedby="\'vis-private-error-\' + inst.instanceId" /></label>',
     '      <div class="visibility-share-links" data-share-links>',
     `        <p v-if="hasVisibilityPrivate(inst.instanceId, 'lan')" data-primary-https="lan"><strong>{{ visibilityPrimaryLabel(inst, 'lan') }}</strong>：<template v-if="visibilityPrimaryHttpsUrl(inst, 'lan')"><a :href="visibilityPrimaryHttpsUrl(inst, 'lan')" target="_blank" rel="noopener">{{ visibilityPrimaryHttpsUrl(inst, 'lan') }}</a> <button class="btn btn-sm" type="button" @click="visibilityCopyDetailUrl(visibilityPrimaryHttpsUrl(inst, 'lan'), visibilityPrimaryCopyLabel(inst, 'lan'))">复制</button></template><span v-else class="cell-muted">HTTPS 入口待核实</span></p>`,
@@ -6010,9 +6223,13 @@
     '    <pre class="logs-content">{{ logs.content }}</pre>',
     "  </div></div>",
     // token
-    '<div class="modal" :hidden="!needToken">',
-    '  <div class="token-box"><h2>需要 API token</h2>',
-    '    <p>请输入管理页 token（由 <code>lwa manager on</code> / <code>lwa manager start</code> 输出；本机 127.0.0.1 访问免 token）：</p>',
+    '<div class="modal token-modal" :hidden="!needToken" role="dialog" aria-modal="true" aria-labelledby="token-dialog-title">',
+    '  <div class="token-box">',
+    '    <div class="modal-header token-header">',
+    '      <h2 id="token-dialog-title">需要 API token</h2>',
+    '      <button class="btn btn-ghost token-close-btn" type="button" title="关闭" aria-label="关闭 token 输入" @click="closeTokenDialog">✕</button>',
+    '    </div>',
+    '    <p>请输入管理页 token（可用 <code>lwa manager token</code> 查看，或见 <code>lwa manager on</code> / <code>lwa manager start</code> 输出；本机 127.0.0.1 仅读取免 token，修改/控制操作需要 token）：</p>',
     '    <div class="token-input-wrap">',
     '      <input id="token-input" :type="tokenVisible ? \'text\' : \'password\'" placeholder="API token" autocomplete="off" aria-label="API token" v-model="tokenInput" @keydown.enter="submitToken" />',
     '      <button type="button" class="token-visibility-btn" @click="toggleTokenVisibility"',

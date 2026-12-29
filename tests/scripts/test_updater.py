@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -945,7 +946,6 @@ def test_run_doctor_check_full_rejects_unready_capability_cache(
     workspace: Workspace, config: Config, monkeypatch
 ) -> None:
     """BUG-378：Full 更新验收不得只看基础 doctor，Gateway 缓存缺失必须失败。"""
-    from types import SimpleNamespace
 
     from local_webpage_access.capability import CapabilityReport
     from local_webpage_access.updater import run_doctor_check
@@ -1276,7 +1276,8 @@ def test_access_refresh_retries_only_locked_instances_until_released(
 
     sleeps: list[float] = []
     monkeypatch.setattr(aw, "refresh_network_entries", fake_refresh)
-    monkeypatch.setattr(aw.time, "sleep", lambda seconds: sleeps.append(seconds))
+    # 只替换 access_workflow 的时钟，避免同时记录 subprocess 等模块的轮询等待。
+    monkeypatch.setattr(aw, "time", SimpleNamespace(monotonic=aw.time.monotonic, sleep=sleeps.append))
     report = run_update(
         workspace, config, registry, options=_opts(review_access=False)
     )
@@ -1307,10 +1308,10 @@ def test_access_refresh_reports_partial_when_instance_lock_persists(
         return result
 
     monkeypatch.setattr(aw, "refresh_network_entries", fake_refresh)
-    monkeypatch.setattr(aw.time, "monotonic", lambda: clock["now"])
-    monkeypatch.setattr(
-        aw.time, "sleep", lambda seconds: clock.__setitem__("now", clock["now"] + seconds)
-    )
+    def advance(seconds):
+        clock["now"] += seconds
+
+    monkeypatch.setattr(aw, "time", SimpleNamespace(monotonic=lambda: clock["now"], sleep=advance))
     report = run_update(
         workspace, config, registry, options=_opts(review_access=False)
     )
@@ -1516,7 +1517,7 @@ def test_update_access_review_debounce_absorbs_startup_window(
         aw, "review_access", lambda *a, **k: (review_calls.append(1), next(outcomes))[1]
     )
     sleeps: list[float] = []
-    monkeypatch.setattr(aw.time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr(aw, "time", SimpleNamespace(monotonic=aw.time.monotonic, sleep=sleeps.append))
 
     report = run_update(
         workspace,
@@ -1572,7 +1573,7 @@ def test_update_access_review_debounce_reports_persistent_failure(
         )
 
     monkeypatch.setattr(aw, "review_access", always_fail)
-    monkeypatch.setattr(aw.time, "sleep", lambda s: None)
+    monkeypatch.setattr(aw, "time", SimpleNamespace(monotonic=aw.time.monotonic, sleep=lambda _: None))
 
     report = run_update(
         workspace,

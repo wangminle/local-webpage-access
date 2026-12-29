@@ -108,7 +108,7 @@ runtime/                      ← 工作区根（Runtime 根目录）
 - **Caddy 网关生命周期（IMP-010）**：`lwa gateway on/off/status` 管理工作区 Caddy master
   （以 `run/admin-port` 登记的工作区独立 admin 端口探活为存活信据，旧工作区兼容 `:2019`）；
   `lwa manager on` 在满足启动前提时按配置按需联动 `maybe_start_gateway` 拉起网关（不绕过可见范围与恢复守卫）。
-  **default** 档在无 Caddy 时可回退 `builtin`（新模型下仅限本机回环预览）；**Full** 档要求 Caddy 严格可用，不静默降级。
+  **default** 档在未启用内部 HTTPS 时无 Caddy 可回退 `builtin`（新模型下仅限本机回环预览）；V0.11.3+ 新装默认开启 `gatewayTls: internal`，缺 Caddy 时不会静默降级明文，需安装 Caddy、或显式执行 `lwa gateway switch builtin`（同步关闭内部 HTTPS 切至受限本机预览）或使用 `lwa init --static-gateway builtin`；**Full** 档要求 Caddy 严格可用，不静默降级。
 - **daemon 自愈（DEV-042 / IMP-033）**：watcher 启动时与每 `DEFAULT_SUPERVISE_INTERVAL`（60s）
   执行一次 `reconcile()`，恢复 `desired=running` 但状态偏离（stopped/failed/gateway_down
   等）的实例——builtin 静态进程死了重新 spawn、容器走轻量 start。观测失败

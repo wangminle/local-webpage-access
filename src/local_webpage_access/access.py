@@ -937,10 +937,17 @@ def sync_visibility_model_routes(
                     )
                     validate_route_plan(plan)
             state = read_apply_state(workspace) or {}
+            plan_digest = plan.digest()
             digest_matches = (
                 state.get("status") == "verified"
-                and state.get("applied_digest") == plan.digest()
                 and not state.get("block_reuse")
+                and (
+                    state.get("applied_digest") == plan_digest
+                    or (
+                        state.get("source_digest") == plan_digest
+                        and previous_fp == fp
+                    )
+                )
             )
             from local_webpage_access.static_gateway import StaticGateway
 

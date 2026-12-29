@@ -325,7 +325,8 @@ def decide_gateway_backend(
         if new_model and tls_enabled(config):
             reason = (
                 "未找到 caddy 可执行文件：新模型受限 builtin 预览不支持内部 HTTPS；"
-                "请安装 Caddy 后重试"
+                "请安装 Caddy 后重试，或执行 `lwa gateway switch builtin`"
+                "（同步关闭内部 HTTPS，仅本机回环预览）"
             )
             return GatewayBackendDecision(
                 **base,
@@ -333,7 +334,10 @@ def decide_gateway_backend(
                 blocked=True,
                 blocked_reason=reason,
                 reasons=[reason],
-                steps=["运行 `lwa setup --install-caddy` 或 `lwa init --install-caddy` 安装 Caddy"],
+                steps=[
+                    "运行 `lwa setup --install-caddy` 或 `lwa init --install-caddy` 安装 Caddy",
+                    "暂不安装时执行 `lwa gateway switch builtin`，仅本机回环预览",
+                ],
             )
         restrictions = [BUILTIN_RESTRICTION_REASON]
         reasons = [

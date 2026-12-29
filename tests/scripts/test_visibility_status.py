@@ -8444,16 +8444,16 @@ def test_real_browser_address_views_badges_and_container_layout() -> None:
             assert page.locator('[data-op="network-public"]').count() == len(rows)
             assert page.locator('[data-op="network-revoke"]').count() == 0
 
-            # 局域网视图：本机链接 + 已核实私网入口；未授权显示灰字
+            # 局域网视图：浅灰标签（本机 / LAN-HTTPS）+ 链接；未授权显示灰字
             assert row("album").locator(".cell-url a").count() == 2
             assert row("album").locator(f'.cell-url a[href="{album_url}"]').count() == 1
-            assert row("album").locator(".cell-url a", has_text="本机").count() == 1
+            assert row("album").locator(".cell-url .url-tag", has_text="本机").count() == 1
             assert "未授权局域网" in row("notes").locator(".cell-url").inner_text()
             assert row("notes").locator(".cell-url a").count() == 1  # 仅本机
             assert "未授权局域网" in row("draft").locator(".cell-url").inner_text()
             assert row("books").locator(f'.cell-url a[href="{books_lan}"]').count() == 1
-            assert "端口 8443" in row("books").locator(".cell-url").inner_text()
-            assert row("books").locator(".cell-url").inner_text().find("/books/") >= 0
+            assert "LAN-HTTPS" in row("books").locator(".cell-url").inner_text()
+            assert "/books/" in row("books").locator(".cell-url").inner_text()
 
             # 公网视图：展示公网直连链接、回环回源非链接说明与未授权公网
             click_mode("public")
@@ -8516,7 +8516,8 @@ def test_real_browser_address_views_badges_and_container_layout() -> None:
             assert row("album").locator(".cell-url a").count() == 0
             assert row("notes").locator(f'.cell-url a[href="{notes_url}"]').count() == 1
             assert row("books").locator(f'.cell-url a[href="{books_ts}"]').count() == 1
-            assert "端口 9443" in row("books").locator(".cell-url").inner_text()
+            assert "TS-HTTP" in row("books").locator(".cell-url").inner_text()
+            assert "/books/" in row("books").locator(".cell-url").inner_text()
             assert "192.168.1.10" not in row("books").locator(".cell-url").inner_text()
             assert "未授权 Tailscale" in row("draft").locator(".cell-url").inner_text()
             assert page.locator(".cell-url", has_text="本机").count() == 0

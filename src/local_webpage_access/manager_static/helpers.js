@@ -259,12 +259,14 @@
       ((inst && inst.hostPort) || (row && row.hostPort)).status === "missing"
     );
     for (var i = 0; i < entries.length; i++) {
-      if (!backendDown && LWA.httpShareEntryUrl(entries[i])) { verifiedEntry = entries[i]; break; }
+      if (authorized && !backendDown && LWA.httpShareEntryUrl(entries[i])) { verifiedEntry = entries[i]; break; }
     }
     var entry = verifiedEntry || entries[0] || null;
     var url = verifiedEntry ? LWA.httpShareEntryUrl(verifiedEntry) : "";
     var risk = "";
-    if (backendDown) risk = "实例后端未监听，HTTP 分享不可用";
+    if (backendDown && (authorized || entries.length > 0)) {
+      risk = "实例后端未监听，HTTP 分享不可用";
+    }
     if (share && share.corrupt) risk = "私网 HTTP 分享记录损坏或越权";
     if (entry && entry.httpsPreserved === false) risk = "HTTPS 主入口缺失或未核实，HTTP 分享不可复制";
     if (entry && entry.risk) risk = String(entry.risk);
@@ -301,30 +303,111 @@
     };
   };
 
+  function formatCompactUrl(rawUrl) {
+    if (typeof rawUrl !== "string" || !rawUrl) return "";
+    try {
+      var parsed = new URL(rawUrl);
+      var path = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "/";
+      return parsed.host + path;
+    } catch (_) {
+      return rawUrl;
+    }
+  }
+
+  function formatPortLabel(rawUrl) {
+    if (typeof rawUrl !== "string" || !rawUrl) return "";
+    try {
+      var parsed = new URL(rawUrl);
+      if (parsed.port) return parsed.port;
+      return parsed.protocol === "https:" ? "443" : "80";
+    } catch (_) {
+      return rawUrl;
+    }
+  }
+
+  function formatConciseEntryLabel(rawUrl) {
+    if (typeof rawUrl !== "string" || !rawUrl) return "";
+    try {
+      var parsed = new URL(rawUrl);
+      if (parsed.pathname && parsed.pathname !== "/") return parsed.pathname;
+      if (parsed.port) return parsed.port;
+      return parsed.host || rawUrl;
+    } catch (_) {
+      return rawUrl;
+    }
+  }
+
+  var COPY_ICON_SVG =
+    '<svg class="icon-copy" width="13" height="13" viewBox="0 0 16 16" fill="none" ' +
+    'stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<rect x="5.5" y="5.5" width="8" height="8" rx="1.5"></rect>' +
+    '<path d="M10.5 5.5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5h2"></path>' +
+    "</svg>" +
+    '<svg class="icon-check" width="13" height="13" viewBox="0 0 16 16" fill="none" ' +
+    'stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M3 8.5l3.5 3.5L13 4.5"></path>' +
+    "</svg>";
+
+  function copyUrlBtnHtml(url, label, extraAttrs) {
+    return (
+      '<button type="button" class="btn-url-copy" data-op="copy-url" data-url="' +
+      LWA.esc(url) +
+      '" data-copy-label="' +
+      LWA.esc(label) +
+      '"' +
+      (extraAttrs || "") +
+      ' title="' +
+      LWA.esc("复制 " + label + "：" + url) +
+      '" aria-label="' +
+      LWA.esc("复制 " + label) +
+      '">' +
+      COPY_ICON_SVG +
+      "</button>"
+    );
+  }
+
+  function addressTagPrefix(label) {
+    return (
+      '<span class="url-tag">' +
+      LWA.esc(label) +
+      '</span><span class="url-tag-sep">：</span>'
+    );
+  }
+
+  function protocolTagLabel(scope, rawUrl) {
+    var proto = "";
+    try {
+      proto = new URL(rawUrl).protocol.replace(":", "").toUpperCase();
+    } catch (_) {
+      proto = /^https:/i.test(String(rawUrl || "")) ? "HTTPS" : "HTTP";
+    }
+    if (proto !== "HTTPS" && proto !== "HTTP") proto = "HTTP";
+    if (scope === "tailscale") return "TS-" + proto;
+    if (scope === "public") return "公网-" + proto;
+    return "LAN-" + proto;
+  }
+
   LWA.httpShareLineHtml = function (share, scope) {
     if (!share) return "";
-    var label = LWA.httpShareScopeLabel(scope);
+    var tag = scope === "tailscale" ? "TS-HTTP" : "LAN-HTTP";
     if (share.verified && share.url) {
-      var visible = share.url;
-      try {
-        var parsed = new URL(share.url);
-        visible = parsed.host + ((parsed.pathname && parsed.pathname !== "/") ? parsed.pathname : "/");
-      } catch (_) {}
+      var visible = formatConciseEntryLabel(share.url);
       return (
-        '<span class="url-line url-line-share" data-http-share-url="' + LWA.esc(share.url) + '">' +
-        '<span class="network-badge network-badge-http">' + LWA.esc(label) + "</span> " +
+        '<span class="url-line url-line-entry url-line-share" data-http-share-url="' + LWA.esc(share.url) + '">' +
+        addressTagPrefix(tag) +
         '<a href="' + LWA.esc(share.url) + '" target="_blank" rel="noopener" title="' +
-        LWA.esc("私网 HTTP 明文分享入口（已核实；HTTPS 主入口仍保留）：" + share.url) + '">' +
+        LWA.esc("私网 HTTP 分享入口（已核实；HTTPS 主入口仍保留）：" + share.url) + '">' +
         LWA.esc(visible) + "</a>" +
-        '<span class="cell-muted"> 明文</span></span>'
+        copyUrlBtnHtml(share.url, tag + " 链接", ' data-copy-http-share="' + LWA.esc(scope) + '"') +
+        "</span>"
       );
     }
     if (share.authorized || share.risk) {
       var text = share.authorized ? "待核实（不可复制）" : "残留风险（不可复制）";
       var title = share.risk || "HTTP 分享入口尚未核实，暂不可复制";
       return (
-        '<span class="url-line url-line-share" data-http-share-pending="' + LWA.esc(scope) + '">' +
-        '<span class="network-badge network-badge-http network-badge-http-pending">' + LWA.esc(label) + "</span> " +
+        '<span class="url-line url-line-entry url-line-share" data-http-share-pending="' + LWA.esc(scope) + '">' +
+        addressTagPrefix(tag) +
         '<span class="cell-muted" title="' + LWA.esc(title) + '">' + LWA.esc(text) + "</span></span>"
       );
     }
@@ -380,9 +463,18 @@
     }
     var pub = inst.authorized && inst.authorized.public;
     if (!pub || typeof pub !== "object") {
-      // 撤销授权和确认旧监听已清理是两个阶段。残留期间不复用旧链接。
+      // 撤销授权和确认旧监听已清理是两个阶段。残留期间不复用旧链接；
+      // 若实例从未公开过只是运行配置/监听核实未知，区分 reason 避免误报「公网授权已撤销」。
       if (inst.possiblyPublic) {
-        return { state: "pending", reason: "residual_public", outletEnabled: !!outletEnabled };
+        var isRetracted =
+          inst.status === "residual_public" ||
+          inst.status === "retracted_pending" ||
+          inst.status === "retract_failed";
+        return {
+          state: "pending",
+          reason: isRetracted ? "residual_public" : "public_unknown",
+          outletEnabled: !!outletEnabled,
+        };
       }
       return { state: "not_granted", outletEnabled: !!outletEnabled };
     }
@@ -488,6 +580,15 @@
       };
     }
     if (state === "pending") {
+      if (address.reason === "public_unknown") {
+        return {
+          text: "公网状态待核实",
+          title:
+            opts.titleReason ||
+            "当前无法核实公网监听状态（运行配置或监听核实异常），不能确认是否公开；" +
+            "请在右上角「网络设置 → 风险与恢复」中刷新核查",
+        };
+      }
       if (address.reason === "residual_public") {
         var residualDetail = opts.titleReason ? "（" + opts.titleReason + "）" : "";
         return {
@@ -583,14 +684,16 @@
   // 新模型已核实入口的地址单元格：列表与详情共用同一判断。
   // 局域网视图允许并列本机回环链接；Tailscale 视图隐藏本机与其它范围别名；
   // 公网视图仅展示已核实 direct 链接，loopback 仅展示非链接回源说明。
-  // 端口/推荐/别名守卫等附加信息统一排到第二行，避免横向拉宽地址列。
+  // 列表地址列统一采用「浅灰标签：链接」逐行排布（LAN：本机 / LAN-HTTPS / LAN-HTTP / 推荐状态；TS 与公网同理）。
   LWA.verifiedAddressHtml = function (i, mode, address) {
     var scope = mode === "tailscale" ? "tailscale" : (mode === "public" ? "public" : "lan");
     if (scope === "public") {
       if (address && address.state === "loopback") {
         var loopNote = address.note || "仅回环回源地址，供自有代理/隧道使用；不是互联网链接";
         var loopLines = [
-          '<span class="url-line"><span class="cell-muted address-note" title="' +
+          '<span class="url-line url-line-entry">' +
+            addressTagPrefix("公网") +
+            '<span class="cell-muted address-note" title="' +
             LWA.esc(loopNote) +
             '">回环回源</span></span>',
         ];
@@ -611,31 +714,28 @@
         typeof address.url === "string" &&
         /^https?:\/\//i.test(address.url)
       ) {
-        var pubLabel = address.url;
-        var pubMeta = "公网直连";
-        try {
-          var pubParsed = new URL(address.url);
-          var pubPath = pubParsed.pathname && pubParsed.pathname !== "/" ? pubParsed.pathname : "";
-          pubLabel = pubParsed.host + pubPath;
-          pubMeta = "公网直连 · " + pubParsed.protocol.replace(":", "");
-        } catch (_) {}
+        var pubLabel = formatCompactUrl(address.url);
+        var pubTag = protocolTagLabel("public", address.url);
         return (
           '<span class="url-lines">' +
-          '<span class="url-line"><a href="' +
+          '<span class="url-line url-line-entry">' +
+          addressTagPrefix(pubTag) +
+          '<a href="' +
           LWA.esc(address.url) +
           '" target="_blank" rel="noopener" title="' +
           LWA.esc(address.note || "公网直接监听地址；不保证外部网络可达") +
           '">' +
           LWA.esc(pubLabel) +
-          "</a></span>" +
-          '<span class="url-line url-line-meta"><span class="cell-muted">' +
-          LWA.esc(pubMeta) +
-          "</span></span></span>"
+          "</a>" +
+          copyUrlBtnHtml(address.url, pubTag + " 链接") +
+          "</span>" +
+          '<span class="url-line url-line-meta"><span class="cell-muted">公网直连</span></span></span>'
         );
       }
       var pubLab = LWA.privateAddressLabel(address || { state: "unknown" }, "public", address || {});
       return (
-        '<span class="url-lines"><span class="url-line">' +
+        '<span class="url-lines"><span class="url-line url-line-entry">' +
+        addressTagPrefix("公网") +
         '<span class="cell-muted address-note" title="' +
         LWA.esc(pubLab.title) +
         '">' +
@@ -645,7 +745,27 @@
     }
 
     var alias = aliasPathMeta(i);
-    var mainLinkHtml = "";
+    var lines = [];
+    if (
+      scope === "lan" &&
+      typeof i.localhostUrl === "string" &&
+      /^https?:\/\//i.test(i.localhostUrl)
+    ) {
+      lines.push(
+        '<span class="url-line url-line-entry">' +
+          addressTagPrefix("本机") +
+          '<a href="' +
+          LWA.esc(i.localhostUrl) +
+          '" target="_blank" rel="noopener" title="' +
+          LWA.esc("本机回环访问（" + i.localhostUrl + "，LAN IP 漂移时兜底）" + alias.hint) +
+          '">' +
+          LWA.esc(formatPortLabel(i.localhostUrl)) +
+          "</a>" +
+          copyUrlBtnHtml(i.localhostUrl, "本机链接") +
+          "</span>"
+      );
+    }
+
     var metaHtml = "";
     var ready =
       address &&
@@ -653,95 +773,68 @@
       typeof address.url === "string" &&
       /^https?:\/\//i.test(address.url);
     if (ready) {
-      var label = "私网入口";
       var title = "私网入口（已核实）";
-      var portText = "";
       var isAliasUrl = urlIsAliasPath(address.url, alias);
       var guardBadge = isAliasUrl ? aliasGuardBadgeHtml(i).trim() : "";
+      var displayUrl = formatConciseEntryLabel(address.url);
+      var primaryTag = protocolTagLabel(scope, address.url);
       try {
         var parsed = new URL(address.url);
         var path = parsed.pathname || "/";
         if (isAliasUrl) {
-          label = path;
-          title = "路径别名入口（推荐：按别名构建的应用只有此入口可用；已核实）";
+          title = "路径别名入口（推荐：按别名构建的应用只有此入口可用；已核实）：" + address.url;
         } else if (path && path !== "/") {
-          label = path;
-          title = (scope === "tailscale" ? "Tailscale 入口" : "局域网入口") + "（已核实）";
+          title = (scope === "tailscale" ? "Tailscale 入口" : "局域网入口") + "（已核实）：" + address.url;
         } else {
-          label = "私网入口";
-          title = "私网专用入口（独立网关端口，非路径别名）";
+          title = "私网专用入口（独立网关端口，非路径别名）：" + address.url;
         }
         if (!isAliasUrl && alias.hasAlias) {
           title += alias.hint;
         }
-        var port = parsed.port;
-        if (
-          port &&
-          !(
-            (parsed.protocol === "http:" && port === "80") ||
-            (parsed.protocol === "https:" && port === "443")
-          )
-        ) {
-          portText = '<span class="cell-muted">端口 ' + LWA.esc(port) + "</span>";
-        }
-      } catch (_) {
-        label = "私网入口";
-        title = "私网入口（已核实）";
-      }
+      } catch (_) {}
+      lines.push(
+        '<span class="url-line url-line-entry">' +
+          addressTagPrefix(primaryTag) +
+          '<a href="' +
+          LWA.esc(address.url) +
+          '" target="_blank" rel="noopener" title="' +
+          LWA.esc(title) +
+          '">' +
+          LWA.esc(displayUrl) +
+          "</a>" +
+          copyUrlBtnHtml(address.url, primaryTag + " 链接") +
+          "</span>"
+      );
       var preferred = isAliasUrl
         ? '<em class="alias-preferred" title="按别名构建的应用端口直达会白屏，请优先使用此入口">推荐</em>'
         : "";
-      mainLinkHtml =
-        '<a href="' +
-        LWA.esc(address.url) +
-        '" target="_blank" rel="noopener" title="' +
-        LWA.esc(title) +
-        '">' +
-        LWA.esc(label) +
-        "</a>";
       var metaParts = [];
-      if (portText) metaParts.push(portText);
       if (preferred) metaParts.push(preferred);
       if (guardBadge) metaParts.push(guardBadge);
       if (metaParts.length) {
         metaHtml = '<span class="url-line url-line-meta">' + metaParts.join(" ") + "</span>";
       }
     } else {
+      var fallbackTag = scope === "tailscale" ? "TS" : "LAN";
       var lab = LWA.privateAddressLabel(address || { state: "unknown" }, scope, address || {});
-      mainLinkHtml =
-        '<span class="cell-muted address-note" title="' +
-        LWA.esc(lab.title) +
-        '">' +
-        LWA.esc(lab.text) +
-        "</span>";
-    }
-    var firstParts = [];
-    if (
-      scope === "lan" &&
-      typeof i.localhostUrl === "string" &&
-      /^https?:\/\//i.test(i.localhostUrl)
-    ) {
-      firstParts.push(
-        '<a href="' +
-          LWA.esc(i.localhostUrl) +
-          '" target="_blank" rel="noopener" title="' +
-          LWA.esc("本机回环访问（127.0.0.1，LAN IP 漂移时兜底）" + alias.hint) +
-          '">本机</a>'
+      lines.push(
+        '<span class="url-line url-line-entry">' +
+          addressTagPrefix(fallbackTag) +
+          '<span class="cell-muted address-note" title="' +
+          LWA.esc(lab.title) +
+          '">' +
+          LWA.esc(lab.text) +
+          "</span></span>"
       );
     }
-    firstParts.push(mainLinkHtml);
+
     var shareLineHtml =
-      scope !== "public" && address && address.share
+      address && address.share
         ? LWA.httpShareLineHtml(address.share, scope)
         : "";
-    return (
-      '<span class="url-lines"><span class="url-line">' +
-      firstParts.join('<span class="cell-muted"> · </span>') +
-      "</span>" +
-      metaHtml +
-      shareLineHtml +
-      "</span>"
-    );
+    if (shareLineHtml) lines.push(shareLineHtml);
+    if (metaHtml) lines.push(metaHtml);
+    return '<span class="url-lines">' + lines.join("") + "</span>";
   };
 
   LWA.urlHtml = function (i, mode, tailscaleIp, address) {
@@ -1139,29 +1232,6 @@
     var networkButtons = "";
     if (network) {
       var id = LWA.esc(i.id);
-      var shareAtMode =
-        network.address && mode !== "public" && network.address[mode]
-          ? network.address[mode].share || null
-          : null;
-      var shareButtons = "";
-      if (mode !== "public" && shareAtMode) {
-        var shareScope = mode === "tailscale" ? "tailscale" : "lan";
-        var shareLabel = LWA.httpShareScopeLabel(shareScope);
-        if (shareAtMode.verified && shareAtMode.url) {
-          shareButtons +=
-            '<button type="button" class="btn btn-sm" data-op="network-copy-http" data-id="' +
-            id + '" data-scope="' + shareScope + '" title="' +
-            LWA.esc("复制已核实的 " + shareLabel + " 明文分享链接") +
-            '" aria-label="' + LWA.esc("复制 HTTP · " + i.id) + '">复制 HTTP</button>';
-        }
-        if (shareAtMode.authorized || shareAtMode.risk) {
-          shareButtons +=
-            '<button type="button" class="btn btn-sm" data-op="network-close-http" data-id="' +
-            id + '" data-scope="' + shareScope + '" title="' +
-            LWA.esc("关闭 " + shareLabel + " 明文分享（先预览失效链接）") +
-            '" aria-label="' + LWA.esc("关闭分享 · " + i.id) + '">关闭分享</button>';
-        }
-      }
       networkButtons = '<span class="network-ops">' +
         LWA.opBtn(id, "network-private", "私网设置", !!network.privateReason,
           "实例私网设置 · " + (network.privateReason || i.id)) +
@@ -1169,7 +1239,6 @@
           "实例公网发布 · " + (network.publicReason || i.id)) +
         (network.revokeOnly ? LWA.opBtn(id, "network-revoke", "撤回公网", false,
           "撤回公网 · " + i.id) : "") +
-        shareButtons +
         "</span>";
     }
     var networkBlock = network

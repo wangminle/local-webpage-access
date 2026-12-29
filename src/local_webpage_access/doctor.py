@@ -25,7 +25,6 @@ import json
 import os
 import platform
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -652,41 +651,84 @@ def check_node_toolchain(runner: SubprocessRunner = _default_runner) -> CheckRes
     )
 
 
-def _running_caddy_binary(workspace_root: Path | None) -> tuple[int, str] | None:
+def _is_caddy_executable_path(path_text: str) -> bool:
+    """判断路径（含 Linux `` (deleted)`` 尾标）是否指向 caddy 可执行文件。"""
+    cleaned = str(path_text or "").strip()
+    if cleaned.endswith(" (deleted)"):
+        cleaned = cleaned[: -len(" (deleted)")]
+    name = os.path.basename(cleaned).lower()
+    return name in {"caddy", "caddy.exe"}
+
+
+def _verify_caddy_process_identity(
+    workspace_root: Path,
+    pid: int,
+    executable: str,
+    cmdline: str | None,
+) -> tuple[bool, str | None]:
+    """核实 PID 确实属于本工作区 Caddy，避免 PID 复用时把无关程序当成 Caddy 执行。"""
+    if not _is_caddy_executable_path(executable):
+        return False, f"进程可执行文件非 Caddy（{executable}）"
+    if not cmdline:
+        return False, f"无法读取 pid {pid} 命令行，不能仅依赖历史运行记录"
+    # ps 和 read_pid_cmdline 的输出可能已丢失路径两侧的引号，不能按空格拆路径。
+    command = _caddy_command_path(cmdline)
+    if not command or not _is_caddy_executable_path(command):
+        return False, "进程命令行不符合 caddy run/start 启动特征"
+    configs = re.findall(r"(?:^|\s)--?config(?:=|\s+)(.+?)(?=\s+-|$)", cmdline)
+    if len(configs) != 1:
+        return False, "缺少唯一的本工作区 Caddy 配置参数"
+    config = Path(configs[0].strip().strip("\"'"))
+    gateway = workspace_root / "static-gateway"
+    if not config.is_absolute() or config.resolve() not in {
+        (gateway / "Caddyfile").resolve(), (gateway / ".caddy-bootstrap").resolve()
+    }:
+        return False, "Caddy 配置路径不属于当前工作区"
+    return True, None
+
+
+def _caddy_command_path(cmdline: str) -> str | None:
+    match = re.match(r"^(.+?)\s+(?:run|start)(?:\s|$)", cmdline)
+    return match[1].strip("\"'") if match else None
+
+
+def _running_caddy_binary(
+    workspace_root: Path | None,
+) -> tuple[int, str] | tuple[int, str, bool, str | None] | None:
     """只读解析本工作区 run/caddy.pid 指向的存活进程及其可执行文件路径。"""
     if workspace_root is None:
         return None
-    pid_path = Path(workspace_root) / "run" / "caddy.pid"
+    root_path = Path(workspace_root)
+    pid_path = root_path / "run" / "caddy.pid"
     try:
         pid = int(pid_path.read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
         return None
     if pid <= 0 or not _pid_alive_local(pid):
         return None
+    from local_webpage_access.daemon import read_pid_cmdline
+
+    cmdline = read_pid_cmdline(pid)
     executable: str | None = None
     if sys.platform.startswith("linux"):
         try:
             executable = os.readlink(f"/proc/{pid}/exe")
         except OSError:
             executable = None
+    if not executable and cmdline:
+        executable = _caddy_command_path(cmdline)
     if not executable:
-        from local_webpage_access.daemon import read_pid_cmdline
-
-        cmdline = read_pid_cmdline(pid)
-        if cmdline:
-            try:
-                parts = shlex.split(cmdline)
-            except ValueError:
-                parts = cmdline.split()
-            if parts:
-                executable = parts[0]
-    if not executable:
-        return None
+        return (pid, "", False, "无法识别 caddy.pid 对应可执行文件")
     if not os.path.isabs(executable):
         resolved = shutil.which(executable)
         if not resolved:
-            return None
+            return (pid, executable, False, f"无法解析进程路径（{executable}）")
         executable = resolved
+    verified, reason = _verify_caddy_process_identity(
+        root_path, pid, executable, cmdline
+    )
+    if not verified:
+        return (pid, executable, False, reason)
     return pid, executable
 
 
@@ -770,61 +812,77 @@ def check_caddy(
     running = _running_caddy_binary(workspace_root)
     path_binary = shutil.which("caddy")
     if running is not None:
-        pid, running_binary = running
-        deleted_marker = " (deleted)"
-        deleted = running_binary.endswith(deleted_marker)
-        probe_path = (
-            running_binary[: -len(deleted_marker)] if deleted else running_binary
-        )
-        same_path = False
-        if path_binary and not deleted:
-            with contextlib.suppress(OSError):
-                same_path = os.path.realpath(probe_path) == os.path.realpath(path_binary)
-        if path_binary and not deleted and not same_path:
-            warnings.append(
-                f"实际运行二进制与 PATH 不一致（pid {pid}: {running_binary}；PATH: {path_binary}）"
-            )
-        running_version: str | None = None
-        if deleted:
-            warnings.append(
-                f"实际运行 Caddy 二进制已被删除或替换（pid {pid}: {running_binary}）；需受控重启后复检"
-            )
-        elif same_path:
-            metadata = read_caddy_runtime(workspace_root) if workspace_root is not None else None
-            if metadata is None:
-                warnings.append(
-                    f"缺少运行中 Caddy（pid {pid}）二进制指纹记录，无法确认实际运行版本；请受控重启后复检"
-                )
-            elif metadata_matches_binary(metadata, probe_path):
-                running_version = version
-            else:
-                warnings.append(
-                    f"磁盘 Caddy 二进制已在进程启动后变化（pid {pid}），运行中可能仍为旧版本；需受控重启"
-                )
+        if len(running) == 4:
+            pid, running_binary, verified_caddy, unverified_reason = running
         else:
-            metadata = read_caddy_runtime(workspace_root) if workspace_root is not None else None
-            if metadata is not None and not metadata_matches_binary(metadata, probe_path):
+            pid, running_binary = running
+            verified_caddy = _is_caddy_executable_path(running_binary)
+            unverified_reason = (
+                None
+                if verified_caddy
+                else f"可执行文件非 Caddy（{running_binary}）"
+            )
+        if not verified_caddy:
+            warnings.append(
+                f"caddy.pid（pid {pid}）无法确认为本工作区 Caddy 进程"
+                f"（{unverified_reason or '身份未核实'}），已跳过版本探测"
+            )
+        else:
+            deleted_marker = " (deleted)"
+            deleted = running_binary.endswith(deleted_marker)
+            probe_path = (
+                running_binary[: -len(deleted_marker)] if deleted else running_binary
+            )
+            same_path = False
+            if path_binary and not deleted:
+                with contextlib.suppress(OSError):
+                    same_path = os.path.realpath(probe_path) == os.path.realpath(path_binary)
+            if path_binary and not deleted and not same_path:
                 warnings.append(
-                    f"实际运行 Caddy 二进制与启动记录不一致（pid {pid}），运行版本无法确认；请受控重启"
+                    f"实际运行二进制与 PATH 不一致（pid {pid}: {running_binary}；PATH: {path_binary}）"
                 )
-            try:
-                probe = runner([probe_path, "version"])
-            except OSError as exc:
-                warnings.append(f"无法读取实际运行 Caddy（pid {pid}）版本：{exc}")
-            else:
-                if probe.returncode == 0:
-                    running_version = _caddy_version_line(probe)
+            running_version: str | None = None
+            if deleted:
+                warnings.append(
+                    f"实际运行 Caddy 二进制已被删除或替换（pid {pid}: {running_binary}）；需受控重启后复检"
+                )
+            elif same_path:
+                metadata = read_caddy_runtime(workspace_root) if workspace_root is not None else None
+                if metadata is None:
+                    warnings.append(
+                        f"缺少运行中 Caddy（pid {pid}）二进制指纹记录，无法确认实际运行版本；请受控重启后复检"
+                    )
+                elif metadata_matches_binary(metadata, probe_path):
+                    running_version = version
                 else:
-                    warnings.append(f"无法读取实际运行 Caddy（pid {pid}）版本")
-        if running_version:
-            if not version_ge(running_version, MIN_CADDY_VERSION):
-                warnings.append(
-                    f"实际运行 Caddy {running_version.strip()} 低于最低要求 ≥ {MIN_CADDY_VERSION}"
-                )
-            elif not version_ge(running_version, RECOMMENDED_CADDY_VERSION):
-                warnings.append(
-                    f"实际运行 Caddy {running_version.strip()} 低于建议安全版本 ≥ {RECOMMENDED_CADDY_VERSION}"
-                )
+                    warnings.append(
+                        f"磁盘 Caddy 二进制已在进程启动后变化（pid {pid}），运行中可能仍为旧版本；需受控重启"
+                    )
+            else:
+                metadata = read_caddy_runtime(workspace_root) if workspace_root is not None else None
+                if metadata is not None and not metadata_matches_binary(metadata, probe_path):
+                    warnings.append(
+                        f"实际运行 Caddy 二进制与启动记录不一致（pid {pid}），运行版本无法确认；请受控重启"
+                    )
+                else:
+                    try:
+                        probe = runner([probe_path, "version"])
+                    except OSError as exc:
+                        warnings.append(f"无法读取实际运行 Caddy（pid {pid}）版本：{exc}")
+                    else:
+                        if probe.returncode == 0:
+                            running_version = _caddy_version_line(probe)
+                        else:
+                            warnings.append(f"无法读取实际运行 Caddy（pid {pid}）版本")
+            if running_version:
+                if not version_ge(running_version, MIN_CADDY_VERSION):
+                    warnings.append(
+                        f"实际运行 Caddy {running_version.strip()} 低于最低要求 ≥ {MIN_CADDY_VERSION}"
+                    )
+                elif not version_ge(running_version, RECOMMENDED_CADDY_VERSION):
+                    warnings.append(
+                        f"实际运行 Caddy {running_version.strip()} 低于建议安全版本 ≥ {RECOMMENDED_CADDY_VERSION}"
+                    )
     if warnings:
         return CheckResult(
             "caddy",

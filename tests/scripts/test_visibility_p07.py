@@ -582,8 +582,9 @@ async function run() {
   assert.ok(detailHtml.includes("待核实") && detailHtml.includes("不可复制"));
   assert.ok(!detailHtml.includes("http://192.168.1.10:17880/demo/"));
   const optsU = root.methods.visibilityRowOptions.call(state, state.instances[0]);
-  assert.ok(optsU.badges.some((b) => b.tone === "http" && b.label === "HTTP·LAN"));
-  assert.ok(!context.window.__LWA_TEST_HOOKS__.rowHtml(state.instances[0], {}, "lan", null, optsU).includes("network-copy-http"));
+  assert.ok(!optsU.badges.some((b) => b.label === "HTTP·LAN" || b.label === "HTTP·TS"));
+  const rowUHtml = context.window.__LWA_TEST_HOOKS__.rowHtml(state.instances[0], {}, "lan", null, optsU);
+  assert.ok(!rowUHtml.includes("network-copy-http") && !rowUHtml.includes("data-copy-http-share"));
 
   // BUG-1571：风险串按范围前缀匹配，仅 LAN 风险不得串到 Tailscale。
   const scoped = makeSnapshot();
@@ -751,9 +752,9 @@ def test_p07_templates_and_styles_cover_share_ui_contracts() -> None:
         "确认开启并复制 {{",
     ):
         assert marker in app_js, marker
-    for marker in ("network-copy-http", "network-close-http", "HTTP·LAN", "HTTP·TS", "httpShareLineHtml"):
+    for marker in ('data-op="copy-url"', "data-copy-http-share", "HTTP·LAN", "HTTP·TS", "httpShareLineHtml"):
         assert marker in helpers_js, marker
-    for marker in (".network-badge-http", ".visibility-share-links", ".visibility-manual-copy", ".url-line-share"):
+    for marker in (".network-badge-http", ".visibility-share-links", ".visibility-manual-copy", ".url-line-share", ".btn-url-copy"):
         assert marker in css, marker
 
 
@@ -1226,12 +1227,14 @@ def test_p07_real_browser_share_flow_narrow_polling_order_and_repeat_submit(p07_
             row_other = page.locator('tr:has([data-detail="other"])')
 
             # 地址顺序变化（推荐列表先 Tailscale 后 LAN）仍显示正确的 LAN 主入口与 HTTP·LAN 分享链接。
+            # 网络范围列仅保留状态徽章与私网/公网核心按钮，不再塞入多余的复制/关闭分享按钮；复制按钮位于各地址行右侧。
             assert row_demo.locator('a[href="https://192.168.1.10:17843/demo/"]').count() == 1
             assert row_demo.locator('a[href="http://192.168.1.10:17880/demo/"]').count() == 1
-            assert "HTTP·LAN" in row_demo.locator(".network-badges").inner_text()
-            assert row_demo.locator('[data-op="network-copy-http"]').count() == 1
-            assert row_demo.locator('[data-op="network-close-http"]').count() == 1
-            assert row_other.locator('[data-op="network-copy-http"]').count() == 0
+            assert "HTTP·LAN" not in row_demo.locator(".network-badges").inner_text()
+            assert row_demo.locator('[data-op="network-copy-http"]').count() == 0
+            assert row_demo.locator('[data-op="network-close-http"]').count() == 0
+            assert row_demo.locator('[data-copy-http-share="lan"]').count() == 1
+            assert row_other.locator('[data-copy-http-share="lan"]').count() == 0
             assert "HTTP·LAN" not in row_other.locator(".network-badges").inner_text()
 
             # 切换到 Tailscale 视图：只显示 Tailscale 地址，不显示 LAN 的 HTTP 分享链接或复制按钮。
@@ -1242,7 +1245,7 @@ def test_p07_real_browser_share_flow_narrow_polling_order_and_repeat_submit(p07_
             )
             assert row_demo.locator('a[href="https://100.64.0.9:17843/demo/"]').count() == 1
             assert row_demo.locator('a[href="http://192.168.1.10:17880/demo/"]').count() == 0
-            assert row_demo.locator('[data-op="network-copy-http"]').count() == 0
+            assert row_demo.locator('[data-copy-http-share="lan"]').count() == 0
             picker.locator("label").nth(0).click()
             page.wait_for_function(
                 "() => document.querySelector('input[name=address-mode][value=lan]').checked"
@@ -1284,9 +1287,21 @@ def test_p07_real_browser_share_flow_narrow_polling_order_and_repeat_submit(p07_
             assert not page.locator('[data-visibility-panel]').evaluate(
                 "el => el.scrollWidth > el.clientWidth + 1"
             )
+            # 默认值按钮在 LAN/Tailscale 上方；LAN 与 Tailscale 分行展示；未勾选 Tailscale 时不显示其 HTTP 分享选项。
+            defaults_box = private.locator("[data-private-defaults-row]").bounding_box()
+            lan_box = private.locator('[data-private-scope-row="lan"]').bounding_box()
+            ts_box = private.locator('[data-private-scope-row="tailscale"]').bounding_box()
+            assert defaults_box and lan_box and ts_box
+            assert defaults_box["y"] < lan_box["y"] < ts_box["y"]
             check = private.locator('[data-http-share="lan"]')
             assert check.is_enabled() and not check.is_checked()
+            assert private.locator('[data-http-share="tailscale"]').count() == 0
+            # 勾选 Tailscale 后，其 HTTP 分享选项才出现（因尚未生效 HTTPS 入口仍为禁用态），取消后再次隐藏。
+            ts_primary = private.locator('[data-private-scope-row="tailscale"] .visibility-scope-primary input[type="checkbox"]')
+            ts_primary.check()
             assert private.locator('[data-http-share="tailscale"]').is_disabled()
+            ts_primary.uncheck()
+            assert private.locator('[data-http-share="tailscale"]').count() == 0
             check.check()
             private.locator(".visibility-preview").wait_for(timeout=10000)
             assert state["preview_bodies"][-1][0] == "other"
@@ -1306,8 +1321,8 @@ def test_p07_real_browser_share_flow_narrow_polling_order_and_repeat_submit(p07_
             assert state["apply_bodies"][0][1].get("httpShareScopes") == ["lan"]
             page.keyboard.press("Escape")
 
-            # 弹窗已关闭时从列表行复制失败：手动复制框必须在页面上可见。
-            row_copy = page.locator('[data-op="network-copy-http"]').first
+            # 弹窗已关闭时从地址行复制失败：手动复制框必须在页面上可见。
+            row_copy = page.locator('[data-copy-http-share="lan"]').first
             row_copy.wait_for(timeout=10000)
             row_copy.click()
             floating = page.locator("[data-manual-copy-global] input")
@@ -1316,7 +1331,8 @@ def test_p07_real_browser_share_flow_narrow_polling_order_and_repeat_submit(p07_
             page.locator("[data-manual-copy-global] button").click()
             floating.wait_for(state="detached", timeout=5000)
 
-            # 切回 demo：已有 HTTP 分享勾选状态独立，显示 HTTPS 主入口与可关闭入口；详情/关闭预览列出失效链接。
+            # 切回 demo：已有 HTTP 分享勾选状态独立，显示 HTTPS 主入口与弹窗内关闭入口；关闭预览列出失效链接。
+            page.set_viewport_size({"width": 1280, "height": 900})
             row_demo.locator('[data-op="network-private"]').click()
             panel.wait_for(timeout=10000)
             private_demo = page.locator('[data-section="instance-private"] [data-instance-id="demo"]')
@@ -1324,10 +1340,7 @@ def test_p07_real_browser_share_flow_narrow_polling_order_and_repeat_submit(p07_
             assert private_demo.locator('[data-http-share="lan"]').is_checked()
             assert "192.168.1.10:17843/demo-v2/" in private_demo.locator('[data-primary-https="lan"]').inner_text()
             assert "http://192.168.1.10:17880/demo/" in private_demo.locator('[data-share-links]').inner_text()
-            page.keyboard.press("Escape")
-            page.set_viewport_size({"width": 1280, "height": 900})
-            row_demo.locator('[data-op="network-close-http"]').click()
-            panel.wait_for(timeout=10000)
+            private_demo.locator('[data-close-http][data-scope="lan"]').click()
             warning = page.locator("[data-share-close-warning]")
             warning.wait_for(timeout=10000)
             assert "http://192.168.1.10:17880/demo/" in warning.inner_text()
@@ -1488,3 +1501,55 @@ const drifted = Object.assign({{}}, entry, {{ risk: "实际 LAN 来源限制与�
 assert.strictEqual(LWA.httpShareEntryUrl(drifted), "");
 """
     )
+
+
+@pytest.mark.parametrize("event", ["stale", "missing", "revoked", "disabled"])
+def test_bug1618_1619_chrome_share_snapshot(p07_static_server, event: str) -> None:
+    """从真实详情抽屉和私网弹窗验证失效链接和未开启分享的误报。"""
+    from tests.scripts._browser import launch_chrome, require_playwright_sync
+
+    row = _p07_row("demo", ["lan", "tailscale"], ["lan"])
+    state = {"rows": [row], "snapshot": _p07_snapshot(), "polls": 0}
+    if event == "disabled":
+        row = _p07_row("demo", ["lan", "tailscale"], [])
+        state["rows"] = [row]
+        state["snapshot"] = _p07_snapshot(demo_share="disabled")
+        state["snapshot"]["instances"]["demo"]["hostPort"] = {"status": "missing"}
+
+    def handler(route):
+        if route.request.url.endswith("/api/instances/demo"):
+            route.fulfill(json={"ok": True, "instance": row})
+        elif not _p07_serve_api_payloads(route, state):
+            route.fulfill(json={"ok": True})
+
+    with require_playwright_sync().sync_playwright() as pw:
+        browser = launch_chrome(pw)
+        try:
+            page = browser.new_page()
+            page.set_default_timeout(5000)
+            page.route("**/api/**", handler)
+            page.goto(f"http://127.0.0.1:{p07_static_server}/")
+            page.wait_for_selector('tr:has([data-detail="demo"]) .network-badge')
+            if event == "disabled":
+                page.locator('tr:has([data-detail="demo"]) [data-op="network-private"]').click()
+                page.wait_for_selector('[data-http-share="lan"]')
+                assert page.locator("[data-http-share-info]").count() == 0
+                assert "未授权的残留" not in page.locator("dialog[open]").inner_text()
+                return
+            page.locator('[data-detail="demo"]').click()
+            share = page.locator('.drawer-body [data-detail-http-share="lan"]')
+            share.locator("a").wait_for()
+            assert share.locator("[data-copy-url]").count() == 1
+            # 在两次轮询之间只替换一份状态，保留行和详情中的旧 URL。
+            page.evaluate("""async (event) => {
+                const vm = document.querySelector('#app')._vnode.component.proxy;
+                if (event === 'stale') vm.visibility.stale = true;
+                if (event === 'missing') vm.instances = [];
+                if (event === 'revoked')
+                    vm.visibility.snapshot.instances.demo.authorized.httpShareScopes = [];
+                vm.refreshDetailAddressMode();
+                await vm.$nextTick();
+            }""", event)
+            assert share.locator("a, [data-copy-url]").count() == 0
+        finally:
+            browser.close()

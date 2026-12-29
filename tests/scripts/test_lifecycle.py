@@ -194,6 +194,11 @@ def fake_runtime(monkeypatch):
     # docker_runtime.DockerRuntime。两处都要替换。
     monkeypatch.setattr("local_webpage_access.hosting.DockerRuntime", _FakeRuntime)
     monkeypatch.setattr("local_webpage_access.docker_runtime.DockerRuntime", _FakeRuntime)
+    # 即使同轮开启真实 Docker 集成测试，假镜像 ID 也只能交给模拟的打标操作。
+    monkeypatch.setattr(
+        "local_webpage_access.rebuild_txn.tag_image",
+        lambda source, target: _FakeRuntime.calls.append(f"tag:{source}:{target}"),
+    )
     monkeypatch.setattr("local_webpage_access.hosting._http_ok", lambda port, **kw: True)
     return _FakeRuntime
 
@@ -677,6 +682,7 @@ def test_rebuild_container_forces_full_rebuild(workspace, registry, config, fake
     _seed_container(workspace, registry, "api", deployed=True)
     fake_runtime._running = True
     rebuild_instance(workspace, config, registry, "api")
+    assert "tag:sha256:img:lwa-api-app:prev" in fake_runtime.calls
     assert "down" in fake_runtime.calls
     assert "build" in fake_runtime.calls
     assert "up" in fake_runtime.calls

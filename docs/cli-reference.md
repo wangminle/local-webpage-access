@@ -96,6 +96,7 @@
 | `lwa access record-observation <ID> --vantage <lan-client/windows-host/guest> --protocol <http/https> --evidence <证据> [--status N] [--url URL]` | 记录一次来自独立设备的外部观测（LWA 不自行跨设备探测）；成功观测仅在协议/端口/路径与当前入口一致且网络指纹未变时升格为已验证 |
 | `lwa access release-reservation --port <PORT> --listen-host <HOST> [--family ipv4\|ipv6] [--alias <别名>] --confirm --confirmed-by <人> --reason <原因> --active-connections 0 --backend-clear --external-mapping confirmed_removed` | 释放旧监听/路由已核实清除的端口/别名保留（别名保留用 `--alias`，端口可传 0 或省略）；缺少确认或任一核实证据时拒绝执行 |
 | `lwa access complete-review <ID> --reviewed-by <人> [--note <说明>] [--source-identity <摘要>]` | 对 `review_required` 实例完成人工复核并解除公网发布阻断（写入审计操作，直接生效，无预览摘要） |
+| `lwa access release-orphan-port --port <PORT> --confirm --confirmed-by <人> --reason <原因>` | 清理已删除实例残留的私网专口映射（端口迁移报 `orphan_dedicated_port` 时使用）；监听仍在或实例仍存在时拒绝 |
 | `lwa access recover-blocked --confirm --confirmed-by <人> --reason <原因>` | 当路由网关状态为 `block_reuse` 时执行受保护恢复：核对当前运行配置后，只重放“当前仍授权且上次已应用”的路由交集 |
 | `lwa gateway on [--rebuild-if-needed]` / `lwa gateway off` / `lwa gateway status` | 管理工作区的 Caddy 网关；`on` 交接后默认跑一次 access review，加 `--rebuild-if-needed` 对检出 IMP-023 资源错位的实例自动 rebuild |
 | `lwa gateway switch <caddy或builtin> [--dry-run] [--json] [--no-review]` | 预检或切换静态网关后端，失败回滚；切换成功后默认做一次 access refresh 与 review（`--no-review` 跳过）。切换失败、回滚未完全成功或访问复核出错/有 FAIL 时退出码 1 |

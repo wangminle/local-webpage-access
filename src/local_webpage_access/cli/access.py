@@ -1065,6 +1065,42 @@ def access_release_reservation(
     _print_payload(payload, json_output, text)
 
 
+@app.command("release-orphan-port")
+def access_release_orphan_port(
+    port: int = typer.Option(..., "--port", help="残留专口端口"),
+    confirm: bool = typer.Option(False, "--confirm", help="确认清理已删除实例的残留专口映射"),
+    confirmed_by: str = typer.Option("", "--confirmed-by", help="维护者确认人"),
+    reason: str = typer.Option("", "--reason", help="清理原因"),
+    json_output: bool = typer.Option(False, "--json", help="输出脱敏 JSON"),
+) -> None:
+    """清理已删除实例残留的私网专口映射（监听未关闭时拒绝）。"""
+    from local_webpage_access.visibility_routes import (
+        RouteConflictError,
+        release_orphan_private_gateway_ports,
+    )
+
+    try:
+        if not confirm:
+            raise LwaError("清理残留专口映射必须显式传入 --confirm", code="missing_confirmation")
+        ws, _config, registry = open_workspace_registry()
+        try:
+            released = release_orphan_private_gateway_ports(
+                registry,
+                port=int(port),
+                confirmed_by=confirmed_by,
+                release_reason=reason,
+            )
+        finally:
+            registry.close()
+    except (LwaError, RouteConflictError, ValueError, OSError) as exc:
+        _emit_cli_error(exc, json_output)
+    text = "\n".join(
+        f"已清理残留专口映射：{item['listen_host']}:{item['port']}（原实例 {item['instance_id']}）"
+        for item in released
+    )
+    _print_payload({"ok": True, "released": released}, json_output, text)
+
+
 @app.command("recover-blocked")
 def access_recover_blocked(
     confirm: bool = typer.Option(
