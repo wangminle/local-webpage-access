@@ -438,6 +438,7 @@ table.instances td:first-child { padding-left: 16px; }
 .badge-cancelling { background: var(--amber-bg); color: var(--amber); }
 .badge-cancelled { background: var(--muted-bg, #eee); color: var(--muted, #666); }
 /* S2-02 / D4：操作态徽标（如「最近一次重建失败」），与实例观测状态徽标并列 */
+.badge-op-active { background: #e4efff; color: #174aa3; }
 .badge-op-fail { background: var(--red-bg, #fdecea); color: var(--red, #c0392b); }
 .badge-op-cancel { background: var(--muted-bg, #eee); color: var(--muted, #666); }
 .status-lines { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; }
@@ -535,15 +536,17 @@ table.instances td:first-child { padding-left: 16px; }
 .cell-name-btn:focus-visible {
   text-decoration: underline;
 }
-.cell-url, table.instances th.th-address { min-width: 320px; } /* ADJ-070：移除端口列的另一半宽度（+60px）并入访问地址列 */
+.cell-url, table.instances th.th-address { min-width: 340px; } /* ADJ-070：移除端口列的另一半宽度并入访问地址列，确保较长别名与复制图标同行展示 */
 .cell-url a { color: var(--primary); text-decoration: none; }
 .cell-url a:hover { text-decoration: underline; }
-/* 访问地址多行排版：浅灰标签 + 冒号 + 紧凑地址 + 图标复制按钮。 */
+/* 访问地址多行排版：浅灰标签 + 冒号 + 紧凑地址 + 图标复制按钮（禁止复制图标孤立换行）。 */
 .url-lines { display: block; }
 .url-line { display: block; }
 .url-line + .url-line { margin-top: 3px; }
-.url-line-entry { display: flex; flex-wrap: wrap; align-items: center; row-gap: 2px; overflow-wrap: anywhere; }
-.url-port-note { color: var(--text-muted); font-size: 11px; margin-left: 4px; white-space: nowrap; }
+.url-line-entry { display: flex; flex-wrap: nowrap; align-items: center; gap: 0; }
+.url-line-entry > a,
+.url-line-entry > .cell-muted { min-width: 0; overflow-wrap: anywhere; }
+.url-port-note { color: var(--text-muted); font-size: 11px; margin-left: 4px; white-space: nowrap; flex-shrink: 0; }
 .url-tag {
   display: inline-block;
   padding: 1px 6px;

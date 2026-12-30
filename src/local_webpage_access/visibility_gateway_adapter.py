@@ -303,7 +303,9 @@ class StaticVisibilityGateway:
             probe_runner=self._run_target_probe,
         )
 
-    def sync_workspace_routes(self) -> dict[str, Any]:
+    def sync_workspace_routes(
+        self, *, local_static_overrides: dict[str, dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
         """按磁盘最新配置与 registry 状态重新编译并应用整个工作区路由清单。"""
         fresh = load_config(self.ws)
         self.config = fresh
@@ -312,7 +314,9 @@ class StaticVisibilityGateway:
         reg = Registry(self.ws.db_path)
         reg.open()
         try:
-            route_plan = compile_workspace_routes_from_state(self.ws, fresh, reg)
+            route_plan = compile_workspace_routes_from_state(
+                self.ws, fresh, reg, local_static_overrides=local_static_overrides
+            )
         finally:
             reg.close()
         result = self._apply_with_probes(

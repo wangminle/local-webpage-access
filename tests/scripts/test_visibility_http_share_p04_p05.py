@@ -1140,3 +1140,51 @@ def test_http_share_requires_available_backend_and_verified_https_primary(
             assert share["httpsPreserved"] is False
             assert "HTTPS 主入口" in share["risk"]
     reg.close()
+
+
+def test_static_enable_and_reload_apply_verified_plan_without_legacy_fragments(tmp_path, monkeypatch):
+    from local_webpage_access import visibility_gateway_adapter as adapter
+    from local_webpage_access.consistency import check_aliases, check_caddy
+    from local_webpage_access.static_gateway import StaticGateway
+    from local_webpage_access.visibility_routes import write_route_manifest
+
+    ws, reg, cfg, evidence = _alias_ws(tmp_path, monkeypatch)
+    gw = StaticGateway(ws, cfg)
+    monkeypatch.setattr(gw, "detect_backend", lambda: "caddy")
+    monkeypatch.setattr(adapter, "load_config", lambda _: cfg)
+    monkeypatch.setattr(
+        adapter, "compile_workspace_routes_from_state",
+        lambda *a, **kw: compile_workspace_routes_from_state(*a, lan_evidence=evidence, **kw),
+    )
+    plans = []
+
+    def apply(self, plan, **kwargs):
+        plans.append(plan)
+        write_route_manifest(ws, plan)
+        return {"ok": True, "status": "verified"}
+
+    monkeypatch.setattr(adapter.StaticVisibilityGateway, "_apply_with_probes", apply)
+    try:
+        path = ws.app_manifest_path("demo")
+        manifest = InstanceManifest.load(path)
+        manifest.static.enabled = False
+        manifest.save(path)
+        public = ws.app_public("demo")
+        public.mkdir(parents=True, exist_ok=True)
+        gw.enable("demo", 18001, public, alias="demo", spa_fallback=True, precompressed=True)
+        assert not gw.site_config_path("demo").exists()
+        assert not ws.app_alias_config("demo").exists()
+        assert gw.is_enabled("demo") and gw.has_static_route("demo", 18001)
+        assert not gw.has_static_route("demo", 18000)
+        local = next(r for r in plans[0].routes if r.scope == "local")
+        assert local.spa_fallback and local.precompressed
+        assert any(r.upstream_port == 18001 and "demo" in r.aliases for r in plans[0].routes)
+        gw.reload_all()
+        assert len(plans) == 2 and not any(r.scope == "local" for r in plans[1].routes)
+        gw.site_config_path("demo").parent.mkdir(parents=True, exist_ok=True)
+        gw.site_config_path("demo").write_text("legacy")
+        (ws.static_gateway / "Caddyfile").write_text("# inline")
+        assert not gw.is_enabled("demo")
+        assert check_aliases(ws, cfg, reg) == check_caddy(ws, cfg, reg) == []
+    finally:
+        reg.close()

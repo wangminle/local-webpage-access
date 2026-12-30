@@ -93,6 +93,7 @@ class PathAliasResult:
     html_warnings: tuple[str, ...] = ()
     live_verified: bool = False
     compat_check_skipped: bool = False
+    rebuild_recommended: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -106,6 +107,7 @@ class PathAliasResult:
             "htmlWarnings": list(self.html_warnings),
             "liveVerified": self.live_verified,
             "compatCheckSkipped": self.compat_check_skipped,
+            "rebuildRecommended": self.rebuild_recommended,
         }
 
 
@@ -745,6 +747,7 @@ def _apply_manifest_alias(
 ) -> None:
     """写入 manifest.static（静态站点）或 manifest.container（容器，IMP-014）
     与 manifest.network（不持久化）。"""
+    previous_alias = _current_alias(manifest)
     new_mode = RouteMode.NAME.value if alias else RouteMode.PORT.value
     # issue #21：换别名 / 清除别名时，旧别名的活验证标记随之失效。
     if manifest.aliasLiveVerifiedFor != alias:
@@ -760,6 +763,14 @@ def _apply_manifest_alias(
             manifest.container = manifest.container.model_copy(
                 update={"routeMode": new_mode, "routeHost": alias}
             )
+        # 别名跟随 + 宿主预构建（如 Python 容器内嵌 Vite 前端）：换别名后
+        # effective_build_env() 派生的 VITE_BASE 已变化，自动置位 hostBuildPending，
+        # 下次点击「重建」或 lwa rebuild 时直接按新别名重跑宿主预构建。
+        if previous_alias != alias and manifest.buildBaseFromAlias:
+            from local_webpage_access.host_build import configured_host_build
+
+            if configured_host_build(manifest):
+                manifest.hostBuildPending = True
     else:
         static = manifest.static or StaticConfig()
         manifest.static = static.model_copy(
@@ -1026,23 +1037,36 @@ def _append_lwa_build_hint(
     """
     if manifest.runtime not in (Runtime.SHARED_STATIC, Runtime.DOCKER_COMPOSE):
         return exc
-    stack_lower = {s.lower() for s in manifest.stack}
-    if "vite" not in stack_lower:
-        return exc
+    from local_webpage_access.host_build import configured_host_build
     from local_webpage_access.models import Kind
+
+    stack_lower = {s.lower() for s in manifest.stack}
+    has_host_build = bool(configured_host_build(manifest))
+    if "vite" not in stack_lower and not manifest.buildBaseFromAlias and not has_host_build:
+        return exc
 
     # LwaError.__str__ 自带 [CODE] 前缀；拼接须用原始 message。
     if manifest.runtime == Runtime.DOCKER_COMPOSE and manifest.kind == Kind.PYTHON:
         # BUG-685：开启跟随时 effective_build_env 仍用当前别名（无别名则 /）
         # 覆盖手动 VITE_BASE——直接 configure + rebuild 迁移不到目标 base，
-        # 须复用「先关跟随 → 设目标 base → 重建切别名 → 恢复跟随」的顺序。
+        # 须复用「先关跟随 → 设目标 base → 重建切别名 → 恢复跟随」的顺序；
+        # 同时也支持在管理页勾选「跳过兼容检查」保存新别名后立即重建（LWA 自动
+        # 置位 hostBuildPending 并按新别名注入 VITE_BASE）。
         if manifest.buildBaseFromAlias:
             steps = [
+                f"  · 管理页最简路径（推荐）：勾选「跳过兼容检查」保存新别名 /{alias}/，"
+                "保存后管理页会自动触发「重建」（LWA 按新别名自动注入 "
+                f"VITE_BASE=/{alias}/ 并重新执行前端构建，避免白屏）。",
+                "  · 或在 CLI 按以下顺序无中断迁移：",
                 f"  1. lwa configure {manifest.id} --no-follow-alias-base"
                 f" --build-env VITE_BASE=/{alias}/"
                 "（当前已开启别名跟随，手动 VITE_BASE 会被当前别名或 / 覆盖——"
                 "先关跟随再设目标 base；buildEnv 整组替换，其他变量需一并传入）",
-                f"  2. lwa rebuild {manifest.id}（执行前端构建并复制产物）",
+                (
+                    f"  2. lwa rebuild {manifest.id} --host-build（执行宿主前端预构建并重建镜像）"
+                    if has_host_build
+                    else f"  2. lwa rebuild {manifest.id}（执行前端构建并复制产物）"
+                ),
                 f"  3. 重新设置别名 /{alias}/ 即可通过本守卫",
                 f"  4. lwa configure {manifest.id} --follow-alias-base"
                 "（迁移完成后重新开启跟随，后续构建按新别名推导 base）",
@@ -1050,17 +1074,35 @@ def _append_lwa_build_hint(
         else:
             steps = [
                 f"  1. lwa configure {manifest.id} --build-env VITE_BASE=/{alias}/",
-                "     （可选再加 --build-hook 'cd frontend && npm ci && npm run build'）",
-                f"  2. lwa rebuild {manifest.id} 后重新设置别名 /{alias}/",
+                (
+                    f"  2. lwa rebuild {manifest.id} --host-build 后重新设置别名 /{alias}/"
+                    if has_host_build
+                    else "     （可选再加 --build-hook 'cd frontend && npm ci && npm run build'）"
+                ),
+                *(
+                    []
+                    if has_host_build
+                    else [f"  2. lwa rebuild {manifest.id} 后重新设置别名 /{alias}/"]
+                ),
             ]
         lines = [
             exc.message or str(exc),
             "",
-            "—— Python 容器前端（Dockerfile 不会执行 manifest 里的构建命令字段）——",
-            "  仅注入 VITE_BASE 不会改写已编译进镜像的静态产物。",
-            "  需要真实的前端构建及产物复制：源码须含 frontend/（或 web/、client/）"
-            "且具备 npm 锁文件与 build 脚本，LWA 会在 COPY 之后执行 "
-            "npm ci && npm run build；其余情况用 buildHooks 自定义。",
+            (
+                "—— Python 容器前端（已配置 hostBuild 宿主预构建）——"
+                if has_host_build
+                else "—— Python 容器前端（Dockerfile 不会执行 manifest 里的构建命令字段）——"
+            ),
+            *(
+                []
+                if has_host_build
+                else [
+                    "  仅注入 VITE_BASE 不会改写已编译进镜像的静态产物。",
+                    "  需要真实的前端构建及产物复制：源码须含 frontend/（或 web/、client/）"
+                    "且具备 npm 锁文件与 build 脚本，LWA 会在 COPY 之后执行 "
+                    "npm ci && npm run build；其余情况用 buildHooks 自定义。",
+                ]
+            ),
             *steps,
             "  预编译 backend/static 不会因环境变量自行带上别名前缀。",
         ]
@@ -1072,7 +1114,9 @@ def _append_lwa_build_hint(
             exc.message or str(exc),
             "",
             "—— Vite 构建配置（当前已开启别名跟随，手动 VITE_BASE 会被当前别名覆盖）——",
-            f"  按顺序迁移到 /{alias}/：",
+            f"  · 管理页最简路径（推荐）：勾选「跳过兼容检查」保存新别名 /{alias}/，"
+            f"保存后管理页会自动触发「重建」（LWA 将按新别名自动注入 VITE_BASE=/{alias}/）。",
+            f"  · 或在 CLI 按顺序迁移到 /{alias}/：",
             f"  1. lwa configure {manifest.id} --no-follow-alias-base"
             f" --build-env VITE_BASE=/{alias}/"
             "（先关跟随再设目标 base；buildEnv 整组替换，其他变量需一并传入；"
@@ -1177,25 +1221,28 @@ def _set_visibility_alias_locked(
             gateway_reloaded = True
         else:
             refresh_workspace_route_manifest(workspace, config, registry)
-        if alias is not None and gateway_reloaded:
-            if skip_compat_check:
-                compat_skipped = True
-                registry.add_event(
-                    manifest.id,
-                    "path-alias",
-                    f"别名 /{alias}/ 活验证已跳过（--skip-compat-check）",
-                )
-            else:
-                contract = getattr(manifest, "capabilityContract", None) or {}
-                verify_outcome = verify_alias_live(
-                    config,
-                    alias,
-                    entry_html=html if html_verified else None,
-                    instance_id=manifest.id,
-                    workspace=workspace,
-                    serves_ui=bool(contract.get("servesUi", True)),
-                )
-                live_verified = True
+        if alias is not None and skip_compat_check:
+            compat_skipped = True
+            registry.add_event(
+                manifest.id,
+                "path-alias",
+                (
+                    f"别名 /{alias}/ 兼容检查与活验证已跳过（--skip-compat-check）"
+                    if gateway_reloaded
+                    else f"别名 /{alias}/ 兼容检查已跳过（--skip-compat-check）"
+                ),
+            )
+        elif alias is not None and gateway_reloaded:
+            contract = getattr(manifest, "capabilityContract", None) or {}
+            verify_outcome = verify_alias_live(
+                config,
+                alias,
+                entry_html=html if html_verified else None,
+                instance_id=manifest.id,
+                workspace=workspace,
+                serves_ui=bool(contract.get("servesUi", True)),
+            )
+            live_verified = True
     except Exception as exc:
         if restore_previous(keep_desired=isinstance(exc, RecognitionError)):
             release_failed_retraction("visibility alias apply/verification failed")
@@ -1241,6 +1288,7 @@ def _set_visibility_alias_locked(
         html_warnings=html_warnings,
         live_verified=live_verified,
         compat_check_skipped=compat_skipped,
+        rebuild_recommended=bool(manifest.buildBaseFromAlias and alias != current),
     )
 
 
@@ -1332,7 +1380,7 @@ def _set_instance_path_alias_locked(
     html_verified = False
     html_warnings: tuple[str, ...] = ()
     html: str | None = None
-    if alias is not None:
+    if alias is not None and not skip_compat_check:
         html = _fetch_entrypoint_html_for_alias_guard(
             workspace=workspace, manifest=manifest, host_port=host_port
         )
@@ -1346,7 +1394,7 @@ def _set_instance_path_alias_locked(
                 # C.03（IMP-056 后置包）：拒绝原因保持 IMP-055 原文，其后附加
                 # 导入期预检的关联 finding 线索（file/line/fix）。无 finding
                 # 时错误完全原样；findings 只提供线索，不参与拒绝判定。
-                # DEV-132：Vite 实例再附加 LWA 侧解法（buildEnv / --base + rebuild）。
+                # DEV-132：Vite / 别名跟随 / hostBuild 实例再附加 LWA 侧解法。
                 enriched = _enrich_alias_rejection_with_findings(exc, manifest)
                 raise _append_lwa_build_hint(enriched, manifest, alias) from exc
         else:
@@ -1355,6 +1403,12 @@ def _set_instance_path_alias_locked(
                 instance_id,
                 alias,
             )
+    elif alias is not None and skip_compat_check:
+        log.info(
+            "实例 %s 设置别名 /%s/ 时按 --skip-compat-check 跳过入口 HTML 守卫",
+            instance_id,
+            alias,
+        )
 
     # BUG-586：活验证失败回滚需恢复「变更前」片段，快照必须在新片段写入
     # 之前捕获；回滚时再读文件拿到的已是刚写入的新片段，恢复等于没恢复。
@@ -1436,43 +1490,46 @@ def _set_instance_path_alias_locked(
     live_verified = False
     compat_skipped = False
     verify_outcome: AliasLiveVerifyResult | None = None
-    if alias is not None and gateway_reloaded:
-        if skip_compat_check:
-            compat_skipped = True
-            registry.add_event(
-                instance_id,
-                "path-alias",
-                f"别名 /{alias}/ 活验证已跳过（--skip-compat-check）",
+    if alias is not None and skip_compat_check:
+        compat_skipped = True
+        registry.add_event(
+            instance_id,
+            "path-alias",
+            (
+                f"别名 /{alias}/ 兼容检查与活验证已跳过（--skip-compat-check）"
+                if gateway_reloaded
+                else f"别名 /{alias}/ 兼容检查已跳过（--skip-compat-check）"
+            ),
+        )
+    elif alias is not None and gateway_reloaded:
+        try:
+            contract = getattr(manifest, "capabilityContract", None) or {}
+            verify_outcome = verify_alias_live(
+                config,
+                alias,
+                entry_html=html if html_verified else None,
+                instance_id=instance_id,
+                workspace=workspace,
+                serves_ui=bool(contract.get("servesUi", True)),
             )
-        else:
-            try:
-                contract = getattr(manifest, "capabilityContract", None) or {}
-                verify_outcome = verify_alias_live(
-                    config,
-                    alias,
-                    entry_html=html if html_verified else None,
-                    instance_id=instance_id,
-                    workspace=workspace,
-                    serves_ui=bool(contract.get("servesUi", True)),
-                )
-                live_verified = True
-            except RecognitionError:
-                _rollback_alias_after_failed_live_verify(
-                    workspace,
-                    config,
-                    instance_id,
-                    previous_alias=current,
-                    host_port=host_port,
-                    runtime=runtime.value,
-                    had_fragment=had_fragment,
-                    previous_fragment=previous_fragment,
-                )
-                _release_failed_retraction("live verification failed")
-                if alias is not None:
-                    manifest.desiredAlias = alias
-                    with contextlib.suppress(Exception):
-                        manifest.save(mpath)
-                raise
+            live_verified = True
+        except RecognitionError:
+            _rollback_alias_after_failed_live_verify(
+                workspace,
+                config,
+                instance_id,
+                previous_alias=current,
+                host_port=host_port,
+                runtime=runtime.value,
+                had_fragment=had_fragment,
+                previous_fragment=previous_fragment,
+            )
+            _release_failed_retraction("live verification failed")
+            if alias is not None:
+                manifest.desiredAlias = alias
+                with contextlib.suppress(Exception):
+                    manifest.save(mpath)
+            raise
 
     _apply_manifest_alias(manifest, config, alias)
     # issue #35：期望别名独立于当前 routeHost，活验证失败回滚后仍可自动补登记。
@@ -1553,6 +1610,7 @@ def _set_instance_path_alias_locked(
         html_warnings=html_warnings,
         live_verified=live_verified,
         compat_check_skipped=compat_skipped,
+        rebuild_recommended=bool(manifest.buildBaseFromAlias and alias != current),
     )
 
 

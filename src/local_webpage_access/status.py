@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
+from pathlib import Path
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -27,7 +29,7 @@ from local_webpage_access.models import Status
 from local_webpage_access.paths import Workspace
 from local_webpage_access.registry import Registry
 
-from local_webpage_access.logging import get_logger  # 评审-组7：原 "lwa.status" 不在命名空间，告警不落日志文件
+from local_webpage_access.logging import get_logger, now_iso  # 评审-组7：原 "lwa.status" 不在命名空间，告警不落日志文件
 
 log = get_logger("status")
 
@@ -219,6 +221,11 @@ class InstanceStatus:
             # IMP-047：来源类型与关联路径
             "sourceKind": self.source_kind,
             "sourceDirPath": self.source_dir_path,
+            "sourceDirAvailable": (
+                bool(self.source_dir_path and Path(self.source_dir_path).is_absolute()
+                     and Path(self.source_dir_path).is_dir())
+                if self.source_kind == "folder" else None
+            ),
             "manifestError": self.manifest_error,
             # IMP-065：git 源身份（refKind 供前端区分 分支/tag 展示）
             "sourceGitUrl": self.source_git_url,
@@ -417,7 +424,12 @@ def instance_status(
         compatibility_severity=compatibility_severity,
         compatibility_count=compatibility_count,
         manifest_error=manifest_error,
-        last_operation=_parse_last_operation(row.get("last_operation_json")),
+        last_operation=_reconcile_in_flight_operation(
+            workspace,
+            registry,
+            instance_id,
+            _parse_last_operation(row.get("last_operation_json")),
+        ),
         revision=_as_int(row.get("revision")) or 1,
         extra={
             **({"reconcileCircuit": circuit_note} if circuit_note else {}),
@@ -512,19 +524,21 @@ def sync_status(
             Status.PENDING.value,
             Status.QUEUED.value,
         }:
+            _recover_stale_last_operation(workspace, registry, iid)
             continue
         if before == Status.BUILDING.value:
-            # 孤儿 building 回收（BUG-048）：构建进程崩溃后 sync_status 会
-            # 永远跳过 building 状态，实例卡死。先判断是否 stale，是则回写
-            # failed 并清理孤儿 builds 行；未超时则保留 building（观测无法
-            # 判定仍在进行的构建，交给构建流程自己收尾）。
+            # 孤儿 building 回收（BUG-048）：构建进程崩溃后实例可能永久卡在 building。
+            # 先判断是否 stale，是则回写 failed 并清理孤儿 builds 行；未超时则保留
+            # building（观测无法判定仍在进行的构建，交给构建流程自己收尾）。
             # 须在 BUG-119 孤儿行清理之前执行，否则最新 running 行被先收尾后
             # 本函数看不到 running，实例会继续卡在 building。
             if _recover_stale_building(registry, iid):
                 changed[iid] = Status.FAILED.value
                 _recover_orphan_running_builds(registry, iid)
+                _recover_stale_last_operation(workspace, registry, iid)
                 continue
             _recover_orphan_running_builds(registry, iid)
+            _recover_stale_last_operation(workspace, registry, iid)
             # BUG-166：无活跃构建时允许 observe——关机打断的 host_static 可能
             # 站点已可探活，或应回写 gateway_down/stopped 以便 reconcile 自愈。
             if not has_active_build(registry, iid):
@@ -537,6 +551,8 @@ def sync_status(
             continue
         # BUG-119：非 building 实例也要回收被后续成功记录遮蔽的超时 running 行。
         _recover_orphan_running_builds(registry, iid)
+        # BUG-1669：回收已中断进程的在途 lastOperation（如被杀掉的 restart），避免持久卡死。
+        _recover_stale_last_operation(workspace, registry, iid)
         try:
             observed = observe_status(workspace, config, registry, iid)
         except Exception:  # noqa: BLE001 — 单实例观测失败不影响其它
@@ -1146,6 +1162,135 @@ def _parse_last_operation(raw: Any) -> dict[str, Any] | None:
     except (TypeError, ValueError, json.JSONDecodeError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def _is_instance_lock_held(workspace: Workspace, instance_id: str) -> bool:
+    """非阻塞探测 ``lifecycle-<id>.lock`` 是否正被活跃操作持有（BUG-1669）。
+
+    仅探测已有锁文件、绝不新建锁文件，保持状态查询零写入副作用。
+    """
+    from local_webpage_access.file_lock import release_exclusive, try_acquire_exclusive
+
+    lock_path = workspace.run / f"lifecycle-{instance_id}.lock"
+    if not lock_path.is_file():
+        return False
+    fd: int | None = None
+    acquired = False
+    try:
+        fd = os.open(str(lock_path), os.O_RDWR)
+        try_acquire_exclusive(fd)
+        acquired = True
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return True
+    finally:
+        if acquired and fd is not None:
+            release_exclusive(fd)
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _detect_interrupted_operation_reason(
+    workspace: Workspace,
+    registry: Registry,
+    instance_id: str,
+    op: dict[str, Any],
+) -> str | None:
+    """判断一条无 finishedAt 的在途 lastOperation 是否已因进程中断变成孤儿（BUG-1669）。"""
+    if op.get("finishedAt") or op.get("status") not in ("running", "building", "queued"):
+        return None
+
+    from local_webpage_access.lifecycle import _pid_alive
+
+    pid = op.get("pid")
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+        if not _pid_alive(pid):
+            return f"操作进程（PID {pid}）已中断，状态已自动释放"
+
+    source = str(op.get("source") or "")
+    if source == "restart":
+        # restart_instance 全程持有 instance_lock；锁未被任何进程持有说明已中断。
+        if not _is_instance_lock_held(workspace, instance_id):
+            return "重启进程已中断（实例锁已释放），状态已自动释放"
+    elif source == "host_static":
+        started_at = op.get("startedAt")
+        if (
+            started_at
+            and not _is_instance_lock_held(workspace, instance_id)
+            and _age_seconds(str(started_at)) > _STALE_BUILDING_NO_BUILD_SECONDS
+        ):
+            return "静态部署进程疑似中断，状态已自动释放"
+    elif source == "host_container" and op.get("status") == "building":
+        build_id = op.get("buildId")
+        if isinstance(build_id, int) and not isinstance(build_id, bool):
+            for build in registry.list_builds(instance_id, limit=5):
+                if build.get("id") == build_id:
+                    if build.get("status") in ("success", "failed", "cancelled"):
+                        return "构建已结束但操作记录未收尾，状态已自动释放"
+                    break
+        started_at = op.get("startedAt")
+        if (
+            started_at
+            and not has_active_build(registry, instance_id)
+            and _age_seconds(str(started_at)) > _STALE_BUILDING_NO_BUILD_SECONDS
+        ):
+            return "容器构建进程疑似中断，状态已自动释放"
+    elif source == "build_queue" and op.get("status") == "queued":
+        started_at = op.get("startedAt")
+        if pid is None and started_at and _age_seconds(str(started_at)) > _STALE_BUILDING_SECONDS:
+            return "排队构建进程疑似中断，状态已自动释放"
+
+    return None
+
+
+def _reconcile_in_flight_operation(
+    workspace: Workspace,
+    registry: Registry,
+    instance_id: str,
+    op: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """只读归一孤儿在途操作，避免崩溃后的无 finishedAt 记录永久禁用管理页按钮（BUG-1669）。"""
+    if not op:
+        return op
+    reason = _detect_interrupted_operation_reason(workspace, registry, instance_id, op)
+    if reason is None:
+        return op
+    recovered = dict(op)
+    recovered.pop("pid", None)
+    recovered["status"] = "failed"
+    recovered["finishedAt"] = str(op.get("startedAt") or now_iso())
+    recovered["error"] = reason
+    return recovered
+
+
+def _recover_stale_last_operation(
+    workspace: Workspace, registry: Registry, instance_id: str
+) -> bool:
+    """在 sync_status 写路径持久化清理孤儿在途 lastOperation（BUG-1669）。"""
+    row = registry.get_instance(instance_id)
+    if not row:
+        return False
+    op = _parse_last_operation(row.get("last_operation_json"))
+    if not op:
+        return False
+    reason = _detect_interrupted_operation_reason(workspace, registry, instance_id, op)
+    if reason is None:
+        return False
+    recovered = dict(op)
+    recovered.pop("pid", None)
+    recovered["status"] = "failed"
+    recovered["finishedAt"] = now_iso()
+    recovered["error"] = reason
+    try:
+        registry.update_last_operation(instance_id, recovered)
+        registry.add_event(instance_id, "operation_recover", reason)
+        log.warning("实例 %s 回收孤儿在途操作：%s", instance_id, reason)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
 
 
 __all__ = [

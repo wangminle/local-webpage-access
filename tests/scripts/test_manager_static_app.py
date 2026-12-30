@@ -137,8 +137,11 @@ def test_instance_table_matches_v069_layout_except_two_line_name_clamp() -> None
     assert any(
         line.startswith("min-width: 200px") for line in name_cell_declarations
     )
-    # ADJ-050 → ADJ-064：更新时间 (UTC+8) 折到第二行，省出的宽度让渡给操作列（300→360px）
+    # ADJ-050 → ADJ-070：移除端口列后，操作列扩至 420px，访问地址列扩至 340px 且单行不折断复制图标
+    url_entry_rule = _css_rule(css, ".url-line-entry")
     assert "min-width: 420px" in ops_column_rule
+    assert "min-width: 340px" in _css_rule(css, ".cell-url, table.instances th.th-address")
+    assert "flex-wrap: nowrap" in url_entry_rule
     assert "width: 240px" not in ops_column_rule
     assert "display: -webkit-box" in name_button_rule
     assert "max-width: 100%" in name_button_rule
@@ -3298,6 +3301,233 @@ async function main() {{
   assert.equal(s.needToken, false);
   assert.equal(s._pendingTokenResume, null);
   assert.equal(s.visibilityDialog, null);
+}}
+main().catch(e => {{ console.error(e); process.exitCode = 1; }});
+""")
+
+
+def test_submit_path_alias_auto_triggers_rebuild_when_recommended() -> None:
+    """开启别名跟随的实例修改路径别名后（rebuildRecommended=true），管理页应自动触发重建避免白屏。"""
+    _run(f"""
+const assert = require("node:assert");
+const context = {{ window: {{ __LWA_TEST_HOOKS__: {{}} }}, console, URL }};
+vm.runInNewContext(fs.readFileSync({str(HELPERS_JS)!r}, "utf8"), context);
+vm.runInNewContext(fs.readFileSync({str(APP_JS)!r}, "utf8"), context);
+async function main() {{
+  const calls = [];
+  const toasts = [];
+  let root;
+  context.window.LWA.createManagerApp({{ createApp: r => {{ root = r; return {{}}; }} }}, {{
+    document: null,
+    fetch: (url, opts) => {{
+      calls.push({{ url, method: (opts && opts.method) || "GET", body: opts && opts.body }});
+      if (url.includes("/path-alias")) {{
+        const parsed = JSON.parse(opts.body);
+        const rec = parsed.alias !== "plain-static";
+        return Promise.resolve({{
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({{
+            alias: parsed.alias,
+            aliasEntryEnabled: true,
+            rebuildRecommended: rec,
+            instance: {{ id: "m5", runtime: "docker-compose", revision: 47,
+              status: parsed.alias === "stopped" ? "stopped" : "running",
+              desiredState: parsed.alias === null ? "stopped" : "running" }},
+          }}),
+        }});
+      }}
+      if (url.includes("/rebuild")) {{
+        return Promise.resolve({{ ok: true, status: 200, json: () => Promise.resolve({{ ok: true }}) }});
+      }}
+      return Promise.resolve({{ ok: true, status: 200, json: () => Promise.resolve({{}}) }});
+    }},
+    now: () => 1000,
+  }});
+  const s = root.data();
+  Object.assign(s, root.methods);
+  s.toast = (msg, kind) => toasts.push({{ msg, kind }});
+  s.refresh = () => {{}};
+
+  // 场景 1：rebuildRecommended=true → 自动携带最新 revision 触发 POST /rebuild
+  s.pathAlias = {{ open: true, instanceId: "m5", value: "translation-workbench", skipCompatCheck: true, error: "" }};
+  s.savePathAlias();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(s.pathAlias.open, false);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].method, "PATCH");
+  assert.equal(calls[1].method, "POST");
+  assert.equal(calls[1].url, "/api/instances/m5/rebuild?expectedRevision=47");
+  assert.ok(toasts.some(t => t.msg.includes("自动重建")), JSON.stringify(toasts));
+  assert.ok(toasts.some(t => t.msg.includes("重建完成")), JSON.stringify(toasts));
+
+  // 已停止或期望停止时，改名、清空都不得通过重建启动实例。
+  for (const alias of ["stopped", null]) {{
+    calls.length = 0;
+    s.submitPathAlias(alias);
+    await new Promise(r => setTimeout(r, 20));
+    assert.deepEqual(calls.map(c => c.method), ["PATCH"]);
+    assert.ok(toasts.at(-1).msg.includes("手动重建"));
+  }}
+
+  // 场景 2：rebuildRecommended=false → 不触发重建
+  calls.length = 0;
+  s.pathAlias = {{ open: true, instanceId: "m5", value: "plain-static", skipCompatCheck: false, error: "" }};
+  s.savePathAlias();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, "PATCH");
+}}
+main().catch(e => {{ console.error(e); process.exitCode = 1; }});
+""")
+
+
+def test_pending_row_blocks_duplicate_and_clears_on_success_or_failure() -> None:
+    _run(f"""
+const assert = require("node:assert");
+const context = {{window: {{__LWA_TEST_HOOKS__: {{}}}}, console, URL}};
+vm.runInNewContext({_load_helpers_body()}, context);
+vm.runInNewContext({_load_app_body()}, context);
+const L = context.window.LWA;
+""" + """
+async function main() {
+  let root, complete, poll, writes=0, reads=0;
+  const row = {id:"demo",status:"running",runtime:"shared-static",sourceKind:"folder"};
+  L.createManagerApp({createApp: r => {root=r;return {};}}, {
+    document:null,
+    setInterval:(fn,ms)=>{assert.equal(ms,1500);poll=fn;return 42;},
+    clearInterval:()=>{poll=null;},
+    fetch:(url, opts)=>{
+      if(opts.method==="POST"){writes++;return new Promise(resolve=>{complete=resolve;});}
+      reads++;return Promise.resolve({ok:true,status:200,json:async()=>({instances:[row]})});
+    }
+  });
+  const state=Object.assign(root.data(),root.methods,{instances:[row],toast(){},refresh(){}});
+  for(const op of ["restart","rebuild","stop","start","update-from-dir","update-from-git"]){
+    const run=()=>op==="update-from-dir"?state.doUpdateFromDir("demo"):
+      op==="update-from-git"?state.doUpdateFromGit("demo"):state.doOperation("demo",op);
+    const before=writes, running=run();
+    run();
+    assert.equal(writes,before+1);
+    assert.equal(state.pendingOperations.demo,op);
+    const html=L.rowHtml({...row,pendingOperation:op},{},"lan",null);
+    assert.match(html,/中…/);
+    assert.match(html,/data-op="rebuild"[^>]+disabled/);
+    poll();
+    complete({ok:op!=="stop",status:op==="stop"?500:200,json:async()=>({})});
+    await running;
+    assert.equal(state.pendingOperations.demo,undefined);
+    assert.equal(poll,null);
+  }
+  assert.ok(reads);
+  for(const status of ["building","running"]) {
+    const html=L.rowHtml({...row,lastOperation:{kind:"rebuild",status}},{},"lan",null);
+    assert.match(html,/重建中…/);
+    assert.match(html,/data-op="restart"[^>]+disabled/);
+    if(status==="building") {
+      assert.match(html,/data-op="cancel-build"/);
+    } else {
+      assert.doesNotMatch(html,/data-op="cancel-build"/);
+    }
+  }
+  const lost=L.rowHtml({...row,sourceDirAvailable:false},{},"lan",null);
+  assert.match(lost,/data-op="update-from-dir"[^>]+disabled/);
+  assert.match(lost,/源目录失联/);
+  assert.doesNotMatch(lost,/data-op="rebuild"[^>]+disabled/);
+}
+main().catch(e=>{console.error(e);process.exitCode=1;});
+""")
+
+
+def test_bug1671_submit_path_alias_serializes_with_pending_ops_and_never_misreports_rebuild() -> None:
+    """BUG-1671：保存别名须与行级操作串行化；在途阻塞时不得静默吞重建或误报正在重建。"""
+    _run(f"""
+const assert = require("node:assert");
+const context = {{ window: {{ __LWA_TEST_HOOKS__: {{}} }}, console, URL }};
+vm.runInNewContext(fs.readFileSync({str(HELPERS_JS)!r}, "utf8"), context);
+vm.runInNewContext(fs.readFileSync({str(APP_JS)!r}, "utf8"), context);
+async function main() {{
+  const calls = [];
+  const toasts = [];
+  let root, releasePatch, raceHook = null;
+  context.window.LWA.createManagerApp({{ createApp: r => {{ root = r; return {{}}; }} }}, {{
+    document: null,
+    fetch: (url, opts) => {{
+      calls.push({{ url, method: (opts && opts.method) || "GET" }});
+      if (url.includes("/path-alias")) {{
+        return new Promise(resolve => {{
+          releasePatch = () => {{
+            resolve({{
+              ok: true,
+              status: 200,
+              json: () => {{
+                if (raceHook) raceHook();
+                return Promise.resolve({{
+                  alias: "new-slug",
+                  aliasEntryEnabled: true,
+                  rebuildRecommended: true,
+                  instance: {{ id: "m5", runtime: "docker-compose", revision: 9, status: "running", desiredState: "running" }},
+                }});
+              }},
+            }});
+          }};
+        }});
+      }}
+      return Promise.resolve({{ ok: true, status: 200, json: () => Promise.resolve({{ ok: true }}) }});
+    }},
+  }});
+  const s = root.data();
+  Object.assign(s, root.methods);
+  s.toast = (msg, kind) => toasts.push({{ msg, kind }});
+  s.refresh = () => {{}};
+
+  // 1) 已有本地在途操作：禁止发 PATCH，保留弹窗报错，绝不误报正在自动重建
+  s.pendingOperations.m5 = "restart";
+  s.pathAlias = {{ open: true, instanceId: "m5", value: "new-slug", skipCompatCheck: false, error: "" }};
+  s.savePathAlias();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(calls.length, 0);
+  assert.equal(s.pathAlias.open, true);
+  assert.match(s.pathAlias.error, /正在进行/);
+  assert.equal(toasts.length, 0);
+  delete s.pendingOperations.m5;
+
+  // 2) 后端回报在途操作（跨标签页/刷新后）：同样禁止发 PATCH
+  s.instances = [{{ id: "m5", status: "running", lastOperation: {{ kind: "rebuild", status: "building" }} }}];
+  s.pathAlias = {{ open: true, instanceId: "m5", value: "new-slug", skipCompatCheck: false, error: "" }};
+  s.savePathAlias();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(calls.length, 0);
+  assert.match(s.pathAlias.error, /正在进行/);
+  s.instances = [{{ id: "m5", status: "running" }}];
+
+  // 3) PATCH 在途期间占住 pendingOperations["m5"]="path-alias"，阻止并发 restart/重复提交
+  s.pathAlias = {{ open: true, instanceId: "m5", value: "new-slug", skipCompatCheck: false, error: "" }};
+  const p = s.submitPathAlias("new-slug");
+  assert.equal(s.pendingOperations.m5, "path-alias");
+  s.doOperation("m5", "restart");
+  assert.equal(calls.length, 1); // 只有 PATCH，restart 被挡住
+  releasePatch();
+  await p;
+  await new Promise(r => setTimeout(r, 20));
+  assert.deepEqual(calls.map(c => c.method), ["PATCH", "POST"]);
+  assert.equal(s.pendingOperations.m5, undefined);
+
+  // 4) 若 PATCH 返回后、触发重建前瞬间被其他操作抢占：发 warn 提示手动重建，绝不误报「正在按新别名自动重建」
+  calls.length = 0;
+  toasts.length = 0;
+  s.pathAlias = {{ open: true, instanceId: "m5", value: "new-slug", skipCompatCheck: false, error: "" }};
+  const origRefresh = s.refresh;
+  const p2 = s.submitPathAlias("new-slug");
+  // 模拟 PATCH finally 清掉 path-alias 后、then 触发 rebuild 前另一操作抢占
+  raceHook = () => {{ Promise.resolve().then(() => {{ s.pendingOperations.m5 = "restart"; }}); }};
+  releasePatch();
+  await p2;
+  await new Promise(r => setTimeout(r, 20));
+  assert.deepEqual(calls.map(c => c.method), ["PATCH"]);
+  assert.ok(!toasts.some(t => t.msg.includes("正在按新别名自动重建")), JSON.stringify(toasts));
+  assert.ok(toasts.some(t => t.kind === "warn" && t.msg.includes("未能自动重建")), JSON.stringify(toasts));
+  s.refresh = origRefresh;
 }}
 main().catch(e => {{ console.error(e); process.exitCode = 1; }});
 """)

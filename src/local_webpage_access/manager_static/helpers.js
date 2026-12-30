@@ -143,10 +143,15 @@
   // S2-02 / BUG-750 / #57-2（D4）：操作态与实例态分离。构建/排队失败不再
   // 把仍在服务的实例标成 failed——实例徽标仍是观测状态（如「运行中」），
   // 操作结果以本徽标叠加展示（如「运行中 · 最近一次重建失败」）。
-  var OP_KIND_LABELS = { build: "构建", rebuild: "重建", deploy: "部署" };
+  var OP_KIND_LABELS = {
+    build: "构建", rebuild: "重建", deploy: "部署", start: "启动", stop: "停止",
+    restart: "重启", recover: "恢复", "path-alias": "修改别名",
+    "update-from-dir": "更新", "update-from-git": "更新"
+  };
   var OP_STATUS_LABELS = {
     queued: "排队中",
     building: "进行中",
+    running: "进行中",
     succeeded: "成功",
     failed: "失败",
     cancelled: "已取消",
@@ -162,7 +167,20 @@
     return text;
   };
 
+  LWA.activeOperation = function (instance) {
+    if (!instance) return null;
+    if (instance.pendingOperation) return {kind: instance.pendingOperation, status: "running"};
+    var op = instance.lastOperation;
+    return op && !op.finishedAt && ["building", "running", "queued"].indexOf(op.status) >= 0 ? op : null;
+  };
+
   LWA.operationChipHtml = function (instance) {
+    var active = LWA.activeOperation(instance);
+    if (active) {
+      var action = OP_KIND_LABELS[active.kind] || "操作";
+      var progress = active.status === "queued" ? action + "排队中" : action + "中…";
+      return ' <span class="badge badge-op-active" role="status">' + LWA.esc(progress) + "</span>";
+    }
     var op = instance && instance.lastOperation;
     if (!op || (op.status !== "failed" && op.status !== "cancelled")) {
       return "";
@@ -1071,7 +1089,8 @@
   LWA.opsHtml = function (i) {
     var id = LWA.esc(i.id);
     var isRunning = i.status === "running";
-    var inProgress =
+    var operationBusy = !!LWA.activeOperation(i);
+    var inProgress = operationBusy ||
       i.status === "building" ||
       i.status === "cancelling" ||
       i.status === "queued" ||
@@ -1084,8 +1103,14 @@
       i.status === "removing";
     var supportsAlias =
       i.runtime === "shared-static" || i.runtime === "docker-compose";
+    var liveOp = i.lastOperation;
+    var liveBuildInFlight = !!(
+      liveOp &&
+      !liveOp.finishedAt &&
+      (liveOp.status === "building" || liveOp.status === "queued")
+    );
     var canCancelBuild =
-      i.status === "building" || i.status === "queued";
+      i.status === "building" || i.status === "queued" || liveBuildInFlight;
     var html = "";
     html += LWA.opBtn(id, "logs", "日志", false);
     html += LWA.opBtn(
@@ -1121,22 +1146,23 @@
     // BUG-445：pending 不算更新忙态——允许修好源码后从源更新自愈；
     // 启动仍由上方 inProgress 禁用。
     if (i.sourceKind === "folder") {
-      var updateBusy =
+      var updateBusy = operationBusy ||
         i.status === "building" ||
         i.status === "cancelling" ||
         i.status === "queued";
       html += LWA.opBtn(
         id,
         "update-from-dir",
-        "从源更新",
-        updateBusy,
+        i.sourceDirAvailable === false ? "源目录失联" : "从源更新",
+        updateBusy || i.sourceDirAvailable === false,
+        i.sourceDirAvailable === false ? "源目录不可用，查看实例详情重新关联。仍可用现有快照重建。" :
         updateBusy ? "实例正在构建/流转，暂时不能更新" : "从关联文件夹源同步更新"
       );
     }
     // IMP-065：git 源实例显示「从源更新」（走 update-from-git API；
     // 与 folder 分流，folder 实例不会打到 git 端点）
     if (i.sourceKind === "git") {
-      var gitUpdateBusy =
+      var gitUpdateBusy = operationBusy ||
         i.status === "building" ||
         i.status === "cancelling" ||
         i.status === "queued";

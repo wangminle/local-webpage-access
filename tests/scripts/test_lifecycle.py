@@ -668,6 +668,8 @@ def test_restart_frontend_success_switches_after_build(
     monkeypatch.setattr(hosting, "run_command", fake_run)
 
     manifest = restart_instance(workspace, config, registry, "spa")
+    assert manifest.lastOperation["kind"] == "restart"
+    assert manifest.lastOperation["status"] == "succeeded"
     assert manifest.status == Status.RUNNING
     assert (workspace.app_public("spa") / "index.html").read_text(encoding="utf-8") == "<h1>new</h1>"
 

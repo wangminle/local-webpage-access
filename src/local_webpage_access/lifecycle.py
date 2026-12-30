@@ -2315,9 +2315,33 @@ def restart_instance(
 
     with instance_lock(workspace, instance_id):
         _ensure_revision_locked(registry, instance_id, expected_revision)
-        return _restart_instance_locked(
-            workspace, config, registry, instance_id, ignore_alias_guard=ignore_alias_guard
-        )
+        prior_operation = _load(workspace, instance_id).lastOperation
+        operation = {
+            "kind": "restart", "status": "running", "startedAt": now_iso(), "source": "restart"
+        }
+        registry.update_last_operation(instance_id, {**operation, "pid": os.getpid()})
+        try:
+            result = _restart_instance_locked(
+                workspace, config, registry, instance_id, ignore_alias_guard=ignore_alias_guard
+            )
+        except Exception as exc:
+            failed = {
+                **operation, "status": "failed", "finishedAt": now_iso(), "error": str(exc)[:500]
+            }
+            # 内部部署失败可能已有更完整的回滚信息，保留它且不覆盖实例状态。
+            with contextlib.suppress(Exception):
+                current = _load(workspace, instance_id)
+                previous = current.lastOperation or {}
+                if previous != prior_operation and previous.get("status") in ("failed", "cancelled"):
+                    failed = {**previous, "requestedAction": "restart"}
+                current.lastOperation = failed
+                current.save(workspace.app_manifest_path(instance_id))
+            registry.update_last_operation(instance_id, failed)
+            raise
+        result.lastOperation = {**operation, "status": "succeeded", "finishedAt": now_iso()}
+        result.save(workspace.app_manifest_path(instance_id))
+        registry.update_last_operation(instance_id, result.lastOperation)
+        return result
 
 
 def _restart_instance_locked(
@@ -3430,7 +3454,44 @@ def _sync_alias_port(
         return False
     alias = _current_alias(manifest)
     host_port, _ = _resolve_host_port(manifest)
-    if not alias or host_port is None:
+    if host_port is None:
+        return False
+
+    from local_webpage_access.visibility_runtime import uses_visibility_model
+
+    if uses_visibility_model(config):
+        # BUG-1667/1668：新模型下静态站点若因并发窗口丢路由也在此核实补齐；
+        # 容器别名按实际路由判断端口变化；reload_all 失败与旧模型一致仅记 WARN，
+        # 不向上抛出污染已成功的 restart/start/rebuild 操作态。
+        from local_webpage_access.visibility_routes import load_route_manifest
+
+        plan = load_route_manifest(workspace)
+        proxies = [
+            r for r in plan.routes if r.instance_id == instance_id and r.serve == "proxy"
+        ] if plan is not None else []
+        if manifest.runtime.value == "shared-static":
+            has_local = gateway.has_static_route(instance_id, host_port)
+            alias_synced = not alias or not proxies or (
+                any(alias in r.aliases for r in proxies)
+                and all(r.upstream_port == host_port for r in proxies)
+            )
+            if has_local and alias_synced:
+                return False
+        else:
+            if not alias:
+                return False
+            if proxies and any(alias in r.aliases for r in proxies) and all(
+                r.upstream_port == host_port for r in proxies
+            ):
+                return False
+        try:
+            gateway.reload_all()
+            return True
+        except Exception as exc:  # noqa: BLE001 — 别名/路由同步失败不阻断主流程
+            log.warning("同步实例 %s 统一路由失败：%s", instance_id, exc)
+            return False
+
+    if not alias:
         return False
 
     conf_path = workspace.app_alias_config(instance_id)

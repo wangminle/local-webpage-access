@@ -3882,6 +3882,10 @@ def _manifest_compare_view(data: Any) -> Any:
         if isinstance(block, dict):
             block = dict(block)
             block.pop("hostPort", None)
+            if section == "container":
+                # BUG-1655：迁移阶段 --force-recreate 与后续 start/restart 都会更换
+                # 运行期 containerId，不视为迁移后配置/镜像变更（imageId 仍参与比对）。
+                block.pop("containerId", None)
             if section == "network":
                 for volatile_key in _NETWORK_VOLATILE_KEYS:
                     block.pop(volatile_key, None)
@@ -4043,13 +4047,21 @@ def _restore_config_port_fields_from_snapshot(
     if merged == snap_data:
         _copy_atomic_bytes(snap_cfg_path, live_cfg_path)
         return
+    # BUG-1657：回滚局部还原后的配置必须先通过 Config.from_dict 校验；
+    # 校验失败直接中止，绝不把 LWA 无法加载的冲突 local-web.yml 写回磁盘。
     try:
         Config.from_dict(dict(merged))
-    except Exception:  # noqa: BLE001 — 无法通过校验时仍尝试按现场数据保守回写
-        pass
+    except Exception as exc:  # noqa: BLE001
+        raise PortMigrationError(
+            f"回滚局部还原后的配置未通过校验：{exc}",
+            code="config_invalid",
+            stage="rollback",
+        ) from exc
     try:
         _rewrite_config_values(live_cfg_path, updates)
-    except Exception:  # noqa: BLE001 — 局部改写失败也不能用整份快照覆盖迁移后的非端口配置
+    except PortMigrationError:
+        raise
+    except Exception:  # noqa: BLE001 — 仅格式局部改写失败时用已校验的 merged 回写，不覆盖非端口配置
         from local_webpage_access.atomic_io import atomic_write_text
 
         atomic_write_text(
@@ -4133,7 +4145,12 @@ def _restore_snapshot_files(
 ) -> None:
     root = Path(getattr(workspace, "root", workspace))
     files = manifest.get("files") if isinstance(manifest.get("files"), dict) else {}
-    for rel, snap_rel in files.items():
+    # 先校验并还原 local-web.yml：若存在端口冲突（BUG-1657）在改动其他文件前即中止。
+    ordered_items = sorted(
+        files.items(),
+        key=lambda item: (0 if str(item[0]).replace("\\", "/") == "local-web.yml" else 1, str(item[0])),
+    )
+    for rel, snap_rel in ordered_items:
         rel_norm = str(rel).replace("\\", "/")
         src = snap_dir / str(snap_rel)
         dst = root / str(rel)
@@ -5110,6 +5127,7 @@ def apply_port_migration(
                 journal["result"] = result
                 journal["status"] = "completed"
                 journal["stage"] = "committed"
+                journal["preserveTightenedOnRollback"] = True
                 _write_journal(workspace, journal)
                 return result
             return dict(journal.get("result") or {"status": "completed"})
@@ -5188,7 +5206,16 @@ def rollback_port_migration(
         # 在改写日志状态或释放保留前，先校验快照归属/摘要及是否存在迁移外新增写入。
         snap_dir, _snap_manifest = _validate_snapshot_for_journal(workspace, journal)
         _check_no_post_migration_instances(workspace, snap_dir, _snap_manifest)
-        was_completed = str(journal.get("status") or "") == "completed"
+        # BUG-1656：已完成迁移首次回滚失败后 journal["status"] 会变为 rollback_failed；
+        # 持久化 preserveTightenedOnRollback（并兼容已提交的 stage=="committed"），
+        # 确保重试回滚时始终保持 managerHost 收紧，不放宽回 0.0.0.0。
+        was_completed = bool(
+            journal.get("preserveTightenedOnRollback")
+            or str(journal.get("status") or "") == "completed"
+            or str(journal.get("stage") or "") == "committed"
+        )
+        if was_completed:
+            journal["preserveTightenedOnRollback"] = True
         journal["status"] = "rolling_back"
         _write_journal(workspace, journal)
         try:

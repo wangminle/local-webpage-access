@@ -2108,6 +2108,7 @@ def _instance_snapshot_from_materials(
     host_port_status = str(host_port_evidence.get("status") or "unknown")
 
     possibly_public = False
+    alias_only = False
     status = "unknown"
     reason = ""
     if public_grant is None:
@@ -2164,7 +2165,26 @@ def _instance_snapshot_from_materials(
         if not history:
             # W08：没有公网历史时也不能在应用/运行配置/监听核验异常时
             # 断言“未公开”；这些异常优先返回未知并保留风险标记。
-            if apply_uncertain:
+            # 纯别名墓碑没有可监听的端口。只有完整证据证明没有公网历史、
+            # 绑定和在途操作时才排除，不能掩盖撤回失败或证据读取错误。
+            alias_only = (
+                identity_state == "deleted"
+                and not host_port and not owner_routes and not unauthorized_routes
+                and not residual_bindings and not materials["reusedEndpoints"]
+                and not materials.get("pendingPublicGrant")
+                and not unfinished and not operations_unavailable and not reservations_unavailable
+                and not apply_uncertain and not private_scopes and not http_share_scopes
+                and bool(materials["reservations"])
+                and all(
+                    r.get("purpose") == "alias" and not r.get("listen_host")
+                    and r.get("port") == 0 and r.get("alias")
+                    for r in materials["reservations"]
+                )
+            )
+            if alias_only:
+                status = "not_published"
+                reason = "实例已删除，仅保留别名，无公网授权或监听记录"
+            elif apply_uncertain:
                 status = "unknown"
                 reason = "上次网关应用/回滚/撤回结果未知，不能确认公网未公开"
                 possibly_public = True
@@ -2764,6 +2784,7 @@ def _instance_snapshot_from_materials(
         ],
         "unfinishedOperations": [op.get("operation_id") for op in unfinished],
         "possiblyPublic": possibly_public,
+        "deletedAliasOnly": alias_only,
         "publicListening": status == "effective",
         "httpShareStatus": http_share_status,
         "httpShare": {
@@ -4334,6 +4355,7 @@ def visibility_doctor_checks(
                     for entry in (snapshot.get("instances") or {}).values()
                     if isinstance(entry, dict) and entry.get("instanceIdentity")
                 }
+                deleted_aliases = 0
                 abnormal_reservations: list[dict[str, Any]] = []
                 for reservation in reservations:
                     if not isinstance(reservation, dict):
@@ -4341,6 +4363,12 @@ def visibility_doctor_checks(
                     purpose = str(reservation.get("purpose") or "")
                     ident = str(reservation.get("instanceIdentity") or "")
                     entry = instances_by_identity.get(ident) if ident else None
+                    if (
+                        entry and entry.get("deletedAliasOnly") and not entry.get("possiblyPublic")
+                        and purpose == "alias" and reservation.get("port") == 0
+                    ):
+                        deleted_aliases += 1
+                        continue
                     healthy = bool(
                         entry
                         and entry.get("managed")
@@ -4372,6 +4400,11 @@ def visibility_doctor_checks(
                         "warn",
                         f"{len(reservations)} 条资源保留，其中 {len(abnormal_reservations)} 条"
                         f"孤儿/撤回未完成/异常保留：{ports}",
+                    )
+                elif deleted_aliases:
+                    add(
+                        "reservations", "ok",
+                        f"{len(reservations)} 条资源保留，其中 {deleted_aliases} 条仅保留已删实例别名（不占端口）",
                     )
                 else:
                     add("reservations", "ok", f"{len(reservations)} 条资源保留均对应有效授权")

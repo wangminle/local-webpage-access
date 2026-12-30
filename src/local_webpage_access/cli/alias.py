@@ -21,10 +21,10 @@ def alias_set(
     skip_compat_check: bool = typer.Option(
         False,
         "--skip-compat-check",
-        help="跳过别名入口活验证（仍会记录审计事件）",
+        help="跳过入口 HTML 静态资源守卫与别名入口活验证（仍会记录审计事件）",
     ),
 ) -> None:
-    """为静态实例设置路径别名。"""
+    """为静态或容器实例设置路径别名。"""
     from local_webpage_access.path_alias import set_instance_path_alias
 
     try:
@@ -43,7 +43,7 @@ def alias_set(
             typer.echo(f"  入口：{result.route_url}")
         if result.compat_check_skipped:
             typer.secho(
-                "  提示：已跳过别名活验证（--skip-compat-check）",
+                "  提示：已跳过入口 HTML 守卫与别名活验证（--skip-compat-check）",
                 fg=typer.colors.YELLOW,
             )
         elif result.live_verified:
@@ -55,9 +55,15 @@ def alias_set(
                 f"（导航/图标类，不影响页面渲染，已放行）",
                 fg=typer.colors.YELLOW,
             )
+        if result.rebuild_recommended:
+            typer.secho(
+                f"  提示：该实例已开启别名跟随（buildBaseFromAlias），请执行 "
+                f"`lwa rebuild {instance_id}` 按新别名 /{slug}/ 重新构建前端产物，避免白屏。",
+                fg=typer.colors.YELLOW,
+            )
         # IMP-023 / IMP-055：设别名时已对入口 HTML 绝对路径资源硬拦截。
-        # html_verified=False 表示探不到入口（实例未监听 / HTML 拉不到），守卫跳过。
-        if not result.html_verified:
+        # 仅在未显式跳过且探不到入口（实例未监听 / HTML 拉不到）时提示。
+        if not result.html_verified and not result.compat_check_skipped:
             typer.secho(
                 f"  提示：未验证入口 HTML（实例可能未监听或 HTML 拉不到），守卫已跳过。"
                 f"若 SPA 使用绝对 base（/assets/…），别名下仍会白屏。"
@@ -74,7 +80,7 @@ def alias_set(
 def alias_clear(
     instance_id: str = typer.Argument(..., help="实例 ID"),
 ) -> None:
-    """清除静态实例的路径别名。"""
+    """清除静态或容器实例的路径别名。"""
     from local_webpage_access.path_alias import set_instance_path_alias
 
     try:
@@ -87,6 +93,12 @@ def alias_clear(
             typer.echo(f"实例 {instance_id} 本无路径别名")
             return
         typer.secho(f"已清除实例 {instance_id} 的路径别名", fg=typer.colors.GREEN)
+        if result.rebuild_recommended:
+            typer.secho(
+                f"  提示：该实例已开启别名跟随（buildBaseFromAlias），清除别名后请执行 "
+                f"`lwa rebuild {instance_id}` 按根路径重新构建前端产物。",
+                fg=typer.colors.YELLOW,
+            )
     except LwaError as exc:
         log.error(str(exc), extra=exc.context)
         typer.secho(str(exc), fg=typer.colors.RED, err=True)

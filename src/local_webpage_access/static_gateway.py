@@ -1275,6 +1275,26 @@ class StaticGateway:
                 assert_builtin_preview_allowed(self.config, alias=alias)
             except ValueError as exc:
                 raise GatewayError(str(exc), instance_id=instance_id) from exc
+        from local_webpage_access.visibility_runtime import uses_visibility_model
+
+        if backend == "caddy" and uses_visibility_model(self.config):
+            # 首次启动时 manifest 尚未提交新端口。只向本次核实提交候选值，
+            # 不生成旧模型片段，也不在失败后用未核实的配置覆盖适配器回滚。
+            try:
+                self._sync_visibility_routes({
+                    instance_id: {
+                        "listenHost": "127.0.0.1",
+                        "listenPort": int(host_port),
+                        "root": str(root),
+                        "spa_fallback": spa_fallback,
+                        "precompressed": precompressed,
+                    }
+                })
+            except Exception:
+                if stopped_builtin and prev_port and prev_root:
+                    self._start_builtin(instance_id, prev_port, prev_root)
+                raise
+            return
         try:
             self.generate_site_config(
                 instance_id,
@@ -1418,15 +1438,34 @@ class StaticGateway:
         self._clear_stale_static_pid(instance_id)
         log.info("静态站点已禁用：%s", instance_id)
 
+    def has_static_route(self, instance_id: str, port: int | None = None) -> bool:
+        """仅认可已应用清单中指向本实例 public 目录的回环站点。"""
+        from local_webpage_access.visibility_routes import load_route_manifest
+
+        plan = load_route_manifest(self.ws)
+        return plan is not None and any(
+            r.instance_id == instance_id and r.scope == "local" and r.serve == "static"
+            and r.listen_host == "127.0.0.1" and (port is None or r.listen_port == port)
+            and r.root == str(self.ws.app_public(instance_id))
+            for r in plan.routes
+        )
+
     def is_enabled(self, instance_id: str) -> bool:
         """站点是否处于启用状态。
 
         * builtin：per-instance pid（``run/static-<id>.pid``）存活；
-        * Caddy：站点配置文件 ``sites/<id>.conf`` 存在——Caddy 由 master 统一服务，
+        * 统一路由 Caddy：按已应用清单识别本机站点。
+        * 旧模型 Caddy：站点配置文件 ``sites/<id>.conf`` 存在——Caddy 由 master 统一服务，
           无 per-instance 进程/pid，此前仅查 pid 致 Caddy 静态站点恒判未启用
           （BUG-078：在线改路径别名因此被跳过 reload）。
         """
         if self.detect_backend() == "caddy":
+            from local_webpage_access.visibility_runtime import uses_visibility_model
+
+            if uses_visibility_model(self.config):
+                # 首次迁移前可能只有旧片段。已建立清单后不再以旧片段推断运行态。
+                if (self.ws.static_gateway / "visibility-routes.json").is_file():
+                    return self.has_static_route(instance_id)
             return self.site_config_path(instance_id).is_file()
         pid = self._read_pid(instance_id)
         if pid is None:
@@ -1502,6 +1541,12 @@ class StaticGateway:
         import 已删文件的悬空 import（BUG-069）。
         """
         if self.detect_backend() != "caddy":
+            return
+
+        from local_webpage_access.visibility_runtime import uses_visibility_model
+
+        if uses_visibility_model(self.config):
+            self._sync_visibility_routes(self._visibility_site_overrides or None)
             return
 
         # BUG-783：reload 前先确保本工作区已分配独立 admin 端口——后续 _admin_alive /
@@ -1656,11 +1701,7 @@ class StaticGateway:
         from local_webpage_access.visibility_runtime import uses_visibility_model
 
         if uses_visibility_model(self.config):
-            from local_webpage_access.visibility_gateway_adapter import StaticVisibilityGateway
-
-            result = StaticVisibilityGateway(self.ws, self.config).sync_workspace_routes()
-            if not result.get("ok") or result.get("status") != "verified":
-                raise GatewayError(f"可见范围路由同步未通过核实：{result}")
+            self._sync_visibility_routes()
             return
         try:
             ensure_admin_port(self.ws)
@@ -1689,6 +1730,19 @@ class StaticGateway:
                 "主 Caddyfile 已按磁盘实际文件重组，但 reload 暂未成功：%s",
                 stderr.strip(),
             )
+
+    def _sync_visibility_routes(
+        self, overrides: dict[str, dict[str, Any]] | None = None
+    ) -> None:
+        from local_webpage_access.visibility_gateway_adapter import StaticVisibilityGateway
+
+        adapter = StaticVisibilityGateway(self.ws, self.config)
+        result = (
+            adapter.sync_workspace_routes(local_static_overrides=overrides)
+            if overrides else adapter.sync_workspace_routes()
+        )
+        if not result.get("ok") or result.get("status") != "verified":
+            raise GatewayError(f"可见范围路由同步未通过核实：{result}")
 
     def _compile_visibility_plan(self):
         """按当前配置/身份/授权/证据编译确定性路由清单；失败必须显式报错。"""

@@ -239,6 +239,10 @@ def host_static(
     current_dir = workspace.app_current(instance_id)
     public_dir = workspace.app_public(instance_id)
 
+    operation = {
+        "kind": "deploy", "status": "building", "startedAt": now_iso(), "source": "host_static"
+    }
+    registry.update_last_operation(instance_id, {**operation, "pid": os.getpid()})
     registry.update_status(instance_id, Status.BUILDING.value)
     try:
         # S2-08 / issue #59：静态路径也写阶段记录（与容器路径同一记录器）。
@@ -267,6 +271,7 @@ def host_static(
         _record_stage(workspace, registry, instance_id, "gateway_reload_done")
 
         # 5-7. 更新 manifest + registry + 健康检查（WBS-10.05/06/07）
+        manifest.lastOperation = {**operation, "status": "succeeded", "finishedAt": now_iso()}
         manifest.status = Status.RUNNING
         manifest.desiredState = DesiredState.RUNNING
         manifest.lastError = None
@@ -1752,6 +1757,7 @@ def _begin_container_deploy(
                 "buildId": build_id,
                 "startedAt": op_started_at,
                 "source": "host_container",
+                "pid": os.getpid(),
             },
         )
     else:
@@ -2851,13 +2857,19 @@ def _gateway_holds_static_port(
     if backend == "caddy":
         if not gateway._admin_alive():
             return Ownership.FOREIGN
-        site = gateway.site_config_path(instance_id)
-        try:
-            text = site.read_text(encoding="utf-8") if site.is_file() else ""
-        except OSError:
-            return Ownership.FOREIGN
-        if not _site_config_binds_port(text, port):
-            return Ownership.FOREIGN
+        from local_webpage_access.visibility_runtime import uses_visibility_model
+
+        if uses_visibility_model(config):
+            if not gateway.has_static_route(instance_id, port):
+                return Ownership.FOREIGN
+        else:
+            site = gateway.site_config_path(instance_id)
+            try:
+                text = site.read_text(encoding="utf-8") if site.is_file() else ""
+            except OSError:
+                return Ownership.FOREIGN
+            if not _site_config_binds_port(text, port):
+                return Ownership.FOREIGN
         if names is None:
             # lsof 缺失：监听者身份不可见，无法确证——维持放行但标记 UNKNOWN。
             return Ownership.UNKNOWN
@@ -3553,22 +3565,18 @@ def _enable_static(
     # 路由回退，深链接刷新不再 404；纯静态站（无 entry.build）不加，保持
     # 缺失文件 404 语义（回退会把 miss 变成 index.html 200，可能掩盖断链）。
     spa_fallback = bool(manifest.entry.build)
-    try:
-        gateway.enable(
-            instance_id,
-            host_port,
-            public_dir,
-            alias=path_alias,
-            spa_fallback=spa_fallback,
-            precompressed=precompressed,
-        )
-    except Exception:
-        # 网关启用失败：仅释放本轮新分配的端口，避免连续失败耗尽端口池（BUG-016）。
-        # 复用的旧端口是上一轮成功部署的登记，释放会破坏 BUG-045 端口保留语义、
-        # 可致跨实例内容混淆（BUG-182）。gateway.enable 已对其子进程/站点配置回滚。
-        if fresh_port:
-            allocator.release(host_port)
-        raise
+    # BUG-1667：与 stop_instance 对称，先持久化 static/network（enabled=True + hostPort）
+    # 再调用 gateway.enable。避免新模型下 enable 仅靠单次 override 生效后、host_static
+    # 尚未落盘前，其它实例触发工作区级 reload 读回旧 manifest 把刚启用站点的本机路由撤掉。
+    prev_static = existing_static.model_copy(deep=True) if existing_static is not None else None
+    prev_network = manifest.network.model_copy(deep=True) if manifest.network is not None else None
+    prev_app_path = manifest.appPath
+    prev_static_enabled = bool(existing_static.enabled) if existing_static is not None else False
+    manifest_path = workspace.app_manifest_path(instance_id)
+    prev_manifest_text: str | None = None
+    if manifest_path.is_file():
+        with contextlib.suppress(OSError):
+            prev_manifest_text = manifest_path.read_text(encoding="utf-8")
 
     manifest.static = StaticConfig(
         root="public",
@@ -3584,7 +3592,36 @@ def _enable_static(
     _refresh_manifest_workspace_paths(workspace, manifest)
     entry = build_network_entry(config, host_port, path_alias=path_alias, previous=manifest.network)
     manifest.network = merge_network_entry(manifest.network, entry)
+    if prev_manifest_text is not None:
+        manifest.save(manifest_path)
     registry.set_static_enabled(instance_id, True)
+    try:
+        gateway.enable(
+            instance_id,
+            host_port,
+            public_dir,
+            alias=path_alias,
+            spa_fallback=spa_fallback,
+            precompressed=precompressed,
+        )
+    except Exception:
+        # 网关启用失败：先回滚本次预落盘的 manifest/registry 字段，再仅释放本轮新分配
+        # 的端口，避免连续失败耗尽端口池（BUG-016 / BUG-1667）。复用的旧端口是上一轮
+        # 成功部署的登记，释放会破坏 BUG-045 端口保留语义、可致跨实例内容混淆（BUG-182）。
+        manifest.static = prev_static
+        manifest.network = prev_network
+        manifest.appPath = prev_app_path
+        if prev_manifest_text is not None:
+            with contextlib.suppress(OSError):
+                tmp_path = manifest_path.with_suffix(".json.tmp")
+                tmp_path.write_text(prev_manifest_text, encoding="utf-8")
+                os.replace(tmp_path, manifest_path)
+        with contextlib.suppress(Exception):
+            registry.set_static_enabled(instance_id, prev_static_enabled)
+        if fresh_port:
+            allocator.release(host_port)
+        raise
+
     return manifest
 
 

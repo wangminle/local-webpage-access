@@ -580,7 +580,7 @@ def _operation_record(
     kind: str = "build",
     source: str = "build_queue",
 ) -> dict[str, Any]:
-    """把构建任务收尾为一条 ``lastOperation`` 操作态记录（S2-02 / D4）。"""
+    """把构建任务记录为一条 ``lastOperation`` 操作态记录（S2-02 / D4 / BUG-1670）。"""
     record: dict[str, Any] = {
         "kind": kind,
         "status": status,
@@ -592,7 +592,10 @@ def _operation_record(
         from datetime import datetime
 
         record["startedAt"] = datetime.fromtimestamp(started).astimezone().isoformat(timespec="seconds")
-    record["finishedAt"] = now_iso()
+    if status in ("queued", "building", "running"):
+        record["pid"] = os.getpid()
+    else:
+        record["finishedAt"] = now_iso()
     if error:
         record["error"] = error[:500]
     return record

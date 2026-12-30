@@ -5181,3 +5181,29 @@ def test_manager_rejects_target_scanner_migration_without_confirm(
     assert response.status_code == 409, response.text
     assert response.json()["detail"]["error"]["code"] == "rollback_needs_yes"
     assert order == [] and tags == []
+
+
+def test_static_success_replaces_failed_operation_and_observes_folder(workspace, registry, config):
+    import json
+    from local_webpage_access.models import InstanceManifest
+    from local_webpage_access.status import instance_status
+
+    _seed_static_instance(workspace, registry, "demo")
+    path = workspace.app_manifest_path("demo")
+    m = InstanceManifest.load(path)
+    m.lastOperation = {"kind": "deploy", "status": "failed", "error": "old template"}
+    m.sourceKind = "folder"
+    source = workspace.root.parent / "gone"
+    m.sourceDirPath = str(source)
+    m.save(path)
+    registry.upsert_from_manifest(m)
+    assert instance_status(workspace, config, registry, "demo").to_dict()["sourceDirAvailable"] is False
+    host_static(workspace, config, registry, "demo")
+    try:
+        op = json.loads(registry.get_instance("demo")["last_operation_json"])
+        assert op == InstanceManifest.load(path).lastOperation
+        assert op["status"] == "succeeded" and op["finishedAt"] and "error" not in op
+        source.mkdir()
+        assert instance_status(workspace, config, registry, "demo").to_dict()["sourceDirAvailable"]
+    finally:
+        stop_instance(workspace, config, registry, "demo")

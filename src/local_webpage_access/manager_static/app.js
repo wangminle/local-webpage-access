@@ -318,6 +318,38 @@
       return !v.snapshot && !!v.loading && !v.error;
     }
 
+    // 只有写请求在途时加密列表读取，避免轮询整套网关探针或覆盖写后的新快照。
+    function operationRequest(self, id, op, url, options) {
+      if (op === "cancel-build") return apiFetch(self, url, options);
+      if (!self.pendingOperations) self.pendingOperations = Object.create(null);
+      self.pendingOperations[id] = op;
+      if (!self._operationTimer) {
+        self._operationTimer = setIntervalFn(function () {
+          if (self._operationReading || self.needToken ||
+              (self.visibility && self.visibility.management && self.visibility.management.lost)) return;
+          var generation = self._refreshReq;
+          self._operationReading = true;
+          apiFetch(self, "/api/instances").then(function (data) {
+            if (generation === self._refreshReq && self._operationTimer) {
+              self.instances = data.instances || [];
+            }
+          }).catch(function () { /* 常规轮询统一报告读取失败 */ })
+            .finally(function () { self._operationReading = false; });
+        }, 1500);
+      }
+      return apiFetch(self, url, options).finally(function () {
+        if (self.pendingOperations && self.pendingOperations[id] === op) {
+          delete self.pendingOperations[id];
+        }
+        if (!self.pendingOperations || !Object.keys(self.pendingOperations).length) {
+          if (self._operationTimer) {
+            clearIntervalFn(self._operationTimer);
+            self._operationTimer = null;
+          }
+        }
+      });
+    }
+
     function startPolling(self) {
       self._timer = setIntervalFn(function () { self.refresh({ poll: true }); }, POLL_MS);
     }
@@ -530,6 +562,11 @@
         html += '<dt>关联目录</dt><dd class="detail-path" title="' +
           LWA.esc(inst.sourceDirPath) + '">' +
           LWA.esc(inst.sourceDirPath) + "</dd>";
+      }
+      if (inst.sourceDirAvailable === false) {
+        html += "<dt>源目录失联</dt><dd>请恢复原目录，或核对新目录后执行 " +
+          "<code>lwa import --from-dir &lt;新目录&gt; --update " + LWA.esc(inst.id) +
+          "</code> 重新关联并更新。重建仍可使用现有快照。</dd>";
       }
       return html + "</dl>";
     }
@@ -1002,6 +1039,7 @@
             host: {},
           },
           instances: [],
+          pendingOperations: Object.create(null),
           addressMode: "lan",
           // 实例表容器可用宽度（ResizeObserver 测量）；未测量前按窄屏处理。
           tableWidth: null,
@@ -1369,7 +1407,9 @@
           return rows.map(function (i) {
             var options = self.visibilityRowOptions(i.id, i);
             options.compact = compact;
-            return LWA.rowHtml(i, self.pageviewMap, self.addressMode,
+            var pending = self.pendingOperations && self.pendingOperations[i.id];
+            var row = pending ? Object.assign({}, i, { pendingOperation: pending }) : i;
+            return LWA.rowHtml(row, self.pageviewMap, self.addressMode,
               (self.networkContext || {}).selectedIp, options);
           }).join("");
         },
@@ -4901,6 +4941,7 @@
 
         doOperation: function (id, op) {
           var self = this;
+          if (op !== "cancel-build" && this.pendingOperations && this.pendingOperations[id]) return;
           var dangerous = { start: 1, stop: 1, restart: 1, rebuild: 1, recover: 1 };
           if (dangerous[op] && this.dockerOpsBlocked) {
             var inst = (this.instances || []).find(function (x) { return x.id === id; });
@@ -4921,7 +4962,7 @@
           if (op !== "cancel-build") {
             opUrl = opUrlWithRevision(id, op, revInst && revInst.revision);
           }
-          apiFetch(this, opUrl, { method: "POST" })
+          return operationRequest(this, id, op, opUrl, { method: "POST" })
             .then(function (data) {
               // C.R03：start 可能返回 pendingConfirmation（top-1 失败，需用户确认降级）
               if (op === "start" && data && data.pendingConfirmation) {
@@ -4953,7 +4994,10 @@
               }
               self.refresh();
             })
-            .catch(function (e) { opErrorToast(self, opLabel(op), e); });
+            .catch(function (e) {
+              opErrorToast(self, opLabel(op), e);
+              if (!isRevisionConflict(e)) self.refresh();
+            });
         },
 
         // C.R03：确认降级到等价 fallback 候选
@@ -4999,11 +5043,16 @@
 
         // IMP-047：从关联文件夹源更新
         doUpdateFromDir: function (id) {
+          if (this.pendingOperations && this.pendingOperations[id]) return;
           var self = this;
           this.toast("正在从文件夹源更新…");
           // S2-09 / BUG-751：携带列表快照里的 revision（JSON body）
           var dirInst = (this.instances || []).find(function (x) { return x.id === id; });
-          apiFetch(this, "/api/instances/" + encodeURIComponent(id) + "/update-from-dir", {
+          if (dirInst && dirInst.sourceDirAvailable === false) {
+            this.toast("源目录失联，请在实例详情查看重新关联方法", "error");
+            return;
+          }
+          return operationRequest(this, id, "update-from-dir", "/api/instances/" + encodeURIComponent(id) + "/update-from-dir", {
             method: "POST",
             body: JSON.stringify(
               bodyWithRevision({ restart: true, keepData: true }, dirInst && dirInst.revision)
@@ -5017,17 +5066,21 @@
               }
               self.refresh();
             })
-            .catch(function (e) { opErrorToast(self, "从文件夹源更新", e); });
+            .catch(function (e) {
+              opErrorToast(self, "从文件夹源更新", e);
+              if (!isRevisionConflict(e)) self.refresh();
+            });
         },
 
         // IMP-065：从 GitHub 远端更新 git 源实例（先 ls-remote 探测，
         // 无变更零重建；失败经 errorKind 人话表提示）
         doUpdateFromGit: function (id) {
+          if (this.pendingOperations && this.pendingOperations[id]) return;
           var self = this;
           this.toast("正在探测 GitHub 远端…");
           // S2-09 / BUG-751：携带列表快照里的 revision（JSON body）
           var gitInst = (this.instances || []).find(function (x) { return x.id === id; });
-          apiFetch(this, "/api/instances/" + encodeURIComponent(id) + "/update-from-git", {
+          return operationRequest(this, id, "update-from-git", "/api/instances/" + encodeURIComponent(id) + "/update-from-git", {
             method: "POST",
             body: JSON.stringify(
               bodyWithRevision({ restart: true, keepData: true }, gitInst && gitInst.revision)
@@ -5048,6 +5101,7 @@
                 return;
               }
               self.toast("从 GitHub 更新失败：" + LWA.describeGitError(e), "error");
+              self.refresh();
             });
         },
 
@@ -5412,14 +5466,69 @@
           if (!this.pathAlias.instanceId) return;
           var savedId = this.pathAlias.instanceId;
           var self = this;
+          var currentInst = (this.instances || []).filter(function (x) { return x.id === savedId; })[0];
+          if (
+            (this.pendingOperations && this.pendingOperations[savedId]) ||
+            (currentInst && LWA.activeOperation && LWA.activeOperation(currentInst))
+          ) {
+            this.pathAlias.error = "该实例当前有操作正在进行，请待其完成后再修改路径别名";
+            return;
+          }
           this.pathAlias.error = "";
-          apiFetch(this, "/api/instances/" + encodeURIComponent(savedId) + "/path-alias", {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ alias: alias, skipCompatCheck: !!this.pathAlias.skipCompatCheck }),
-          })
+          return operationRequest(
+            this,
+            savedId,
+            "path-alias",
+            "/api/instances/" + encodeURIComponent(savedId) + "/path-alias",
+            {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ alias: alias, skipCompatCheck: !!this.pathAlias.skipCompatCheck }),
+            }
+          )
             .then(function (data) {
               self.pathAlias.open = false;
+              if (data.rebuildRecommended) {
+                if (!data.instance || data.instance.status !== "running" || data.instance.desiredState !== "running") {
+                  self.toast("路径别名已保存，已保留实例运行状态。下次使用前请手动重建前端产物", "warn");
+                  self.refresh();
+                  if (self.currentDetailId === savedId) self.openDetail(savedId);
+                  return;
+                }
+                var isDocker = !!(data.instance && data.instance.runtime === "docker-compose");
+                if (isDocker && self.dockerOpsBlocked) {
+                  self.toast(
+                    "路径别名已保存，但 Docker 不可用无法自动重建；恢复后请点击「重建」以免白屏",
+                    "warn"
+                  );
+                  self.refresh();
+                  if (self.currentDetailId === savedId) self.openDetail(savedId);
+                  return;
+                }
+                if (self.pendingOperations && self.pendingOperations[savedId]) {
+                  self.toast(
+                    "路径别名已保存，但该实例已有其他操作进行中，未能自动重建；请待其完成后点击「重建」以免白屏",
+                    "warn"
+                  );
+                  self.refresh();
+                  if (self.currentDetailId === savedId) self.openDetail(savedId);
+                  return;
+                }
+                self.toast("路径别名已保存，正在按新别名自动重建前端产物…");
+                self.refresh();
+                var rev = data.instance && data.instance.revision;
+                var rebuildUrl = opUrlWithRevision(savedId, "rebuild", rev);
+                return operationRequest(self, savedId, "rebuild", rebuildUrl, { method: "POST" })
+                  .then(function () {
+                    self.toast("路径别名已更新并重建完成", "success");
+                    self.refresh();
+                    if (self.currentDetailId === savedId) self.openDetail(savedId);
+                  })
+                  .catch(function (e) {
+                    opErrorToast(self, "自动重建", e);
+                    self.refresh();
+                  });
+              }
               if (data.aliasEntryEnabled === false && data.alias) {
                 self.toast("别名已保存（builtin 模式仅端口可达）", "success");
               } else {
@@ -5777,6 +5886,8 @@
       unmounted: function () {
         this._resumeAfterRecovery = false;
         if (this._timer) clearIntervalFn(this._timer);
+        if (this._operationTimer) clearIntervalFn(this._operationTimer);
+        this._operationTimer = null;
         if (this._networkExpiryTimer) clearTimeoutFn(this._networkExpiryTimer);
         if (this._networkToastTimer) clearTimeoutFn(this._networkToastTimer);
         if (this._addressHintTimer) clearTimeoutFn(this._addressHintTimer);
@@ -6251,12 +6362,12 @@
     '  <div class="modal-inner path-alias-box"><div class="modal-head">',
     '    <h2>{{ pathAlias.title }}</h2>',
     '    <button class="btn btn-ghost" type="button" title="关闭" aria-label="关闭路径别名" @click="closePathAlias">✕</button></div>',
-    '    <p class="path-alias-hint">设置后可通过统一入口 <code>http://&lt;LAN-IP&gt;:&lt;staticGatewayPort&gt;/&lt;slug&gt;/</code> 访问（Caddy 模式）。</p>',
+    '    <p class="path-alias-hint">设置后可通过网关统一入口（如 <code>https://&lt;LAN-IP&gt;:17843/&lt;slug&gt;/</code>，或已开启的私网 HTTP 分享入口）访问（Caddy 模式）。</p>',
     '    <label class="path-alias-field"><span>别名 slug</span>',
     '      <input type="text" placeholder="my-app-demo" autocomplete="off" spellcheck="false" v-model="pathAlias.value" @keydown.enter="savePathAlias" /></label>',
     '    <label class="path-alias-field path-alias-checkbox">',
     '      <input type="checkbox" v-model="pathAlias.skipCompatCheck" />',
-    '      <span>跳过兼容检查（不跑别名入口活验证；仅在你确认构建已带 <code>--base=/{slug}/</code> 时使用）</span></label>',
+    '      <span>跳过兼容检查（跳过入口静态资源守卫与活验证；用于确认已按 <code>/{slug}/</code> 构建，或已开启别名跟随、保存后自动触发「重建」的场景）</span></label>',
     '    <p class="path-alias-error" :hidden="!pathAlias.error">{{ pathAlias.error }}</p>',
     '    <div class="path-alias-actions">',
     '      <button class="btn btn-ghost" type="button" @click="clearPathAlias">清除别名</button>',

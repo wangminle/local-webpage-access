@@ -427,3 +427,153 @@ def test_issue10_detection_not_truncated_by_sample_limit() -> None:
         reject_alias_if_absolute_spa_assets(html=html, alias="x", instance_id="y")
     # 被豁免项不出现在报错样本里。
     assert "ok-0" not in str(ei.value)
+
+
+def test_set_alias_python_host_build_follow_alias_hint_without_vite_in_stack(
+    workspace, registry, config, monkeypatch
+) -> None:
+    """Python 容器（stack 无 vite）但开启 buildBaseFromAlias + hostBuild 时，
+    换别名被守卫拦截须给出管理页「跳过兼容检查 + 重建」最简路径与 CLI --host-build 指引。"""
+    from local_webpage_access import path_alias
+    from local_webpage_access.models import ContainerConfig, ResourceProfile, ServingMode
+
+    workspace.ensure_app_dirs("m5-demo")
+    (workspace.app_current("m5-demo") / "main.py").write_text("app=None")
+    manifest = InstanceManifest(
+        id="m5-demo",
+        name="m5-demo",
+        version="1",
+        kind=Kind.PYTHON,
+        stack=["fastapi", "uvicorn"],
+        runtime=Runtime.DOCKER_COMPOSE,
+        servingMode=ServingMode.CONTAINER,
+        resourceProfile=ResourceProfile.MEDIUM,
+        status=Status.RUNNING,
+        desiredState=DesiredState.RUNNING,
+        hostBuild="cd src/web && npm ci && npm run build",
+        hostBuildPending=False,
+        buildBaseFromAlias=True,
+        container=ContainerConfig(
+            projectName="lwa-m5-demo",
+            composePath="docker/compose.yaml",
+            dockerfilePath="docker/Dockerfile",
+            hostPort=21099,
+            internalPort=8000,
+            containerId="cid-m5-demo",
+            routeMode="name",
+            routeHost="translation-workbench-demo",
+        ),
+    )
+    manifest.save(workspace.app_manifest_path("m5-demo"))
+    registry.upsert_from_manifest(manifest)
+
+    class _FakeGW:
+        def __init__(self, ws, cfg):
+            self.ws = ws
+
+        def detect_backend(self):
+            return "caddy"
+
+        def is_enabled(self, iid):
+            return True
+
+    monkeypatch.setattr(path_alias, "StaticGateway", _FakeGW)
+    monkeypatch.setattr(
+        path_alias,
+        "_fetch_entrypoint_html_for_alias_guard",
+        lambda **kwargs: (
+            '<script src="/translation-workbench-demo/assets/index.js"></script>'
+            '<link rel="stylesheet" href="/translation-workbench-demo/assets/index.css">'
+        ),
+    )
+
+    with pytest.raises(RecognitionError) as ei:
+        set_instance_path_alias(
+            workspace, config, registry, "m5-demo", "translation-workbench"
+        )
+    msg = str(ei.value)
+    assert "跳过兼容检查" in msg
+    assert "重建" in msg
+    assert "lwa rebuild m5-demo --host-build" in msg
+    assert "lwa configure m5-demo --no-follow-alias-base --build-env VITE_BASE=/translation-workbench/" in msg
+
+
+def test_set_alias_skip_compat_check_bypasses_html_guard_and_arms_host_build_pending(
+    workspace, registry, config, monkeypatch
+) -> None:
+    """skip_compat_check=True 跳过入口 HTML 守卫与活验证；对 buildBaseFromAlias + hostBuild
+    容器自动置位 hostBuildPending=True 并返回 rebuild_recommended=True。"""
+    from local_webpage_access import path_alias
+    from local_webpage_access.models import ContainerConfig, ResourceProfile, ServingMode
+
+    workspace.ensure_app_dirs("m5-skip")
+    (workspace.app_current("m5-skip") / "main.py").write_text("app=None")
+    manifest = InstanceManifest(
+        id="m5-skip",
+        name="m5-skip",
+        version="1",
+        kind=Kind.PYTHON,
+        stack=["fastapi", "uvicorn"],
+        runtime=Runtime.DOCKER_COMPOSE,
+        servingMode=ServingMode.CONTAINER,
+        resourceProfile=ResourceProfile.MEDIUM,
+        status=Status.RUNNING,
+        desiredState=DesiredState.RUNNING,
+        hostBuild="cd src/web && npm ci && npm run build",
+        hostBuildPending=False,
+        buildBaseFromAlias=True,
+        container=ContainerConfig(
+            projectName="lwa-m5-skip",
+            composePath="docker/compose.yaml",
+            dockerfilePath="docker/Dockerfile",
+            hostPort=21101,
+            internalPort=8000,
+            containerId="cid-m5-skip",
+            routeMode="name",
+            routeHost="translation-workbench-demo",
+        ),
+    )
+    manifest.save(workspace.app_manifest_path("m5-skip"))
+    registry.upsert_from_manifest(manifest)
+
+    class _FakeGW:
+        def __init__(self, ws, cfg):
+            self.ws = ws
+
+        def detect_backend(self):
+            return "caddy"
+
+        def is_enabled(self, iid):
+            return True
+
+        def generate_alias_config(self, iid, alias, hp, **kwargs):
+            pass
+
+        def reload_all(self):
+            pass
+
+    monkeypatch.setattr(path_alias, "StaticGateway", _FakeGW)
+    monkeypatch.setattr(
+        path_alias,
+        "_fetch_entrypoint_html_for_alias_guard",
+        lambda **kwargs: '<script src="/translation-workbench-demo/assets/index.js"></script>',
+    )
+
+    result = set_instance_path_alias(
+        workspace,
+        config,
+        registry,
+        "m5-skip",
+        "translation-workbench",
+        skip_compat_check=True,
+    )
+    assert result.alias == "translation-workbench"
+    assert result.compat_check_skipped is True
+    assert result.rebuild_recommended is True
+    assert result.to_dict()["rebuildRecommended"] is True
+
+    reloaded = InstanceManifest.load(workspace.app_manifest_path("m5-skip"))
+    assert reloaded.container is not None
+    assert reloaded.container.routeHost == "translation-workbench"
+    assert reloaded.hostBuildPending is True
+    assert reloaded.aliasGuardResult == "skipped(显式跳过)"

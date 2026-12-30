@@ -8665,3 +8665,35 @@ def test_real_browser_address_views_badges_and_container_layout() -> None:
                 pass
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("public_history", [False, True])
+def test_deleted_alias_only_excludes_unrelated_mismatch_but_keeps_public_history(
+    env__visibility_w08_round7_fixes, public_history,
+):
+    from local_webpage_access.visibility_store import reserve_alias_retraction
+
+    ws, reg, cfg = env__visibility_w08_round7_fixes
+    set_instance_policy(reg, "demo", InstanceVisibilityPolicy(private=[], public=None))
+    reserve_alias_retraction(reg, "demo", "old-demo")
+    if public_history:
+        _publish__visibility_w08_round7_fixes(reg, _identity__visibility_w08_round7_fixes(reg))
+    retire_instance_identity(reg, "demo", state="deleted")
+    reg.delete_instance("demo")
+    ws.app_manifest_path("demo").unlink()
+    write_route_manifest(ws, compile_route_plan("ws", []))
+    snap = collect_visibility_snapshot(
+        ws, config=cfg, registry=reg, runtime_loader=lambda: {"digest": "wrong"},
+        listener_checker=lambda _p: True, gateway_running=True,
+    )
+    entry = snap["instances"]["demo"]
+    assert snap["runtime"]["status"] != "matched"
+    assert any(r["purpose"] == "alias" for r in entry["reservations"])
+    assert entry["possiblyPublic"] is public_history
+    assert entry["deletedAliasOnly"] is not public_history
+    report = visibility_doctor_checks(
+        ws, config=cfg, registry=reg, runtime_loader=lambda: {"digest": "wrong"},
+        listener_checker=lambda _p: True,
+    )
+    check = next(c for c in report["checks"] if c["name"] == "reservations")
+    assert check["status"] == ("warn" if public_history else "ok")

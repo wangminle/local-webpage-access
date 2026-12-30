@@ -392,6 +392,11 @@ def check_aliases(ws: Workspace, config: Config, registry: Registry) -> list[Dri
     是异常；building 等操作中状态的片段去向由操作收尾决定，不预判（BUG-825）；
     容器 ``lwa stop`` 有意不动网关（片段保留、start 即恢复），不报。
     """
+    from local_webpage_access.visibility_runtime import uses_visibility_model
+
+    if uses_visibility_model(config):
+        # 统一模型直接渲染清单，别名不依赖 aliases/*.conf。
+        return []
     from local_webpage_access.gateway_switch import _iter_alias_route_instances
     from local_webpage_access.static_gateway import StaticGateway
 
@@ -522,6 +527,11 @@ def check_caddy(ws: Workspace, config: Config, registry: Registry) -> list[Drift
                     "执行 lwa gateway on 重新生成主配置并 reload",
                 )
             )
+    from local_webpage_access.visibility_runtime import uses_visibility_model
+
+    if uses_visibility_model(config):
+        # 显式 import 缺文件仍然告警；历史片段不再要求主配置引用。
+        return drifts
     for folder in (ws.static_sites, ws.static_aliases):
         if not folder.is_dir():
             continue

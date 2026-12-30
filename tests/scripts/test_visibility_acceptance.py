@@ -1070,12 +1070,13 @@ def _environment_requirements_met(covered: set[str], required: set[str]) -> bool
 
 
 # 本轮实机环境证据采集于 V0.10.12 基线工作树（含 BUG-1508～1512 修复）；
-# 仅允许显式登记的版本继承。V0.11.0～V0.11.8（0.11.1/0.11.2 仅含管理页前端
+# 仅允许显式登记的版本继承。V0.11.0～V0.11.9（0.11.1/0.11.2 仅含管理页前端
 # 交互重构与测试修复；0.11.3/0.11.4 新增端口收敛 P01～P06、逐实例私网 HTTP 分享、
 # 双协议核实/恢复与迁移回滚；0.11.5 完成 P07/P08 管理页、CLI/Agent 收口、隔离验收与
 # BUG-1570～1574 修复；0.11.6 完成 Caddy 2.11.9 版本建议/日志脱敏/预压缩试点与
 # BUG-1592、BUG-1595、BUG-1598～BUG-1600 修复；0.11.7 修复 BUG-1608～BUG-1640 并修正
-# 管理页 token 弹窗文案；0.11.8 修复 BUG-1647～BUG-1653 的路由改写、迁移回滚、状态恢复与门禁定位，
+# 管理页 token 弹窗文案；0.11.8 修复 BUG-1647～BUG-1653 的路由改写、迁移回滚、状态恢复与门禁定位；
+# 0.11.9 修复 BUG-1654～BUG-1666 的路径别名、统一路由、生命周期与一致性缺陷，
 # 不改变可见范围授权/入口语义）均须核对逐场景复核清单。
 _ACCEPTED_EVIDENCE_BASE_VERSIONS_BY_RELEASE: dict[str, frozenset[str]] = {
     "0.10.13": frozenset({"0.10.12"}),
@@ -1088,9 +1089,10 @@ _ACCEPTED_EVIDENCE_BASE_VERSIONS_BY_RELEASE: dict[str, frozenset[str]] = {
     "0.11.6": frozenset({"0.10.12"}),
     "0.11.7": frozenset({"0.10.12"}),
     "0.11.8": frozenset({"0.10.12"}),
+    "0.11.9": frozenset({"0.10.12"}),
 }
 _INHERITANCE_MANIFEST_VERSIONS: frozenset[str] = frozenset(
-    {"0.11.0", "0.11.1", "0.11.2", "0.11.3", "0.11.4", "0.11.5", "0.11.6", "0.11.7", "0.11.8"}
+    {"0.11.0", "0.11.1", "0.11.2", "0.11.3", "0.11.4", "0.11.5", "0.11.6", "0.11.7", "0.11.8", "0.11.9"}
 )
 
 
@@ -3057,11 +3059,11 @@ def test_environment_evidence_rejects_wrong_version_time_and_environment(tmp_pat
 
 @pytest.mark.parametrize(
     "version",
-    ["0.10.13", "0.11.0", "0.11.1", "0.11.2", "0.11.3", "0.11.4", "0.11.5", "0.11.6", "0.11.7", "0.11.8", "0.11.9"],
+    ["0.10.13", "0.11.0", "0.11.1", "0.11.2", "0.11.3", "0.11.4", "0.11.5", "0.11.6", "0.11.7", "0.11.8", "0.11.9", "0.11.10"],
 )
 def test_real_evidence_inheritance_is_release_specific(version, monkeypatch, tmp_path) -> None:
     monkeypatch.setattr("local_webpage_access.version_info.resolve_version", lambda: version)
-    if version == "0.11.9":
+    if version == "0.11.10":
         with pytest.raises(AssertionError, match="版本过期"):
             validate_scenario_matrix(SCENARIOS)
         return

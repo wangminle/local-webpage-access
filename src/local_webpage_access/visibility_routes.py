@@ -2664,8 +2664,13 @@ def compile_workspace_routes_from_state(
                     )
                 ),
             }
-            if local_static["listenPort"] > 0 and not host_port:
+            if local_static["listenPort"] > 0:
+                # 停止后重新启用或端口漂移时，本机站点和代理必须指向同一新端口。
                 host_port = int(local_static["listenPort"])
+                if manifest is not None and manifest.static is not None:
+                    if alias is None and manifest.static.routeMode == "name":
+                        alias = manifest.static.routeHost
+                target_static_disabled = False
             seen_override.add(instance_id)
         active_state = state is not None and state["state"] == "active"
         effective_route_version = int(state["route_version"]) if state is not None else 0
