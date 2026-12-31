@@ -2156,9 +2156,9 @@ def _finalize_container_deploy(
     """验证通过后的落盘：最终状态、verificationSummary、指纹、事件与 GC。"""
     workspace, registry, instance_id = ctx.workspace, ctx.registry, ctx.instance_id
     manifest, host_port = ctx.manifest, ctx.host_port
-    # 第二批 CHK-252：验证结论（degraded）不再写入进程状态——Status 只表达
-    # 进程/部署态；验证警告经 verificationSummary 由 UI 叠加展示
-    # （「运行中 · 验证有警告」）。
+    # 第二批 CHK-252：验证结论（degraded）在后端不覆盖进程状态——Status 只表达
+    # 进程/部署态；验证警告经 verificationSummary 透出，由前端状态列统一归并为
+    # 单一状态「降级运行」展示。
     if verification["overall_status"] == "degraded":
         final_status = Status.RUNNING
         status_detail = "RUNNING（验证有警告）"

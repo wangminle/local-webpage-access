@@ -1157,6 +1157,7 @@ def _set_visibility_alias_locked(
     html_warnings: tuple[str, ...],
     skip_compat_check: bool,
     release_failed_retraction: Any,
+    release_completed_retraction: Any = None,
 ) -> PathAliasResult:
     from local_webpage_access.visibility_gateway_adapter import StaticVisibilityGateway
     from local_webpage_access.visibility_routes import refresh_workspace_route_manifest
@@ -1171,15 +1172,19 @@ def _set_visibility_alias_locked(
         and (runtime == Runtime.DOCKER_COMPOSE.value or gateway.is_enabled(manifest.id))
     )
     apply_attempted = False
+    verified_digest = None
 
     def persist(value: InstanceManifest) -> None:
         value.save(mpath)
         registry.upsert_from_manifest(value)
 
     def apply_latest() -> None:
-        nonlocal apply_attempted
+        nonlocal apply_attempted, verified_digest
         apply_attempted = True
-        StaticVisibilityGateway(workspace, config).sync_workspace_routes()
+        result = StaticVisibilityGateway(workspace, config).sync_workspace_routes()
+        if (isinstance(result, dict) and result.get("ok") is True
+                and result.get("applied") is True and result.get("status") == "verified"):
+            verified_digest = result.get("planDigest")
 
     def restore_previous(*, keep_desired: bool) -> bool:
         restored = previous.model_copy(deep=True)
@@ -1276,6 +1281,11 @@ def _set_visibility_alias_locked(
         "path-alias",
         f"路径别名：{current or '(无)'} → {alias or '(无)'}",
     )
+    if verified_digest and callable(release_completed_retraction):
+        release_completed_retraction(
+            f"alias switched cleanly: {current or '(none)'} -> {alias or '(none)'}",
+            verified_digest=verified_digest,
+        )
     route_url = manifest.network.routeUrl if manifest.network else None
     return PathAliasResult(
         instance_id=manifest.id,
@@ -1418,41 +1428,82 @@ def _set_instance_path_alias_locked(
     retraction_created = False
     if current and current != alias:
         from local_webpage_access.visibility_store import (
-            release_reservation,
+            _commit_reservation_release,
             reserve_alias_retraction,
             reserved_aliases,
         )
 
         was_reserved = current in reserved_aliases(registry)
-        reserve_alias_retraction(
+        reservation = reserve_alias_retraction(
             registry,
             instance_id,
             current,
             reason=f"alias changed/cleared: {current} -> {alias or '(none)'}",
         )
-        retraction_created = not was_reserved
+        retraction_created = not was_reserved and reservation is not None
 
         def _release_failed_retraction(reason: str) -> None:
-            if not retraction_created:
+            # 旧别名仍归原实例使用，仅取消本次切换创建的临时记录。
+            if not retraction_created or not reservation:
                 return
             with contextlib.suppress(Exception):
-                release_reservation(
-                    registry,
-                    port=0,
-                    alias=current,
-                    verified_clear=True,
-                    confirmed_by="visibility-service",
-                    release_reason=f"alias change failed and rolled back; old alias retained ({reason})",
-                    release_evidence={
-                        "active_connections": 0,
-                        "backend_clear": True,
-                        "external_mapping": "confirmed_removed",
-                    },
+                _commit_reservation_release(
+                    registry, 0, "ipv4", "", current, "visibility-service",
+                    f"alias change failed and rolled back; old alias retained ({reason})",
+                    expected=reservation,
                 )
+
+        def _release_completed_retraction(reason: str, *, verified_digest: str) -> None:
+            if not retraction_created or not reservation:
+                return
+            from local_webpage_access.static_gateway import _gateway_mutation_lock
+            from local_webpage_access.visibility_apply import read_apply_state_strict
+            from local_webpage_access.visibility_routes import RoutePlan
+            from local_webpage_access.visibility_store import get_instance_state
+
+            # 持有可见范围操作锁，按相同锁序核对本次已验证的路由，再释放临时别名。
+            # 端口为零，不虚构连接数或外部映射清理证明。
+            try:
+                with _gateway_mutation_lock(workspace):
+                    state = get_instance_state(registry, instance_id)
+                    if (not state or state.get("state") != "active" or state.get("public_mode")
+                            or state["identity"] != reservation["instance_identity"]):
+                        return
+                    if registry._fetchone(
+                        "SELECT 1 FROM visibility_grants WHERE scope='public' AND "
+                        "(instance_id=? OR instance_identity=?) LIMIT 1",
+                        (instance_id, state["identity"]),
+                    ):
+                        return
+                    applied = read_apply_state_strict(workspace) or {}
+                    if (applied.get("block_reuse") is not False
+                            or applied.get("status") != "verified"
+                            or applied.get("pending_route_withdrawals")
+                            or applied.get("stage") in ("rollback_failed", "rollback_unknown", "recovery_required")
+                            or applied.get("applied_digest") != verified_digest):
+                        return
+                    raw = applied.get("applied_plan")
+                    if not isinstance(raw, dict) or not isinstance(raw.get("routes"), list):
+                        return
+                    plan = RoutePlan.from_dict(raw)
+                    if plan.workspace_id != state["workspace_id"] or plan.digest() != verified_digest:
+                        return
+                    for route in plan.routes:
+                        if (current in route.aliases or current == route.path_prefix.strip("/")
+                                or any(prefix.strip("/") == current for prefix in route.local_alias_prefixes)):
+                            return
+                    _commit_reservation_release(
+                        registry, 0, "ipv4", "", current, "visibility-service", reason,
+                        expected=reservation,
+                    )
+            except Exception as exc:  # noqa: BLE001 — 已改名成功，不能因保留未释放而回滚
+                log.warning("不能确认旧别名 %s 已清除，保留待复核：%s", current, exc)
 
     else:
         def _release_failed_retraction(reason: str) -> None:  # noqa: ARG001
             return
+
+        _release_completed_retraction = None
 
     from local_webpage_access.visibility_runtime import uses_visibility_model
 
@@ -1470,6 +1521,7 @@ def _set_instance_path_alias_locked(
             html_warnings=html_warnings,
             skip_compat_check=skip_compat_check,
             release_failed_retraction=_release_failed_retraction,
+            release_completed_retraction=_release_completed_retraction,
         )
 
     # 运行中 + Caddy：先网关重载，成功后再活验证与落盘

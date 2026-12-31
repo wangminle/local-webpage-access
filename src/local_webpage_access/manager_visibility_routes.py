@@ -975,6 +975,14 @@ def register_visibility_routes(app: Any, api: Any) -> None:
                 **_verified_snapshot(ws, config, registry, instance_id=instance_id),
             }
         except _read_errors as exc:
+            from local_webpage_access.visibility_status import transient_runtime_error
+
+            if (visibility_error_code(exc) == "gateway_apply_error" and exc.__cause__
+                    and transient_runtime_error(exc.__cause__)):
+                return JSONResponse(status_code=503, content={
+                    "ok": False, "error": {"code": "gateway_read_unavailable",
+                                           "message": "网关运行证据读取暂时中断"},
+                })
             return _error_response(exc)
 
     @app.get("/api/visibility/doctor", dependencies=[api], tags=["visibility"])

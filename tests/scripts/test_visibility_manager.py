@@ -5187,3 +5187,39 @@ def test_a05_share_only_change_changed_revision_and_same_target_no_reload(api_en
     assert repeat_preview["changed"] is False
     assert repeat_preview["requires_confirmation"] is False
     assert len(gateway.applied) == applied0 + 2
+
+
+@pytest.mark.parametrize("kind, expected", [
+    ("reset", 200), ("wrapped_reset", 503), ("invalid", 200), ("apply", 500),
+])
+def test_chk681_runtime_read_failure_contract(api_env, monkeypatch, kind, expected):
+    """只允许可确定的临时传输故障触发重试。"""
+    from local_webpage_access import visibility_routes, visibility_status
+    from local_webpage_access.visibility_apply import GatewayApplyError
+
+    client, ws, *_ = api_env
+    visibility_routes.write_route_manifest(ws, visibility_routes.compile_route_plan("ws", []))
+
+    def load():
+        if kind == "reset":
+            raise ConnectionResetError("reset")
+        raise ValueError("invalid config")
+
+    def probes(*args, **kwargs):
+        if kind == "wrapped_reset":
+            raise GatewayApplyError("read failed") from ConnectionResetError("reset")
+        if kind == "apply":
+            raise GatewayApplyError("apply failed")
+        return {"runtime_loader": load, "gateway_running": True, "listener_checker": lambda _: True}
+
+    monkeypatch.setattr(visibility_status, "build_visibility_probes", probes)
+    response = client.get("/api/visibility")
+    assert response.status_code == expected
+    if expected == 200:
+        runtime = response.json()["runtime"]
+        assert runtime["status"] == "unknown"
+        assert runtime["retryable"] is (kind == "reset")
+    else:
+        assert response.json()["error"]["code"] == (
+            "gateway_read_unavailable" if expected == 503 else "gateway_apply_error"
+        )

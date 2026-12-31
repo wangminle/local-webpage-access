@@ -421,29 +421,17 @@ table.instances td:first-child { padding-left: 16px; }
 .badge-stopped  { background: var(--gray-bg);  color: var(--text-muted); }
 .badge-pending  { background: var(--amber-bg); color: var(--amber); }
 .badge-failed   { background: var(--red-bg);   color: var(--red); }
-.badge-building { background: var(--blue-bg);  color: var(--primary); }
+.badge-building,
+.badge-starting,
+.badge-stopping,
+.badge-restarting,
+.badge-rebuilding,
+.badge-updating { background: var(--blue-bg); color: var(--primary); }
 /* 过渡状态：验证中（蓝，进行时）/ 降级运行（琥珀，部分可用需关注） */
 .badge-verifying { background: var(--blue-bg); color: var(--primary); }
 .badge-degraded  { background: var(--amber-bg); color: var(--amber); }
-/* 第二批 CHK-252：验证结论徽标（叠加在运行中状态旁，不降级进程状态）。
-   覆盖 .badge 的 inline-flex 为块级 flex + fit-content：整体换行到状态
-   徽标下方独占一行，避免与状态徽标并排把状态列撑宽。 */
-.badge-verify-warn {
-  background: var(--amber-bg);
-  color: var(--amber);
-  display: flex;
-  width: fit-content;
-  margin-top: 3px;
-}
 .badge-cancelling { background: var(--amber-bg); color: var(--amber); }
 .badge-cancelled { background: var(--muted-bg, #eee); color: var(--muted, #666); }
-/* S2-02 / D4：操作态徽标（如「最近一次重建失败」），与实例观测状态徽标并列 */
-.badge-op-active { background: #e4efff; color: #174aa3; }
-.badge-op-fail { background: var(--red-bg, #fdecea); color: var(--red, #c0392b); }
-.badge-op-cancel { background: var(--muted-bg, #eee); color: var(--muted, #666); }
-.status-lines { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; }
-.status-line { display: inline-flex; align-items: center; gap: 4px; }
-.status-line-sub { flex-wrap: wrap; }
 .badge-queued   { background: var(--amber-bg); color: var(--amber); }
 /* DEV-043：网关不可达（橙，需 action）/ 配置无效（红，错误） */
 .badge-gateway-down    { background: var(--amber-bg); color: var(--amber); }
@@ -473,6 +461,19 @@ table.instances td:first-child { padding-left: 16px; }
   vertical-align: middle;
   margin-left: 4px;
   cursor: help;
+}
+.op-fail-badge {
+  display: inline-block;
+  background: var(--red-bg);
+  color: var(--red);
+  border: 1px solid var(--red);
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.6;
+  vertical-align: middle;
+  margin-left: 4px;
 }
 
 /* issue #31：工具栏可见释义（存在冗余实例时显示，替代纯悬停 title） */

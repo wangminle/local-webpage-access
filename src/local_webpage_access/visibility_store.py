@@ -1336,6 +1336,16 @@ def _release_reservation_impl(
         exc = VisibilityBlockedError(blocker)
         exc.code = "reservation_in_use"  # type: ignore[attr-defined]
         raise exc
+    return _commit_reservation_release(
+        registry, port_value, family, host, alias_key, confirmed_by, release_reason,
+    )
+
+
+def _commit_reservation_release(
+    registry: Any, port_value: int, family: str, host: str, alias_key: str,
+    confirmed_by: str, release_reason: str, *, expected: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """调用方已核实清除条件。临时别名只允许释放本次创建的那一条记录。"""
     now = now_iso()
     key = (port_value, family, host, alias_key)
     # 先锁住主机账本，只有本地提交成功才让其他工作区看到已释放。
@@ -1350,6 +1360,13 @@ def _release_reservation_impl(
             ).fetchone()
             if row is None:
                 raise VisibilityBlockedError("保留记录不存在")
+            if expected is not None and (
+                row["state"] != "reserved" or any(
+                    row[k] != expected[k]
+                    for k in ("instance_id", "instance_identity", "reserved_at", "purpose", "reason")
+                )
+            ):
+                raise VisibilityBlockedError("临时保留记录已变化")
             owner = tx.execute(
                 "SELECT value FROM workspace_meta WHERE key = 'workspace_id'"
             ).fetchone()

@@ -7012,3 +7012,369 @@ def test_bug1508_route_marker_uses_override_operator_for_proxy_and_static_routes
     assert "header >X-LWA-Route-Marker marker-a" in alias_text
     assert "header X-LWA-Route-Marker" not in text
     assert "header X-LWA-Route-Marker" not in alias_text
+
+
+@pytest.mark.parametrize("scenario", [
+    "reconnected", "timeout", "open", "wildcard", "runtime_changed", "lsof_unavailable",
+    "digest_only", "runtime_error",
+])
+def test_wifi_withdrawal_rechecks_only_unknown_private_listeners(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str,
+) -> None:
+    """断网先撤回，DHCP 恢复后须有明确拒绝连接的证据，不能靠超时解除阻断。"""
+    from types import SimpleNamespace
+
+    from local_webpage_access import visibility_apply as apply
+
+    gw = _FakeStatic(tmp_path / "ws")
+    gw.ws.ensure_workspace_dirs()
+    host = "192.168.1.131"
+    previous = _route_plan([
+        _private_entry(f"old-{p}", f"old-{p}", listen_host=host, listen_port=p)
+        for p in (17843, 17880)
+    ])
+    empty = _route_plan([])
+    apply._write_state(gw.ws, {
+        "status": "verified", "applied_plan": previous.to_dict(),
+        "applied_digest": previous.digest(), "block_reuse": False,
+    })
+    elapsed = 0.0
+    reloads = []
+    closed = set()
+
+    def sleep(seconds):
+        nonlocal elapsed
+        assert reloads, "等待网络恢复前必须先撤回路由"
+        elapsed += seconds
+        assert elapsed <= 13
+
+    def runtime():
+        servers = {}
+        if scenario == "digest_only" and elapsed:
+            return {"digest": empty.digest()}
+        if scenario == "runtime_error" and elapsed:
+            raise OSError("admin unavailable")
+        if scenario == "runtime_changed" and elapsed:
+            servers["stale"] = {"listen": [f"{host}:17843"]}
+        return {"apps": {"http": {"servers": servers}}}
+
+    def listeners(port):
+        if scenario == "lsof_unavailable":
+            return None
+        if scenario == "wildcard" and elapsed:
+            return [{"host": "0.0.0.0", "family": 4, "command": "other"}]
+        return []
+
+    def probe(addr, port, timeout):
+        assert addr == host
+        if scenario == "open" and port == 17843:
+            return "open"
+        if scenario == "digest_only" and elapsed:
+            return "closed"
+        if scenario == "timeout" or elapsed < 10:
+            return "unknown"
+        closed.add(port)
+        return "closed"
+
+    monkeypatch.setattr(apply, "time", SimpleNamespace(sleep=sleep, monotonic=lambda: elapsed))
+    monkeypatch.setattr(apply, "_lsof_listeners_for_port", listeners)
+    monkeypatch.setattr(apply, "listener_socket_state", probe)
+
+    def withdraw():
+        return apply_route_plan(
+            gw, empty, validator=lambda *_: True,
+            reloader=lambda: (reloads.append(1) is None, ""),
+            runtime_config_loader=runtime, listener_verifier=lambda p: True,
+        )
+
+    if scenario == "reconnected":
+        assert withdraw()["status"] == "verified"
+        assert closed == {17843, 17880} and len(reloads) == 1
+        assert not read_apply_state(gw.ws)["block_reuse"]
+    else:
+        with pytest.raises(GatewayApplyError):
+            withdraw()
+        assert read_apply_state(gw.ws)["block_reuse"]
+        if scenario in ("open", "lsof_unavailable"):
+            assert elapsed == 0
+        elif scenario == "timeout":
+            assert 10 <= elapsed <= 13
+        else:
+            assert 0 < elapsed < 10
+
+
+def test_wifi_retry_never_applies_to_shared_public_endpoint(monkeypatch):
+    from dataclasses import replace
+
+    from local_webpage_access import visibility_apply as apply
+
+    lan = _route_plan([_private_entry("demo", "demo", listen_host="192.168.1.2")]).routes[0]
+    public = replace(lan, entry_id="public:demo", scope="public", access_mode="direct")
+    previous = RoutePlan(workspace_id="ws", routes=(lan, public))
+    empty = _route_plan([])
+    monkeypatch.setattr(apply, "_lsof_listeners_for_port", lambda p: [])
+    monkeypatch.setattr(apply, "listener_socket_state", lambda *_: "unknown")
+    assert apply._verify_withdrawal_after_reload(
+        previous, empty, {"apps": {}}, lambda: pytest.fail("混合公网入口不应重试"),
+    ) == ["192.168.1.2:8080"]
+
+
+def test_private_alias_switch_auto_releases_temporary_reservation_while_public_keeps_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """无公网授权的私有实例成功切换别名后自动释放临时旧别名保留；持有公网授权时仍保留供人工核对。"""
+    from local_webpage_access.path_alias import set_instance_path_alias
+
+    root = tmp_path / "alias-auto-release-ws"
+    init_workspace(root, start_manager=False, static_gateway="caddy")
+    ws = Workspace(root)
+    reg = Registry(ws.db_path)
+    reg.open()
+    try:
+        manifest = _seed(reg, ws, "priv", host_port=21011)
+        manifest.static.routeMode = "name"
+        manifest.static.routeHost = "old-priv"
+        manifest.save(ws.app_manifest_path("priv"))
+        reg.upsert_from_manifest(manifest)
+        ws.app_gateway_config("priv").write_text("old-priv\n", encoding="utf-8")
+
+        def verified_sync(self):
+            from local_webpage_access.visibility_apply import _write_state
+
+            plan = compile_route_plan(reg.get_or_create_workspace_id(), [])
+            _write_state(ws, {
+                "status": "verified", "block_reuse": False,
+                "applied_plan": plan.to_dict(), "applied_digest": plan.digest(),
+            })
+            return {"applied": True, "ok": True, "status": "verified", "planDigest": plan.digest()}
+
+        monkeypatch.setattr(StaticVisibilityGateway, "sync_workspace_routes", verified_sync)
+        res = set_instance_path_alias(
+            ws, load_config(ws), reg, "priv", "new-priv", skip_compat_check=True
+        )
+        assert res.alias == "new-priv" and res.gateway_reloaded is True
+        assert "old-priv" not in reserved_aliases(reg)
+
+        # 持有公网授权的实例改别名时，仍保留旧别名供人工核对外部映射
+        pub_manifest = _seed(reg, ws, "pub", host_port=21012)
+        pub_manifest.static.routeMode = "name"
+        pub_manifest.static.routeHost = "old-pub"
+        pub_manifest.save(ws.app_manifest_path("pub"))
+        reg.upsert_from_manifest(pub_manifest)
+        ws.app_gateway_config("pub").write_text("old-pub\n", encoding="utf-8")
+        from local_webpage_access.visibility_policy import PublicGrant
+
+        set_instance_policy(
+            reg,
+            "pub",
+            InstanceVisibilityPolicy(
+                private=["lan"],
+                public=PublicGrant(
+                    mode="loopback",
+                    addressFamily="ipv4",
+                    listenHost="127.0.0.1",
+                    listenPort=41012,
+                ),
+            ),
+        )
+        res_pub = set_instance_path_alias(
+            ws, load_config(ws), reg, "pub", "new-pub", skip_compat_check=True
+        )
+        assert res_pub.alias == "new-pub"
+        assert "old-pub" in reserved_aliases(reg)
+    finally:
+        reg.close()
+
+
+def test_wifi_retry_allows_management_lan_route_but_blocks_tailscale_or_public(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BUG-1721 复审：管理面经 LAN 网关暴露时，Wi-Fi 短断重试同样放行；混合公网或 Tailscale 仍阻断。"""
+    from dataclasses import replace
+
+    from local_webpage_access import visibility_apply as apply
+
+    lan_app = _route_plan([_private_entry("demo", "demo", listen_host="192.168.1.2")]).routes[0]
+    mgmt_lan = replace(
+        lan_app,
+        entry_id="management:lan",
+        scope="management",
+        access_mode="lan",
+        listen_port=17943,
+    )
+    previous = RoutePlan(workspace_id="ws", routes=(lan_app, mgmt_lan))
+    empty = _route_plan([])
+
+    now = [0.0]
+    reloads = [0]
+
+    def fake_monotonic() -> float:
+        return now[0]
+
+    def fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    def fake_socket(host: str, port: int, timeout: float = 0.4) -> str:
+        # 模拟 Wi-Fi 第 3 秒恢复：前 3 秒 unknown，第 3 秒起 closed
+        return "closed" if now[0] >= 3.0 else "unknown"
+
+    def fake_load_runtime() -> dict[str, Any]:
+        reloads[0] += 1
+        return {"apps": {}}
+
+    monkeypatch.setattr(apply.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(apply.time, "sleep", fake_sleep)
+    monkeypatch.setattr(apply, "_lsof_listeners_for_port", lambda p: [])
+    monkeypatch.setattr(apply, "listener_socket_state", fake_socket)
+
+    unresolved = apply._verify_withdrawal_after_reload(
+        previous, empty, {"apps": {}}, fake_load_runtime
+    )
+    assert unresolved == []
+    assert now[0] == 3.0
+    assert reloads[0] == 3
+
+    # 若包含 Tailscale 路由，则不得走 LAN 重试（立即返回、0 次重读）
+    ts_route = replace(
+        lan_app,
+        entry_id="private:demo:ts",
+        scope="private",
+        access_mode="tailscale",
+        listen_host="100.64.0.9",
+        listen_port=17843,
+    )
+    now[0] = 0.0
+    reloads[0] = 0
+    unresolved_ts = apply._verify_withdrawal_after_reload(
+        RoutePlan(workspace_id="ws", routes=(lan_app, ts_route)),
+        empty,
+        {"apps": {}},
+        fake_load_runtime,
+    )
+    assert "100.64.0.9:17843" in unresolved_ts
+    assert now[0] == 0.0
+    assert reloads[0] == 0
+
+
+def test_alias_auto_release_blocked_when_gateway_rollback_failed_or_not_reloaded(
+    tmp_path: Path,
+) -> None:
+    """CHK-681 P1-1：网关处于 rollback_failed/block_reuse 且未重载时，绝不得提前自动释放旧别名。"""
+    from local_webpage_access.path_alias import set_instance_path_alias
+    from local_webpage_access.visibility_apply import _write_state
+
+    root = tmp_path / "alias-blocked-ws"
+    init_workspace(root, start_manager=False, static_gateway="caddy")
+    ws = Workspace(root)
+    reg = Registry(ws.db_path)
+    reg.open()
+    try:
+        manifest = _seed(reg, ws, "demo", host_port=21020)
+        manifest.static.routeMode = "name"
+        manifest.static.routeHost = "old-sticky"
+        manifest.static.enabled = False
+        manifest.save(ws.app_manifest_path("demo"))
+        reg.upsert_from_manifest(manifest)
+        # 模拟网关处于 rollback_failed + block_reuse，且已应用计划仍包含旧别名
+        _write_state(
+            ws,
+            {
+                "status": "unknown",
+                "stage": "rollback_failed",
+                "block_reuse": True,
+                "applied_plan": {
+                    "workspace_id": "ws",
+                    "routes": [
+                        {
+                            "aliases": ["old-sticky"],
+                            "path_prefix": "/old-sticky/",
+                            "listen_host": "10.0.0.1",
+                            "listen_port": 17843,
+                        }
+                    ],
+                },
+            },
+        )
+        res = set_instance_path_alias(
+            ws, load_config(ws), reg, "demo", "new-alias", skip_compat_check=True
+        )
+        assert res.alias == "new-alias" and res.gateway_reloaded is False
+        assert "old-sticky" in reserved_aliases(reg), "网关阻断且未核实撤回旧别名时必须保留"
+    finally:
+        reg.close()
+
+
+@pytest.mark.parametrize("case", ["missing", "bad_digest", "bad_plan", "old_prefix", "unverified"])
+def test_chk681_alias_requires_complete_verified_withdrawal(tmp_path, monkeypatch, case):
+    from local_webpage_access.path_alias import set_instance_path_alias
+    from local_webpage_access.visibility_apply import _write_state
+
+    root = tmp_path / "alias"
+    init_workspace(root, start_manager=False, static_gateway="caddy")
+    ws = Workspace(root)
+    reg = Registry(ws.db_path)
+    reg.open()
+    try:
+        manifest = _seed(reg, ws, "demo", host_port=21011)
+        manifest.static.routeMode = "name"
+        manifest.static.routeHost = "old-test"
+        manifest.save(ws.app_manifest_path("demo"))
+        reg.upsert_from_manifest(manifest)
+        ws.app_gateway_config("demo").write_text("old-test\n", encoding="utf-8")
+
+        def sync(self):
+            from dataclasses import replace
+
+            plan = compile_route_plan(reg.get_or_create_workspace_id(), [])
+            if case == "old_prefix":
+                route = _route_plan([_private_entry("demo", "new-test")]).routes[0]
+                plan = replace(plan, routes=(replace(route, local_alias_prefixes=("/old-test/",)),))
+            if case != "missing":
+                _write_state(ws, {
+                    "status": "verified", "block_reuse": False,
+                    "applied_plan": {} if case == "bad_plan" else plan.to_dict(),
+                    "applied_digest": "wrong" if case == "bad_digest" else plan.digest(),
+                })
+            return {"applied": True, "ok": case != "unverified", "status": "verified",
+                    "planDigest": plan.digest()}
+
+        monkeypatch.setattr(StaticVisibilityGateway, "sync_workspace_routes", sync)
+        set_instance_path_alias(ws, load_config(ws), reg, "demo", "new-test", skip_compat_check=True)
+        assert reserved_aliases(reg).get("old-test") == "demo"
+    finally:
+        reg.close()
+
+
+def test_chk681_withdrawal_budget_covers_each_system_probe(monkeypatch):
+    from types import SimpleNamespace
+
+    from local_webpage_access import visibility_apply as apply
+
+    elapsed = 0.0
+    timeouts = []
+
+    def spend(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    def slow_lsof(*args, timeout, **kwargs):
+        timeouts.append(timeout)
+        spend(timeout)
+        return SimpleNamespace(returncode=1, stdout="")
+
+    def unknown(host, port, timeout):
+        spend(timeout)
+        return "unknown"
+
+    monkeypatch.setattr(apply, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=spend))
+    monkeypatch.setattr(apply.shutil, "which", lambda name: name)
+    monkeypatch.setattr(apply.subprocess, "run", slow_lsof)
+    monkeypatch.setattr(apply, "listener_socket_state", unknown)
+    previous = _route_plan([
+        _private_entry(f"test{i}", f"test{i}", listen_port=18000+i) for i in range(6)
+    ])
+    unresolved = apply._verify_withdrawal_after_reload(
+        previous, _route_plan([]), {"apps": {}}, lambda: pytest.fail("超时不得再发请求"),
+    )
+    assert len(unresolved) == 6
+    assert elapsed <= 12.001 and timeouts[-1] < 3

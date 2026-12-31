@@ -1734,6 +1734,17 @@
 | BUG-1718 | 修复 | [P2] 构建操作终态单次写入失败，轮询将已成功任务回收为失败或丢失原错误 | 2026-12-31 08:03 | 2026-12-31 08:20 | 已修复 | 关联 BUG-1708。_settle_operation_record 增加 5 次有界退避重试并使用原子 CAS 同步 last_error；status.py 新增 _detect_interrupted_operation_recovery 按 build_tasks 真实终态恢复 succeeded/cancelled；新增双场景回归通过。 |
 | BUG-1719 | 修复 | [P2] 内层托管接管操作记录后构建终态重试耗尽仍无法自愈 | 2026-12-31 08:03 | 2026-12-31 08:20 | 已修复 | 关联 BUG-1709。BuildQueue 新增独立于 SQLite 锁的原子终态侧写账本（.build-terminal-<id>.json），终态重试耗尽时落盘同代终态；槽位归零后跨进程 cancel 优先按同 token 侧写账本修复滞留任务行并收敛；新增内层托管接管回归通过。 |
 | BUG-1720 | 修复 | [P2] 旧排队任务取消或超时后覆盖新一代托管操作和错误 | 2026-12-31 08:24 | 2026-12-31 08:24 | 已修复 | 关联 BUG-1715、1718。排队取消和超时只按原 build_token 收尾在途操作，使用同一条条件更新同步 last_error。排队记录与本地取消串行写入。两条换代复现均先失败后通过。 |
+| BUG-1721 | 修复 | [P1] Wi-Fi 短暂掉线时 LAN 端口自连未知，导致网关撤回回滚后长期阻断 | 2026-12-31 15:46 | 2026-12-31 19:35 | 已修复 | 先撤回路由。仅纯局域网（`private/lan` 与 `management/lan`）自连未知且 Caddy 与系统均未发现残留时，共享 12 秒重试窗口，重读实际配置、监听并核实连接；复审（CHK-681）补齐 `management/lan` 放行、按剩余时间收紧单次探测超时并清理回滚冗余分支，补充管理面 LAN 对照回归。持续未知、明确监听、混合公网/Tailscale、回滚仅有摘要均不放行。已由本机单元测试验证，待跨机同步部署实测。 |
+| BUG-1722 | 修复 | [P1] 管理页实例状态双徽标叠加与单实例停止后全表待核实及误弹可见范围失效 Banner | 2026-12-31 17:51 | 2026-12-31 19:35 | 已修复 | 现象：同实例状态列同时出现「运行中」和「重建中…」；单实例点「停止」后全表网络范围/访问地址变为待核实并弹黄色可见范围失效 Banner。根因：旧前端将 instance.status 与 verificationChip/operationChip 叠加渲染；单实例操作后 refresh() 触发全表 refreshingDrafts 闪烁；经网关重载或网络瞬时断连时 /api/visibility 无重试直接置全局 stale=true。修复与 CHK-681 全部 9 项整改：helpers.js 收敛单一核心状态（服务端 `queued` 优先于本页 `pendingOperation`、`verifying` 纳入过渡态门控、名称旁行内 `op-fail-badge` 失败提示、未知操作回退 `updating`）；app.js 写操作后带 `freshAfterWrite` 强制发起新读取且丢弃旧响应，按实例粒度保留未受影响编辑草稿并作废过期预览，`409 revision_conflict` 统一走静默刷新，移除 `skipVisibility` 保持长构建持续轮询，`apiFetch` 显式标记 `err.network=true`（仅重试网络断连与 502/503/504，不误重试 `SyntaxError`/500），详情抽屉与列表状态统一（以详情接口叠加本页 `pendingOperations` 为准）并清理卸载重试定时器；visibility_status.py 严格收窄停服 HTTP 分享 `inactive` 6 项条件使快照与 doctor 完全一致（修复 test_visibility_http_share_p04_p05.py）；path_alias.py 严格校验无公网历史且网关非阻断/已核实不含旧别名时才自动释放旧别名保留。方案见 design/3-plans/2026-12-31-实例单一状态统一与单实例操作刷新隔离方案.md。当前仅本地工作树与自动化回归验证通过，尚未 git commit 或部署到 haier-ubuntu 实机复核。 |
+| BUG-1723 | 修复 | [P1] 仅在核实本次路由撤回后释放私有临时别名 | 2026-12-31 20:46 | 2026-12-31 20:46 | 已修复 | CHK-681 第 1 项。核对身份、历史授权、网关锁内已应用计划及旧路径，按原记录条件释放。未重载、回滚或证据不足继续保留。 |
+| BUG-1724 | 修复 | [P1] 长时间构建不再冻结其他实例的可见范围轮询 | 2026-12-31 20:46 | 2026-12-31 20:46 | 已修复 | CHK-681 第 2 项。每 15 秒继续核实，整轮读取超时后阻断，覆盖 12 轮后台刷新及另一客户端撤销公网授权。 |
+| BUG-1725 | 修复 | [P2] 单实例写操作完成后强制重新读取可见范围 | 2026-12-31 20:46 | 2026-12-31 20:46 | 已修复 | CHK-681 第 3 项。取消旧读取、退避与超时等待，拒绝使用写前响应。补测手动刷新与停止交错。 |
+| BUG-1726 | 修复 | [P2] 隔离路由刷新与未受影响实例的编辑草稿 | 2026-12-31 20:46 | 2026-12-31 20:46 | 已修复 | CHK-681 第 4 项。按身份和策略保留输入，版本冲突和临时故障恢复同样适用，失效预览作废，清理已删除或替换身份的输入。 |
+| BUG-1727 | 修复 | [P2] HTTP 分享停服判断核对已应用路由及后端证据 | 2026-12-31 20:46 | 2026-12-31 20:46 | 已修复 | CHK-681 第 5 项。正常停服与活动路由、未知探测及异常状态分开处理，管理页与 doctor 共同核实。 |
+| BUG-1728 | 修复 | [P2] 详情和列表同步生命周期进度 | 2026-12-31 20:46 | 2026-12-31 20:46 | 已修复 | CHK-681 第 6 项。合并本地意图，新详情优先于历史列表，后续列表提供新进度，真实 Chrome 核实停止全流程。 |
+| BUG-1729 | 修复 | [P2] 排队及探针验证阶段优先于本地操作意图 | 2026-12-31 20:46 | 2026-12-31 20:46 | 已修复 | CHK-681 第 7 项。排队状态跨页一致，验证中禁用冲突操作。 |
+| BUG-1730 | 修复 | [P2] 按管理 API 实际故障类型重试可见范围读取 | 2026-12-31 20:46 | 2026-12-31 20:46 | 已修复 | CHK-681 第 8 项。处理可重试的 200 unknown 及断连引起的 503，校验契约，普通 500 与损坏 JSON 不重试。 |
+| BUG-1731 | 修复 | [P3] LAN 撤回核验按剩余预算限制系统调用 | 2026-12-31 20:46 | 2026-12-31 20:46 | 已修复 | CHK-681 第 9 项。共享 12 秒预算，覆盖运行配置、lsof 和逐端口自连。到期未核实继续阻断。 |
 
 ## 调整事项
 
@@ -2491,6 +2502,10 @@
 | CHK-676 | 检查 | 独立复核 BUG-1693～1698 及网络刷新、冷启动、受保护恢复与取消换代边界 | 2026-12-30 22:57 | 2026-12-30 22:57 | 已完成 | 六条原复现路径通过。独立隔离验证使用真实 CLI、SQLite、宿主失败命令、独立取消进程和双线程交错，模拟 Caddy、网卡和端口，冷启动在拉起进程前检查配置。另发现 BUG-1699～1709 待修复。24 个测试文件 1913 通过、17 跳过（Playwright 16、Vite 1），含 35 个评审回归。Ruff、Node 语法及 git diff --check 通过。未操作生产或执行全仓验收。 |
 | CHK-677 | 检查 | 独立复核 BUG-1699～1709 及恢复后启动、状态读写异常和取消换代边界 | 2026-12-31 08:03 | 2026-12-31 08:03 | 已完成 | 原 11 项复现路径均通过。24 个文件 1924 通过，17 跳过（Playwright 16、Vite 1），含评审专项 46 项。隔离注入使用真实 SQLite、CLI、生命周期调用、双线程及独立构建和取消进程，模拟 Caddy、网卡、端口和部分构建记录。新增 BUG-1710～1719 待修复。Ruff、Node 语法、git diff --check 通过，未操作生产环境或执行全仓验收。 |
 | CHK-678 | 检查 | 修复并独立复测 BUG-1710～1719 的网关撤回、冷启动和构建取消恢复边界 | 2026-12-31 08:24 | 2026-12-31 08:24 | 已完成 | 加强网关状态结构校验、冷启动串行化及解除阻断前的摘要与磁盘核对。构建队列核实共享代次、取消竞争与终态恢复。10 组独立故障注入通过，test_gateway_build_recovery.py 新增 14 项回归，含排队换代。最后一次修改后 10 个关联测试文件 927 项通过。验证范围为隔离工作区，未触碰生产。 |
+| CHK-679 | 检查 | 诊断本机 Wi-Fi 短暂失联后 LWA 网关受保护阻断，核验旧监听并备份 | 2026-12-31 15:34 | 2026-12-31 15:34 | 已完成 | 14:02:26 至 14:02:36 en1 失去并重新取得原地址，LWA 撤回私网入口时核验失败，进入 rollback_failed。Caddy 实际匹配 12 条本机路由，3 个原私网监听均已关闭，公网出口关闭，17 个本机应用 HTTP 200。受保护恢复交集与原 32 条计划摘要一致。runtime/backups/gateway-protected-20261231-153418 已备份数据库、配置、清单及实时配置，数据库 quick_check 通过。此条仅记录恢复前核验。 |
+| CHK-680 | 检查 | 验证短时掉线后的核验重试、受保护恢复和删除实例的保留别名 | 2026-12-31 15:46 | 2026-12-31 15:46 | 已完成 | 新增 9 个场景。隔离真实 Caddy 注入短时连接未知，验证撤回、核实与再次应用。关联串行门禁 1289 通过、17 跳过，首轮并行端口迁移预览摘要不一致，单测及串行复跑通过。生产 32 条路由均从本机访问返回 200，含 LAN HTTPS 17、LAN HTTP 2、Tailscale HTTPS 1 和本机 12。未断开生产网络或跨机验收。 |
+| CHK-681 | 检查 | 独立审查未提交改动及实例单一状态与单实例刷新隔离方案 | 2026-12-31 19:17 | 2026-12-31 19:17 | 已完成 | 真实 Chrome、管理 API 故障注入及受控请求交错复现列表与详情不一致、轮询冻结、写后复用旧快照、跨实例草稿丢失。另复现网关阻断时旧别名保留提前释放、HTTP 分享 inactive 与运行证据及 doctor 冲突。关联回归复跑 850 通过、1 失败（test_visibility_http_share_p04_p05.py 的 HTTP 分享核验）。本项为审查记录，未改业务代码。 |
+| CHK-682 | 检查 | 独立复核 CHK-681 九项修复，修订管理页状态与刷新隔离方案 | 2026-12-31 20:46 | 2026-12-31 20:46 | 已完成 | 复跑 Chrome、FastAPI 故障注入和受控交错。扩大回归 1045 项通过，追加覆盖手动刷新、重试期间写入、摘要不一致及真实 Chrome 停止全流程。未触碰生产网络或部署。 |
 
 ## 测试数据
 
@@ -2807,6 +2822,7 @@
 | DOC-285 | 文档 | 全量核对并同步 6 份用户文档与 V0.11.8 最新代码一致 | 2026-12-29 17:39 | 2026-12-29 17:39 | 已完成 | 同步 docs/manager-page.md（访问地址浅灰标签精简链接与复制图标绿 ✓ 反馈、网络范围列去 HTTP 徽章及冗余按钮、私网弹窗分行与按需展开 HTTP 分享、token 弹窗标题栏关闭与认证后草稿恢复、shared-static 别名条件剥离防白屏）、docs/release-checklist.md（勾选已发布的 V0.11.3～V0.11.7 并补提交号与 V0.11.7/V0.11.8 完整内容）、docs/runtime-workspace.md 与 docs/known-limitations.md（新装收敛端口 17843/17880/17943/18000-18999 与旧配置兼容、gatewayTlsSuspended）、docs/faq.md 与 docs/operations-playbook.md（切 builtin 暂存 gatewayTlsSuspended 切回自动恢复 internal、macOS proc_pidpath 探测真实 Caddy 路径）；git diff --check 与 task_list_cli.py check 通过。 |
 | DOC-286 | 文档 | 同步 12 月 28 日端口与分享方案、WBS、Caddy 评估、方案索引和发布清单 | 2026-12-29 19:10 | 2026-12-29 19:23 | 已完成 | 补齐 [[CHK-650]]、[[CHK-651]]、[[CHK-668]]、[[OPS-266]] 证据及双机迁移记录。WBS 26/26、矩阵 21/21，发行确认和 Tailnet 控制面策略分开记录。专项测试 71 项通过，Vite 另跑 1 项通过，文档相关 12 项通过。 |
 | DOC-287 | 文档 | 同步管理页操作进度、文件夹源失联处理和别名跟随条件 | 2026-12-30 10:24 | 2026-12-30 10:45 | 已完成 | docs/manager-page.md 补充操作状态、自动重建与快照边界。 |
+| DOC-288 | 文档 | 补充 Wi-Fi 短暂断线后的恢复流程和已删除别名保留记录的解释 | 2026-12-31 15:46 | 2026-12-31 15:46 | 已完成 | docs/operations-playbook.md 说明 LAN 核验重试条件、人工恢复边界及 deletedAliasOnly 的含义。 |
 
 ## 功能开发
 
@@ -3279,6 +3295,9 @@
 | OPS-268 | 运维 | 版本号统一升级至 0.11.9 并同步版本文案、锁文件、发布清单与实机证据继承登记 | 2026-12-30 11:19 | 2026-12-30 11:19 | 已完成 | 版本落点 0.11.8→0.11.9：pyproject.toml、uv.lock（uv lock --offline --check 通过）、version_info.py、cli/__init__.py、test_version_info.py、lwa-update-runtime SKILL、Agent 指南、docs/agent-guide.md、docs/https.md、docs/release-checklist.md 与 design/3-plans/README.md；test_visibility_acceptance.py 登记 0.11.9 继承复核并将未登记哨兵推进至 0.11.10；定向测试 152 passed（含 Playwright），ruff 与 git diff --check 通过；保留工作树既有未提交改动（BUG-1654～BUG-1666 修复、BUG-1667～BUG-1670 待修复及设计文档归档调整）；证据见 design/5-checkpoints/v0.11.9-version-bump-20261230/REPORT.md；未执行 git commit/push 或生产 runtime 更新。 |
 | OPS-269 | 运维 | 本地 macmini runtime 与 haier-ubuntu 更新到最新 commit 05a7083（V0.11.9-Build10630-20261230） | 2026-12-30 11:50 | 2026-12-30 11:50 | 已完成 | 本地：sourceUpdate 已是最新 05a7083，pip 安装 0.11.9；manager 首次重启遇 visibility 锁瞬态退出由监督器拉起（pid 48167，daemon 47628，gateway 47232，Caddy master 47271），补跑 access refresh 0 漂移，doctor --profile full 0 失败 1 警告（既有 source_freshness）1 未知，autostart check overall=ok（caddy /Users/fenix-macmini/.local/bin/caddy），health version=V0.11.9 overall=ready。haier-ubuntu：更新前备份 backups/pre-update-0.11.9-20261230-114823.tar.gz（SHA256 fd928ce87155722bc3341e87baa9d06da7a31efb70a74d90c24780e8dc8ad47f），sourceUpdate 182ac3c→05a7083，pip 安装 0.11.9，systemd user 三服务重启（manager 首次遇实例锁与 visibility 锁瞬态失败，systemd 监督器拉起 pid 1491295，daemon 1491789，gateway 1490971，Caddy master 1491070），补跑 access refresh 0 漂移，doctor --profile full 0 失败 1 警告（既有 mcp_dependency）1 未知，autostart check overall=ok，Caddy 2.11.9 /usr/local/bin/caddy，health version=V0.11.9 overall=ready。 |
 | OPS-270 | 运维 | 版本号统一升级至 0.11.10 并同步版本文案、锁文件、发布清单与实机证据继承登记 | 2026-12-30 16:52 | 2026-12-30 16:52 | 已完成 | 版本落点 0.11.9→0.11.10：pyproject.toml、uv.lock（uv lock --offline --check 通过）、version_info.py、cli/__init__.py、test_version_info.py、lwa-update-runtime SKILL、Agent 指南、docs/agent-guide.md、docs/https.md、docs/release-checklist.md 与 design/3-plans/README.md；test_visibility_acceptance.py 登记 0.11.10 继承复核并将未登记哨兵推进至 0.11.11；定向测试 150 passed, 3 skipped（playwright unavailable），ruff 与 git diff --check 通过；证据见 design/5-checkpoints/v0.11.10-version-bump-20261230/REPORT.md；保留工作树既有未提交改动（BUG-1672～BUG-1682 修复等）；未执行 git commit/push 或生产 runtime 更新。 |
+| OPS-271 | 运维 | 本地 macmini runtime 与 haier-ubuntu 升级到最新 commit e30f173（V0.11.10-Build10808-20261231） | 2026-12-31 11:03 | 2026-12-31 11:08 | 已完成 | 本地 macmini（runtime）：sourceUpdate skipped（已是最新 e30f173 V0.11.10），pip 重装 0.11.10，syncSkills 新增 0/更新 1/未变 20；update 期间 manager 首次重启遇 visibility 操作锁瞬态失败（管理页自启动重启后版本不一致，实际未知），由 launchd 监督器拉起 pid 26266（started_at 2026-12-31T11:04:00+08:00，bind_version V0.11.10，bind_revision e30f1732e204），daemon pid 27782、gateway pid 25992 重启成功；accessRefresh 首轮遇锁超时后补跑 `lwa access refresh` 成功（0 实例漂移），accessReview 总体 WARN（既有 prd-review-v035 API 路径错位与 voiceprint-v3-demo 公网入口未核实提示）；update 末尾 doctor 因 manager 尚未就绪曾失败，复跑 `lwa doctor --json` 0 失败，仅既有 source_freshness WARN 与 external_reachability unknown；`lwa update --check --json` upToDate，`/api/health` version=V0.11.10 overall=ready，`lwa version` V0.11.10，pip Version 0.11.10。haier-ubuntu：sourceUpdate 05a7083→e30f173（V0.11.9→V0.11.10，behind 1），pip 重装 0.11.10，syncSkills 新增 0/更新 1/未变 20；manager 首次重启遇实例锁/visibility 操作锁瞬态失败（pid 3442659 身份不匹配拒绝终止，子进程 visibility 锁超时），systemd user 监督器拉起 pid 3442993（started_at 2026-12-31T11:06:47+08:00，bind_version V0.11.10，bind_revision e30f1732e204），daemon pid 3443492、gateway pid 3442682 重启成功；补跑 `.venv/bin/lwa access refresh` 成功（0 实例漂移），accessReview 总体 OK；复跑 `.venv/bin/lwa doctor --json` 0 失败，仅既有 mcp_dependency WARN 与 external_reachability unknown；systemd user 三服务均 active，`lwa update --check --json` upToDate，`/api/health` version=V0.11.10 overall=ready，`.venv/bin/lwa version` V0.11.10，pip Version 0.11.10，git 仍保留未跟踪 `.local-web.yml.save-lock`、`backups/`、`local-web.yml.bak`、`lwa-root-ca.crt`。两机源码 commit 均为 e30f173，Claude 未执行 git commit。 |
+| OPS-272 | 运维 | 按用户确认恢复本机 LWA 故障前的私网路由，保持公网出口关闭 | 2026-12-31 15:46 | 2026-12-31 15:46 | 已完成 | 关联 [[CHK-679]]。受保护恢复的 32 条路由与原清单摘要一致。仅依次重启 daemon 和 manager 加载本机修复，Caddy PID 未变。管理 API 确认 17 个实例运行，公网出口关闭，可能仍公开为 0。1108、xiaoyou-plan 已删除，无活动路由及端口，保留原有别名记录。 |
+| OPS-273 | 运维 | 版本号统一升级至 0.11.11 并同步版本文案、锁文件、发布清单与实机证据继承登记 | 2026-12-31 19:19 | 2026-12-31 19:19 | 已完成 | 版本落点 0.11.10→0.11.11：pyproject.toml、uv.lock、version_info.py（docstring/回退值）、cli/__init__.py、test_version_info.py、lwa-update-runtime SKILL、Agent 指南 deploy/troubleshooting、docs/agent-guide.md、docs/https.md、docs/release-checklist.md、design/3-plans/README.md；test_visibility_acceptance.py 登记 0.11.11 实机证据继承复核并将未登记版本阻断哨兵推进到 0.11.12；发布清单将 V0.11.10 标为已发布记录（e30f173，双机已更新 OPS-271）并新增 V0.11.11 待发布条目。验证：uv lock --offline --check 通过（Resolved 58 packages），相关 4 个测试文件 154 passed（0 失败 0 跳过），Ruff 与 git diff --check 通过；证据见 design/5-checkpoints/v0.11.11-version-bump-20261231/REPORT.md。保留工作树既有未提交改动（BUG-1721、BUG-1722 及管理页/可见范围修复等）；未执行 git commit/push，也未更新生产 runtime/。 |
 
 ## 规划事项
 
@@ -3358,12 +3377,12 @@
 
 | 分类 | 总数 | 已完成 | 待开发/待修复 | 完成率 |
 | --- | --- | --- | --- | --- |
-| 代码 Bug | 1719 | 1719 | 0 | 100% |
+| 代码 Bug | 1730 | 1730 | 0 | 100% |
 | 调整事项 | 70 | 70 | 0 | 100% |
-| 检查事项 | 677 | 675 | 2 | 99.7% |
+| 检查事项 | 681 | 679 | 2 | 99.7% |
 | 测试数据 | 20 | 20 | 0 | 100% |
-| 文档维护 | 286 | 286 | 0 | 100% |
+| 文档维护 | 287 | 287 | 0 | 100% |
 | 功能开发 | 193 | 193 | 0 | 100% |
-| 配置运维 | 269 | 269 | 0 | 100% |
+| 配置运维 | 272 | 272 | 0 | 100% |
 | 规划事项 | 69 | 64 | 5 | 92.8% |
-| **总计** | 3303 | 3296 | 7 | 99.8% |
+| **总计** | 3322 | 3315 | 7 | 99.8% |

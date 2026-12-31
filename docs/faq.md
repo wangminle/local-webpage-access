@@ -739,8 +739,7 @@ MOVE 不会执行，`--force-quiesce` 可显式越过。
   把保留的 `:prev` 镜像打回 `:latest`、拉起旧版本并验证。补偿成功则服务无缝
   回到旧版本，命令报「重建失败，已回滚到旧版本并恢复服务」；补偿也失败时实例
   标 failed，`lastOperation.rollbackNotes` 列出残留项，需人工处理。
-* 以上两类失败都记录在 `lastOperation`（`lwa status` 与管理页显示
-  「最近一次重建失败（时间、原因）」），**实例不会被误标 failed、旧服务不受影响**。
+* 以上两类失败都记录在 `lastOperation`（`lwa status` 输出失败详情；管理页状态列保持单一「运行中」徽标，实例名称旁显示行内「上次重建失败」标签，悬停及详情「最近操作」展示完整时间与原因），**实例不会被误标 failed、旧服务不受影响**。
 * 构建期间旧实例照常服务，构建进度见 `apps/<id>/logs/build.log` 与
   `lastOperation=building`。
 
@@ -816,7 +815,7 @@ status: failed, lastError: 容器退出码 1
 
 * **VERIFYING**：容器已 `compose up` 但存活探针尚未通过（等待 HTTP 响应）。正常情况下几秒内自动转为 RUNNING。
 * **FAILED**：基础存活不可达（连接拒绝/超时），或**用户显式声明的就绪探针**（`lwa probe set`）未按期望状态通过。不假报 running。查看 `lwa logs <id> --category run` 排查根因（常见：应用启动 crash、端口不对、启动脚本被 shell 操作符拆碎）。
-* ~~**DEGRADED**~~（**V0.8.6 起（第二批 CHK-252）不再写入进程状态**）：验证结论与进程状态分离——可选探针/能力证据有告警时实例保持 RUNNING，管理页在状态徽标旁叠加「验证有警告」徽标，明细见实例 `verificationSummary`（含 `optionalWarnings` / `probeNotes`）。
+* **DEGRADED（降级运行）**：后端进程状态仍保持 RUNNING（验证结论独立记入 `verificationSummary`，不覆盖进程观测态）；管理页状态列将其统一收敛为单一状态「降级运行」（不再叠加双徽标），悬停显示告警提示，详细字段见 manifest/API 的 `verificationSummary`（含 `optionalWarnings` / `probeNotes`）。
 
 **三层探针语义（第二批 CHK-252）**：① 可达性——收到任意 HTTP 状态码（含 401/404/5xx）即算进程和端口活着；② 就绪性——只有用户显式声明的探针（`lwa probe set`，或项目 declared 门槛）按期望状态通过才算业务就绪，失败判 FAILED；③ 能力证据——契约探针与能力覆盖只产生告警/备注，不构成失败条件。
 

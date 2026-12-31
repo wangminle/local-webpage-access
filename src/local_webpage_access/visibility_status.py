@@ -486,14 +486,16 @@ def _make_socket_listener_checker(
     return check
 
 
-def _make_host_port_checker(timeout: float = 0.3) -> Callable[[str, int], bool]:
-    def check(instance_id: str, port: int) -> bool:
+def _make_host_port_checker(timeout: float = 0.3) -> Callable[[str, int], bool | None]:
+    def check(instance_id: str, port: int) -> bool | None:
         del instance_id
         try:
             with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout):
                 return True
-        except (TimeoutError, socket.timeout, OSError):
+        except ConnectionRefusedError:
             return False
+        except OSError:
+            return None
 
     return check
 
@@ -1225,6 +1227,18 @@ def _scope_required_listener_evidence(
     }
 
 
+def transient_runtime_error(exc: BaseException) -> bool:
+    """仅标记可恢复的管理接口传输故障，不按错误文本猜测。"""
+    from http.client import IncompleteRead
+    from urllib.error import HTTPError, URLError
+
+    if isinstance(exc, HTTPError):
+        return exc.code in (502, 503, 504)
+    if isinstance(exc, URLError):
+        exc = exc.reason
+    return isinstance(exc, (ConnectionError, TimeoutError, IncompleteRead))
+
+
 def _evaluate_runtime(
     runtime_loader: Callable[[], Any] | None,
     plan: RoutePlan | None,
@@ -1254,6 +1268,7 @@ def _evaluate_runtime(
         actual = runtime_loader()
     except Exception as exc:  # noqa: BLE001
         base["status"] = "unknown"
+        base["retryable"] = transient_runtime_error(exc)
         base["detail"] = f"读取运行配置失败：{exc}"
         base["error"] = str(exc)
         return base
@@ -2037,6 +2052,7 @@ def _instance_snapshot_from_materials(
     reservations_unavailable: bool | None = None,
     default_lan_networks: list[str] | None = None,
     tls_enabled_flag: bool = False,
+    instance_stopped: bool = False,
 ) -> dict[str, Any]:
     if reservations_unavailable is None:
         reservations_unavailable = bool(materials.get("reservationsUnavailable"))
@@ -2055,6 +2071,7 @@ def _instance_snapshot_from_materials(
         if _runtime_status_for_endpoint(runtime_evidence, host, port)[0] != "matched"
         or _listener_status_for_endpoint(listener_evidence, host, port) != "ok"
     ]
+    workspace_runtime_matched = runtime_evidence.get("status") == "matched"
     runtime_evidence = _scope_runtime_evidence_to_routes(runtime_evidence, owner_routes)
     unauthorized_routes = materials["unauthorizedRoutes"]
     matching_route = materials["matchingRoute"]
@@ -2505,6 +2522,27 @@ def _instance_snapshot_from_materials(
         share_risk_reasons.append("工作区未启用内部 HTTPS，私网 HTTP 分享未生效")
     http_share_entries: list[dict[str, Any]] = []
     all_share_verified = True
+    # 仅在全部运行证据足以证实「实例正常停服且无任何活动 HTTP 分享路由」时，
+    # 才允许将已授权的私网 HTTP 分享归类为无风险停服态（inactive）；
+    # 若路由仍在、后端端口仍存活，或网关/运行配置处于未知/阻断/回滚失败态，
+    # 一律走常规严格核验路径，确保管理页快照与 doctor 结论完全一致。
+    gateway_apply_stage = str((apply_state or {}).get("stage") or "")
+    gateway_evidence_healthy = (
+        not block_reuse
+        and gateway_running is True
+        and (not apply_state or apply_status == "verified")
+        and gateway_apply_stage not in ("rollback_failed", "rollback_unknown", "recovery_required")
+        and workspace_runtime_matched
+    )
+    stopped_clean_inactive = (
+        instance_stopped
+        and not http_share_corrupt
+        and tls_enabled_flag
+        and bool(http_share_scopes)
+        and not http_share_routes
+        and host_port_status == "missing"
+        and gateway_evidence_healthy
+    )
     for scope in ("lan", "tailscale"):
         if scope not in http_share_scopes:
             continue
@@ -2519,6 +2557,27 @@ def _instance_snapshot_from_materials(
             for r in private_routes
             if not (tls_enabled_flag and r.protocol == "http")
         )
+        if stopped_clean_inactive:
+            all_share_verified = False
+            http_share_entries.append(
+                {
+                    "scope": scope,
+                    "protocol": "http",
+                    "addressFamily": None,
+                    "listenHost": None,
+                    "listenPort": None,
+                    "aliases": [],
+                    "pathPrefix": "/",
+                    "expected": False,
+                    "actual": False,
+                    "verified": False,
+                    "httpsPreserved": https_primary,
+                    "url": None,
+                    "risk": None,
+                    "note": "实例已停止，HTTP 分享入口已暂停",
+                }
+            )
+            continue
         if not https_primary:
             all_share_verified = False
             share_risk_reasons.append(f"{scope}: HTTPS 主入口缺失或未核实，HTTP 分享不可复制")
@@ -2634,6 +2693,8 @@ def _instance_snapshot_from_materials(
         http_share_status = "risk"
     elif not http_share_scopes:
         http_share_status = "disabled"
+    elif stopped_clean_inactive and not share_risk_reasons:
+        http_share_status = "inactive"
     elif http_share_entries and all_share_verified:
         http_share_status = "verified"
     elif any(entry.get("expected") and not entry.get("actual") for entry in http_share_entries):
@@ -3269,6 +3330,13 @@ def collect_visibility_snapshot(
         )
 
     applied_plan = _plan_from_dict((apply_state or {}).get("applied_plan"))
+    # 停服证据只计算一次。期望清单可独立更新，不能据此推断旧分享已经撤回。
+    applied_matches = bool(
+        plan is not None and applied_plan is not None and apply_state
+        and apply_state.get("block_reuse") is False and apply_state.get("status") == "verified"
+        and not apply_state.get("pending_route_withdrawals")
+        and apply_state.get("applied_digest") == plan.digest() == applied_plan.digest()
+    )
 
     # 收集所有实例材料，构建统一核验计划（含授权/残留公网绑定，供监听一次探测）。
     instance_rows: list[dict[str, Any]] = []
@@ -3575,6 +3643,11 @@ def collect_visibility_snapshot(
                     )
                 if host_port_evidence is not None:
                     host_port_cache[port_int] = host_port_evidence
+        row_status = str(row.get("status") or "").strip().lower()
+        row_desired = str(row.get("desired_state") or "").strip().lower()
+        instance_stopped = (
+            applied_matches and row_status == "stopped" and row_desired in ("", "stopped")
+        )
         instances[iid] = _instance_snapshot_from_materials(
             materials,
             manifest_plan=plan,
@@ -3590,6 +3663,7 @@ def collect_visibility_snapshot(
             required_listener_evidence=required_listener_evidence,
             default_lan_networks=_effective_default_lan_networks(cfg),
             tls_enabled_flag=bool(tls_enabled(cfg)),
+            instance_stopped=instance_stopped,
         )
     for key, group in orphan_groups.items():
         if not group["routes"] and not group["reservations"]:
@@ -3727,6 +3801,7 @@ def collect_visibility_snapshot(
             "detail": runtime_evidence.get("detail") or "",
             "verified": bool(runtime_evidence.get("verified")),
             "gatewayRunning": gateway_running,
+            "retryable": bool(runtime_evidence.get("retryable")),
         },
         "listeners": {
             "status": (

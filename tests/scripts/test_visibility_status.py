@@ -5252,7 +5252,7 @@ def test_template_has_five_sections_and_no_public_management_or_default_option()
     assert "@media (max-width: 720px)" in css
     # 挂载与 bootstrap 时读取状态，但不自动执行任何写操作
     assert "this.loadVisibility()" in app_js
-    assert 'apiFetch(this, "/api/visibility")' in app_js
+    assert 'apiFetch(self, "/api/visibility",' in app_js
 
 
 def test_visibility_ui_state_machine_preview_confirm_no_implicit_write() -> None:
@@ -8697,3 +8697,145 @@ def test_deleted_alias_only_excludes_unrelated_mismatch_but_keeps_public_history
     )
     check = next(c for c in report["checks"] if c["name"] == "reservations")
     assert check["status"] == ("warn" if public_history else "ok")
+
+
+def test_stopped_instance_http_share_is_inactive_not_missing_risk(
+    env__visibility_w08_round7_fixes,
+) -> None:
+    """已停止实例开启了私网 HTTP 分享且网关已下线路由时，判为 inactive 而非 missing 风险；未授权残留仍判 risk。"""
+    from local_webpage_access.visibility_routes import RouteEntry
+
+    ws, reg, cfg = env__visibility_w08_round7_fixes
+    set_instance_policy(
+        reg,
+        "demo",
+        InstanceVisibilityPolicy(private=["lan"], httpShareScopes=["lan"], public=None),
+    )
+    # 1) 实例已停止，且无 HTTP 分享路由 → inactive（零风险）
+    reg.update_status("demo", "stopped", desired_state="stopped")
+    empty_plan = compile_route_plan("ws", [])
+    write_route_manifest(ws, empty_plan)
+    _write_state(ws, {
+        "status": "verified", "block_reuse": False,
+        "applied_plan": empty_plan.to_dict(), "applied_digest": empty_plan.digest(),
+    })
+    snap_stopped = collect_visibility_snapshot(
+        ws,
+        config=cfg,
+        registry=reg,
+        runtime_loader=lambda: {"apps": {}},
+        listener_checker=lambda _p: False,
+        host_ports={"demo": 21001}, host_port_checker=lambda *_: False,
+        gateway_running=True,
+    )
+    share_stopped = snap_stopped["instances"]["demo"]["httpShare"]
+    assert share_stopped["status"] == "inactive", share_stopped
+    assert share_stopped["riskReasons"] == [], share_stopped
+    assert len(share_stopped["entries"]) == 1
+    assert share_stopped["entries"][0]["expected"] is False
+    assert share_stopped["entries"][0]["actual"] is False
+    assert share_stopped["entries"][0]["risk"] is None
+    assert not any("HTTP 分享风险" in w for w in snap_stopped["instances"]["demo"]["addressWarnings"])
+
+    # 2) 实例仍在运行但缺少 HTTP 分享路由 → 仍严格判 missing 风险
+    reg.update_status("demo", "running", desired_state="running")
+    snap_running = collect_visibility_snapshot(
+        ws,
+        config=cfg,
+        registry=reg,
+        runtime_loader=lambda: {"apps": {}},
+        listener_checker=lambda _p: False,
+        gateway_running=True,
+    )
+    share_running = snap_running["instances"]["demo"]["httpShare"]
+    assert share_running["status"] == "missing", share_running
+    assert share_running["riskReasons"], share_running
+
+    # 3) 实例已停止但网关残留未授权范围（tailscale）的 HTTP 分享路由 → 仍严格判 risk
+    reg.update_status("demo", "stopped", desired_state="stopped")
+    ident = _identity__visibility_w08_round7_fixes(reg)
+    leaked_route = RouteEntry(
+        entry_id="private:demo:ts-http-leak",
+        workspace_id="ws",
+        instance_id="demo",
+        instance_identity=ident,
+        scope="private",
+        access_mode="tailscale",
+        protocol="http",
+        address_family="ipv4",
+        listen_host="100.64.0.1",
+        listen_port=17880,
+        path_prefix="/demo/",
+        aliases=("demo",),
+        serve="proxy",
+        upstream_host="127.0.0.1",
+        upstream_port=21001,
+    )
+    write_route_manifest(ws, compile_route_plan("ws", [leaked_route]))
+    snap_leaked = collect_visibility_snapshot(
+        ws,
+        config=cfg,
+        registry=reg,
+        runtime_loader=lambda: {"apps": {}},
+        listener_checker=lambda _p: True,
+        gateway_running=True,
+    )
+    assert snap_leaked["instances"]["demo"]["httpShare"]["status"] == "risk"
+
+    # 4) 实例登记为停服，但网关运行配置读取失败（runtime.status=unknown）→ 不得掩盖为 inactive
+    write_route_manifest(ws, compile_route_plan("ws", []))
+    snap_unknown_rt = collect_visibility_snapshot(
+        ws,
+        config=cfg,
+        registry=reg,
+        runtime_loader=lambda: (_ for _ in ()).throw(RuntimeError("caddy admin down")),
+        listener_checker=lambda _p: False,
+        gateway_running=True,
+    )
+    assert snap_unknown_rt["instances"]["demo"]["httpShare"]["status"] == "missing"
+
+    # 5) 实例登记为停服，但后端主机端口仍存活 → 不得掩盖为 inactive
+    snap_alive_backend = collect_visibility_snapshot(
+        ws,
+        config=cfg,
+        registry=reg,
+        runtime_loader=lambda: {"apps": {}},
+        listener_checker=lambda _p: False,
+        host_ports={"demo": 21001},
+        host_port_checker=lambda *_a: True,
+        gateway_running=True,
+    )
+    assert snap_alive_backend["instances"]["demo"]["httpShare"]["status"] == "missing"
+
+
+@pytest.mark.parametrize("case", ["unknown_port", "offline", "failed", "reset", "invalid", "bad_digest"])
+def test_chk681_inactive_requires_positive_evidence(env__visibility_w08_round7_fixes, case):
+    from local_webpage_access.visibility_status import evaluate_http_share_doctor
+
+    ws, reg, cfg = env__visibility_w08_round7_fixes
+    set_instance_policy(
+        reg, "demo", InstanceVisibilityPolicy(private=["lan"], httpShareScopes=["lan"]),
+    )
+    reg.update_status("demo", "failed" if case == "failed" else "stopped", desired_state="stopped")
+    plan = compile_route_plan("ws", [])
+    write_route_manifest(ws, plan)
+    _write_state(ws, {
+        "status": "verified", "block_reuse": False, "applied_plan": plan.to_dict(),
+        "applied_digest": "wrong" if case == "bad_digest" else plan.digest(),
+    })
+
+    def loader():
+        if case == "reset":
+            raise ConnectionResetError("temporary disconnect")
+        if case == "invalid":
+            raise ValueError("corrupt config")
+        return {"apps": {}}
+
+    snap = collect_visibility_snapshot(
+        ws, config=cfg, registry=reg, runtime_loader=loader, listener_checker=lambda _: False,
+        gateway_running=case != "offline", host_ports={"demo": 21001},
+        host_port_checker=lambda *_: None if case == "unknown_port" else False,
+    )
+    assert snap["instances"]["demo"]["httpShare"]["status"] != "inactive"
+    assert evaluate_http_share_doctor(snap)["status"] != "ok"
+    assert bool(snap["runtime"].get("retryable")) == (case == "reset")

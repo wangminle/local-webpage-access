@@ -1122,10 +1122,11 @@ const L = ctx.window.LWA;
 const row = {payload};
 assert.strictEqual(L.activeOperation(row), null);
 const html = L.rowHtml(row, {{}}, "lan", null);
-assert.doesNotMatch(html, /重启中…/);
+assert.doesNotMatch(html, /重启中/);
 assert.doesNotMatch(html, /data-op="restart"[^>]+disabled/);
 assert.doesNotMatch(html, /data-op="rebuild"[^>]+disabled/);
-assert.match(html, /最近一次重启失败/);
+assert.match(html, /badge-running[^>]*>运行中</);
+assert.match(html, /最近一次重启 · 失败/);
 """
         proc = subprocess.run(["node", "-e", node_code], capture_output=True, text=True, check=False)
         assert proc.returncode == 0, proc.stderr or proc.stdout

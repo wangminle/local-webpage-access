@@ -14,6 +14,7 @@
   "use strict";
 
   var POLL_MS = 15000;
+  var VISIBILITY_READ_MS = 12000; // 整轮 GET（含响应体读取与退避）不得占住下一轮轮询。
   var TOKEN_KEY = "lwa-token";
   var EXPECTED_API_VERSION = "1";
 
@@ -106,7 +107,13 @@
       var resumeAction = opts._tokenResumeAction || null;
       if ("_tokenResumeAction" in opts) delete opts._tokenResumeAction;
       var snapshotSeq = self.visibility && self.visibility.loadSeq;
-      return fetchFn(path, opts).then(function (resp) {
+      return fetchFn(path, opts).catch(function (netErr) {
+        if (netErr && typeof netErr === "object") netErr.network = true;
+        throw netErr;
+      }).then(function (resp) {
+        if (path === "/api/visibility" && self.visibility && self.visibility.loadSeq !== snapshotSeq) {
+          return null;
+        }
         try {
           var apiHeader = null;
           if (resp && resp.headers && typeof resp.headers.get === "function") {
@@ -318,11 +325,15 @@
       return !v.snapshot && !!v.loading && !v.error;
     }
 
-    // 只有写请求在途时加密列表读取，避免轮询整套网关探针或覆盖写后的新快照。
+    // 写入期间加密列表读取。列表接口也会检查网关，但不替代可见范围快照。
     function operationRequest(self, id, op, url, options) {
       if (op === "cancel-build") return apiFetch(self, url, options);
       if (!self.pendingOperations) self.pendingOperations = Object.create(null);
       self.pendingOperations[id] = op;
+      if (self.currentDetailId === id && self.drawer && self.drawer.open &&
+          typeof self.refreshDetailAddressMode === "function") {
+        self.refreshDetailAddressMode();
+      }
       if (!self._operationTimer) {
         self._operationTimer = setIntervalFn(function () {
           if (self._operationReading || self.needToken ||
@@ -332,6 +343,7 @@
           apiFetch(self, "/api/instances").then(function (data) {
             if (generation === self._refreshReq && self._operationTimer) {
               self.instances = data.instances || [];
+              if (self.currentDetailId) self.refreshDetailAddressMode();
             }
           }).catch(function () { /* 常规轮询统一报告读取失败 */ })
             .finally(function () { self._operationReading = false; });
@@ -340,6 +352,10 @@
       return apiFetch(self, url, options).finally(function () {
         if (self.pendingOperations && self.pendingOperations[id] === op) {
           delete self.pendingOperations[id];
+        }
+        if (self.currentDetailId === id && self.drawer && self.drawer.open &&
+            typeof self.refreshDetailAddressMode === "function") {
+          self.refreshDetailAddressMode();
         }
         if (!self.pendingOperations || !Object.keys(self.pendingOperations).length) {
           if (self._operationTimer) {
@@ -350,14 +366,69 @@
       });
     }
 
+    function validateVisibilitySnapshot(data) {
+      if (!isPlainObject(data)) {
+        throw responseContractError("可见范围加载", "响应不是 JSON 对象");
+      }
+      if (data.ok !== true) {
+        throw responseContractError(
+          "可见范围加载",
+          "返回失败（" + (bodyErrorMessage(data) || "ok=false") + "）"
+        );
+      }
+      if (data.model !== "visibility-v1" && data.model !== "legacy") {
+        throw responseContractError(
+          "可见范围加载",
+          "未知 model：" + (data.model === undefined ? "未声明" : String(data.model))
+        );
+      }
+      if (!isPlainObject(data.instances)) {
+        throw responseContractError("可见范围加载", "缺少 instances 对象");
+      }
+      if (data.model === "visibility-v1" && (
+          !isPlainObject(data.management) ||
+          ["local", "lan", "tailscale"].indexOf(data.management.scope) < 0 ||
+          !Array.isArray(data.management.networks) ||
+          !isPlainObject(data.applicationDefault) || !Array.isArray(data.applicationDefault.private) ||
+          !isPlainObject(data.gateway) || typeof data.gateway.restricted !== "boolean" ||
+          !isPlainObject(data.outlet) || typeof data.outlet.enabled !== "boolean" ||
+          Object.keys(data.instances).some(function (id) {
+            var inst = data.instances[id];
+            return !isPlainObject(inst) || (inst.managed && !inst.orphan &&
+              (inst.instanceId !== id || !inst.authorized || !Array.isArray(inst.authorized.private)));
+          }))) {
+        throw responseContractError("可见范围加载", "工作区或实例策略字段缺失或无效");
+      }
+    }
+
+    function isTransientVisibilityError(err) {
+      if (!err || err.contract || err.message === "unauthorized") return false;
+      if (err.network === true || err.runtimeUnavailable === true) return true;
+      if (typeof err.status === "number") {
+        return err.status === 502 || err.status === 503 || err.status === 504;
+      }
+      return false;
+    }
+
+    function withPendingOperation(self, inst) {
+      if (!inst || typeof inst !== "object") return inst;
+      var pending = self && self.pendingOperations && self.pendingOperations[inst.id];
+      return pending ? Object.assign({}, inst, { pendingOperation: pending }) : inst;
+    }
+
+    var LIFECYCLE_REFRESH_OPTS = { poll: true, retryTransient: true, freshAfterWrite: true };
+
     function startPolling(self) {
-      self._timer = setIntervalFn(function () { self.refresh({ poll: true }); }, POLL_MS);
+      self._timer = setIntervalFn(function () {
+        self.refresh({ poll: true, retryTransient: true });
+      }, POLL_MS);
     }
 
     function markManagementLost(self, notice) {
       var v = self.visibility;
       // 失联前发出的查询即使晚到，也不能作为应用后的恢复证据。
       v.loadSeq++;
+      if (self._cancelVisibilityRead) self._cancelVisibilityRead();
       v.loading = false;
       v.refreshingDrafts = false;
       v.management.lost = true;
@@ -367,6 +438,19 @@
         self._timer = null;
         self._resumeAfterRecovery = true;
       }
+    }
+
+    function visibilityWorkspaceDraftKey(snap) {
+      if (!snap) return null;
+      return [snap.model, snap.management, snap.applicationDefault, snap.outlet];
+    }
+
+    function visibilityInstanceDraftKey(inst) {
+      if (!inst) return null;
+      return [
+        inst.instanceIdentity, inst.identityState, inst.policyRevision,
+        inst.authorized, inst.lanNetworks, inst.writable,
+      ];
     }
 
     function visibilityPolicyKey(snap) {
@@ -480,7 +564,7 @@
     function opErrorToast(self, prefix, e) {
       if (isRevisionConflict(e)) {
         self.toast("实例已被其他操作更新，请刷新后重试", "error");
-        self.refresh();
+        self.refresh(LIFECYCLE_REFRESH_OPTS);
         return;
       }
       self.toast(prefix + "失败：" + e.message, "error");
@@ -655,6 +739,11 @@
               '</a> <button class="btn btn-sm" type="button" data-copy-url="' +
               LWA.esc(info.url) + '" data-copy-label="' + LWA.esc(info.label + " 分享") +
               '">复制</button></dd></div>';
+          } else if (info.inactive && info.authorized && !info.risk) {
+            addressRows +=
+              '<div class="detail-kv" data-detail-http-share="' + LWA.esc(scope) + '"><dt>' +
+              LWA.esc(title) + '</dt><dd><span class="cell-muted" title="实例已停止，启动后恢复 HTTP 分享入口">' +
+              '已授权，实例已停止（启动后恢复）</span></dd></div>';
           } else {
             addressRows +=
               '<div class="detail-kv" data-detail-http-share="' + LWA.esc(scope) + '"><dt>' +
@@ -684,9 +773,17 @@
             LWA.esc(addressState.titleReason) + "</p>";
         }
       }
+      // 详情状态以本次详情接口返回为准，仅叠入本地在途 pendingOperation；
+      // 不得用较旧列表行覆盖详情刚拿回的新状态，同时保证停服途中与列表同显「停止中」。
+      var statusInst = (addressInst && addressInst.pendingOperation && !inst.pendingOperation)
+        ? Object.assign({}, inst, { pendingOperation: addressInst.pendingOperation })
+        : inst;
+      var detailInst = Object.assign({}, inst, {
+        status: LWA.statusLabel(LWA.resolveInstanceStatus(statusInst)),
+      });
       html += section(
         "基本信息",
-        kvList(inst, basicPairs) +
+        kvList(detailInst, basicPairs) +
           '<div class="detail-kv"><dt>资源占用</dt><dd title="最近一次采样的内存与 CPU 实际用量">' +
           LWA.resourceHtml(inst) + "</dd></div>" +
           addressRows +
@@ -1382,7 +1479,11 @@
             : "—";
         },
         filteredInstances: function () {
-          return LWA.applyFilters(this.instances, this.filters);
+          var self = this;
+          var rows = (this.instances || []).map(function (i) {
+            return withPendingOperation(self, i);
+          });
+          return LWA.applyFilters(rows, this.filters);
         },
         tbodyHtml: function () {
           var self = this;
@@ -1407,16 +1508,17 @@
           return rows.map(function (i) {
             var options = self.visibilityRowOptions(i.id, i);
             options.compact = compact;
-            var pending = self.pendingOperations && self.pendingOperations[i.id];
-            var row = pending ? Object.assign({}, i, { pendingOperation: pending }) : i;
-            return LWA.rowHtml(row, self.pageviewMap, self.addressMode,
+            return LWA.rowHtml(withPendingOperation(self, i), self.pageviewMap, self.addressMode,
               (self.networkContext || {}).selectedIp, options);
           }).join("");
         },
         // issue #31：冗余实例明细（含 configLossReasons，来自 /api/instances），
         // 供批量删除弹窗列出 id / 名称 / 状态 / 跳过原因。
         redundantInstances: function () {
-          return this.instances.filter(function (i) { return i.redundant; });
+          var self = this;
+          return this.instances.filter(function (i) { return i.redundant; }).map(function (i) {
+            return withPendingOperation(self, i);
+          });
         },
         redundantCount: function () {
           return this.redundantInstances.length;
@@ -1491,7 +1593,7 @@
           }
           if (st.state === "pending") {
             var bits = [];
-            if (row.status === "stopped") bits.push("服务已停止");
+            if (LWA.resolveInstanceStatus(row) === "stopped") bits.push("服务已停止");
             if (inst && inst.reason) bits.push(String(inst.reason));
             if (inst && inst.noRouteReason) {
               bits.push(String(inst.noRouteReason));
@@ -1826,20 +1928,13 @@
           this.visibility.shareManual = { show: false, url: "", label: "" };
           this.visibilityInstancePrivateChanged(instanceId);
         },
-        resetVisibilityDrafts: function () {
+        resetVisibilityPreviews: function () {
           this.visibility.readSeq = emptyVisMap();
           this.visibility.management.preview = null;
           this.visibility.defaults.preview = null;
           this.visibility.outletPreview = null;
           this.visibility.outletConfirmStop = false;
-          this.visibility.instancePrivate = emptyVisMap();
-          this.visibility.instanceHttpShare = emptyVisMap();
           this.visibility.shareManual = { show: false, url: "", label: "" };
-          this.visibility.instanceLanNetworks = emptyVisMap();
-          this.visibility.instanceMode = emptyVisMap();
-          this.visibility.instanceHost = emptyVisMap();
-          this.visibility.instancePort = emptyVisMap();
-          this.visibility.instanceAddressFamily = emptyVisMap();
           this.visibility.instancePrivatePreview = emptyVisMap();
           this.visibility.instancePreview = emptyVisMap();
           this.visibility.instanceAppliedLoopback = emptyVisMap();
@@ -1848,72 +1943,126 @@
           this.visibility.support.releaseConfirmed = emptyVisMap();
           this.visibility.support.error = "";
         },
+        resetVisibilityDrafts: function () {
+          this.resetVisibilityPreviews();
+          this.visibility.instancePrivate = emptyVisMap();
+          this.visibility.instanceHttpShare = emptyVisMap();
+          this.visibility.instanceLanNetworks = emptyVisMap();
+          this.visibility.instanceMode = emptyVisMap();
+          this.visibility.instanceHost = emptyVisMap();
+          this.visibility.instancePort = emptyVisMap();
+          this.visibility.instanceAddressFamily = emptyVisMap();
+        },
         loadVisibility: function (opts) {
           var self = this;
           if (!this.visibility) return Promise.resolve();
           var poll = !!(opts && opts.poll);
-          // 任何后台轮询（含写入后的核实刷新）都不得覆盖正在进行的全量刷新。
-          if (poll && this.visibility.loading) {
+          var retryTransient = !!(opts && opts.retryTransient);
+          var freshAfterWrite = !!(opts && opts.freshAfterWrite);
+          if (opts && opts.verifyWrite && this.visibility.loading && this._visibilityFullRead &&
+              this._visibilityLoadPromise) {
+            // 可见范围写入结果不明时，不中断用户发起的完整核实。结束后再补一次读取。
+            var observed = this.visibility.loadSeq;
+            return Promise.resolve(this._visibilityLoadPromise).then(function () {
+              if (self.visibility.loadSeq === observed) {
+                return self.loadVisibility({ poll: true, verifyWrite: true });
+              }
+            });
+          }
+          if (opts && opts.verifyWrite) freshAfterWrite = true;
+          if (poll && this.visibility.loading && !freshAfterWrite) {
+            if (retryTransient) this._visibilityRetryTransient = true;
             return this._visibilityLoadPromise || Promise.resolve();
           }
+          // 写前发出的查询无论是否成功，都不能作为写后证据。接管正在进行的全量刷新
+          // 时保留其阻断和草稿初始化语义，避免使用已经清空的草稿走快速返回分支。
+          if (freshAfterWrite && this.visibility.loading && this._visibilityFullRead) poll = false;
+          this._visibilityFullRead = !poll;
           var seq = (this.visibility.loadSeq || 0) + 1;
           this.visibility.loadSeq = seq;
+          if (this._cancelVisibilityRead) this._cancelVisibilityRead();
           this.visibility.loading = true;
+          this._visibilityRetryTransient = retryTransient;
           if (!poll) this.visibility.error = "";
-          this.visibility.refreshingDrafts = !poll || !!opts.verifyWrite;
+          this.visibility.refreshingDrafts = !poll || !!(opts && opts.verifyWrite) ||
+            (freshAfterWrite && !!this.visibility.refreshingDrafts);
           if (!poll) this.resetVisibilityDrafts();
-          var requestPromise = apiFetch(this, "/api/visibility")
+          var retryDelays = [300, 800];
+          var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+          var finishWait, cancel, deadline;
+          var cancelled = new Promise(function (resolve, reject) {
+            cancel = function (expired) {
+              if (expired) reject(new Error("读取可见范围超时"));
+              else resolve(null);
+              if (controller) controller.abort();
+              if (finishWait) finishWait();
+            };
+          });
+          this._cancelVisibilityRead = cancel;
+          // 单独注入超时钟，避免把退避时钟的推进当成整轮读取超时。
+          var schedule = deps.setReadTimeout || (controller && setTimeoutFn);
+          if (schedule) deadline = schedule(function () {
+            if (self._cancelVisibilityRead === cancel) cancel(true);
+          }, VISIBILITY_READ_MS);
+
+          function fetchWithRetry(attempt) {
+            var request = apiFetch(self, "/api/visibility", controller ? { signal: controller.signal } : {});
+            return request.then(function (data) {
+              if (self.visibility.loadSeq !== seq || self._cancelVisibilityRead !== cancel) return null;
+              validateVisibilitySnapshot(data);
+              if (data.model === "visibility-v1" && data.runtime && data.runtime.status === "unknown") {
+                self.visibility.refreshingDrafts = true;
+                var err = new Error("暂时无法读取网关运行配置");
+                err.runtimeUnavailable = data.runtime.retryable === true;
+                err.unverifiedSnapshot = data;
+                throw err;
+              }
+              return data;
+            }).catch(function (e) {
+              if (self._cancelVisibilityRead !== cancel || self.visibility.loadSeq !== seq ||
+                  (controller && controller.signal.aborted)) return null;
+              if (!self._visibilityRetryTransient || attempt >= retryDelays.length ||
+                  !isTransientVisibilityError(e)) throw e;
+              return new Promise(function (resolve) {
+                finishWait = function () {
+                  clearTimeoutFn(self._visibilityRetryTimer);
+                  self._visibilityRetryTimer = null;
+                  resolve(null);
+                };
+                self._visibilityRetryTimer = setTimeoutFn(function () {
+                  finishWait = null;
+                  self._visibilityRetryTimer = null;
+                  resolve(self.visibility.loadSeq === seq ? fetchWithRetry(attempt + 1) : null);
+                }, retryDelays[attempt]);
+              });
+            });
+          }
+          var requestPromise = Promise.race([fetchWithRetry(0), cancelled])
             .then(function (data) {
               if (self.visibility.loadSeq !== seq) return data;
               self.visibility.loading = false;
               self.visibility.refreshingDrafts = false;
-              if (!isPlainObject(data)) {
-                throw responseContractError("可见范围加载", "响应不是 JSON 对象");
-              }
-              if (data.ok !== true) {
-                throw responseContractError(
-                  "可见范围加载",
-                  "返回失败（" + (bodyErrorMessage(data) || "ok=false") + "）"
-                );
-              }
-              if (data.model !== "visibility-v1" && data.model !== "legacy") {
-                throw responseContractError(
-                  "可见范围加载",
-                  "未知 model：" + (data.model === undefined ? "未声明" : String(data.model))
-                );
-              }
-              if (!isPlainObject(data.instances)) {
-                throw responseContractError("可见范围加载", "缺少 instances 对象");
-              }
-              if (data.model === "visibility-v1" && (
-                  !isPlainObject(data.management) ||
-                  ["local", "lan", "tailscale"].indexOf(data.management.scope) < 0 ||
-                  !Array.isArray(data.management.networks) ||
-                  !isPlainObject(data.applicationDefault) || !Array.isArray(data.applicationDefault.private) ||
-                  !isPlainObject(data.gateway) || typeof data.gateway.restricted !== "boolean" ||
-                  !isPlainObject(data.outlet) || typeof data.outlet.enabled !== "boolean" ||
-                  Object.keys(data.instances).some(function (id) {
-                    var inst = data.instances[id];
-                    return !isPlainObject(inst) || (inst.managed && !inst.orphan &&
-                      (inst.instanceId !== id || !inst.authorized || !Array.isArray(inst.authorized.private)));
-                  }))) {
-                throw responseContractError("可见范围加载", "工作区或实例策略字段缺失或无效");
-              }
               if (self.visibility.management.lost && !self.visibility.apiVersionError) {
                 self.visibility.management.lost = false;
                 self.visibility.management.recoveryNotice = "";
                 if (self._resumeAfterRecovery && !self._timer && !self.needToken) startPolling(self);
                 self._resumeAfterRecovery = false;
               }
-              // 后台轮询只更新运行状态，策略或身份变化才丢弃旧草稿和确认。
-              if (poll && !self.visibility.stale &&
-                  sameJson(visibilityPolicyKey(data), visibilityPolicyKey(self.visibility.snapshot))) {
+              var prevSnap = self.visibility.snapshot;
+              var wasStale = !!self.visibility.stale;
+              // 后台轮询只更新运行状态，策略或身份变化才作废旧预览并按实例粒度同步草稿。
+              if (poll && !wasStale &&
+                  sameJson(visibilityPolicyKey(data), visibilityPolicyKey(prevSnap))) {
                 self.visibility.snapshot = data;
                 self.visibility.outletEnabled = !!(data.outlet && data.outlet.enabled);
                 self.refreshDetailAddressMode();
                 return data;
               }
-              if (poll) self.resetVisibilityDrafts();
+              var preserveUntouchedDrafts = !!(poll && prevSnap && prevSnap.model === data.model);
+              if (poll) {
+                if (preserveUntouchedDrafts) self.resetVisibilityPreviews();
+                else self.resetVisibilityDrafts();
+              }
               self.visibility.snapshot = data;
               self.visibility.stale = false;
               self.visibility.error = "";
@@ -1941,20 +2090,45 @@
               }
               self.visibility.localRecoveryHint = data.localRecoveryHint || "";
               self.visibility.managementTransport = data.managementTransport || null;
-              self.visibility.management.scope =
-                (data.management && data.management.scope) || "local";
-              self.visibility.management.networksText =
-                ((data.management && data.management.networks) || []).join(", ");
-              if (data.applicationDefault) {
-                self.visibility.defaults["private"] = (data.applicationDefault["private"] || []).slice();
+              var syncWorkspaceDrafts = !preserveUntouchedDrafts ||
+                !sameJson(visibilityWorkspaceDraftKey(data), visibilityWorkspaceDraftKey(prevSnap));
+              if (syncWorkspaceDrafts) {
+                self.visibility.management.scope =
+                  (data.management && data.management.scope) || "local";
+                self.visibility.management.networksText =
+                  ((data.management && data.management.networks) || []).join(", ");
+                if (data.applicationDefault) {
+                  self.visibility.defaults["private"] = (data.applicationDefault["private"] || []).slice();
+                }
               }
               self.visibility.outletEnabled = !!(data.outlet && data.outlet.enabled);
               self.refreshDetailAddressMode();
               var instances = data.instances;
+              var prevInstances = (prevSnap && isPlainObject(prevSnap.instances)) ? prevSnap.instances : null;
+              if (preserveUntouchedDrafts && prevInstances) {
+                Object.keys(prevInstances).forEach(function (id) {
+                  var next = mapGet(instances, id);
+                  if (next && sameJson(visibilityInstanceDraftKey(next),
+                                       visibilityInstanceDraftKey(prevInstances[id]))) return;
+                  // 身份更换、删除和可选字段被撤销时，不能留下旧身份的输入。
+                  ["instancePrivate", "instanceHttpShare", "instanceLanNetworks", "instanceMode",
+                   "instanceHost", "instancePort", "instanceAddressFamily"].forEach(function (key) {
+                    mapDelete(self.visibility[key], id);
+                  });
+                });
+              }
               Object.keys(instances).forEach(function (id) {
                 if (!hasOwn(instances, id)) return;
                 var inst = instances[id];
                 if (!isPlainObject(inst)) return;
+                var prevInst = prevInstances && hasOwn(prevInstances, id) ? prevInstances[id] : null;
+                if (
+                  preserveUntouchedDrafts &&
+                  prevInst &&
+                  sameJson(visibilityInstanceDraftKey(inst), visibilityInstanceDraftKey(prevInst))
+                ) {
+                  return;
+                }
                 if (inst.managed && Array.isArray(inst.lanNetworks)) {
                   mapSet(self.visibility.instanceLanNetworks, id, inst.lanNetworks.join(", "));
                 }
@@ -1968,6 +2142,14 @@
                     id,
                     inst.authorized.httpShareScopes.slice()
                   );
+                }
+                if (
+                  preserveUntouchedDrafts &&
+                  inst.managed &&
+                  inst.authorized &&
+                  Array.isArray(inst.authorized["private"])
+                ) {
+                  mapSet(self.visibility.instancePrivate, id, inst.authorized["private"].slice());
                 }
                 // 恢复当前已保存的公网方式/监听地址/端口/地址族（含应用后与重开页面）。
                 var binding = inst.authorized && inst.authorized.public;
@@ -1997,7 +2179,11 @@
               self.visibility.loading = false;
               self.visibility.refreshingDrafts = false;
               self.visibility.stale = true;
-              self.visibility.readSeq = emptyVisMap();
+              // 首次加载也保留诊断资料。不得用未经核实的新身份为旧草稿背书。
+              if (!self.visibility.snapshot && e && e.unverifiedSnapshot) {
+                self.visibility.snapshot = e.unverifiedSnapshot;
+              }
+              self.resetVisibilityPreviews();
               if (e && e.contract) {
                 markContractError(self, e, "load");
                 self.visibility.error = e.message;
@@ -2008,7 +2194,12 @@
             });
           this._visibilityLoadPromise = requestPromise;
           requestPromise.then(function () {
-            if (self._visibilityLoadPromise === requestPromise) self._visibilityLoadPromise = null;
+            if (deadline !== undefined) clearTimeoutFn(deadline);
+            if (self._cancelVisibilityRead === cancel) self._cancelVisibilityRead = null;
+            if (self._visibilityLoadPromise === requestPromise) {
+              self._visibilityLoadPromise = null;
+              self._visibilityRetryTransient = false;
+            }
           });
           return requestPromise;
         },
@@ -4278,19 +4469,30 @@
             this.visibilitySupportFail(blockMsg);
             return Promise.resolve();
           }
+          var isAliasOnly = !!(row.alias && !Number(row.port || 0));
           if (!mapGet(support.releaseConfirmed, key)) {
-            this.visibilitySupportFail("释放保留资源前必须先勾选确认已核实监听关闭、无活动连接且外部映射已移除");
+            this.visibilitySupportFail(
+              isAliasOnly
+                ? "释放旧别名保留前必须先勾选确认旧别名不再需要保留"
+                : "释放保留资源前必须先勾选确认已核实监听关闭、无活动连接且外部映射已移除"
+            );
             return Promise.resolve();
           }
           var operator = String(support.operator || "").trim();
-          if (!operator) {
-            this.visibilitySupportFail("释放保留资源必须填写确认人（操作人）");
-            return Promise.resolve();
-          }
           var reason = String(support.reason || "").trim();
-          if (!reason) {
-            this.visibilitySupportFail("释放保留资源必须填写原因/备注");
-            return Promise.resolve();
+          if (isAliasOnly) {
+            // 旧别名不占用监听端口：未填写顶部审计字段时自动补默认值，支持勾选后一键释放。
+            if (!operator) operator = "manager-ui";
+            if (!reason) reason = "管理页确认释放旧别名保留";
+          } else {
+            if (!operator) {
+              this.visibilitySupportFail("释放保留资源必须填写确认人（操作人）");
+              return Promise.resolve();
+            }
+            if (!reason) {
+              this.visibilitySupportFail("释放保留资源必须填写原因/备注");
+              return Promise.resolve();
+            }
           }
           support.error = "";
           var body = {
@@ -4447,7 +4649,7 @@
           for (var i = 0; i < list.length; i++) {
             if (list[i] && list[i].id === inst.id) { listed = list[i]; break; }
           }
-          var row = listed || inst;
+          var row = withPendingOperation(this, listed || inst);
           // 列表与详情任一落后都可能保留失效入口：两份都带私网字段且不一致时，
           // 暂时隐藏旧链接，等待详情重新加载到一致数据。
           var conflict = false;
@@ -4498,8 +4700,18 @@
           ) {
             detailVisInst = this.visibilityInstanceById(row.id) || null;
           }
+          var detail = this._detailData;
+          if (listed && this._detailListAtRead && this._detailListAtRead !== list) {
+            // 详情之后又收到新列表时，同步操作进度，仍保留详情专有字段。
+            detail = Object.assign({}, detail, {
+              instance: Object.assign({}, inst, {
+                status: listed.status, lastOperation: listed.lastOperation,
+                verificationOverall: listed.verificationOverall,
+              }),
+            });
+          }
           this.drawer.body = renderDetailHtml(
-            this._detailData,
+            detail,
             this.addressMode,
             (this.networkContext || {}).selectedIp,
             addressState,
@@ -4992,11 +5204,11 @@
               } else {
                 self.toast(opLabel(op) + "完成", "success");
               }
-              self.refresh();
+              self.refresh(LIFECYCLE_REFRESH_OPTS);
             })
             .catch(function (e) {
               opErrorToast(self, opLabel(op), e);
-              if (!isRevisionConflict(e)) self.refresh();
+              if (!isRevisionConflict(e)) self.refresh(LIFECYCLE_REFRESH_OPTS);
             });
         },
 
@@ -5024,7 +5236,7 @@
                 self.toast("降级后仍失败，还有更多等价候选", "info");
               } else {
                 self.toast("降级启动完成", "success");
-                self.refresh();
+                self.refresh(LIFECYCLE_REFRESH_OPTS);
               }
             })
             .catch(function (e) {
@@ -5038,7 +5250,7 @@
           this.fallbackDialog.open = false;
           this.fallbackDialog.submitting = false;
           this.toast("已取消降级", "info");
-          this.refresh();
+          this.refresh(LIFECYCLE_REFRESH_OPTS);
         },
 
         // IMP-047：从关联文件夹源更新
@@ -5064,11 +5276,11 @@
               } else {
                 self.toast("已从文件夹源更新", "success");
               }
-              self.refresh();
+              self.refresh(LIFECYCLE_REFRESH_OPTS);
             })
             .catch(function (e) {
               opErrorToast(self, "从文件夹源更新", e);
-              if (!isRevisionConflict(e)) self.refresh();
+              if (!isRevisionConflict(e)) self.refresh(LIFECYCLE_REFRESH_OPTS);
             });
         },
 
@@ -5092,16 +5304,16 @@
               } else {
                 self.toast("已从 GitHub 更新", "success");
               }
-              self.refresh();
+              self.refresh(LIFECYCLE_REFRESH_OPTS);
             })
             .catch(function (e) {
               if (isRevisionConflict(e)) {
                 self.toast("实例已被其他操作更新，请刷新后重试", "error");
-                self.refresh();
+                self.refresh(LIFECYCLE_REFRESH_OPTS);
                 return;
               }
               self.toast("从 GitHub 更新失败：" + LWA.describeGitError(e), "error");
-              self.refresh();
+              self.refresh(LIFECYCLE_REFRESH_OPTS);
             });
         },
 
@@ -5110,12 +5322,13 @@
           var inst = (this.instances || []).find(function (x) { return x.id === id; });
           // BUG-264：记住触发点，关闭后恢复焦点
           this._removeFocusBefore = (doc && doc.activeElement) || null;
+          var removeInst = withPendingOperation(this, inst);
           this.removeDialog = {
             open: true,
             step: 1,
             instanceId: id,
             instanceName: (inst && (inst.name || inst.id)) || id,
-            status: (inst && inst.status) || "",
+            status: (removeInst && LWA.resolveInstanceStatus(removeInst)) || "",
             mode: "keep",
             confirmId: "",
             acknowledgeIrreversible: false,
@@ -5239,7 +5452,7 @@
               if (self.logs.open && self.logs.instanceId === id) self.closeLogs();
               if (self.pageview.open && self.pageview.instanceId === id) self.closePageview();
               if (self.pathAlias.open && self.pathAlias.instanceId === id) self.closePathAlias();
-              self.refresh();
+              self.refresh(LIFECYCLE_REFRESH_OPTS);
             })
             .catch(function (e) {
               self.removeDialog.submitting = false;
@@ -5290,7 +5503,7 @@
               return i.id === id ? Object.assign({}, i, {redundant: false}) : i;
             });
             self.toast("已标记为有意保留；可用 lwa configure 撤销", "success");
-            self.refresh();
+            self.refresh(LIFECYCLE_REFRESH_OPTS);
           }).catch(function (e) {
             self.redundantDialog.error = e.message;
           }).finally(function () { self.redundantDialog.submitting = false; });
@@ -5309,7 +5522,7 @@
               var msg = "已清理 " + (data.count || 0) + " 个冗余实例";
               if (skipped) msg += "，跳过 " + skipped + " 个（受保护或清理失败）";
               self.toast(msg, "success");
-              self.refresh();
+              self.refresh(LIFECYCLE_REFRESH_OPTS);
             })
             .catch(function (e) {
               self.redundantDialog.submitting = false;
@@ -5327,6 +5540,7 @@
             .then(function (data) {
               if (self._detailReq !== myReq) return; // 已有更新的请求，丢弃旧响应
               var inst = data.instance || {};
+              self._detailListAtRead = self.instances;
               self._detailData = data; // S3-01：版本面板回滚按钮需要 requiresConfirm
               self.drawer.title = inst.name || inst.id || "实例详情";
               self.refreshDetailAddressMode();
@@ -5339,6 +5553,7 @@
         },
         closeDetail: function () {
           this.currentDetailId = null;
+          this._detailListAtRead = null;
           this._detailData = null;
           this.drawer.open = false;
         },
@@ -5409,7 +5624,7 @@
               self.rollbackDialog.open = false;
               self.rollbackDialog.submitting = false;
               self.toast("回滚完成", "success");
-              self.refresh();
+              self.refresh(LIFECYCLE_REFRESH_OPTS);
             })
             .catch(function (e) {
               self.rollbackDialog.submitting = false;
@@ -5491,7 +5706,7 @@
               if (data.rebuildRecommended) {
                 if (!data.instance || data.instance.status !== "running" || data.instance.desiredState !== "running") {
                   self.toast("路径别名已保存，已保留实例运行状态。下次使用前请手动重建前端产物", "warn");
-                  self.refresh();
+                  self.refresh(LIFECYCLE_REFRESH_OPTS);
                   if (self.currentDetailId === savedId) self.openDetail(savedId);
                   return;
                 }
@@ -5501,7 +5716,7 @@
                     "路径别名已保存，但 Docker 不可用无法自动重建；恢复后请点击「重建」以免白屏",
                     "warn"
                   );
-                  self.refresh();
+                  self.refresh(LIFECYCLE_REFRESH_OPTS);
                   if (self.currentDetailId === savedId) self.openDetail(savedId);
                   return;
                 }
@@ -5510,12 +5725,12 @@
                     "路径别名已保存，但该实例已有其他操作进行中，未能自动重建；请待其完成后点击「重建」以免白屏",
                     "warn"
                   );
-                  self.refresh();
+                  self.refresh(LIFECYCLE_REFRESH_OPTS);
                   if (self.currentDetailId === savedId) self.openDetail(savedId);
                   return;
                 }
                 self.toast("路径别名已保存，正在按新别名自动重建前端产物…");
-                self.refresh();
+                self.refresh(LIFECYCLE_REFRESH_OPTS);
                 var rev = data.instance && data.instance.revision;
                 var rebuildUrl = opUrlWithRevision(savedId, "rebuild", rev);
                 // 运行状态前置条件：stop/start 不递增 revision，后端取得实例锁后
@@ -5525,7 +5740,7 @@
                 return operationRequest(self, savedId, "rebuild", rebuildUrl, { method: "POST" })
                   .then(function () {
                     self.toast("路径别名已更新并重建完成", "success");
-                    self.refresh();
+                    self.refresh(LIFECYCLE_REFRESH_OPTS);
                     if (self.currentDetailId === savedId) self.openDetail(savedId);
                   })
                   .catch(function (e) {
@@ -5537,7 +5752,7 @@
                     } else {
                       opErrorToast(self, "自动重建", e);
                     }
-                    self.refresh();
+                    self.refresh(LIFECYCLE_REFRESH_OPTS);
                   });
               }
               if (data.aliasEntryEnabled === false && data.alias) {
@@ -5545,7 +5760,7 @@
               } else {
                 self.toast("路径别名已更新", "success");
               }
-              self.refresh();
+              self.refresh(LIFECYCLE_REFRESH_OPTS);
               if (self.currentDetailId === savedId) self.openDetail(savedId);
             })
             .catch(function (e) { self.pathAlias.error = e.message; });
@@ -5881,6 +6096,7 @@
         },
         esc: LWA.esc,
         statusLabel: LWA.statusLabel,
+        resolveInstanceStatus: LWA.resolveInstanceStatus,
       },
       template: ROOT_TEMPLATE,
       mounted: function () {
@@ -5902,6 +6118,8 @@
         if (this._networkExpiryTimer) clearTimeoutFn(this._networkExpiryTimer);
         if (this._networkToastTimer) clearTimeoutFn(this._networkToastTimer);
         if (this._addressHintTimer) clearTimeoutFn(this._addressHintTimer);
+        if (this.visibility) this.visibility.loadSeq++;
+        if (this._cancelVisibilityRead) this._cancelVisibilityRead();
         if (this._tableObserver) {
           this._tableObserver.disconnect();
           this._tableObserver = null;
@@ -6149,9 +6367,9 @@
     `      <p><strong>待释放资源保留（{{ visibilityReservationsList().length }}）</strong></p>`,
     `      <p class="detail-hint" v-if="!visibilityReservationsList().length">当前没有活动资源保留记录。</p>`,
     `      <div v-for="row in visibilityReservationsList()" :key="row.key" :data-reservation-key="row.key" :data-reservation-port="row.port || ''">`,
-    `        <span><strong>{{ row.instanceId || "未知实例" }}</strong> · {{ row.purpose || "未注明用途" }} · {{ row.kind || (row.alias ? "alias" : "port") }} · <template v-if="row.alias && !row.port">别名 {{ row.alias }}（不占用监听端口）</template><template v-else>{{ row.listenHost || "0.0.0.0" }}:{{ row.port || "未占用端口" }}<span v-if="row.alias"> · 别名 {{ row.alias }}</span></template> · {{ row.addressFamily }} · 状态 {{ row.state }}</span> `,
-    `        <label><input type="checkbox" :checked="visibilitySupportReleaseChecked(row.key)" @change="visibilityToggleReleaseConfirmed(row.key, $event.target.checked)" :disabled="visibilityActionsBlocked()" aria-describedby="vis-support-error" /> 已核实监听已关闭、无活动连接且外部映射已移除</label> `,
-    `        <button class="btn btn-sm btn-danger" type="button" :disabled="visibilityActionsBlocked() || !visibilitySupportReleaseChecked(row.key) || visibilitySupportReleaseBusy(row.key)" @click="visibilityReleaseReservation(row)">{{ visibilitySupportReleaseBusy(row.key) ? "释放中…" : "释放保留资源" }}</button>`,
+    `        <span><strong>{{ row.instanceId || "未知实例" }}</strong> · <template v-if="row.alias && !row.port">旧别名保留 · 别名 {{ row.alias }}（不占用监听端口）</template><template v-else>{{ row.purpose || "未注明用途" }}<template v-if="row.kind && row.kind !== row.purpose"> · {{ row.kind }}</template> · {{ row.listenHost || "0.0.0.0" }}:{{ row.port || "未占用端口" }}<span v-if="row.alias"> · 别名 {{ row.alias }}</span> · {{ row.addressFamily }}</template> · 状态 {{ row.state }}</span> `,
+    `        <label><input type="checkbox" :checked="visibilitySupportReleaseChecked(row.key)" @change="visibilityToggleReleaseConfirmed(row.key, $event.target.checked)" :disabled="visibilityActionsBlocked()" aria-describedby="vis-support-error" /> {{ (row.alias && !row.port) ? "已确认旧别名不再需要保留（释放后允许重新分配）" : "已核实监听已关闭、无活动连接且外部映射已移除" }}</label> `,
+    `        <button class="btn btn-sm btn-danger" type="button" :disabled="visibilityActionsBlocked() || !visibilitySupportReleaseChecked(row.key) || visibilitySupportReleaseBusy(row.key)" @click="visibilityReleaseReservation(row)">{{ visibilitySupportReleaseBusy(row.key) ? "释放中…" : ((row.alias && !row.port) ? "释放旧别名" : "释放保留资源") }}</button>`,
     `      </div>`,
     `    </div>`,
     `  </fieldset>`,
@@ -6188,6 +6406,7 @@
     `        <div v-for="info in visibilityShareInfos(inst)" :key="'share-info-' + info.scope" class="visibility-share-info" :data-http-share-info="info.scope">`,
     `          <span class="network-badge network-badge-http">{{ info.label }}</span>`,
     `          <template v-if="info.verified && info.url"><a :href="info.url" target="_blank" rel="noopener">{{ info.url }}</a> <button class="btn btn-sm" type="button" data-copy-http :data-scope="info.scope" :disabled="visibilityActionsBlocked()" @click="visibilityCopyShareUrl(inst.instanceId, info.scope)">复制</button></template>`,
+    `          <template v-else-if="info.inactive && info.authorized && !info.risk"><span class="cell-muted">已授权，实例已停止（启动后恢复）</span></template>`,
     `          <template v-else-if="info.authorized"><span class="cell-muted">已授权，入口待核实（不可复制）<template v-if="info.risk">：{{ info.risk }}</template></span></template>`,
     `          <template v-else-if="info.risk"><span class="visibility-public-risk">未授权的残留风险（不可复制）：{{ info.risk }}</span> <button class="btn btn-sm btn-warn" type="button" data-clean-http :data-scope="info.scope" :disabled="visibilityPrivatePreviewDisabled(inst)" @click="visibilityPreviewInstancePrivate(inst.instanceId)">预览清理残留</button></template>`,
     `          <template v-else><span class="cell-muted">尚未开启，确认应用后生效</span></template>`,
@@ -6276,9 +6495,14 @@
     '      <input type="search" class="filter-input" placeholder="搜索名称 / ID / 技术栈…" autocomplete="off" aria-label="搜索实例" v-model="filters.search" />',
     '      <select class="filter-select" title="按状态筛选" aria-label="按状态筛选" v-model="filters.status">',
     '        <option value="">全部状态</option>',
-    '        <option value="running">运行中</option><option value="stopped">已停止</option>',
-    '        <option value="pending">待识别</option><option value="building">构建中</option>',
-    '        <option value="failed">失败</option><option value="queued">排队中</option>',
+    '        <option value="running">运行中</option><option value="degraded">降级运行</option>',
+    '        <option value="stopped">已停止</option><option value="pending">待识别</option>',
+    '        <option value="queued">排队中</option><option value="starting">启动中</option>',
+    '        <option value="stopping">停止中</option><option value="restarting">重启中</option>',
+    '        <option value="building">构建中</option><option value="rebuilding">重建中</option>',
+    '        <option value="updating">更新中</option><option value="verifying">验证中</option>',
+    '        <option value="cancelling">取消中</option><option value="cancelled">已取消</option>',
+    '        <option value="failed">失败</option>',
     '        <option value="gateway_down">网关不可达</option><option value="config_invalid">配置无效</option>',
     "      </select>",
     '      <select class="filter-select" title="按形态筛选" aria-label="按形态筛选" v-model="filters.form">',
@@ -6545,7 +6769,7 @@
     '        <tbody>',
     '          <tr v-for="i in redundantInstances" :key="i.id">',
     '            <td><code>{{ i.id }}</code><span class="cell-muted">{{ i.name ? " · " + i.name : "" }}</span></td>',
-    '            <td>{{ statusLabel(i.status) }}</td>',
+    '            <td>{{ statusLabel(resolveInstanceStatus(i)) }}</td>',
     '            <td>{{ i.pathAlias ? "/" + i.pathAlias + "/" : "—" }}</td>',
     '            <td>{{ i.updatedAt || "—" }}</td>',
     '            <td v-if="redundantRemovalReasons(i).length" class="remove-dialog-warn">将跳过：{{ redundantRemovalReasons(i).join("；") }}</td>',

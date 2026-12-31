@@ -90,20 +90,24 @@
     );
   };
 
-  // ---- 状态与徽章 ----
-
+  // ---- 统一单一实例状态集合与徽章 ----
+  // 每个实例在任意时刻仅处于一个最核心状态，不再叠加「运行态 + 操作态」双徽标。
   LWA.STATUS_LABELS = {
     running: "运行中",
+    degraded: "降级运行",
     stopped: "已停止",
     pending: "待识别",
+    queued: "排队中",
+    starting: "启动中",
+    stopping: "停止中",
+    restarting: "重启中",
     building: "构建中",
-    // issue #12（补充）：过渡状态缺失中文标签，statusLabel 会原样回退显示英文。
+    rebuilding: "重建中",
+    updating: "更新中",
     verifying: "验证中",
-    degraded: "降级运行",
     cancelling: "取消中",
     cancelled: "已取消",
     failed: "失败",
-    queued: "排队中",
     gateway_down: "网关不可达",
     config_invalid: "配置无效",
   };
@@ -121,28 +125,21 @@
     );
   };
 
-  LWA.badgeHtml = function (status) {
-    var cls = "badge-" + String(status || "pending").replace(/_/g, "-");
+  LWA.isTransitionalStatus = function (status) {
     return (
-      '<span class="badge ' + cls + '">' + LWA.esc(LWA.statusLabel(status)) + "</span>"
+      status === "queued" ||
+      status === "starting" ||
+      status === "stopping" ||
+      status === "restarting" ||
+      status === "building" ||
+      status === "rebuilding" ||
+      status === "updating" ||
+      status === "verifying" ||
+      status === "cancelling"
     );
   };
 
-  // 第二批 CHK-252：验证结论与进程状态分离——运行中但验证有警告时，
-  // 在状态徽标旁叠加提示徽标（“运行中 · 验证有警告”），不再降级进程状态。
-  LWA.verificationChipHtml = function (instance) {
-    if (!instance || instance.verificationOverall !== "degraded") {
-      return "";
-    }
-    return (
-      ' <span class="badge badge-verify-warn" title="可选探针或能力证据有告警，' +
-      '服务进程正常运行；详情见实例 verificationSummary">验证有警告</span>'
-    );
-  };
-
-  // S2-02 / BUG-750 / #57-2（D4）：操作态与实例态分离。构建/排队失败不再
-  // 把仍在服务的实例标成 failed——实例徽标仍是观测状态（如「运行中」），
-  // 操作结果以本徽标叠加展示（如「运行中 · 最近一次重建失败」）。
+  // 操作类型与结果文案（用于详情抽屉「最近操作」及状态徽章悬停提示）
   var OP_KIND_LABELS = {
     build: "构建", rebuild: "重建", deploy: "部署", start: "启动", stop: "停止",
     restart: "重启", recover: "恢复", "path-alias": "修改别名",
@@ -169,29 +166,106 @@
 
   LWA.activeOperation = function (instance) {
     if (!instance) return null;
-    if (instance.pendingOperation) return {kind: instance.pendingOperation, status: "running"};
     var op = instance.lastOperation;
-    return op && !op.finishedAt && ["building", "running", "queued"].indexOf(op.status) >= 0 ? op : null;
+    var serverActive =
+      op && !op.finishedAt && ["building", "running", "queued"].indexOf(op.status) >= 0
+        ? op
+        : null;
+    // 后端已确认进入构建队列时优先显示 queued，避免发起页与其它标签页口径分裂。
+    if (serverActive && serverActive.status === "queued") return serverActive;
+    if (instance.pendingOperation) return {kind: instance.pendingOperation, status: "running"};
+    return serverActive;
   };
 
-  LWA.operationChipHtml = function (instance) {
+  // 统一解析实例当前唯一核心状态：
+  // 1) 服务端确认的取消中、排队中、验证中优先；
+  // 2) 进行中的生命周期操作映射为互斥过渡态（queued/starting/stopping/restarting/building/rebuilding/updating）；
+  // 3) running 且 verificationOverall === "degraded" 归并为 degraded；
+  // 4) 其余沿用 instance.status。
+  LWA.resolveInstanceStatus = function (instance) {
+    if (!instance || typeof instance !== "object") return "pending";
+    if (["cancelling", "queued", "verifying"].indexOf(instance.status) >= 0) return instance.status;
+    var active = LWA.activeOperation(instance);
+    if (active) {
+      if (active.status === "queued") return "queued";
+      if (active.kind === "start") return "starting";
+      if (active.kind === "stop") return "stopping";
+      if (active.kind === "restart" || active.kind === "recover") return "restarting";
+      if (active.kind === "rebuild") return "rebuilding";
+      if (active.kind === "build" || active.kind === "deploy") return "building";
+      if (
+        active.kind === "update-from-dir" ||
+        active.kind === "update-from-git" ||
+        active.kind === "path-alias"
+      ) {
+        return "updating";
+      }
+      return "updating";
+    }
+    if (instance.status === "running" && instance.verificationOverall === "degraded") {
+      return "degraded";
+    }
+    return instance.status || "pending";
+  };
+
+  // 非失败主状态（例如运行中）存在最近一次失败操作时，在名称旁展示简短行内提示，
+  // 保持状态列仍严格为单一核心状态徽标，同时确保触屏与键盘可达。
+  LWA.lastOpFailureNote = function (instance) {
+    if (!instance || typeof instance !== "object") return null;
+    if (LWA.activeOperation(instance)) return null;
+    if (LWA.resolveInstanceStatus(instance) === "failed") return null;
+    var op = instance.lastOperation;
+    if (!op || op.status !== "failed") return null;
+    var kind = OP_KIND_LABELS[op.kind] || op.kind || "操作";
+    return {
+      label: "上次" + kind + "失败",
+      title: LWA.operationSummaryText(op),
+    };
+  };
+
+  // 为唯一状态徽章生成补充悬停说明（不新增第二枚状态徽章）。
+  LWA.statusBadgeTitle = function (instance) {
+    if (!instance || typeof instance !== "object") return "";
+    var effective = LWA.resolveInstanceStatus(instance);
     var active = LWA.activeOperation(instance);
     if (active) {
       var action = OP_KIND_LABELS[active.kind] || "操作";
-      var progress = active.status === "queued" ? action + "排队中" : action + "中…";
-      return ' <span class="badge badge-op-active" role="status">' + LWA.esc(progress) + "</span>";
+      var prefix = active.status === "queued" ? action + "排队中" : "正在" + action;
+      return instance.status === "running" || instance.status === "degraded"
+        ? prefix + "（旧服务仍在运行）"
+        : prefix;
     }
-    var op = instance && instance.lastOperation;
-    if (!op || (op.status !== "failed" && op.status !== "cancelled")) {
-      return "";
+    var parts = [];
+    if (effective === "degraded") {
+      parts.push("可选探针或能力证据有告警，服务进程正常运行；详细字段见 manifest/API 的 verificationSummary");
     }
-    var kind = OP_KIND_LABELS[op.kind] || op.kind || "操作";
-    var label =
-      op.status === "cancelled" ? "最近一次" + kind + "已取消" : "最近一次" + kind + "失败";
-    var title = LWA.operationSummaryText(op);
-    var cls = op.status === "cancelled" ? "badge-op-cancel" : "badge-op-fail";
-    return ' <span class="badge ' + cls + '" title="' + LWA.esc(title) + '">' +
-      LWA.esc(label) + "</span>";
+    var op = instance.lastOperation;
+    if (op && (op.status === "failed" || op.status === "cancelled")) {
+      parts.push(LWA.operationSummaryText(op));
+    }
+    return parts.join("；");
+  };
+
+  LWA.badgeHtml = function (status, title) {
+    var st = String(status || "pending");
+    var cls = "badge-" + st.replace(/_/g, "-");
+    var attrs = 'class="badge ' + cls + '"';
+    if (LWA.isTransitionalStatus(st)) {
+      attrs += ' role="status"';
+    }
+    if (title) {
+      attrs += ' title="' + LWA.esc(title) + '"';
+    }
+    return "<span " + attrs + ">" + LWA.esc(LWA.statusLabel(st)) + "</span>";
+  };
+
+  // 兼容旧钩子导出：状态列已收敛为单一徽章，不再叠加副徽标。
+  LWA.verificationChipHtml = function () {
+    return "";
+  };
+
+  LWA.operationChipHtml = function () {
+    return "";
   };
 
   // ---- 表格单元格 ----
@@ -281,12 +355,15 @@
     }
     var entry = verifiedEntry || entries[0] || null;
     var url = verifiedEntry ? LWA.httpShareEntryUrl(verifiedEntry) : "";
+    var isInactive = !!(share && share.status === "inactive" && !share.corrupt);
     var risk = "";
-    if (backendDown && (authorized || entries.length > 0)) {
+    if (!isInactive && backendDown && (authorized || entries.length > 0)) {
       risk = "实例后端未监听，HTTP 分享不可用";
     }
     if (share && share.corrupt) risk = "私网 HTTP 分享记录损坏或越权";
-    if (entry && entry.httpsPreserved === false) risk = "HTTPS 主入口缺失或未核实，HTTP 分享不可复制";
+    if (!isInactive && entry && entry.httpsPreserved === false) {
+      risk = "HTTPS 主入口缺失或未核实，HTTP 分享不可复制";
+    }
     if (entry && entry.risk) risk = String(entry.risk);
     if (!risk && share && Array.isArray(share.riskReasons)) {
       for (var j = 0; j < share.riskReasons.length; j++) {
@@ -313,11 +390,12 @@
       entries: entries,
       entry: entry,
       verified: !!url,
+      inactive: isInactive && !risk,
       url: url,
       risk: risk,
       status: (share && share.status) || (authorized ? "unverified" : "disabled"),
-      expected: !!(entry && entry.expected !== false) || authorized,
-      actual: !!(entry && entry.actual !== false && entry.actual !== undefined) || entries.length > 0
+      expected: entry && typeof entry.expected === "boolean" ? entry.expected : authorized,
+      actual: entries.some(function (item) { return item.actual !== false; })
     };
   };
 
@@ -418,6 +496,13 @@
         LWA.esc(visible) + "</a>" +
         copyUrlBtnHtml(share.url, tag + " 链接", ' data-copy-http-share="' + LWA.esc(scope) + '"') +
         "</span>"
+      );
+    }
+    if (share.inactive && share.authorized && !share.risk) {
+      return (
+        '<span class="url-line url-line-entry url-line-share" data-http-share-inactive="' + LWA.esc(scope) + '">' +
+        addressTagPrefix(tag) +
+        '<span class="cell-muted" title="实例已停止，启动后恢复 HTTP 分享入口">实例已停止</span></span>'
       );
     }
     if (share.authorized || share.risk) {
@@ -1088,19 +1173,12 @@
 
   LWA.opsHtml = function (i) {
     var id = LWA.esc(i.id);
-    var isRunning = i.status === "running";
-    var operationBusy = !!LWA.activeOperation(i);
-    var inProgress = operationBusy ||
-      i.status === "building" ||
-      i.status === "cancelling" ||
-      i.status === "queued" ||
-      i.status === "pending";
+    var effective = LWA.resolveInstanceStatus(i);
+    var isRunning = effective === "running" || effective === "degraded";
+    var isBusy = LWA.isTransitionalStatus(effective);
+    var inProgress = isBusy || effective === "pending";
     // IMP-035：删除在启停流转中也禁用（含 starting/stopping/removing）
-    var removeBusy =
-      inProgress ||
-      i.status === "starting" ||
-      i.status === "stopping" ||
-      i.status === "removing";
+    var removeBusy = inProgress || effective === "removing";
     var supportsAlias =
       i.runtime === "shared-static" || i.runtime === "docker-compose";
     var liveOp = i.lastOperation;
@@ -1110,7 +1188,7 @@
       (liveOp.status === "building" || liveOp.status === "queued")
     );
     var canCancelBuild =
-      i.status === "building" || i.status === "queued" || liveBuildInFlight;
+      effective === "building" || effective === "queued" || liveBuildInFlight;
     var html = "";
     html += LWA.opBtn(id, "logs", "日志", false);
     html += LWA.opBtn(
@@ -1127,13 +1205,13 @@
       !supportsAlias || inProgress,
       !supportsAlias ? "该形态暂不支持路径别名" : ""
     );
-    if (i.status === "gateway_down" || i.status === "config_invalid") {
+    if (effective === "gateway_down" || effective === "config_invalid") {
       html += LWA.opBtn(
         id,
         "recover",
         "恢复",
         inProgress,
-        i.status === "gateway_down"
+        effective === "gateway_down"
           ? "Caddy master 不可达，点此拉起网关并重启实例"
           : "站点路由/配置疑似异常，点此重启并重新加载配置"
       );
@@ -1146,10 +1224,7 @@
     // BUG-445：pending 不算更新忙态——允许修好源码后从源更新自愈；
     // 启动仍由上方 inProgress 禁用。
     if (i.sourceKind === "folder") {
-      var updateBusy = operationBusy ||
-        i.status === "building" ||
-        i.status === "cancelling" ||
-        i.status === "queued";
+      var updateBusy = isBusy;
       html += LWA.opBtn(
         id,
         "update-from-dir",
@@ -1162,10 +1237,7 @@
     // IMP-065：git 源实例显示「从源更新」（走 update-from-git API；
     // 与 folder 分流，folder 实例不会打到 git 端点）
     if (i.sourceKind === "git") {
-      var gitUpdateBusy = operationBusy ||
-        i.status === "building" ||
-        i.status === "cancelling" ||
-        i.status === "queued";
+      var gitUpdateBusy = isBusy;
       html += LWA.opBtn(
         id,
         "update-from-git",
@@ -1176,13 +1248,13 @@
           : "探测 GitHub 远端，有新提交时原地更新（无变更不重建）"
       );
     }
-    if (canCancelBuild || i.status === "cancelling") {
+    if (canCancelBuild || effective === "cancelling") {
       html += LWA.opBtn(
         id,
         "cancel-build",
-        i.status === "cancelling" ? "取消中…" : "取消构建",
-        i.status === "cancelling",
-        i.status === "cancelling"
+        effective === "cancelling" ? "取消中…" : "取消构建",
+        effective === "cancelling",
+        effective === "cancelling"
           ? "正在终止构建进程树"
           : "取消排队或进行中的构建（不删缓存/镜像/用户数据）"
       );
@@ -1244,10 +1316,11 @@
   };
 
   LWA.rowHtml = function (i, pageviewMap, addressMode, tailscaleIp, network) {
+    var effectiveStatus = LWA.resolveInstanceStatus(i);
     var classes = [];
-    if (i.status === "failed") classes.push("row-failed");
-    else if (i.status === "pending") classes.push("row-pending");
-    else if (i.status === "gateway_down" || i.status === "config_invalid")
+    if (effectiveStatus === "failed") classes.push("row-failed");
+    else if (effectiveStatus === "pending") classes.push("row-pending");
+    else if (effectiveStatus === "gateway_down" || effectiveStatus === "config_invalid")
       classes.push("row-warn");
     if (i.redundant) classes.push("row-redundant");
     var rowClass = classes.join(" ");
@@ -1275,6 +1348,7 @@
       ? (badgesHtml ? '<div class="network-badges-row">' + badgesHtml + "</div>" : "") +
         networkButtons
       : "";
+    var failNote = LWA.lastOpFailureNote(i);
     var nameCell =
       '<td class="cell-name">' +
       '<button type="button" class="cell-name-btn" data-detail="' +
@@ -1288,14 +1362,15 @@
       (i.redundant
         ? ' <span class="redundant-badge" title="冗余：与同源 zip 的更早实例重复（每组保留最早导入者）。如两份是有意部署（不同别名各服务一份），忽略即可；否则可用「批量删除冗余」清理，携带独立配置（别名 / buildEnv）的实例会自动跳过">冗余</span>'
         : "") +
+      (failNote
+        ? ' <span class="op-fail-badge" title="' + LWA.esc(failNote.title) + '">' +
+          LWA.esc(failNote.label) + "</span>"
+        : "") +
       "</button>" + (compact ? networkBlock : "") + "</td>";
-    var subChips = (LWA.verificationChipHtml(i).trim() + " " + LWA.operationChipHtml(i).trim()).trim();
     var statusCell =
-      '<td class="cell-status"><div class="status-lines"><span class="status-line">' +
-      LWA.badgeHtml(i.status) +
-      "</span>" +
-      (subChips ? '<span class="status-line status-line-sub">' + subChips + "</span>" : "") +
-      "</div></td>";
+      '<td class="cell-status">' +
+      LWA.badgeHtml(effectiveStatus, LWA.statusBadgeTitle(i)) +
+      "</td>";
     var techCells =
       '<td class="cell-muted">' + LWA.esc(i.servingMode || "—") + "</td>" +
       "<td>" + LWA.esc(i.kind || "—") + "</td>" +
@@ -1324,9 +1399,10 @@
     var filterPending = !!filters.pending;
     var filterRedundant = !!filters.redundant;
     return rows.filter(function (i) {
-      if (status && i.status !== status) return false;
+      var effectiveStatus = LWA.resolveInstanceStatus(i);
+      if (status && effectiveStatus !== status) return false;
       if (form && i.servingMode !== form) return false;
-      if (filterPending && !LWA.isActionableStatus(i.status)) return false;
+      if (filterPending && !LWA.isActionableStatus(effectiveStatus)) return false;
       if (filterRedundant && !i.redundant) return false;
       if (search) {
         var hay = [
@@ -1462,6 +1538,9 @@
       window.__LWA_TEST_HOOKS__.formatLocalDateTime = LWA.formatLocalDateTime;
       window.__LWA_TEST_HOOKS__.updatedAtHtml = LWA.updatedAtHtml;
       window.__LWA_TEST_HOOKS__.statusLabel = LWA.statusLabel;
+      window.__LWA_TEST_HOOKS__.resolveInstanceStatus = LWA.resolveInstanceStatus;
+      window.__LWA_TEST_HOOKS__.statusBadgeTitle = LWA.statusBadgeTitle;
+      window.__LWA_TEST_HOOKS__.isTransitionalStatus = LWA.isTransitionalStatus;
       window.__LWA_TEST_HOOKS__.badgeHtml = LWA.badgeHtml;
       window.__LWA_TEST_HOOKS__.isActionableStatus = LWA.isActionableStatus;
       window.__LWA_TEST_HOOKS__.applyFilters = LWA.applyFilters;

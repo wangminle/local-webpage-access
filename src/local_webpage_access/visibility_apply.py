@@ -16,9 +16,11 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +39,15 @@ from local_webpage_access.visibility_routes import (
 log = get_logger("visibility.apply")
 
 STATE_FILENAME = "visibility-gateway-state.json"
+_LAN_WITHDRAWAL_RETRY_SECONDS = 12.0
+# 管理 API 读取器由适配层注入，回调签名无参数。预算只对本次同步核验调用链有效。
+_withdrawal_deadline: ContextVar[float | None] = ContextVar("withdrawal_deadline", default=None)
+
+
+def _probe_timeout(limit: float) -> float:
+    deadline = _withdrawal_deadline.get()
+    return limit if deadline is None else max(0.0, min(limit, deadline - time.monotonic()))
+
 
 
 class GatewayApplyError(VisibilityPolicyError):
@@ -430,7 +441,10 @@ def _load_runtime_config(gateway: Any) -> Any:
         url = f"http://127.0.0.1:{port}/config/"
     from local_webpage_access.probe import urlopen_direct
 
-    with urlopen_direct(url, timeout=3) as response:
+    timeout = _probe_timeout(3)
+    if not timeout:
+        raise TimeoutError("网关撤回核验已超时")
+    with urlopen_direct(url, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
@@ -1429,14 +1443,15 @@ def _parse_lsof_socket_address(
 def _lsof_listeners_for_port(port: int) -> list[dict[str, Any]] | None:
     """用 lsof 列出指定端口所有 LISTEN 进程；lsof 不可用/失败返回 None（未知）。"""
     lsof = shutil.which("lsof")
-    if not lsof:
+    timeout = _probe_timeout(3)
+    if not lsof or not timeout:
         return None
     try:
         proc = subprocess.run(
             [lsof, "-nP", f"-iTCP:{int(port)}", "-sTCP:LISTEN", "-Fpcnt"],
             capture_output=True,
             text=True,
-            timeout=3,
+            timeout=timeout,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -1809,6 +1824,7 @@ def _withdrawn_listeners_still_open(
     *,
     timeout: float = 0.4,
     runtime_config: Any = None,
+    unknown_lan: set[str] | None = None,
 ) -> list[str]:
     """回滚后单独核实已撤回/未恢复的监听端口确实关闭。
 
@@ -1822,6 +1838,7 @@ def _withdrawn_listeners_still_open(
         for route in rollback_plan.routes
     }
     candidates: dict[tuple[str, int], tuple[str, bool]] = {}
+    non_lan: set[tuple[str, int]] = set()
     for source in (previous_plan, attempted_plan):
         if source is None:
             continue
@@ -1831,6 +1848,8 @@ def _withdrawn_listeners_still_open(
             canon = _canonical_host(host)
             if (canon, port) not in keep:
                 key = (canon, port)
+                if route.scope not in ("private", "management") or route.access_mode != "lan":
+                    non_lan.add(key)
                 is_ts6 = _is_tailscale_ipv6_route(route)
                 if key not in candidates:
                     candidates[key] = (host, is_ts6)
@@ -1841,8 +1860,11 @@ def _withdrawn_listeners_still_open(
                     candidates[key] = (prev_host, prev_ts6 and is_ts6)
     still_open: list[str] = []
     lsof_cache: dict[int, list[dict[str, Any]] | None] = {}
-    for (_canon, port), (host, is_tailscale_ipv6) in candidates.items():
+    for (canon, port), (host, is_tailscale_ipv6) in candidates.items():
         label = _norm_addr(host, port)
+        if not _probe_timeout(timeout):
+            still_open.append(label)
+            continue
         runtime_present: bool | None = None
         if runtime_config is not None:
             runtime_present = _runtime_listener_present(runtime_config, host, port)
@@ -1891,7 +1913,14 @@ def _withdrawn_listeners_still_open(
                 continue
             # 同端口存在其他地址监听（例如保留的 127.0.0.1）但未覆盖本候选：
             # 继续做连接探测，不能直接判为残留或直接放行。
-        socket_state = listener_socket_state(host, port, timeout)
+        remaining = _probe_timeout(timeout)
+        if not remaining:
+            still_open.append(label)
+            continue
+        socket_state = listener_socket_state(host, port, remaining)
+        if not _probe_timeout(timeout):
+            still_open.append(label)
+            continue
         if socket_state == "closed":
             continue
         if socket_state == "open":
@@ -1907,11 +1936,55 @@ def _withdrawn_listeners_still_open(
             # 仅自连结果为 unknown 时才允许结合权威运行配置与 lsof 证据放行；
             # 明确 open 已在上方阻断。
             continue
+        if (
+            unknown_lan is not None and socket_state == "unknown"
+            and (canon, port) not in non_lan
+            and runtime_present is False and entries is not None
+        ):
+            unknown_lan.add(label)
         # unknown：即使运行配置不含旧监听，也无法排除不可见的 root/docker-proxy
         # 进程，继续 fail-closed 保留风险（W08 P1）。
         if label not in still_open:
             still_open.append(label)
     return still_open
+
+
+def _has_listener_config(actual: Any) -> bool:
+    """仅真实运行配置或可核实的空配置可作为 OS 监听核验基线，单独摘要不触发 OS 核验。"""
+    return isinstance(actual, dict) and ("apps" in actual or _empty_runtime_config_safe(actual))
+
+
+def _verify_withdrawal_after_reload(
+    previous: RoutePlan, plan: RoutePlan, actual: dict[str, Any], load_runtime: Callable[[], Any],
+) -> list[str]:
+    """先撤路由，再为 Wi-Fi 短暂掉线造成的 LAN 自连未知留出一次 DHCP 恢复窗口。"""
+    # 所有端口共享时限。仅重试纯局域网（private/lan 或 management/lan）且运行配置和系统均无残留的未知项。
+    # 明确监听、混合公网/Tailscale、证据缺失或到期仍未知，均走原回滚和阻断流程。
+    deadline = time.monotonic() + _LAN_WITHDRAWAL_RETRY_SECONDS
+    token = _withdrawal_deadline.set(deadline)
+    try:
+        while True:
+            unknown_lan: set[str] = set()
+            unresolved = _withdrawn_listeners_still_open(
+                previous, plan, plan, runtime_config=actual, unknown_lan=unknown_lan,
+            )
+            remaining = deadline - time.monotonic()
+            if not unresolved or remaining <= 0 or not unknown_lan.issuperset(unresolved):
+                return unresolved
+            time.sleep(min(1.0, remaining))
+            if deadline - time.monotonic() <= 0:
+                return unresolved
+            try:
+                latest = load_runtime()
+                if (time.monotonic() >= deadline or not _has_listener_config(latest)
+                        or not runtime_config_matches(latest, plan)[0]):
+                    return unresolved
+                actual = latest
+            except Exception as exc:  # noqa: BLE001 — 无法重新核实则保留风险，交由回滚处理
+                log.warning("重试核验撤回的 LAN 入口时读取运行配置失败：%s", exc)
+                return unresolved
+    finally:
+        _withdrawal_deadline.reset(token)
 
 
 def _is_tailscale_ipv6_route(route: RouteEntry) -> bool:
@@ -2293,23 +2366,14 @@ def apply_route_plan(
                             uncovered = _uncovered_routes(plan, probes)
                             targets_verified = bool(probes) and not uncovered
                             withdrawn_open: list[str] = []
-                            if (
-                                isinstance(actual, dict)
-                                and ("apps" in actual or _empty_runtime_config_safe(actual))
-                                and previous_plan is not None
-                            ):
-                                try:
-                                    withdrawn_open = _withdrawn_listeners_still_open(
-                                        previous_plan, plan, plan, runtime_config=actual
-                                    )
-                                except TypeError:
-                                    withdrawn_open = _withdrawn_listeners_still_open(
-                                        previous_plan, plan, plan
-                                    )
+                            if previous_plan is not None and _has_listener_config(actual):
+                                withdrawn_open = _verify_withdrawal_after_reload(
+                                    previous_plan, plan, actual, load_fn,
+                                )
                             if withdrawn_open:
                                 failure_stage = "withdrawn_listener"
                                 failure_detail = (
-                                    "已撤回端口仍在监听：" + ", ".join(withdrawn_open[:5])
+                                    "已撤回端口仍在监听或未能核实关闭：" + ", ".join(withdrawn_open[:5])
                                 )
                             else:
                                 # BUG-1703/1706/1711：落盘 verified 前严格读取磁盘最新保护字段
@@ -2462,6 +2526,10 @@ def apply_route_plan(
             rollback_verified, rollback_detail = runtime_config_matches(
                 rollback_actual, rollback_plan
             )
+            if failure_stage == "withdrawn_listener" and not _has_listener_config(rollback_actual):
+                raise GatewayApplyError(
+                    "回滚后缺少核实旧监听关闭所需的运行配置", stage="rollback_runtime",
+                )
             if not rollback_verified:
                 raise GatewayApplyError(
                     "回滚后的运行配置与安全交集不匹配",
@@ -2509,20 +2577,13 @@ def apply_route_plan(
                     )
             # 仅当运行配置来自真实 Caddy 结构化 JSON 时做 OS 插座核实，
             # 避免测试替身/摘要模式被宿主机无关监听端口误判。
-            if isinstance(rollback_actual, dict) and (
-                "apps" in rollback_actual or _empty_runtime_config_safe(rollback_actual)
-            ):
-                try:
-                    still_open = _withdrawn_listeners_still_open(
-                        previous_plan, plan, rollback_plan, runtime_config=rollback_actual
-                    )
-                except TypeError:
-                    still_open = _withdrawn_listeners_still_open(
-                        previous_plan, plan, rollback_plan
-                    )
+            if _has_listener_config(rollback_actual):
+                still_open = _withdrawn_listeners_still_open(
+                    previous_plan, plan, rollback_plan, runtime_config=rollback_actual
+                )
                 if still_open:
                     raise GatewayApplyError(
-                        "回滚后已撤回端口仍在监听",
+                        "回滚后已撤回端口仍在监听或未能核实关闭",
                         stage="rollback_withdrawn",
                         detail=", ".join(still_open[:5]),
                     )

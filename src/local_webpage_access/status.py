@@ -120,8 +120,8 @@ class InstanceStatus:
     source_git_ref_kind: str | None = None
     source_git_commit: str | None = None
     source_git_subdir: str | None = None
-    # 第二批 CHK-252：验证结论（passed/degraded）与进程状态分离，
-    # 从 manifest.verificationSummary 透传给列表 API / UI 叠加展示。
+    # 第二批 CHK-252：验证结论（passed/degraded）在后端与进程状态分离，
+    # 从 manifest.verificationSummary 透传给列表 API，前端状态列统一归并为单一状态展示。
     verification_overall: str | None = None
     # S2-05：别名守卫三态 / 最近失败原因 / 采样覆盖（manifest.aliasGuard*，
     # BUG-744/752/758；管理页徽标与详情透出）。

@@ -1521,7 +1521,7 @@ def test_w07_3_success_path_checks_withdrawn_listener_still_open(
     monkeypatch.setattr(
         apply_mod,
         "_withdrawn_listeners_still_open",
-        lambda previous, plan, rollback: ["127.0.0.1:22301"] if rollback is plan else [],
+        lambda previous, plan, rollback, **_kw: ["127.0.0.1:22301"] if rollback is plan else [],
     )
     with pytest.raises(GatewayApplyError) as exc:
         apply_mod.apply_route_plan(

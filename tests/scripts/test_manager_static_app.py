@@ -2259,15 +2259,17 @@ for (const html of [wideHtml, compactHtml]) {{
   assert.strictEqual((html.match(/data-detail="album"/g) || []).length, 1);
 }}
 
-// 状态列附加徽章（最近一次部署失败 / 验证有警告）自动排到第二排（.status-line-sub）
+// 状态列收敛为单一核心状态：运行中但验证降级归并为「降级运行」，最近一次部署失败下沉到 title，绝不渲染第二排双徽标
 const failedOpRow = Object.assign({{}}, albumRow, {{
   lastOperation: {{ kind: "deploy", status: "failed", error: "boom" }},
   verificationOverall: "degraded",
 }});
 const failedOpHtml = LWA.rowHtml(failedOpRow, {{}}, "lan", null, Object.assign({{}}, albumOpts, {{ compact: false }}));
-assert.ok(tds(failedOpHtml)[1].includes('class="status-lines"'), failedOpHtml);
-assert.ok(tds(failedOpHtml)[1].includes('class="status-line status-line-sub"'), failedOpHtml);
-assert.ok(tds(failedOpHtml)[1].split('status-line-sub')[1].includes("最近一次部署失败"), failedOpHtml);
+const failedStatusTd = tds(failedOpHtml)[1];
+assert.strictEqual((failedStatusTd.match(/class="badge /g) || []).length, 1, failedStatusTd);
+assert.ok(!failedStatusTd.includes("status-line-sub"), failedStatusTd);
+assert.ok(failedStatusTd.includes("badge-degraded") && failedStatusTd.includes(">降级运行<"), failedStatusTd);
+assert.ok(failedStatusTd.includes("最近一次部署 · 失败：boom"), failedStatusTd);
 
 // 表头模板：宽窄两套列序、三态单选组（局域网/Tailscale/公网）与悬停 3 秒 Toast
 const tpl = root.template;
@@ -3406,6 +3408,14 @@ async function main() {
     }
   });
   const state=Object.assign(root.data(),root.methods,{instances:[row],toast(){},refresh(){}});
+  const expectedOpBadge = {
+    restart: ["restarting", "重启中"],
+    rebuild: ["rebuilding", "重建中"],
+    stop: ["stopping", "停止中"],
+    start: ["starting", "启动中"],
+    "update-from-dir": ["updating", "更新中"],
+    "update-from-git": ["updating", "更新中"],
+  };
   for(const op of ["restart","rebuild","stop","start","update-from-dir","update-from-git"]){
     const run=()=>op==="update-from-dir"?state.doUpdateFromDir("demo"):
       op==="update-from-git"?state.doUpdateFromGit("demo"):state.doOperation("demo",op);
@@ -3414,7 +3424,11 @@ async function main() {
     assert.equal(writes,before+1);
     assert.equal(state.pendingOperations.demo,op);
     const html=L.rowHtml({...row,pendingOperation:op},{},"lan",null);
-    assert.match(html,/中…/);
+    const statusTd = html.split('<td class="cell-status">')[1].split("</td>")[0];
+    assert.equal((statusTd.match(/class="badge /g) || []).length, 1, statusTd);
+    assert.ok(statusTd.includes("badge-" + expectedOpBadge[op][0]), statusTd);
+    assert.ok(statusTd.includes(">" + expectedOpBadge[op][1] + "<"), statusTd);
+    assert.ok(!statusTd.includes(">运行中<"), statusTd);
     assert.match(html,/data-op="rebuild"[^>]+disabled/);
     poll();
     complete({ok:op!=="stop",status:op==="stop"?500:200,json:async()=>({})});
@@ -3425,7 +3439,11 @@ async function main() {
   assert.ok(reads);
   for(const status of ["building","running"]) {
     const html=L.rowHtml({...row,lastOperation:{kind:"rebuild",status}},{},"lan",null);
-    assert.match(html,/重建中…/);
+    const statusTd = html.split('<td class="cell-status">')[1].split("</td>")[0];
+    assert.equal((statusTd.match(/class="badge /g) || []).length, 1, statusTd);
+    assert.ok(statusTd.includes("badge-rebuilding") && statusTd.includes(">重建中<"), statusTd);
+    assert.ok(!statusTd.includes(">运行中<"), statusTd);
+    assert.ok(statusTd.includes("旧服务仍在运行"), statusTd);
     assert.match(html,/data-op="restart"[^>]+disabled/);
     if(status==="building") {
       assert.match(html,/data-op="cancel-build"/);
@@ -3534,3 +3552,812 @@ async function main() {{
 }}
 main().catch(e => {{ console.error(e); process.exitCode = 1; }});
 """)
+
+
+def test_single_unified_status_and_filter_consistency() -> None:
+    """单一状态模型：任意时刻仅渲染一个核心状态徽标，筛选与详情抽屉口径一致。"""
+    _run(f"""
+const assert = require("node:assert");
+const context = {{ window: {{ __LWA_TEST_HOOKS__: {{}} }}, console, URL }};
+vm.runInNewContext({_load_helpers_body()}, context);
+vm.runInNewContext({_load_app_body()}, context);
+const L = context.window.LWA;
+let root;
+L.createManagerApp({{ createApp: r => {{ root = r; return {{}}; }} }}, {{
+  document: null,
+  fetch: () => Promise.resolve({{ ok: true, status: 200, json: async () => ({{}}) }}),
+}});
+const renderDetail = context.window.__LWA_TEST_HOOKS__.renderDetailHtml;
+
+const cases = [
+  [{{ id: "a", status: "running" }}, "running", "运行中"],
+  [{{ id: "b", status: "running", verificationOverall: "degraded" }}, "degraded", "降级运行"],
+  [{{ id: "c", status: "running", lastOperation: {{ kind: "rebuild", status: "building" }} }}, "rebuilding", "重建中"],
+  [{{ id: "d", status: "running", lastOperation: {{ kind: "rebuild", status: "queued" }} }}, "queued", "排队中"],
+  [{{ id: "e", status: "running", pendingOperation: "stop" }}, "stopping", "停止中"],
+  [{{ id: "f", status: "stopped", pendingOperation: "start" }}, "starting", "启动中"],
+  [{{ id: "g", status: "running", pendingOperation: "restart" }}, "restarting", "重启中"],
+  [{{ id: "h", status: "running", pendingOperation: "update-from-git" }}, "updating", "更新中"],
+  [{{ id: "i", status: "cancelling", lastOperation: {{ kind: "rebuild", status: "building" }} }}, "cancelling", "取消中"],
+  [{{ id: "j", status: "running", lastOperation: {{ kind: "rebuild", status: "failed", error: "npm err" }} }}, "running", "运行中"],
+];
+for (const [inst, expectedCode, expectedLabel] of cases) {{
+  assert.strictEqual(L.resolveInstanceStatus(inst), expectedCode);
+  const html = L.rowHtml(inst, {{}}, "lan", null);
+  const statusTd = html.split('<td class="cell-status">')[1].split("</td>")[0];
+  assert.strictEqual((statusTd.match(/class="badge /g) || []).length, 1, statusTd);
+  assert.ok(statusTd.includes("badge-" + expectedCode.replace(/_/g, "-")), statusTd);
+  assert.ok(statusTd.includes(">" + expectedLabel + "<"), statusTd);
+  // 详情抽屉同样展示中文统一状态
+  const detail = renderDetail({{ instance: inst, manifest: {{}} }}, "lan", null);
+  assert.ok(detail.includes("<dt>状态</dt><dd>" + expectedLabel + "</dd>"), detail);
+}}
+
+// 批量删除冗余弹窗同样走统一状态解析（含本地 pendingOperations 与后端 lastOperation）
+assert.ok(root.template.includes("statusLabel(resolveInstanceStatus(i))"), "批量删除弹窗须使用统一状态解析");
+assert.ok(!root.template.includes("statusLabel(i.status)"), "批量删除弹窗不得直接使用原始 i.status");
+const vmState = Object.assign(root.data(), root.methods, {{
+  instances: [
+    {{ id: "r1", status: "running", redundant: true, lastOperation: {{ kind: "rebuild", status: "building" }} }},
+    {{ id: "r2", status: "running", redundant: true }},
+  ],
+  pendingOperations: {{ r2: "stop" }},
+}});
+const redundantList = root.computed.redundantInstances.call(vmState);
+assert.strictEqual(vmState.statusLabel(vmState.resolveInstanceStatus(redundantList[0])), "重建中");
+assert.strictEqual(vmState.statusLabel(vmState.resolveInstanceStatus(redundantList[1])), "停止中");
+assert.deepStrictEqual(
+  root.computed.filteredInstances.call(Object.assign({{}}, vmState, {{ filters: {{ status: "stopping" }} }})).map(r => r.id),
+  ["r2"]
+);
+
+// 筛选按统一单一状态匹配
+const rows = cases.map(c => c[0]);
+assert.deepStrictEqual(L.applyFilters(rows, {{ status: "rebuilding" }}).map(r => r.id), ["c"]);
+assert.deepStrictEqual(L.applyFilters(rows, {{ status: "degraded" }}).map(r => r.id), ["b"]);
+assert.deepStrictEqual(L.applyFilters(rows, {{ status: "stopping" }}).map(r => r.id), ["e"]);
+assert.deepStrictEqual(L.applyFilters(rows, {{ status: "running" }}).map(r => r.id), ["a", "j"]);
+
+// 状态下拉选项包含完整统一状态集
+for (const st of ["running", "degraded", "stopped", "pending", "queued", "starting", "stopping", "restarting", "building", "rebuilding", "updating", "verifying", "cancelling", "cancelled", "failed", "gateway_down", "config_invalid"]) {{
+  assert.ok(root.template.includes('value="' + st + '"'), "missing filter option " + st);
+}}
+// 降级运行中的实例执行操作时，悬停提示同样说明旧服务仍在运行。
+assert.ok(L.statusBadgeTitle({{ status: "degraded", verificationOverall: "degraded", pendingOperation: "stop" }}).includes("旧服务仍在运行"));
+// 批量删除冗余弹窗也使用统一状态解析，不再直接显示原始 status。
+assert.ok(root.template.includes("statusLabel(resolveInstanceStatus(i))"));
+""")
+
+
+def test_single_instance_stop_isolates_visibility_and_retries_transient_gateway_reload() -> None:
+    """点击单个实例停止：不置 refreshingDrafts 闪全表；网关重载导致 /api/visibility 瞬时失败自动重试，不误弹 stale Banner；持续失败仍 fail-closed。"""
+    _run(f"""
+const assert = require("node:assert");
+const context = {{ window: {{ __LWA_TEST_HOOKS__: {{}} }}, console, URL }};
+vm.runInNewContext({_load_helpers_body()}, context);
+vm.runInNewContext({_load_app_body()}, context);
+const L = context.window.LWA;
+
+function makeSnap() {{
+  return {{
+    ok: true,
+    model: "visibility-v1",
+    workspaceRevision: 1,
+    management: {{ scope: "local", networks: [] }},
+    applicationDefault: {{ private: ["lan"] }},
+    gateway: {{ restricted: false, blocked: false, state: "running" }},
+    outlet: {{ enabled: false, dependencies: [] }},
+    instances: {{
+      a: {{
+        instanceId: "a", instanceIdentity: "id-a", managed: true, orphan: false, writable: true,
+        identityState: "active", status: "effective", statusLabel: "已生效",
+        authorized: {{ private: ["lan"], public: null }},
+        recommendedUrls: [{{ scope: "lan", protocol: "https", url: "https://10.0.0.1:17843/a/" }}],
+        addressWarnings: [],
+      }},
+      b: {{
+        instanceId: "b", instanceIdentity: "id-b", managed: true, orphan: false, writable: true,
+        identityState: "active", status: "effective", statusLabel: "已生效",
+        authorized: {{ private: ["lan"], public: null }},
+        recommendedUrls: [{{ scope: "lan", protocol: "https", url: "https://10.0.0.1:17843/b/" }}],
+        addressWarnings: [],
+      }},
+    }},
+  }};
+}}
+
+async function main() {{
+  let root, visCalls = 0, visFailCount = 1, timers = [];
+  const rows = [
+    {{ id: "a", name: "App A", status: "running", runtime: "shared-static", visibilityPrivateScopes: ["lan"] }},
+    {{ id: "b", name: "App B", status: "running", runtime: "shared-static", visibilityPrivateScopes: ["lan"] }},
+  ];
+  L.createManagerApp({{ createApp: r => {{ root = r; return {{}}; }} }}, {{
+    document: null,
+    setInterval: (fn) => {{ timers.push(fn); return timers.length; }},
+    clearInterval: () => {{}},
+    setTimeout: (fn) => {{ Promise.resolve().then(fn); return 1; }},
+    fetch: (url, opts) => {{
+      if (url === "/api/visibility") {{
+        visCalls += 1;
+        if (visCalls <= visFailCount) {{
+          return Promise.reject(new TypeError("Failed to fetch (caddy reload)"));
+        }}
+        return Promise.resolve({{
+          ok: true, status: 200,
+          headers: {{ get: () => "1" }},
+          json: async () => makeSnap(),
+        }});
+      }}
+      if (url.includes("/stop")) {{
+        return Promise.resolve({{ ok: true, status: 200, json: async () => ({{ ok: true }}) }});
+      }}
+      if (url === "/api/instances") {{
+        return Promise.resolve({{ ok: true, status: 200, json: async () => ({{ instances: rows }}) }});
+      }}
+      return Promise.resolve({{ ok: true, status: 200, json: async () => ({{ ok: true, instances: {{}} }}) }});
+    }},
+  }});
+  const s = Object.assign(root.data(), root.methods);
+  s.instances = rows;
+  s.toast = () => {{}};
+  s.loadNetworkContext = () => {{}};
+  s.visibility.snapshot = makeSnap();
+  s.visibility.stale = false;
+
+  // 1) 点击停止实例 a：refresh 使用 poll+retryTransient，不置 refreshingDrafts，不让实例 b 变待核实；
+  //    且 /api/visibility 第 1 次断连在重试后恢复，不置 stale、不弹 Banner。
+  const stopP = s.doOperation("a", "stop");
+  await stopP;
+  await new Promise(r => setTimeout(r, 20));
+  assert.strictEqual(visCalls, 2, "应自动重试 1 次瞬时失败");
+  assert.strictEqual(s.visibility.stale, false, "瞬时重试成功后不得置 stale");
+  assert.strictEqual(s.visibility.refreshingDrafts, false);
+  assert.strictEqual(s.visibilityBlockMessage(), "");
+  const badgesB = s.visibilityRowBadges(rows[1], s.visibility.snapshot.instances.b);
+  assert.ok(badgesB.some(b => b.label === "LAN"), JSON.stringify(badgesB));
+  assert.ok(!badgesB.some(b => b.label === "待核实"), JSON.stringify(badgesB));
+
+  // 2) 若后端确实持续不可用（3 次全部 502），仍严格 fail-closed 标记 stale=true
+  visCalls = 0;
+  visFailCount = 99;
+  await s.loadVisibility({{ poll: true, retryTransient: true }});
+  await new Promise(r => setTimeout(r, 20));
+  assert.strictEqual(visCalls, 3, "最多重试 2 次（共 3 次尝试）");
+  assert.strictEqual(s.visibility.stale, true, "持续失败必须 fail-closed 置 stale");
+  assert.ok(s.visibilityBlockMessage().includes("可见范围状态已过期或加载失败"));
+
+  // 3) 401/契约错误不得无意义重试，立即进入 fail-closed
+  visCalls = 0;
+  s.visibility.stale = false;
+  s.visibility.loadSeq = 0;
+  // 契约错误由 data.ok=false 触发（不重试）
+  visFailCount = 0;
+  let contractCalls = 0;
+  L.createManagerApp({{ createApp: r => {{ root = r; return {{}}; }} }}, {{
+    document: null,
+    setTimeout: (fn) => {{ Promise.resolve().then(fn); return 1; }},
+    fetch: (url) => {{
+      if (url === "/api/visibility") {{
+        contractCalls += 1;
+        return Promise.resolve({{
+          ok: true, status: 200,
+          headers: {{ get: () => "1" }},
+          json: async () => ({{ ok: false, error: {{ message: "bad" }} }}),
+        }});
+      }}
+      return Promise.resolve({{ ok: true, status: 200, json: async () => ({{}}) }});
+    }},
+  }});
+  const s2 = Object.assign(root.data(), root.methods);
+  s2.toast = () => {{}};
+  await s2.loadVisibility({{ poll: true, retryTransient: true }});
+  assert.strictEqual(contractCalls, 1, "契约错误不得重试");
+  assert.strictEqual(s2.visibility.stale, true);
+
+  // 4) 在途无重试的全量 loadVisibility() 尚未结束时，单实例操作后触发带 retryTransient 的 poll：
+  //    须为当前在途请求升级重试策略，首次网络断连后自动重试成功、不置 stale。
+  let upgradeCalls = 0, releaseFirstVis = null;
+  L.createManagerApp({{ createApp: r => {{ root = r; return {{}}; }} }}, {{
+    document: null,
+    setTimeout: (fn) => {{ Promise.resolve().then(fn); return 1; }},
+    fetch: (url) => {{
+      if (url === "/api/visibility") {{
+        upgradeCalls += 1;
+        if (upgradeCalls === 1) {{
+          return new Promise((_, reject) => {{ releaseFirstVis = reject; }});
+        }}
+        return Promise.resolve({{
+          ok: true, status: 200,
+          headers: {{ get: () => "1" }},
+          json: async () => makeSnap(),
+        }});
+      }}
+      return Promise.resolve({{ ok: true, status: 200, json: async () => ({{}}) }});
+    }},
+  }});
+  const s3 = Object.assign(root.data(), root.methods);
+  s3.toast = () => {{}};
+  s3.visibility.snapshot = makeSnap();
+  const manualLoad = s3.loadVisibility();
+  const postStopLoad = s3.loadVisibility({{ poll: true, retryTransient: true }});
+  releaseFirstVis(new TypeError("Failed to fetch (caddy reload during manual load)"));
+  await Promise.all([manualLoad, postStopLoad]);
+  assert.strictEqual(upgradeCalls, 2, "在途全量加载应升级为带重试并补发第 2 次请求");
+  assert.strictEqual(s3.visibility.stale, false, "升级重试成功后不得置 stale");
+}}
+main().catch(e => {{ console.error(e); process.exitCode = 1; }});
+""")
+
+
+def test_inactive_http_share_and_alias_reservation_ux() -> None:
+    """停服实例 HTTP 分享(inactive)不触发风险红点/横幅；旧别名保留文案去重且勾选即可一键释放。"""
+    _run(f"""
+const assert = require("node:assert");
+const context = {{ window: {{ __LWA_TEST_HOOKS__: {{}} }}, console, URL }};
+vm.runInNewContext({_load_helpers_body()}, context);
+vm.runInNewContext({_load_app_body()}, context);
+const L = context.window.LWA;
+
+async function main() {{
+  let root;
+  const calls = [];
+  L.createManagerApp({{ createApp: r => {{ root = r; return {{}}; }} }}, {{
+    document: null,
+    fetch: (url, opts) => {{
+      calls.push({{ url, method: (opts && opts.method) || "GET", body: opts && opts.body ? JSON.parse(opts.body) : null }});
+      return Promise.resolve({{
+        ok: true, status: 200,
+        headers: {{ get: () => "1" }},
+        json: async () => ({{ ok: true, reservation: {{ state: "released" }} }}),
+      }});
+    }},
+  }});
+  const renderDetail = context.window.__LWA_TEST_HOOKS__.renderDetailHtml;
+  const s = Object.assign(root.data(), root.methods);
+  s.toast = () => {{}};
+  s.visibilityReloadAll = () => Promise.resolve();
+  s.visibilitySupportFail = (msg) => {{ s.visibility.support.error = msg; }};
+  s.visibility.snapshot = {{
+    ok: true,
+    model: "visibility-v1",
+    workspaceRevision: 1,
+    management: {{ scope: "local", networks: [] }},
+    applicationDefault: {{ private: ["lan"] }},
+    gateway: {{ restricted: false, blocked: false, state: "running" }},
+    outlet: {{ enabled: false, dependencies: [] }},
+    instances: {{
+      stopped_app: {{
+        instanceId: "stopped_app", instanceIdentity: "id-s", managed: true, orphan: false, writable: true,
+        identityState: "active", status: "not_published", statusLabel: "未公开",
+        hostPort: {{ port: 18005, status: "missing" }},
+        authorized: {{ private: ["lan"], httpShareScopes: ["lan"], public: null }},
+        httpShare: {{
+          status: "inactive",
+          corrupt: false,
+          authorizedScopes: ["lan"],
+          riskReasons: [],
+          entries: [{{ scope: "lan", expected: false, actual: false, verified: false, url: null, risk: null, note: "实例已停止，HTTP 分享入口已暂停" }}],
+        }},
+        recommendedUrls: [],
+        addressWarnings: [],
+      }},
+    }},
+    reservations: [
+      {{ key: "0:ipv4::1108-detail", instanceId: "catalog1108", purpose: "alias", kind: "alias", port: 0, alias: "1108-detail", addressFamily: "ipv4", state: "reserved" }},
+      {{ key: "41444:ipv4:127.0.0.1:", instanceId: "pub", purpose: "public", kind: "port", port: 41444, listenHost: "127.0.0.1", addressFamily: "ipv4", state: "reserved" }},
+    ],
+  }};
+
+  // 1) 停服实例的 inactive HTTP 分享不得触发风险摘要、红点或风险区条目
+  const summary = root.computed.visibilityRiskSummary.call(s);
+  assert.strictEqual(summary.shareRiskCount, 0);
+  assert.strictEqual(summary.hasRisk, false);
+  assert.strictEqual(root.computed.visibilityHttpShareRisks.call(s).length, 0);
+  const info = L.httpShareInfo(s.visibility.snapshot.instances.stopped_app, "lan");
+  assert.strictEqual(info.inactive, true);
+  assert.strictEqual(info.risk, "");
+  assert.strictEqual(info.verified, false);
+  const lineHtml = L.httpShareLineHtml(info, "lan");
+  assert.ok(lineHtml.includes("实例已停止") && !lineHtml.includes("待核实") && !lineHtml.includes("残留风险"), lineHtml);
+  const detailHtml = renderDetail(
+    {{ instance: {{ id: "stopped_app", status: "stopped" }}, manifest: {{}} }},
+    "lan", null, {{ state: "pending", reason: "unverified" }},
+    {{ id: "stopped_app", status: "stopped" }},
+    s.visibility.snapshot.instances.stopped_app
+  );
+  assert.ok(detailHtml.includes("已授权，实例已停止（启动后恢复）"), detailHtml);
+
+  // 2) 旧别名保留模板文案去重、适配别名确认文案
+  assert.ok(root.template.includes("旧别名保留 · 别名"));
+  assert.ok(root.template.includes("已确认旧别名不再需要保留（释放后允许重新分配）"));
+  assert.ok(root.template.includes("释放旧别名"));
+
+  // 3) 旧别名保留：未勾选给出别名专属提示；勾选后即使未填操作人/原因也可一键释放
+  const [aliasRow, portRow] = s.visibilityReservationsList();
+  calls.length = 0;
+  await s.visibilityReleaseReservation(aliasRow);
+  assert.strictEqual(calls.length, 0);
+  assert.ok(s.visibility.support.error.includes("旧别名"), s.visibility.support.error);
+  s.visibilityToggleReleaseConfirmed(aliasRow.key, true);
+  await s.visibilityReleaseReservation(aliasRow);
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].body.alias, "1108-detail");
+  assert.strictEqual(calls[0].body.port, 0);
+  assert.strictEqual(calls[0].body.confirmedBy, "manager-ui");
+
+  // 4) 端口保留仍严格要求显式填写操作人/原因
+  calls.length = 0;
+  s.visibilityToggleReleaseConfirmed(portRow.key, true);
+  await s.visibilityReleaseReservation(portRow);
+  assert.strictEqual(calls.length, 0);
+  assert.ok(s.visibility.support.error.includes("确认人"), s.visibility.support.error);
+}}
+main().catch(e => {{ console.error(e); process.exitCode = 1; }});
+""")
+
+
+def test_audit_fixes_502_retry_polling_verifying_inline_fail_and_timer_cleanup() -> None:
+    """复审补强：502/503/504 重试与 fail-closed、500 不重试、长构建不跳过可见范围轮询、verifying 门控、运行中失败行内可见、卸载清定时器。"""
+    _run(f"""
+const assert = require("node:assert");
+const context = {{ window: {{ __LWA_TEST_HOOKS__: {{}} }}, console, URL }};
+vm.runInNewContext({_load_helpers_body()}, context);
+vm.runInNewContext({_load_app_body()}, context);
+const L = context.window.LWA;
+
+function makeSnap() {{
+  return {{
+    ok: true,
+    model: "visibility-v1",
+    workspaceRevision: 1,
+    management: {{ scope: "local", networks: [] }},
+    applicationDefault: {{ private: ["lan"] }},
+    gateway: {{ restricted: false, blocked: false, state: "running" }},
+    outlet: {{ enabled: false, dependencies: [] }},
+    instances: {{}},
+  }};
+}}
+
+async function main() {{
+  // 1) verifying 纳入过渡态门控；未知操作回退 updating 而非 building
+  assert.strictEqual(L.isTransitionalStatus("verifying"), true);
+  const verifyingOps = L.opsHtml({{ id: "v1", status: "verifying", runtime: "docker-compose", sourceKind: "folder" }});
+  for (const op of ["start", "stop", "restart", "rebuild", "remove", "update-from-dir"]) {{
+    assert.match(verifyingOps, new RegExp('data-op="' + op + '"[^>]+disabled'), op);
+  }}
+  assert.strictEqual(L.resolveInstanceStatus({{ id: "x", status: "running", pendingOperation: "custom-op" }}), "updating");
+
+  // 2) 运行中实例最近一次操作失败：状态列严格仅 1 枚「运行中」徽标，名称列显示行内「上次重建失败」标签
+  const failedRowHtml = L.rowHtml({{
+    id: "app1", name: "App One", status: "running", runtime: "docker-compose",
+    lastOperation: {{ kind: "rebuild", status: "failed", error: "docker build failed" }},
+  }}, {{}}, "lan", null);
+  const nameTd = failedRowHtml.split('<td class="cell-name">')[1].split("</td>")[0];
+  const statusTd = failedRowHtml.split('<td class="cell-status">')[1].split("</td>")[0];
+  assert.strictEqual((statusTd.match(/class="badge /g) || []).length, 1, statusTd);
+  assert.ok(statusTd.includes(">运行中<"), statusTd);
+  assert.ok(nameTd.includes("op-fail-badge") && nameTd.includes("上次重建失败"), nameTd);
+
+  // 3) 真实 HTTP 502 / 503 重试恢复；持续 502 仍 fail-closed 置 stale=true
+  let root, statusSeq = [502, 503, 200], visGets = 0;
+  L.createManagerApp({{ createApp: r => {{ root = r; return {{}}; }} }}, {{
+    document: null,
+    setTimeout: (fn) => {{ Promise.resolve().then(fn); return 1; }},
+    clearTimeout: () => {{}},
+    fetch: (url) => {{
+      if (url === "/api/visibility") {{
+        visGets += 1;
+        const code = statusSeq.shift() || 502;
+        if (code !== 200) {{
+          return Promise.resolve({{
+            ok: false, status: code, statusText: "Bad Gateway",
+            headers: {{ get: () => null }},
+            json: async () => ({{ error: {{ message: "proxy " + code }} }}),
+          }});
+        }}
+        return Promise.resolve({{
+          ok: true, status: 200,
+          headers: {{ get: () => "1" }},
+          json: async () => makeSnap(),
+        }});
+      }}
+      return Promise.resolve({{ ok: true, status: 200, json: async () => ({{}}) }});
+    }},
+  }});
+  const s1 = Object.assign(root.data(), root.methods);
+  s1.toast = () => {{}};
+  await s1.loadVisibility({{ poll: true, retryTransient: true }});
+  assert.strictEqual(visGets, 3, "502 -> 503 -> 200 应在 2 次重试内恢复");
+  assert.strictEqual(s1.visibility.stale, false);
+
+  visGets = 0;
+  statusSeq = [502, 502, 502];
+  await s1.loadVisibility({{ poll: true, retryTransient: true }});
+  assert.strictEqual(visGets, 3, "持续 502 最多尝试 3 次后 fail-closed");
+  assert.strictEqual(s1.visibility.stale, true);
+
+  // 4) 500（后端自身错误）不在瞬时重试集合，立即 fail-closed（仅 1 次请求）
+  visGets = 0;
+  statusSeq = [500];
+  s1.visibility.stale = false;
+  await s1.loadVisibility({{ poll: true, retryTransient: true }});
+  assert.strictEqual(visGets, 1, "500 不应盲目重试");
+  assert.strictEqual(s1.visibility.stale, true);
+
+  // 5) 长构建（pendingOperations 非空）期间 15s 定时轮询仍照常刷新 /api/visibility（不再无界静默过期）
+  let pollFn = null, clearedTimers = [], scheduled = [];
+  let pollVisCalls = 0;
+  L.createManagerApp({{ createApp: r => {{ root = r; return {{}}; }} }}, {{
+    document: null,
+    setInterval: (fn, ms) => {{ if (ms === 15000) pollFn = fn; return 101; }},
+    clearInterval: () => {{}},
+    setTimeout: (fn, ms) => {{ const id = scheduled.length + 1; scheduled.push({{ id, fn, ms }}); return id; }},
+    clearTimeout: (id) => {{ clearedTimers.push(id); }},
+    fetch: (url) => {{
+      if (url === "/api/visibility") {{
+        pollVisCalls += 1;
+        return Promise.reject(new TypeError("Failed to fetch"));
+      }}
+      return Promise.resolve({{ ok: true, status: 200, json: async () => ({{ ok: true, instances: [], counts: {{}} }}) }});
+    }},
+  }});
+  const s2 = Object.assign(root.data(), root.methods);
+  s2.toast = () => {{}};
+  s2.loadNetworkContext = () => {{}};
+  s2.bootstrap();
+  await new Promise(r => setTimeout(r, 10));
+  assert.ok(typeof pollFn === "function", "应已注册 15s 定时轮询");
+  pollVisCalls = 0;
+  s2.pendingOperations.demo = "rebuild";
+  s2.visibility.loading = false;
+  pollFn();
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(pollVisCalls, 1, "存在在途 pendingOperations 时轮询仍须拉取 /api/visibility");
+  assert.ok(s2._visibilityRetryTimer, "瞬时失败后应持有重试定时器句柄");
+  const retryId = s2._visibilityRetryTimer;
+  root.unmounted.call(s2);
+  assert.ok(clearedTimers.includes(retryId), "组件卸载须清理在途重试定时器");
+
+  // 6) CHK-681 #3：操作完成后触发的 freshAfterWrite 绝不复用操作前发出的旧后台 GET
+  let resolveOldGet = null, resolveNewGet = null, seqVisCalls = 0;
+  L.createManagerApp({{ createApp: r => {{ root = r; return {{}}; }} }}, {{
+    document: null,
+    setTimeout: (fn) => {{ Promise.resolve().then(fn); return 1; }},
+    clearTimeout: () => {{}},
+    fetch: (url) => {{
+      if (url === "/api/visibility") {{
+        seqVisCalls += 1;
+        if (seqVisCalls === 1) {{
+          return new Promise(res => {{ resolveOldGet = res; }});
+        }}
+        return new Promise(res => {{ resolveNewGet = res; }});
+      }}
+      return Promise.resolve({{ ok: true, status: 200, json: async () => ({{ ok: true, instances: [], counts: {{}} }}) }});
+    }},
+  }});
+  const s3 = Object.assign(root.data(), root.methods);
+  s3.toast = () => {{}};
+  s3.loadNetworkContext = () => {{}};
+  const oldPoll = s3.loadVisibility({{ poll: true, retryTransient: true }});
+  const afterWrite = s3.loadVisibility({{ poll: true, retryTransient: true, freshAfterWrite: true }});
+  assert.strictEqual(seqVisCalls, 2, "写后刷新必须发起新 GET 而非复用写前在途轮询");
+  // 先让新请求返回（rev=2），再让旧请求迟到返回（rev=1）→ 必须保持 rev=2
+  resolveNewGet({{ ok: true, status: 200, headers: {{ get: () => "1" }}, json: async () => Object.assign(makeSnap(), {{ workspaceRevision: 2 }}) }});
+  await afterWrite;
+  assert.strictEqual(s3.visibility.workspaceRevision, 2);
+  resolveOldGet({{ ok: true, status: 200, headers: {{ get: () => "1" }}, json: async () => Object.assign(makeSnap(), {{ workspaceRevision: 1 }}) }});
+  await oldPoll;
+  assert.strictEqual(s3.visibility.workspaceRevision, 2, "迟到的旧 GET 不得覆盖写后新快照");
+
+  // 7) CHK-681 #4：停止 A 导致 routePlan/applyState 变化时，作废过期预览但保留 B 未受影响的输入草稿
+  const makeTwoInstSnap = (digest, aStatus) => Object.assign(makeSnap(), {{
+    routePlan: {{ digest }},
+    applyState: {{ status: "verified", digest }},
+    instances: {{
+      a: {{
+        instanceId: "a", instanceIdentity: "id-a", managed: true, orphan: false, writable: true,
+        identityState: "active", policyRevision: 1, status: aStatus,
+        authorized: {{ private: ["lan"], public: null }}, lanNetworks: [],
+      }},
+      b: {{
+        instanceId: "b", instanceIdentity: "id-b", managed: true, orphan: false, writable: true,
+        identityState: "active", policyRevision: 1, status: "not_published",
+        authorized: {{ private: ["lan"], public: null }}, lanNetworks: [],
+      }},
+    }},
+  }});
+  let snapForDraft = makeTwoInstSnap("dig-2", "not_published");
+  L.createManagerApp({{ createApp: r => {{ root = r; return {{}}; }} }}, {{
+    document: null,
+    fetch: (url) => {{
+      if (url === "/api/visibility") {{
+        return Promise.resolve({{ ok: true, status: 200, headers: {{ get: () => "1" }}, json: async () => snapForDraft }});
+      }}
+      return Promise.resolve({{ ok: true, status: 200, json: async () => ({{ ok: true }}) }});
+    }},
+  }});
+  const s4 = Object.assign(root.data(), root.methods);
+  s4.toast = () => {{}};
+  s4.visibility.snapshot = makeTwoInstSnap("dig-1", "effective");
+  s4.visibility.instancePrivate.b = ["lan", "tailscale"];
+  s4.visibility.instanceHost.b = "127.0.0.1";
+  s4.visibility.instancePort.b = 43210;
+  s4.visibility.instancePreview.b = {{ confirmationDigest: "stale-preview" }};
+  await s4.loadVisibility({{ poll: true, retryTransient: true, freshAfterWrite: true }});
+  assert.strictEqual(s4.visibility.instancePreview.b, undefined, "过期预览凭据必须作废");
+  assert.deepStrictEqual(s4.visibility.instancePrivate.b, ["lan", "tailscale"], "未受影响实例 B 的私网草稿必须保留");
+  assert.strictEqual(s4.visibility.instanceHost.b, "127.0.0.1", "未受影响实例 B 的监听地址草稿必须保留");
+  assert.strictEqual(s4.visibility.instancePort.b, 43210, "未受影响实例 B 的端口草稿必须保留");
+
+  // 8) CHK-681 #6：详情抽屉与列表状态一致（停服途中同显「停止中」；详情返回 stopped 不被旧列表行覆盖为「运行中」）
+  const s5 = Object.assign(root.data(), root.methods);
+  s5.instances = [{{ id: "demo", name: "Demo", status: "running", runtime: "shared-static" }}];
+  s5.pendingOperations = {{ demo: "stop" }};
+  s5._detailData = {{ instance: {{ id: "demo", name: "Demo", status: "running" }}, manifest: {{}} }};
+  s5.refreshDetailAddressMode();
+  assert.ok(s5.drawer.body.includes("<dt>状态</dt><dd>停止中</dd>"), s5.drawer.body);
+  delete s5.pendingOperations.demo;
+  s5._detailData = {{ instance: {{ id: "demo", name: "Demo", status: "stopped" }}, manifest: {{}} }};
+  s5.refreshDetailAddressMode();
+  assert.ok(s5.drawer.body.includes("<dt>状态</dt><dd>已停止</dd>"), s5.drawer.body);
+
+  // 9) CHK-681 #7：服务端已确认 queued 优先于本页 pendingOperation
+  assert.strictEqual(
+    L.resolveInstanceStatus({{
+      id: "q1", status: "running", pendingOperation: "rebuild",
+      lastOperation: {{ kind: "rebuild", status: "queued" }},
+    }}),
+    "queued"
+  );
+
+  // 10) CHK-681 #8：HTTP 200 但响应 JSON 损坏（SyntaxError）不得重试，立即置 stale=true
+  let corruptGets = 0;
+  L.createManagerApp({{ createApp: r => {{ root = r; return {{}}; }} }}, {{
+    document: null,
+    setTimeout: (fn) => {{ Promise.resolve().then(fn); return 1; }},
+    fetch: (url) => {{
+      if (url === "/api/visibility") {{
+        corruptGets += 1;
+        return Promise.resolve({{
+          ok: true, status: 200,
+          headers: {{ get: () => "1" }},
+          json: async () => JSON.parse("not-valid-json"),
+        }});
+      }}
+      return Promise.resolve({{ ok: true, status: 200, json: async () => ({{}}) }});
+    }},
+  }});
+  const s6 = Object.assign(root.data(), root.methods);
+  s6.toast = () => {{}};
+  await s6.loadVisibility({{ poll: true, retryTransient: true }});
+  assert.strictEqual(corruptGets, 1, "JSON 解析损坏（SyntaxError）不得重试");
+  assert.strictEqual(s6.visibility.stale, true);
+}}
+main().catch(e => {{ console.error(e); process.exitCode = 1; }});
+""")
+
+
+def test_chk681_interleaved_visibility_reads_and_runtime_evidence() -> None:
+    _run(r"""
+const ctx = {window: {__LWA_TEST_HOOKS__: {}}, console, URL, URLSearchParams};
+for (const name of ["helpers", "app"]) {
+  vm.runInNewContext(fs.readFileSync(process.env.STATIC + "/" + name + ".js", "utf8"), ctx);
+}
+const L = ctx.window.LWA;
+const ok = data => ({ok: true, status: 200, json: async () => data, headers: {get: () => "1"}});
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+function snap(digest = "before") {
+  const instances = {};
+  for (const id of ["a", "b"]) {
+    instances[id] = {
+      instanceId: id, instanceIdentity: "i-" + id, identityState: "active",
+      managed: true, writable: true, status: "effective",
+      authorized: {private: ["lan"], public: null}, recommendedUrls: [],
+    };
+  }
+  return {
+    ok: true, model: "visibility-v1", workspaceRevision: 1,
+    management: {scope: "local", networks: []}, gateway: {restricted: false, state: "running"},
+    applicationDefault: {private: ["lan"]}, outlet: {enabled: false, dependencies: []},
+    routePlan: {digest}, instances,
+  };
+}
+
+function make(visibility, extra = () => {}, deps = {}) {
+  let root, calls = 0;
+  const rows = ["a","b"].map(id => ({
+    id, status: "running", runtime: "shared-static", visibilityPrivateScopes: ["lan"],
+  }));
+  const timers = {};
+  L.createManagerApp({createApp: component => {root = component; return {};}}, {
+    document: null, location: {hostname: "localhost"},
+    setInterval: (fn, ms) => {timers[ms] = fn; return ms;},
+    clearInterval: ms => delete timers[ms],
+    setTimeout: fn => queueMicrotask(fn),
+    fetch: async (url, opts) => {
+      if (url === "/api/visibility") return visibility(++calls);
+      if (url === "/api/instances") return ok({instances: rows});
+      return extra(url, opts) || ok({ok: true, instances: {}});
+    },
+    ...deps,
+  });
+  const s = Object.assign(root.data(), root.methods);
+  s.instances = rows;
+  s.visibility.snapshot = snap();
+  s.loadNetworkContext = s.toast = () => {};
+  return {s, root, timers, calls: () => calls};
+}
+
+const assert = require('node:assert/strict');
+async function check() {
+ const opts={poll:true,retryTransient:true};
+ const fresh={...opts,freshAfterWrite:true};
+ const problems=[];
+ async function scenario(name, fn) {
+   try { await fn(); } catch(e) { problems.push(name+' '+e.message); }
+ }
+ await scenario('manual GET vs stop',async()=>{
+   let finish;
+   const {s,calls}=make(i=>i===1?new Promise(resolve=>finish=resolve):ok(snap('new')));
+   let old=s.loadVisibility();
+   await s.doOperation('a','stop');await tick();
+   const reads=calls();
+   finish(ok(snap('old')));await old;await tick();
+   assert.equal(reads,2);
+   assert.equal(s.visibility.snapshot.routePlan.digest,'new');
+ });
+ await scenario('retry superseded',async()=>{
+   let done=false;
+   const {s}=make(i=>i===1?Promise.reject(new TypeError('network')):ok(snap()),undefined,
+     {setTimeout:()=>37, clearTimeout:()=>{}});
+   s.loadVisibility(opts).then(()=>done=true);await tick();
+   await s.loadVisibility(fresh);await tick();
+   assert.ok(done);
+ });
+ await scenario('runtime 200',async()=>{
+   let resume;
+   const bad=snap();bad.runtime={status:'unknown',retryable:true};
+   const {s,calls}=make(i=>ok(i===1?bad:snap('ready')),undefined,
+     {setTimeout:(fn,ms)=>{if(ms===300)resume=fn;return 1}});
+   const p=s.loadVisibility(opts);await tick();
+   assert.ok(s.visibilityActionsBlocked());
+   resume();await p;
+   assert.equal(calls(),2);
+   assert.equal(s.visibilityActionsBlocked(),false);
+ });
+ await scenario('persistent unknown',async()=>{
+   const bad=snap();bad.runtime={status:'unknown',retryable:true};
+   const {s,calls}=make(()=>ok(bad));
+   await s.loadVisibility(opts);
+   assert.equal(calls(),3);assert.ok(s.visibilityActionsBlocked());
+   assert.equal(s.visibilityAddressFor(s.instances[0],'lan').state,'unknown');
+ });
+ await scenario('stop during runtime retry',async()=>{
+   const bad=snap();bad.runtime={status:'unknown',retryable:true};
+   const {s}=make(i=>ok(i===1?bad:snap('new')),undefined,{setTimeout:()=>77});
+   s.visibility.instanceHost.b='draft';
+   const old=s.loadVisibility(opts);await tick();
+   await s.loadVisibility(fresh);await old;
+   assert.equal(s.visibility.instanceHost.b,'draft');
+ });
+ await scenario('long build and external revoke',async()=>{
+   let finish;
+   const before=snap();before.outlet.enabled=true;
+   before.instances.b.authorized.public={mode:'direct'};
+   before.instances.b.recommendedUrls=[{kind:'public-direct',url:'http://example.invalid:17878/'}];
+   const {s,calls,timers}=make(i=>ok(i===1?before:snap('revoked')),url=>{
+     if(url==='/api/health')return ok({apiVersion:'1'});
+     if(url.endsWith('/rebuild'))return new Promise(r=>finish=r);
+   });
+   s.bootstrap();await tick();
+   const build=s.doOperation('a','rebuild');
+   assert.equal(s.visibilityAddressFor(s.instances[1],'public').state,'ready');
+   for(let n=0;n<12;n++){timers[15000]();await tick();}
+   assert.equal(calls(),13);
+   assert.equal(s.visibilityAddressFor(s.instances[1],'public').state,'not_granted');
+   finish(ok({}));await build;
+ });
+ await scenario('invalid response with retryable marker',async()=>{
+   const bad=snap();bad.runtime={status:'unknown',retryable:true};delete bad.management;
+   const {s,calls}=make(()=>ok(bad));await s.loadVisibility(opts);
+   assert.equal(calls(),1);assert.ok(s.visibility.apiContractError);
+ });
+ await scenario('unverified evidence',async()=>{
+   const bad=snap();bad.runtime={status:'unknown',retryable:false};
+   const {s,calls}=make(()=>ok(bad));await s.loadVisibility(opts);
+   assert.equal(calls(),1);assert.ok(s.visibilityActionsBlocked());
+ });
+ await scenario('inactive',async()=>{
+   const info=L.httpShareInfo({httpShare:{status:'inactive',authorizedScopes:['lan'],
+     entries:[{scope:'lan',actual:false,expected:false}]}},'lan');
+   assert.equal(info.actual,false);assert.equal(info.expected,false);
+ });
+ await scenario('recovery keeps unrelated drafts',async()=>{
+   const {s}=make(()=>ok(snap('fresh')));
+   s.visibility.stale=true;s.visibility.instanceHost.b='draft';
+   s.visibility.instancePrivatePreview.b={confirmationDigest:'old'};
+   await s.loadVisibility(opts);
+   assert.equal(s.visibility.instanceHost.b,'draft');assert.ok(!s.visibility.instancePrivatePreview.b);
+ });
+ await scenario('timeout',async()=>{
+   let fire;
+   const {s}=make(()=>new Promise(()=>{}),undefined,{setReadTimeout:(fn,ms)=>{if(ms>=5000)fire=fn;return 1}});
+   const p=s.loadVisibility(opts);await tick();
+   assert.ok(fire);fire();await tick();
+   assert.ok(s.visibility.stale && !s.visibility.loading);await p;
+ });
+ await scenario('identity replaced',async()=>{
+   const changed=snap('new');changed.instances.b.instanceIdentity='replacement';
+   const {s}=make(()=>ok(changed));
+   s.visibility.instanceHttpShare.b=['lan'];s.visibility.instanceLanNetworks.b='old';
+   await s.loadVisibility(fresh);
+   assert.ok(!s.visibility.instanceHttpShare.b && !s.visibility.instanceLanNetworks.b);
+ });
+ await scenario('service states',async()=>{
+   assert.equal(L.resolveInstanceStatus({status:'queued',pendingOperation:'rebuild'}),'queued');
+   assert.equal(L.resolveInstanceStatus({status:'verifying',pendingOperation:'rebuild'}),'verifying');
+ });
+ await scenario('revision conflict',async()=>{
+   const {s}=make(()=>ok(snap('new')),url=>url.endsWith('/stop')?
+     {status:409,ok:false,json:async()=>({error:{code:'revision_conflict'}})}:undefined);
+   s.visibility.instanceHost.b='draft';
+   await s.doOperation('a','stop');await tick();assert.equal(s.visibility.instanceHost.b,'draft');
+ });
+ assert.deepEqual(problems,[]);
+}
+const watchdog=setTimeout(()=>{throw new Error('可见范围读取未结束');},3000);
+check().catch(err=>{console.error(err);process.exitCode=1}).finally(()=>clearTimeout(watchdog));
+""", env={"STATIC": str(STATIC)})
+
+
+def test_chk681_browser_pending_stop_and_detail_follow_completion() -> None:
+    """真实 Vue 页面，截留停止响应。页面及 API 均由测试提供，不访问部署服务。"""
+    from urllib.parse import urlsplit
+
+    from tests.scripts._browser import launch_chrome, require_playwright_sync
+
+    api = require_playwright_sync()
+    with api.sync_playwright() as pw:
+        browser = launch_chrome(pw)
+        try:
+            page = browser.new_page()
+            page.set_default_timeout(6000)
+            row = {"id": "demo", "name": "Demo", "runtime": "shared-static", "status": "running"}
+            pending = []
+
+            def serve(route):
+                path = urlsplit(route.request.url).path
+                if path == "/api/instances/demo/stop":
+                    pending.append(route)
+                    return
+                if path == "/api/instances":
+                    return route.fulfill(json={"instances": [row]})
+                if path == "/api/instances/demo":
+                    return route.fulfill(json={"instance": row, "manifest": {}})
+                if path == "/api/health":
+                    return route.fulfill(json={"apiVersion": "1"})
+                if path == "/api/visibility":
+                    return route.fulfill(json={"ok": True, "model": "legacy", "instances": {}})
+                if path.startswith("/api/"):
+                    return route.fulfill(json={})
+                asset = (STATIC / (path.lstrip("/") or "index.html")).resolve()
+                if asset.is_relative_to(STATIC) and asset.is_file():
+                    return route.fulfill(path=asset)
+                return route.abort()
+
+            page.route("**/*", serve)
+            page.goto("http://localhost:47777")
+            page.locator('[data-op="stop"]').first.click()
+            page.locator('[data-detail="demo"]').first.click()
+            badge = page.locator(".cell-status .badge")
+            detail_status = page.locator(".detail-kv dt").filter(has_text=re.compile("^状态$")).locator("+ dd")
+            api.expect(badge).to_have_text("停止中")
+            api.expect(detail_status).to_have_text("停止中")
+            row["status"] = "stopped"
+            pending.pop().fulfill(json={"ok": True})
+            api.expect(badge).to_have_text("已停止")
+            api.expect(detail_status).to_have_text("已停止")
+        finally:
+            browser.close()
