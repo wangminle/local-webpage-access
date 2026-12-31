@@ -101,7 +101,7 @@ def test_cli_alias_set_and_clear_contracts(
         ),
     )
     res = runner.invoke(app, ["alias", "set", "demo", "demo", "--skip-compat-check"])
-    assert res.exit_code == 0 and "已跳过别名活验证" in res.output
+    assert res.exit_code == 0 and "已跳过入口 HTML 守卫与别名活验证" in res.output
 
     monkeypatch.setattr(
         "local_webpage_access.path_alias.set_instance_path_alias",

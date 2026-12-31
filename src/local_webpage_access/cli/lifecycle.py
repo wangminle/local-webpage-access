@@ -277,6 +277,7 @@ def restart(
 ) -> None:
     """重启实例（先停再启，容器走轻量 compose start）。"""
     from local_webpage_access.lifecycle import restart_instance
+    from local_webpage_access.models import Status
 
     try:
         ws, config, reg = open_workspace_registry()
@@ -286,6 +287,15 @@ def restart(
             )
         finally:
             reg.close()
+        last_op = manifest.lastOperation if isinstance(manifest.lastOperation, dict) else {}
+        if manifest.status == Status.FAILED or last_op.get("status") == "failed":
+            detail = last_op.get("error") or manifest.lastError or "重启后验证未通过"
+            typer.secho(
+                f"实例重启失败：{instance_id}（{detail}）",
+                fg=typer.colors.RED,
+                err=True,
+            )
+            raise typer.Exit(code=1)
         typer.secho(f"已重启实例：{instance_id}", fg=typer.colors.GREEN)
         guard_code = _print_alias_guard_summary(manifest)
         if guard_code:
@@ -325,6 +335,11 @@ def rebuild(
         "--ignore-alias-guard",
         help="跳过重建后的别名活验证；与 --sync 合用也跳过同步前守卫（记审计事件）",
     ),
+    host_build: bool = typer.Option(
+        False,
+        "--host-build",
+        help="强制执行已配置的宿主预构建命令（hostBuild / preSync），再构建镜像",
+    ),
     force: bool = typer.Option(
         False,
         "--force",
@@ -333,6 +348,7 @@ def rebuild(
 ) -> None:
     """重建实例（强制重新构建镜像 / 产物，经构建队列限流）。
 
+    ``--host-build`` 强制执行已配置的宿主预构建命令（无需同时同步源码）；
     issue #8：重建前检测上游源码是否已变更——默认只打印醒目警告不阻断；
     ``--sync`` 时先走更新管线同步源码再重建（zip / 无源实例不支持）。
     """
@@ -350,9 +366,9 @@ def rebuild(
             rebuild_kwargs: dict[str, bool] = {}
             if force:
                 rebuild_kwargs["force_hooks"] = True
-            # DEV-170：只有显式 --sync 才执行用户配置的宿主预构建命令。
+            # DEV-170：只有显式 --host-build / --sync 才执行用户配置的宿主预构建命令。
             # 未开启时不传该关键字，保持既有调用方/测试桩签名不变。
-            if sync:
+            if sync or host_build:
                 rebuild_kwargs["host_build"] = True
             manifest = rebuild_instance(
                 ws,

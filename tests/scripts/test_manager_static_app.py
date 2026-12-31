@@ -3357,7 +3357,10 @@ async function main() {{
   assert.equal(calls.length, 2);
   assert.equal(calls[0].method, "PATCH");
   assert.equal(calls[1].method, "POST");
-  assert.equal(calls[1].url, "/api/instances/m5/rebuild?expectedRevision=47");
+  assert.equal(
+    calls[1].url,
+    "/api/instances/m5/rebuild?expectedRevision=47&expectedDesiredState=running"
+  );
   assert.ok(toasts.some(t => t.msg.includes("自动重建")), JSON.stringify(toasts));
   assert.ok(toasts.some(t => t.msg.includes("重建完成")), JSON.stringify(toasts));
 

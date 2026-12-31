@@ -2338,10 +2338,41 @@ def restart_instance(
                 current.save(workspace.app_manifest_path(instance_id))
             registry.update_last_operation(instance_id, failed)
             raise
-        result.lastOperation = {**operation, "status": "succeeded", "finishedAt": now_iso()}
+        result.lastOperation = _restart_final_operation(result, operation)
         result.save(workspace.app_manifest_path(instance_id))
         registry.update_last_operation(instance_id, result.lastOperation)
+        if result.lastOperation.get("status") == "failed":
+            with contextlib.suppress(Exception):
+                registry.update_last_error(
+                    instance_id, str(result.lastOperation.get("error") or "")[:500]
+                )
         return result
+
+
+def _restart_final_operation(
+    result: InstanceManifest, operation: dict[str, Any]
+) -> dict[str, Any]:
+    """按返回部署状态/验证结论决定 restart 操作终态，避免验证失败却记为成功。"""
+    final = {**operation, "finishedAt": now_iso()}
+    verification = getattr(result, "verificationSummary", None)
+    verification_failed = (
+        isinstance(verification, dict)
+        and str(verification.get("overallStatus") or "").strip().lower() == "failed"
+    )
+    if result.status == Status.FAILED or verification_failed:
+        error = (
+            result.lastError
+            or (
+                verification.get("error")
+                if isinstance(verification, dict)
+                else None
+            )
+            or "重启后验证未通过"
+        )
+        final.update({"status": "failed", "error": str(error)[:500]})
+    else:
+        final["status"] = "succeeded"
+    return final
 
 
 def _restart_instance_locked(
@@ -2565,11 +2596,16 @@ def rebuild_instance(
     *,
     out: list[str] | None = None,
     expected_revision: int | None = None,
+    expected_desired_state: str | None = None,
     ignore_alias_guard: bool = False,
     force_hooks: bool = False,
     host_build: bool | None = None,
 ) -> InstanceManifest:
     """重建实例（WBS-17.04）：强制重新构建。
+
+    ``expected_desired_state`` 是运行状态前置条件（如管理页别名自动重建要求
+    ``running``）：stop/start 等操作不递增 revision，须在取得实例锁后复核
+    ``manifest.desiredState``，避免两次请求之间被停止的实例被重建重新拉起。
 
     ``host_build=True`` 强制执行已配置的宿主预构建；默认 ``None`` 时只消费
     ``hostBuildPending``，供手动 start/rebuild 或管理页重建继续已授权的任务。
@@ -2612,6 +2648,20 @@ def rebuild_instance(
     with instance_lock(workspace, instance_id):
         _ensure_revision_locked(registry, instance_id, expected_revision)
         manifest = _load(workspace, instance_id)
+        if expected_desired_state is not None:
+            expected_desired = str(expected_desired_state).strip().lower()
+            actual_desired = str(
+                getattr(manifest.desiredState, "value", manifest.desiredState)
+            ).strip().lower()
+            if actual_desired != expected_desired:
+                raise LifecycleError(
+                    f"实例 {instance_id} 运行状态已变化（期望 desiredState={expected_desired}，"
+                    f"当前 {actual_desired}），操作被拒绝；请刷新后重试",
+                    code="state_conflict",
+                    instance_id=instance_id,
+                    expected=expected_desired,
+                    actual=actual_desired,
+                )
         _refuse_pending_start(manifest)
         clear_circuit(manifest)
         with contextlib.suppress(Exception):
@@ -3460,30 +3510,74 @@ def _sync_alias_port(
     from local_webpage_access.visibility_runtime import uses_visibility_model
 
     if uses_visibility_model(config):
-        # BUG-1667/1668：新模型下静态站点若因并发窗口丢路由也在此核实补齐；
-        # 容器别名按实际路由判断端口变化；reload_all 失败与旧模型一致仅记 WARN，
-        # 不向上抛出污染已成功的 restart/start/rebuild 操作态。
-        from local_webpage_access.visibility_routes import load_route_manifest
+        # BUG-1667/1668/1680/1681：以 apply state 已实际加载的路由清单为准（不信任
+        # 可能仅被 refresh 改写但未应用的 visibility-routes.json）；同时核对本机
+        # 静态路由的端口、根目录与 local_alias_prefixes，以及代理路由的别名/端口；
+        # 状态/清单读取异常同样纳入降级，尝试从权威状态重新编译应用；reload_all
+        # 失败仅记 WARN，不向上抛出污染已成功的 restart/start/rebuild 操作态。
+        try:
+            plan = gateway.applied_route_plan()
+            proxies = [
+                r for r in plan.routes if r.instance_id == instance_id and r.serve == "proxy"
+            ] if plan is not None else []
+            if manifest.runtime.value == "shared-static":
+                expected_prefixes: tuple[str, ...] = ()
+                if alias:
+                    clean_alias = str(alias).strip().strip("/")
+                    if clean_alias:
+                        from local_webpage_access.visibility_routes import _normalize_alias
 
-        plan = load_route_manifest(workspace)
-        proxies = [
-            r for r in plan.routes if r.instance_id == instance_id and r.serve == "proxy"
-        ] if plan is not None else []
-        if manifest.runtime.value == "shared-static":
-            has_local = gateway.has_static_route(instance_id, host_port)
-            alias_synced = not alias or not proxies or (
-                any(alias in r.aliases for r in proxies)
-                and all(r.upstream_port == host_port for r in proxies)
+                        try:
+                            expected_prefixes = (_normalize_alias(clean_alias),)
+                        except Exception:  # noqa: BLE001
+                            expected_prefixes = (clean_alias,)
+                has_local = gateway.has_static_route(instance_id, host_port)
+                if plan is not None:
+                    expected_root = str(workspace.app_public(instance_id))
+                    local_statics = [
+                        r
+                        for r in plan.routes
+                        if r.instance_id == instance_id
+                        and r.scope == "local"
+                        and r.serve == "static"
+                        and r.listen_host == "127.0.0.1"
+                        and r.listen_port == host_port
+                        and r.root == expected_root
+                    ]
+                    local_prefix_synced = bool(local_statics) and all(
+                        tuple(r.local_alias_prefixes) == expected_prefixes
+                        for r in local_statics
+                    )
+                else:
+                    local_prefix_synced = not expected_prefixes
+                proxy_synced = not alias or (
+                    plan is not None
+                    and (
+                        not proxies
+                        or (
+                            any(alias in r.aliases for r in proxies)
+                            and all(r.upstream_port == host_port for r in proxies)
+                        )
+                    )
+                )
+                if has_local and local_prefix_synced and proxy_synced:
+                    return False
+            else:
+                if not alias:
+                    return False
+                if (
+                    plan is not None
+                    and proxies
+                    and any(alias in r.aliases for r in proxies)
+                    and all(r.upstream_port == host_port for r in proxies)
+                ):
+                    return False
+        except Exception as exc:  # noqa: BLE001 — 状态/清单读取或校验异常降级为重新编译
+            log.warning(
+                "读取实例 %s 已应用统一路由状态失败，尝试从权威状态重新编译：%s",
+                instance_id,
+                exc,
             )
-            if has_local and alias_synced:
-                return False
-        else:
-            if not alias:
-                return False
-            if proxies and any(alias in r.aliases for r in proxies) and all(
-                r.upstream_port == host_port for r in proxies
-            ):
-                return False
         try:
             gateway.reload_all()
             return True

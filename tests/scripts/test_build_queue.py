@@ -210,26 +210,30 @@ def test_run_writes_build_events(registry, config) -> None:
 
 
 def test_run_marks_queued_when_waiting(registry, config) -> None:
-    """并发=1：第二个任务等待期间只记操作态 queued，实例观测状态不被改写（S2-02 / D4）。"""
+    """并发=1：第二个任务等待期间记 queued，获槽出队后切 building，实例观测状态不被改写。"""
+    import time
+
     _seed_instance(registry, "api")
     _seed_instance(registry, "api2")
     q = BuildQueue(config, registry, concurrency=1)
 
     first_started = threading.Event()
+    release_first = threading.Event()
     second_checked = threading.Event()
-    queued_seen = {"v": False}
+    queued_waiting_seen = {"v": False}
+    dequeued_seen = {"v": False}
 
     def slow_builder(iid):
         first_started.set()
-        time.sleep(0.15)
+        release_first.wait(5)
         return iid
 
     def quick_builder(iid):
-        # 第二个：此时第一个还在跑，lastOperation 应为 queued，status 保持 pending
+        # 第二个：获槽出队后 lastOperation 已由 queued 切到 building，status 保持 pending
         row = registry.get_instance(iid)
         op = json.loads(row["last_operation_json"]) if row.get("last_operation_json") else {}
-        queued_seen["v"] = (
-            row["status"] == "pending" and op.get("status") == "queued"
+        dequeued_seen["v"] = (
+            row["status"] == "pending" and op.get("status") == "building"
         )
         second_checked.set()
         return iid
@@ -239,11 +243,21 @@ def test_run_marks_queued_when_waiting(registry, config) -> None:
     t1.start()
     first_started.wait()
     t2.start()
-    second_checked.wait()
-    t1.join()
-    t2.join()
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        row = registry.get_instance("api2")
+        op = json.loads(row["last_operation_json"]) if row.get("last_operation_json") else {}
+        if op.get("status") == "queued":
+            queued_waiting_seen["v"] = row["status"] == "pending"
+            break
+        time.sleep(0.01)
+    release_first.set()
+    second_checked.wait(5)
+    t1.join(5)
+    t2.join(5)
 
-    assert queued_seen["v"] is True
+    assert queued_waiting_seen["v"] is True
+    assert dequeued_seen["v"] is True
     # queued 事件被记录
     events = registry.list_events("api2")
     assert any(e["event_type"] == "build_queue" for e in events)

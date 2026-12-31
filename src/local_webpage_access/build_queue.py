@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import sqlite3
 import threading
@@ -54,7 +55,7 @@ _DEFAULT_CANCEL_WAIT = 60.0
 _BUILD_TASK_TRANSITIONS: dict[str, frozenset[str]] = {
     "queued": frozenset({"queued", "building", "cancelled", "failed"}),
     "building": frozenset({"building", "cancelling", "cancelled", "success", "failed"}),
-    "cancelling": frozenset({"cancelling", "cancelled", "cancel_failed"}),
+    "cancelling": frozenset({"cancelling", "cancelled", "cancel_failed", "failed"}),
     "success": frozenset({"success"}),
     "failed": frozenset({"failed"}),
     "cancelled": frozenset({"cancelled"}),
@@ -374,6 +375,16 @@ class CrossProcessBuildGate:
             row = conn.execute("SELECT COUNT(*) FROM build_slots").fetchone()
             return int(row[0]) if row else 0
 
+    def has_active_slot(self, instance_id: str) -> bool:
+        """检查该实例当前是否仍持有构建槽位（用于区分仍在 run 收尾与已退出）。"""
+        with self._lock:
+            conn = self._conn_or_open()
+            row = conn.execute(
+                "SELECT 1 FROM build_slots WHERE instance_id=? LIMIT 1",
+                (instance_id,),
+            ).fetchone()
+            return row is not None
+
     # ---- build_tasks 持久化（IMP-039）--------------------------------------
 
     def upsert_build_task(
@@ -638,7 +649,8 @@ class BuildQueue:
         with self._guard:
             self._finish_events[instance_id] = finish_ev
 
-        self._persist_task(task, status="queued", replace_generation=True)
+        if self._persist_task(task, status="queued", replace_generation=True):
+            self._clear_terminal_sidecar(instance_id)
 
         slot: int | None = None
         try:
@@ -691,6 +703,7 @@ class BuildQueue:
                     instance_id=instance_id,
                 )
             self.registry.add_event(instance_id, "build_start", "获得构建槽位，开始构建")
+            self._mark_operation_building(task)
             enter_build_context(instance_id, build_token=task.build_token)
             try:
                 result = builder(instance_id)
@@ -707,9 +720,11 @@ class BuildQueue:
                         f"实例 {instance_id} 构建已取消",
                         instance_id=instance_id,
                     )
-                task.status = "success"
-                task.finished_at = time.time()
-            if self._persist_task(task, status="success") is not True:  # 评审-组3：持久化异常返回 None 也不得放行
+            # BUG-1708/1717：成功终态必须在持久化接受 building->success 之后才发布到
+            # 内存 task.status 与操作记录；在此之前本地 cancel 看到的仍是 building，
+            # 绝不提前返回 already_done/success。同时 run 全程持有 build_slots，
+            # status.py 在槽位释放前绝不抢占回收（兼顾 BUG-1686）。
+            if self._persist_terminal_with_retry(task, "success") is not True:  # 评审-组3：持久化异常返回 None 也不得放行
                 with self._guard:
                     self._cancel_pending(task, instance_id)
                     self._finish_task_local(task, "cancelled")
@@ -717,14 +732,18 @@ class BuildQueue:
                     f"实例 {instance_id} 构建已取消",
                     instance_id=instance_id,
                 )
+            with self._guard:
+                task.status = "success"
+                task.finished_at = time.time()
+            self._settle_operation_record(task, "succeeded")
             return result
         except BuildCancelled as exc:
             with self._guard:
                 task.status = "cancelled"
                 task.error = str(exc)
                 task.finished_at = time.time()
-            self._persist_task(task, status="cancelled")
-            self._update_instance_cancelled(instance_id, str(exc))
+            self._update_instance_cancelled(instance_id, str(exc), build_token=task.build_token)
+            self._persist_terminal_with_retry(task, "cancelled")
             raise LifecycleError(
                 f"实例 {instance_id} 构建已取消",
                 instance_id=instance_id,
@@ -735,8 +754,10 @@ class BuildQueue:
                     task.status = "cancelled"
                     task.error = str(exc)
                     task.finished_at = time.time()
-                    self._persist_task(task, status="cancelled")
-                    self._update_instance_cancelled(instance_id, str(exc))
+                    self._update_instance_cancelled(
+                        instance_id, str(exc), build_token=task.build_token
+                    )
+                    self._persist_terminal_with_retry(task, "cancelled")
                     raise LifecycleError(
                         f"实例 {instance_id} 构建已取消",
                         instance_id=instance_id,
@@ -744,7 +765,8 @@ class BuildQueue:
                 task.status = "failed"
                 task.error = str(exc)
                 task.finished_at = time.time()
-                self._persist_task(task, status="failed")
+            self._settle_operation_record(task, "failed", error=str(exc))
+            self._persist_failed_terminal(task)
             raise
         finally:
             self._gate.release(slot)
@@ -775,15 +797,34 @@ class BuildQueue:
             if task is not None:
                 prev = task.status
                 if prev in ("success", "failed", "cancelled", "cancel_failed"):
-                    outcome = "cancelled" if prev == "cancelled" else "already_done"
-                    if prev == "cancel_failed":
-                        outcome = "cancel_failed"
-                    return CancelResult(
-                        instance_id=instance_id,
-                        outcome=outcome,
-                        previous_status=prev,
-                        message=f"任务已处于终态 {prev}",
-                    )
+                    # 缓存只代表本进程的上一代。任务行仍在途时，先尝试修复
+                    # 已释放槽位但未能提交的同代终态，不要永远只返回缓存。
+                    persisted_row = self._gate.get_build_task(instance_id)
+                    if persisted_row and persisted_row["build_token"] != task.build_token:
+                        self._tasks.pop(instance_id, None)
+                        task = None
+                    elif persisted_row:
+                        result = self._persisted_cancel_result(
+                            persisted_row, instance_id=instance_id,
+                            build_token=task.build_token, previous_status=prev,
+                        )
+                        if result is None:
+                            result = self._reconcile_terminal_from_operation(
+                                instance_id, build_token=task.build_token, previous_status=prev,
+                            )
+                        if result is not None:
+                            return result
+                    if task is not None:
+                        outcome = "cancelled" if prev == "cancelled" else "already_done"
+                        if prev == "cancel_failed":
+                            outcome = "cancel_failed"
+                        return CancelResult(
+                            instance_id=instance_id,
+                            outcome=outcome,
+                            previous_status=prev,
+                            message=f"任务已处于终态 {prev}",
+                        )
+            if task is not None:
                 if prev == "cancelling":
                     # 重复请求：等待同一最终态
                     pass
@@ -794,15 +835,7 @@ class BuildQueue:
                     self._persist_task(task, status="cancelled")
                     self.registry.add_event(instance_id, "build_cancel", "排队任务已取消")
                     log.info("实例 %s 排队构建已取消", instance_id)
-                    try:
-                        # S2-02 / D4：取消是操作态，不改写实例观测状态。
-                        self.registry.update_last_operation(
-                            instance_id,
-                            _operation_record(task, status="cancelled", error="构建已取消"),
-                        )
-                        self.registry.update_last_error(instance_id, "构建已取消")
-                    except Exception:  # noqa: BLE001
-                        log.exception("更新 cancelled 状态失败")
+                    self._settle_operation_record(task, "cancelled", error="构建已取消")
                     return CancelResult(
                         instance_id=instance_id,
                         outcome="cancelled",
@@ -810,20 +843,29 @@ class BuildQueue:
                         message="排队任务已取消",
                     )
                 elif prev == "building":
-                    task.status = "cancelling"
-                    task.cancel_requested_at = time.time()
-                    self._persist_task(
-                        task,
-                        status="cancelling",
-                        cancel_requested_at=task.cancel_requested_at,
+                    requested_at = time.time()
+                    accepted = self._persist_task(
+                        task, status="cancelling", cancel_requested_at=requested_at,
                     )
+                    if accepted is not True:
+                        # 持久化 success 到发布内存终态之间，取消可能已输掉竞争。
+                        # 必须在发信号、写超时结果之前核对实际任务及代次。
+                        result = self._persisted_cancel_result(
+                            self._gate.get_build_task(instance_id),
+                            instance_id=instance_id,
+                            build_token=task.build_token,
+                            previous_status=prev,
+                        )
+                        if result is not None:
+                            return result
+                    task.status = "cancelling"
+                    task.cancel_requested_at = requested_at
                     # S2-02 / D4：cancelling 是任务行中间态，不落实例 status
                     # （实例状态只由观测决定）；终态 cancelled 由收尾路径写操作态。
                     self.registry.add_event(instance_id, "build_cancel", "正在取消进行中的构建")
                 finish_ev = self._finish_events.get(instance_id)
             else:
                 finish_ev = None
-                prev = None
 
         # 无内存任务：尝试跨进程持久化行
         if task is None:
@@ -858,13 +900,24 @@ class BuildQueue:
                     message="无活动构建",
                 )
             prev = row["status"]
+            expected_token = str(row["build_token"])
             if prev == "queued":
-                self._gate.update_build_task(
+                updated = self._gate.update_build_task(
                     instance_id,
-                    build_token=str(row["build_token"]),
+                    build_token=expected_token,
                     status="cancelled",
                     cancel_requested_at=time.time(),
                 )
+                if not updated:
+                    current_row = self._gate.get_build_task(instance_id)
+                    result = self._persisted_cancel_result(
+                        current_row,
+                        instance_id=instance_id,
+                        build_token=expected_token,
+                        previous_status=prev,
+                    )
+                    if result is not None:
+                        return result
                 self.registry.add_event(instance_id, "build_cancel", "排队任务已取消（跨进程）")
                 return CancelResult(
                     instance_id=instance_id,
@@ -872,35 +925,81 @@ class BuildQueue:
                     previous_status="queued",
                     message="排队任务已取消",
                 )
-            # building / cancelling：标记并尝试按身份杀 worker
-            self._gate.update_build_task(
+            # building / cancelling：先核对操作记录是否已按同 token 收口（兜底
+            # 终态持久化全部重试耗尽导致 build_tasks 滞留 building 的情况）。
+            reconciled = self._reconcile_terminal_from_operation(
                 instance_id,
-                build_token=str(row["build_token"]),
+                build_token=expected_token,
+                previous_status=prev,
+            )
+            if reconciled is not None:
+                return reconciled
+            updated = self._gate.update_build_task(
+                instance_id,
+                build_token=expected_token,
                 status="cancelling",
                 cancel_requested_at=time.time(),
             )
+            if not updated:
+                current_row = self._gate.get_build_task(instance_id)
+                result = self._persisted_cancel_result(
+                    current_row,
+                    instance_id=instance_id,
+                    build_token=expected_token,
+                    previous_status=prev,
+                )
+                if result is not None:
+                    return result
             signaled = self._signal_persisted_worker(row)
             if not signaled and not _pid_alive(int(row["owner_pid"])):
-                self._gate.update_build_task(
+                # BUG-1707：必须检查同 token 条件更新是否真正生效，否则说明任务已被
+                # 新一代构建替换或已终态，绝不得覆写新一代的 lastOperation/last_error/builds。
+                updated_dead = self._gate.update_build_task(
                     instance_id,
-                    build_token=str(row["build_token"]),
+                    build_token=expected_token,
                     status="cancelled",
                 )
-                self._update_instance_cancelled(instance_id, "owner 已退出，任务已回收")
+                if not updated_dead:
+                    current_row = self._gate.get_build_task(instance_id)
+                    result = self._persisted_cancel_result(
+                        current_row,
+                        instance_id=instance_id,
+                        build_token=expected_token,
+                        previous_status=prev,
+                    )
+                    if result is not None:
+                        return result
+                self._update_instance_cancelled(
+                    instance_id,
+                    "owner 已退出，任务已回收",
+                    build_token=expected_token,
+                )
                 return CancelResult(
                     instance_id=instance_id,
                     outcome="cancelled",
                     previous_status=prev,
                     message="owner 已退出，已回收任务",
                 )
-            # 等待 owner 收尾（轮询 DB）
+            # 等待 owner 收尾（轮询 DB），全程绑定原 build token。
             return self._wait_persisted_cancel(
-                instance_id, previous_status=prev, wait_timeout=wait_timeout
+                instance_id,
+                build_token=expected_token,
+                previous_status=prev,
+                wait_timeout=wait_timeout,
             )
 
-        # 本进程：本地杀树 + 等 finish
-        hub.request_cancel(instance_id)
+        requested_token = task.build_token
         row = self._gate.get_build_task(instance_id)
+        if row is not None:
+            result = self._persisted_cancel_result(
+                row, instance_id=instance_id, build_token=requested_token, previous_status=prev,
+            )
+            if result is not None:
+                return result
+        # 本进程的进程树按实例登记，在发出取消请求前确认仍是原任务。
+        with self._guard:
+            if self._tasks.get(instance_id) is task and task.status == "cancelling":
+                hub.request_cancel(instance_id)
         if row is not None:
             self._signal_persisted_worker(row)
 
@@ -908,8 +1007,8 @@ class BuildQueue:
             finish_ev.wait(timeout=wait_timeout)
 
         with self._guard:
-            final = self._tasks.get(instance_id)
-            status_now = final.status if final else None
+            # 始终读取本次请求绑定的任务对象，实例可能已进入新一代。
+            status_now = task.status
 
         if status_now == "cancelled":
             return CancelResult(
@@ -925,29 +1024,25 @@ class BuildQueue:
                 previous_status=status_now,
                 message=f"构建在取消前已结束为 {status_now}",
             )
-        # 超时仍卡在 cancelling
+        # 超时也要用同代条件更新，不得把新任务或已提交的结果改成失败。
         with self._guard:
-            if final is not None and final.status == "cancelling":
-                final.status = "cancel_failed"
-                final.finished_at = time.time()
-                final.error = "取消超时，进程可能仍在运行"
-        if final is not None:
-            self._gate.update_build_task(
-                instance_id,
-                build_token=final.build_token,
-                status="cancel_failed",
+            updated = self._gate.update_build_task(
+                instance_id, build_token=requested_token, status="cancel_failed",
             )
-        self.registry.add_event(instance_id, "build_cancel", "取消失败：等待构建退出超时")
-        try:
-            # S2-02 / D4：取消失败是操作态，不标实例 FAILED。
-            if final is not None:
-                self.registry.update_last_operation(
-                    instance_id,
-                    _operation_record(final, status="failed", error="构建取消失败（超时）"),
+            if not updated:
+                result = self._persisted_cancel_result(
+                    self._gate.get_build_task(instance_id),
+                    instance_id=instance_id, build_token=requested_token, previous_status=prev,
                 )
-            self.registry.update_last_error(instance_id, "构建取消失败（超时）")
-        except Exception:  # noqa: BLE001
-            log.exception("更新 cancel_failed 状态失败")
+                if result is not None:
+                    return result
+            elif task.status == "cancelling":
+                task.status = "cancel_failed"
+                task.finished_at = time.time()
+                task.error = "取消超时，进程可能仍在运行"
+        if updated:
+            self.registry.add_event(instance_id, "build_cancel", "取消失败：等待构建退出超时")
+            self._settle_operation_record(task, "failed", error="构建取消失败（超时）")
         return CancelResult(
             instance_id=instance_id,
             outcome="cancel_failed",
@@ -976,16 +1071,15 @@ class BuildQueue:
             return [iid for iid, t in self._tasks.items() if t.status == "queued"]
 
     def current_build_token(self, instance_id: str) -> str | None:
-        """读取实例当前构建代次 token（内存任务优先，否则查持久行）。
-
-        供 Agent operation 关联 build token（AGC-W11：崩溃恢复/审计依据）。
-        """
+        """本地任务收尾后以共享任务行识别其他进程启动的新代次。"""
         with self._guard:
             task = self._tasks.get(instance_id)
-            if task is not None:
+            if task and task.status in ("queued", "building", "cancelling"):
                 return task.build_token
         row = self._gate.get_build_task(instance_id)
-        return str(row["build_token"]) if row else None
+        if row:
+            return str(row["build_token"])
+        return task.build_token if task else None
 
     # ---- 内部 ---------------------------------------------------------------
 
@@ -1045,30 +1139,14 @@ class BuildQueue:
         task.finished_at = time.time()
         self._persist_task(task, status=status)
 
-    def _update_instance_cancelled(self, instance_id: str, message: str) -> None:
-        try:
-            # S2-02 / D4：取消收尾只记操作态与 last_error，不改写实例观测状态。
-            self.registry.update_last_operation(
-                instance_id,
-                {
-                    "kind": "build",
-                    "status": "cancelled",
-                    "finishedAt": now_iso(),
-                    "error": message[:500],
-                    "source": "build_queue",
-                },
-            )
-            self.registry.update_last_error(instance_id, message[:500])
-            # 收尾仍为 running 的 builds 行
-            latest = self.registry.list_builds(instance_id, limit=1)
-            if latest and latest[0].get("status") == "running":
-                self.registry.finish_build(
-                    int(latest[0]["id"]),
-                    status="cancelled",
-                    error_summary=message[:500],
-                )
-        except Exception:  # noqa: BLE001
-            log.exception("实例取消收尾失败")
+    def _update_instance_cancelled(
+        self, instance_id: str, message: str, *, build_token: str
+    ) -> None:
+        """取消和失败共用同代 CAS 与重试，内层托管自行收尾其数字 buildId。"""
+        self._settle_operation_record(
+            BuildTask(instance_id=instance_id, build_token=build_token),
+            "cancelled", error=message,
+        )
 
     def _signal_persisted_worker(self, row: dict[str, Any]) -> bool:
         worker_pid = row.get("worker_pid")
@@ -1080,53 +1158,104 @@ class BuildQueue:
             expected_identity=str(row.get("worker_identity") or ""),
         )
 
+    @staticmethod
+    def _persisted_cancel_result(
+        row: dict[str, Any] | None,
+        *,
+        instance_id: str,
+        build_token: str,
+        previous_status: str | None,
+    ) -> CancelResult | None:
+        """把持久化任务行映射为取消结果；token 不一致时绝不改写新任务。"""
+        if row is None:
+            return CancelResult(
+                instance_id=instance_id,
+                outcome="cancelled",
+                previous_status=previous_status,
+                message="任务已清理",
+            )
+        row_token = str(row.get("build_token") or "")
+        if row_token != build_token:
+            return CancelResult(
+                instance_id=instance_id,
+                outcome="already_done",
+                previous_status=previous_status,
+                message="原构建任务已结束并被新一代任务替换",
+            )
+        status_now = str(row.get("status") or "")
+        if status_now == "cancelled":
+            return CancelResult(
+                instance_id=instance_id,
+                outcome="cancelled",
+                previous_status=previous_status,
+                message="构建已取消",
+            )
+        if status_now in ("success", "failed"):
+            return CancelResult(
+                instance_id=instance_id,
+                outcome="already_done",
+                previous_status=status_now,
+                message=f"构建已结束为 {status_now}",
+            )
+        if status_now == "cancel_failed":
+            return CancelResult(
+                instance_id=instance_id,
+                outcome="cancel_failed",
+                previous_status=previous_status,
+                message="取消失败",
+            )
+        return None
+
     def _wait_persisted_cancel(
         self,
         instance_id: str,
         *,
+        build_token: str,
         previous_status: str | None,
         wait_timeout: float,
     ) -> CancelResult:
+        def _map(row: dict[str, Any] | None) -> CancelResult | None:
+            return self._persisted_cancel_result(
+                row,
+                instance_id=instance_id,
+                build_token=build_token,
+                previous_status=previous_status,
+            )
+
         deadline = time.monotonic() + wait_timeout
         while time.monotonic() < deadline:
-            row = self._gate.get_build_task(instance_id)
-            if row is None:
-                return CancelResult(
-                    instance_id=instance_id,
-                    outcome="cancelled",
-                    previous_status=previous_status,
-                    message="任务已清理",
-                )
-            st = row["status"]
-            if st == "cancelled":
-                return CancelResult(
-                    instance_id=instance_id,
-                    outcome="cancelled",
-                    previous_status=previous_status,
-                    message="构建已取消",
-                )
-            if st in ("success", "failed"):
-                return CancelResult(
-                    instance_id=instance_id,
-                    outcome="already_done",
-                    previous_status=st,
-                    message=f"构建已结束为 {st}",
-                )
-            if st == "cancel_failed":
-                return CancelResult(
-                    instance_id=instance_id,
-                    outcome="cancel_failed",
-                    previous_status=previous_status,
-                    message="取消失败",
-                )
-            time.sleep(0.1)
-        row = self._gate.get_build_task(instance_id)
-        if row is not None:
-            self._gate.update_build_task(
+            result = _map(self._gate.get_build_task(instance_id))
+            if result is not None:
+                return result
+            reconciled = self._reconcile_terminal_from_operation(
                 instance_id,
-                build_token=str(row["build_token"]),
-                status="cancel_failed",
+                build_token=build_token,
+                previous_status=previous_status,
             )
+            if reconciled is not None:
+                return reconciled
+            time.sleep(0.1)
+        # 超时前最后复核一次实际终态/代次，避免末次轮询与截止时间之间已失败
+        # 的任务被误写为 cancel_failed（BUG-1697）。
+        result = _map(self._gate.get_build_task(instance_id))
+        if result is not None:
+            return result
+        reconciled = self._reconcile_terminal_from_operation(
+            instance_id,
+            build_token=build_token,
+            previous_status=previous_status,
+        )
+        if reconciled is not None:
+            return reconciled
+        updated = self._gate.update_build_task(
+            instance_id,
+            build_token=build_token,
+            status="cancel_failed",
+        )
+        if not updated:
+            result = _map(self._gate.get_build_task(instance_id))
+            if result is not None:
+                return result
         return CancelResult(
             instance_id=instance_id,
             outcome="cancel_failed",
@@ -1134,22 +1263,365 @@ class BuildQueue:
             message="跨进程取消等待超时",
         )
 
+    def _terminal_sidecar_path(self, instance_id: str) -> Path:
+        safe_id = "".join(
+            ch if (ch.isalnum() or ch in ("-", "_", ".")) else "_"
+            for ch in str(instance_id)
+        )
+        return self._gate.db_path.parent / f".build-terminal-{safe_id}.json"
+
+    def _write_terminal_sidecar(self, task: BuildTask, status: str) -> None:
+        """独立于 SQLite 锁保存队列代次终态，供内层托管接管后耗尽重试时跨进程自愈（BUG-1719）。"""
+        path = self._terminal_sidecar_path(task.instance_id)
+        payload = {
+            "instance_id": task.instance_id,
+            "build_token": task.build_token,
+            "status": status,
+            "finished_at": time.time(),
+        }
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            log.warning("写入实例 %s 队列终态侧写账本失败（忽略）", task.instance_id)
+
+    def _read_terminal_sidecar(
+        self, instance_id: str, *, build_token: str
+    ) -> str | None:
+        path = self._terminal_sidecar_path(instance_id)
+        if not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        if data.get("instance_id") != instance_id or data.get("build_token") != build_token:
+            return None
+        status_val = str(data.get("status") or "")
+        if status_val in ("failed", "success", "cancelled"):
+            return status_val
+        return None
+
+    def _clear_terminal_sidecar(
+        self, instance_id: str, *, build_token: str | None = None
+    ) -> None:
+        path = self._terminal_sidecar_path(instance_id)
+        if not path.is_file():
+            return
+        if build_token is not None:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                data = None
+            if isinstance(data, dict) and str(data.get("build_token") or "") != build_token:
+                return
+        with contextlib.suppress(OSError):
+            path.unlink()
+
+    def _reconcile_terminal_from_operation(
+        self,
+        instance_id: str,
+        *,
+        build_token: str,
+        previous_status: str | None,
+    ) -> CancelResult | None:
+        """若构建槽已释放且同 token 终态已确证，核实任务行更新后再收敛（BUG-1698/1708/1709/1719）。"""
+        # BUG-1708：构建槽仍被持有说明 owner 尚在 run() 内收尾（可能随即进入取消路径），
+        # 绝不提前按预写操作记录截胡收敛。
+        try:
+            if self._gate.has_active_slot(instance_id):
+                return None
+        except Exception:  # noqa: BLE001
+            return None
+        # BUG-1719：优先读取独立于 SQLite 锁且不受内层托管覆写影响的同 token 终态侧写账本。
+        mapped: str | None = self._read_terminal_sidecar(
+            instance_id, build_token=build_token
+        )
+        from_sidecar = mapped is not None
+        if mapped is None:
+            try:
+                row = self.registry.get_instance(instance_id)
+                raw = row.get("last_operation_json") if row else None
+                if not raw:
+                    return None
+                op = json.loads(raw) if isinstance(raw, str) else raw
+            except Exception:  # noqa: BLE001
+                return None
+            if not isinstance(op, dict):
+                return None
+            if (
+                op.get("source") != "build_queue"
+                or op.get("buildId") != build_token
+                or not op.get("finishedAt")
+            ):
+                return None
+            op_status = str(op.get("status") or "")
+            status_map = {
+                "failed": "failed",
+                "succeeded": "success",
+                "cancelled": "cancelled",
+            }
+            mapped = status_map.get(op_status)
+            if mapped is None:
+                return None
+        # BUG-1708：必须检查条件更新是否被状态机接受（例如 cancelling -> success 会被拒），
+        # 未生效时必须按最新任务行状态复核，绝不伪报 already_done/success。
+        updated = False
+        try:
+            updated = self._gate.update_build_task(
+                instance_id,
+                build_token=build_token,
+                status=mapped,
+            )
+        except Exception:  # noqa: BLE001
+            updated = False
+        if not updated:
+            latest_row = self._gate.get_build_task(instance_id)
+            return self._persisted_cancel_result(
+                latest_row,
+                instance_id=instance_id,
+                build_token=build_token,
+                previous_status=previous_status,
+            )
+        if from_sidecar:
+            self._clear_terminal_sidecar(instance_id, build_token=build_token)
+        if mapped == "cancelled":
+            return CancelResult(
+                instance_id=instance_id,
+                outcome="cancelled",
+                previous_status=previous_status,
+                message="构建已取消",
+            )
+        return CancelResult(
+            instance_id=instance_id,
+            outcome="already_done",
+            previous_status=mapped,
+            message=f"构建已结束为 {mapped}",
+        )
+
+    def _persist_terminal_with_retry(
+        self, task: BuildTask, target_status: str, *, max_attempts: int = 5
+    ) -> bool:
+        """统一终态持久化有界重试（failed / cancelled / success，BUG-1691/1698/1709/1719）。"""
+        for attempt in range(max_attempts):
+            persisted = self._persist_task(task, status=target_status)
+            if persisted is True:
+                self._clear_terminal_sidecar(
+                    task.instance_id, build_token=task.build_token
+                )
+                return True
+            if target_status == "success" and persisted is False:
+                # 明确返回 False 表示跨进程取消已推进状态机，立即交由取消路径处理。
+                return False
+            log.warning(
+                "实例 %s %s 终态落盘未生效（返回 %r，第 %d 次），按 build token 复核任务行",
+                task.instance_id,
+                target_status,
+                persisted,
+                attempt + 1,
+            )
+            read_failed = False
+            try:
+                row = self._gate.get_build_task(task.instance_id)
+            except Exception:  # noqa: BLE001
+                log.exception("实例 %s 复核构建任务行失败", task.instance_id)
+                row = None
+                read_failed = True
+            # BUG-1709：SQLite 瞬态锁可能导致写与紧接读取同时失败，读取异常时须继续
+            # 退避重试而非误判“任务行不存在”提前中止。
+            if read_failed:
+                if attempt + 1 < max_attempts:
+                    time.sleep(min(0.05 * (attempt + 1), 0.2))
+                    continue
+                break
+            if row is None:
+                return False
+            if str(row.get("build_token") or "") != task.build_token:
+                return False
+            status_now = str(row.get("status") or "")
+            if status_now == target_status:
+                self._clear_terminal_sidecar(
+                    task.instance_id, build_token=task.build_token
+                )
+                return True
+            if target_status == "failed" and status_now in ("cancelled", "cancel_failed"):
+                with self._guard:
+                    task.status = "cancelled"
+                return False
+            if target_status == "success" and status_now in (
+                "cancelling",
+                "cancelled",
+                "cancel_failed",
+            ):
+                return False
+            if status_now not in ("queued", "building", "cancelling"):
+                return False
+            if attempt + 1 < max_attempts:
+                time.sleep(min(0.05 * (attempt + 1), 0.2))
+        log.error(
+            "实例 %s %s 终态持久化多次重试仍未生效（build_token=%s）",
+            task.instance_id,
+            target_status,
+            task.build_token,
+        )
+        # BUG-1719：SQLite 重试耗尽时落盘独立同代终态侧写账本，确保即便内层托管已
+        # 接管 lastOperation，槽位释放后的跨进程 cancel 仍可按同 token 精准收敛。
+        if target_status in ("failed", "cancelled"):
+            self._write_terminal_sidecar(task, target_status)
+        return False
+
+    def _persist_failed_terminal(self, task: BuildTask) -> bool:
+        """落盘失败终态；与跨进程取消竞态或瞬态写失败时按原 token 复核协调。"""
+        return self._persist_terminal_with_retry(task, "failed")
+
     def _mark_queued(self, instance_id: str, task: BuildTask) -> None:
         with self._guard:
             if task.status == "cancelled":
                 return
             task.status = "queued"
-        self._persist_task(task, status="queued")
+            # 本地取消与写入排队记录串行，避免 cancelled 被晚到的 queued 覆盖。
+            if self._persist_task(task, status="queued") is False:
+                return
+            try:
+                self.registry.update_last_operation(
+                    instance_id,
+                    _operation_record(task, status="queued"),
+                )
+                self.registry.add_event(instance_id, "build_queue", "构建排队等待槽位")
+            except Exception:  # noqa: BLE001
+                log.exception("标记 queued 失败")
+
+    def _owned_in_flight_operation_with_raw(
+        self, task: BuildTask
+    ) -> tuple[str | None, dict[str, Any]] | None:
+        """读取仍由本构建任务（build token）持有的在途 lastOperation 及原始 JSON。
+
+        轮询/状态页在操作进行中可能读到本队列写入的 queued/building 记录；只有
+        buildId 与本任务 token 一致且尚未收尾时，本队列才允许推进或收尾它。
+        内层托管流程（host_static / host_container）会写入自己的操作记录
+        （buildId 为数字），不得覆盖。
+        """
         try:
-            # S2-02 / BUG-750 / #57-2（D4）：排队是操作态，不改写实例观测状态——
-            # 仍在服务的实例不得被标成 queued。结果只记 lastOperation 与事件。
-            self.registry.update_last_operation(
-                instance_id,
-                _operation_record(task, status="queued"),
-            )
-            self.registry.add_event(instance_id, "build_queue", "构建排队等待槽位")
+            row = self.registry.get_instance(task.instance_id)
+            raw = row.get("last_operation_json") if row else None
+            if not raw:
+                return None
+            current = json.loads(raw) if isinstance(raw, str) else raw
         except Exception:  # noqa: BLE001
-            log.exception("标记 queued 失败")
+            return None
+        if not isinstance(current, dict):
+            return None
+        if (
+            current.get("source") != "build_queue"
+            or current.get("buildId") != task.build_token
+        ):
+            return None
+        if current.get("finishedAt") or current.get("status") not in (
+            "queued",
+            "building",
+            "running",
+        ):
+            return None
+        return (raw if isinstance(raw, str) else None, current)
+
+    def _update_owned_operation(
+        self,
+        instance_id: str,
+        expected_raw: str | None,
+        record: dict[str, Any],
+        *,
+        last_error: str | None = None,
+        update_last_error: bool = False,
+    ) -> bool:
+        return self.registry.cas_update_last_operation(
+            instance_id, expected_raw, record,
+            last_error=last_error, update_last_error=update_last_error,
+        )
+
+    def _mark_operation_building(self, task: BuildTask) -> None:
+        """获槽进入构建时写入或推进本任务的同 token ``building`` 操作记录（BUG-1675/1709）。
+
+        无论是否经历排队，所有经 ``BuildQueue.run`` 获槽执行的构建都持有带
+        ``buildId=task.build_token`` 的操作记录，确保进入内层托管前失败或任务表
+        终态持久化耗尽时仍可按同 token 精确收口与跨进程自愈。
+        """
+        try:
+            found = self._owned_in_flight_operation_with_raw(task)
+            if found is not None:
+                raw, current = found
+                if current.get("status") != "queued":
+                    return
+                self._update_owned_operation(
+                    task.instance_id, raw, _operation_record(task, status="building")
+                )
+                return
+            self.registry.update_last_operation(
+                task.instance_id, _operation_record(task, status="building")
+            )
+        except Exception:  # noqa: BLE001
+            log.exception("同步构建 building 操作记录失败")
+
+    def _settle_operation_record(
+        self, task: BuildTask, status: str, *, error: str | None = None
+    ) -> None:
+        """构建出队后异常/成功收尾时同步收口本队列写入的在途操作记录（BUG-1718 有界重试）。"""
+        max_attempts = 5
+        err_text = error[:500] if error else None
+        sync_error = bool(err_text and status in ("failed", "cancelled"))
+        for attempt in range(max_attempts):
+            try:
+                if status == "cancelled":
+                    task_row = self._gate.get_build_task(task.instance_id)
+                    if not task_row or task_row["build_token"] != task.build_token:
+                        return
+                row = self.registry.get_instance(task.instance_id)
+                raw = row.get("last_operation_json") if row else None
+                if not raw:
+                    return
+                current = json.loads(raw) if isinstance(raw, str) else raw
+                if not isinstance(current, dict):
+                    return
+                if (
+                    current.get("source") != "build_queue"
+                    or current.get("buildId") != task.build_token
+                ):
+                    return
+                if current.get("finishedAt") or current.get("status") not in (
+                    "queued",
+                    "building",
+                    "running",
+                ):
+                    return
+                record = dict(current)
+                record["status"] = status
+                record.pop("pid", None)
+                record["finishedAt"] = now_iso()
+                if err_text:
+                    record["error"] = err_text
+                if self._update_owned_operation(
+                    task.instance_id,
+                    raw if isinstance(raw, str) else None,
+                    record,
+                    last_error=err_text,
+                    update_last_error=sync_error,
+                ):
+                    return
+                # CAS 返回 False 说明期间发生并发写，下一轮重读校验是否仍由本 token 持有
+            except Exception:  # noqa: BLE001 — 瞬态 SQLite 锁失败退避重试，避免丢失真实终态/错误
+                if attempt + 1 >= max_attempts:
+                    log.exception("同步构建终态操作记录失败（已重试 %d 次）", max_attempts)
+                    return
+                log.warning(
+                    "实例 %s 同步构建终态操作记录遇到瞬态异常（第 %d 次），准备重试",
+                    task.instance_id,
+                    attempt + 1,
+                )
+            if attempt + 1 < max_attempts:
+                time.sleep(min(0.05 * (attempt + 1), 0.2))
 
     def _mark_timeout(self, instance_id: str, task: BuildTask, timeout: float | None) -> None:
         task.status = "failed"
@@ -1157,13 +1629,8 @@ class BuildQueue:
         task.finished_at = time.time()
         self._persist_task(task, status="failed")
         try:
-            # S2-02 / BUG-759 / N6（D4）：排队超时不标 FAILED——旧容器仍在服务，
-            # 实例状态只由观测决定；操作失败写 lastOperation 与 last_error。
-            self.registry.update_last_operation(
-                instance_id,
-                _operation_record(task, status="failed", error=task.error),
-            )
-            self.registry.update_last_error(instance_id, task.error)
+            # 任务行写入后可能已有新一代接管，只收尾本任务的 queued 记录。
+            self._settle_operation_record(task, "failed", error=task.error)
             self.registry.add_event(instance_id, "build_queue", task.error)
         except Exception:  # noqa: BLE001
             log.exception("记录排队超时事件失败")

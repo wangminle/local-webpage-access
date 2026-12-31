@@ -55,7 +55,7 @@ def alias_set(
                 f"（导航/图标类，不影响页面渲染，已放行）",
                 fg=typer.colors.YELLOW,
             )
-        if result.rebuild_recommended:
+        if getattr(result, "rebuild_recommended", False):
             typer.secho(
                 f"  提示：该实例已开启别名跟随（buildBaseFromAlias），请执行 "
                 f"`lwa rebuild {instance_id}` 按新别名 /{slug}/ 重新构建前端产物，避免白屏。",
@@ -93,7 +93,7 @@ def alias_clear(
             typer.echo(f"实例 {instance_id} 本无路径别名")
             return
         typer.secho(f"已清除实例 {instance_id} 的路径别名", fg=typer.colors.GREEN)
-        if result.rebuild_recommended:
+        if getattr(result, "rebuild_recommended", False):
             typer.secho(
                 f"  提示：该实例已开启别名跟随（buildBaseFromAlias），清除别名后请执行 "
                 f"`lwa rebuild {instance_id}` 按根路径重新构建前端产物。",

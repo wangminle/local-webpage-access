@@ -2644,6 +2644,8 @@ def test_removed_private_route_noop_rollback_is_not_reported_verified(
                 "block_reuse": False,
             },
         )
+        # 合成路由测试替身：在测试层提供当前权威清单，不依赖生产回滚豁免缺失 manifest。
+        monkeypatch.setattr(adapter, "_compile_latest_workspace", lambda **_kw: plan)
         result = adapter.rollback_visibility(
             {
                 "operation_id": "op",

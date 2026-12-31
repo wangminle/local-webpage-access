@@ -457,6 +457,39 @@ class Registry:
                 ),
             )
 
+    def cas_update_last_operation(
+        self,
+        instance_id: str,
+        expected_raw: str | None,
+        operation: dict[str, Any] | None,
+        *,
+        last_error: str | None = None,
+        update_last_error: bool = False,
+    ) -> bool:
+        """条件更新 ``lastOperation``：仅当当前原始 JSON 与 ``expected_raw`` 一致时写入。
+
+        供孤儿操作回收、构建队列取消/终态收口等并发写路径使用，避免读到旧记录后
+        无条件覆盖刚完成的新结果；``update_last_error=True`` 时在同一条 SQL 内原子
+        同步 ``last_error``，杜绝操作 CAS 与错误写入之间的代次竞态（BUG-1715）。
+        返回是否实际更新。
+        """
+        payload = json.dumps(operation, ensure_ascii=False) if operation else None
+        now = now_iso()
+        with self.txn() as tx:
+            if update_last_error:
+                cur = tx.execute(
+                    "UPDATE instances SET last_operation_json = ?, last_error = ?, updated_at = ? "
+                    "WHERE id = ? AND last_operation_json IS ?",
+                    (payload, last_error, now, instance_id, expected_raw),
+                )
+            else:
+                cur = tx.execute(
+                    "UPDATE instances SET last_operation_json = ?, updated_at = ? "
+                    "WHERE id = ? AND last_operation_json IS ?",
+                    (payload, now, instance_id, expected_raw),
+                )
+            return cur.rowcount == 1
+
     def update_last_error(self, instance_id: str, error: str | None) -> None:
         """仅更新 ``last_error``（S2-02：操作失败不改实例 status 时的错误落点）。"""
         with self.txn() as tx:

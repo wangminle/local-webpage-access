@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import sqlite3
 from pathlib import Path
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -1198,6 +1199,8 @@ def _detect_interrupted_operation_reason(
     registry: Registry,
     instance_id: str,
     op: dict[str, Any],
+    *,
+    task_snapshot: dict[str, Any] | None = None,
 ) -> str | None:
     """判断一条无 finishedAt 的在途 lastOperation 是否已因进程中断变成孤儿（BUG-1669）。"""
     if op.get("finishedAt") or op.get("status") not in ("running", "building", "queued"):
@@ -1224,6 +1227,11 @@ def _detect_interrupted_operation_reason(
         ):
             return "静态部署进程疑似中断，状态已自动释放"
     elif source == "host_container" and op.get("status") == "building":
+        # 实例锁仍被持有说明部署/切换仍在进行：镜像构建完成后 builds 行即写为
+        # success，但 _swap_in_new_container 仍需救数据/停旧容器/起新容器，不能
+        # 仅凭 builds 终态判操作中断。仅在锁已释放（进程真正中断）时才回收。
+        if _is_instance_lock_held(workspace, instance_id):
+            return None
         build_id = op.get("buildId")
         if isinstance(build_id, int) and not isinstance(build_id, bool):
             for build in registry.list_builds(instance_id, limit=5):
@@ -1238,12 +1246,121 @@ def _detect_interrupted_operation_reason(
             and _age_seconds(str(started_at)) > _STALE_BUILDING_NO_BUILD_SECONDS
         ):
             return "容器构建进程疑似中断，状态已自动释放"
-    elif source == "build_queue" and op.get("status") == "queued":
+    elif source == "build_queue" and op.get("status") in ("queued", "building"):
+        # 与 host_container 对称：实例锁或构建槽仍被持有说明该构建/收尾仍在进行，
+        # 不得抢先判为孤儿并覆盖真实错误、succeeded 或 last_error（BUG-1675/1686/1708）。
+        if _is_instance_lock_held(workspace, instance_id):
+            return None
+        if _has_active_build_slot_readonly(registry, instance_id):
+            return None
+        build_token = op.get("buildId")
+        if isinstance(build_token, str) and build_token:
+            task_row = task_snapshot
+            if task_row is None:
+                task_row = _read_build_task_readonly(registry, instance_id)
+            if task_row is not None:
+                row_token = str(task_row.get("build_token") or "")
+                row_status = str(task_row.get("status") or "")
+                if row_token == build_token and row_status in (
+                    "success",
+                    "failed",
+                    "cancelled",
+                    "cancel_failed",
+                ):
+                    return "构建队列任务已结束但操作记录未收尾，状态已自动释放"
+                if row_token and row_token != build_token:
+                    return "构建队列任务已被新构建取代，状态已自动释放"
         started_at = op.get("startedAt")
         if pid is None and started_at and _age_seconds(str(started_at)) > _STALE_BUILDING_SECONDS:
             return "排队构建进程疑似中断，状态已自动释放"
 
     return None
+
+
+def _has_active_build_slot_readonly(registry: Registry, instance_id: str) -> bool:
+    """只读查询 build_slots 判断该实例是否仍持有活跃构建槽；绝不新建文件或写库。"""
+    from local_webpage_access.build_queue import _gate_db_path
+
+    try:
+        gate_db = _gate_db_path(registry)
+    except Exception:  # noqa: BLE001
+        return False
+    if not gate_db.is_file():
+        return False
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{gate_db}?mode=ro", uri=True, timeout=0.5)
+        row = conn.execute(
+            "SELECT 1 FROM build_slots WHERE instance_id = ? LIMIT 1",
+            (instance_id,),
+        ).fetchone()
+        return row is not None
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+
+def _read_build_task_readonly(registry: Registry, instance_id: str) -> dict[str, Any] | None:
+    """只读查询 build_queue 持久化任务表；绝不新建文件或产生写副作用。"""
+    from local_webpage_access.build_queue import _gate_db_path
+
+    try:
+        gate_db = _gate_db_path(registry)
+    except Exception:  # noqa: BLE001
+        return None
+    if not gate_db.is_file():
+        return None
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{gate_db}?mode=ro", uri=True, timeout=0.5)
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT build_token, status FROM build_tasks WHERE instance_id = ?",
+            (instance_id,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+
+def _detect_interrupted_operation_recovery(
+    workspace: Workspace,
+    registry: Registry,
+    instance_id: str,
+    op: dict[str, Any],
+) -> tuple[str, str | None] | None:
+    """判断一条无 finishedAt 的在途 lastOperation 是否应回收及其目标终态。
+
+    返回 ``(target_status, reason)``：
+    * 若 ``build_queue`` 同 token 任务在 ``build_tasks`` 中已真实结束为 ``success``，
+      按 ``("succeeded", None)`` 补全终态而非误标为 ``failed``（BUG-1718）；
+    * 若已真实结束为 ``cancelled``，按 ``("cancelled", reason)`` 补全；
+    * 其余中断/失败情形按 ``("failed", reason)`` 回收。
+    """
+    if op.get("finishedAt") or op.get("status") not in ("running", "queued", "building"):
+        return None
+    # 判定中断和恢复终态使用同一快照，避免两次读取之间换代或瞬时读失败。
+    snapshot = None
+    if op.get("source") == "build_queue":
+        snapshot = _read_build_task_readonly(registry, instance_id) or {}
+    reason = _detect_interrupted_operation_reason(
+        workspace, registry, instance_id, op, task_snapshot=snapshot
+    )
+    if reason is None:
+        return None
+    if snapshot and op.get("buildId") and snapshot.get("build_token") == op["buildId"]:
+        if snapshot.get("status") == "success":
+            return ("succeeded", None)
+        if snapshot.get("status") == "cancelled":
+            return ("cancelled", "构建队列任务已取消，状态已自动同步")
+    return ("failed", reason)
 
 
 def _reconcile_in_flight_operation(
@@ -1252,42 +1369,58 @@ def _reconcile_in_flight_operation(
     instance_id: str,
     op: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
-    """只读归一孤儿在途操作，避免崩溃后的无 finishedAt 记录永久禁用管理页按钮（BUG-1669）。"""
+    """只读归一孤儿在途操作，避免崩溃后的无 finishedAt 记录永久禁用管理页按钮（BUG-1669/1718）。"""
     if not op:
         return op
-    reason = _detect_interrupted_operation_reason(workspace, registry, instance_id, op)
-    if reason is None:
+    recovery = _detect_interrupted_operation_recovery(workspace, registry, instance_id, op)
+    if recovery is None:
         return op
+    target_status, reason = recovery
     recovered = dict(op)
     recovered.pop("pid", None)
-    recovered["status"] = "failed"
+    recovered["status"] = target_status
     recovered["finishedAt"] = str(op.get("startedAt") or now_iso())
-    recovered["error"] = reason
+    if reason:
+        recovered["error"] = reason
+    else:
+        recovered.pop("error", None)
     return recovered
 
 
 def _recover_stale_last_operation(
     workspace: Workspace, registry: Registry, instance_id: str
 ) -> bool:
-    """在 sync_status 写路径持久化清理孤儿在途 lastOperation（BUG-1669）。"""
+    """在 sync_status 写路径持久化清理孤儿在途 lastOperation（BUG-1669/1718）。"""
     row = registry.get_instance(instance_id)
     if not row:
         return False
-    op = _parse_last_operation(row.get("last_operation_json"))
+    raw = row.get("last_operation_json")
+    op = _parse_last_operation(raw)
     if not op:
         return False
-    reason = _detect_interrupted_operation_reason(workspace, registry, instance_id, op)
-    if reason is None:
+    recovery = _detect_interrupted_operation_recovery(workspace, registry, instance_id, op)
+    if recovery is None:
         return False
+    target_status, reason = recovery
     recovered = dict(op)
     recovered.pop("pid", None)
-    recovered["status"] = "failed"
+    recovered["status"] = target_status
     recovered["finishedAt"] = now_iso()
-    recovered["error"] = reason
+    if reason:
+        recovered["error"] = reason
+    else:
+        recovered.pop("error", None)
     try:
-        registry.update_last_operation(instance_id, recovered)
-        registry.add_event(instance_id, "operation_recover", reason)
-        log.warning("实例 %s 回收孤儿在途操作：%s", instance_id, reason)
+        # 条件更新：若探测期间该操作已成功/失败收尾并写入新记录，不得覆盖。
+        if not registry.cas_update_last_operation(
+            instance_id,
+            raw if isinstance(raw, str) else None,
+            recovered,
+        ):
+            return False
+        event_msg = reason or f"构建队列任务已结束为 {target_status}，操作状态已自动同步"
+        registry.add_event(instance_id, "operation_recover", event_msg)
+        log.warning("实例 %s 回收孤儿在途操作：%s", instance_id, event_msg)
         return True
     except Exception:  # noqa: BLE001
         return False

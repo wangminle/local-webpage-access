@@ -1671,6 +1671,8 @@ def test_bug10_validation_failure_removes_revoked_route_and_adapter_rollback_nev
     adapter.config = gw.config
     adapter._previous = {"op": prev}
     adapter._applied = {"op": new}
+    # 合成路由测试替身：在测试层提供当前权威清单，不依赖生产回滚豁免缺失 manifest。
+    monkeypatch.setattr(adapter, "_compile_latest_workspace", lambda **_kw: new)
     adapter.rollback_visibility({"operation_id": "op"})
     assert len(applied) == 1
     assert [r.entry_id for r in applied[-1].routes] == ["keep"]
@@ -5387,6 +5389,7 @@ def test_adapter_rollback_after_added_route_applies_intersection(
     adapter._previous = {"op": previous}
     adapter._applied = {"op": applied_new}
     adapter._apply_errors = {}
+    monkeypatch.setattr(adapter, "_compile_latest_workspace", lambda **_kw: applied_new)
     result = adapter.rollback_visibility({"operation_id": "op"})
     assert result["ok"] is True and result["verified"] is True
     assert len(rolled) == 1

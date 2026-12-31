@@ -67,6 +67,48 @@ def digest_payload(payload: Any) -> str:
     return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
 
 
+def visibility_authorization_snapshot(config: Any) -> dict[str, Any]:
+    """返回影响路由授权的配置快照（用于预览摘要与锁内复核）。
+
+    管理范围/网段、可见范围策略、网关 TLS/端口及 LAN 地址策略都会改变可发布
+    路由；这些字段变化后旧预览必须失效并要求重新预览。
+    """
+    if config is None:
+        return {}
+    visibility = getattr(config, "visibility", None)
+    if hasattr(visibility, "model_dump"):
+        visibility_snapshot: Any = visibility.model_dump(mode="json")
+    elif isinstance(visibility, dict):
+        visibility_snapshot = visibility
+    else:
+        visibility_snapshot = None
+    management = getattr(visibility, "management", None) if visibility is not None else None
+    if hasattr(management, "model_dump"):
+        management_snapshot: Any = management.model_dump(mode="json")
+    elif isinstance(management, dict):
+        management_snapshot = management
+    else:
+        management_snapshot = None
+    return {
+        "visibility": visibility_snapshot,
+        "management": management_snapshot,
+        "gatewayTls": getattr(config, "gatewayTls", None),
+        "staticGateway": getattr(config, "staticGateway", None),
+        "staticGatewayPort": getattr(config, "staticGatewayPort", None),
+        "gatewayPlainPort": getattr(config, "gatewayPlainPort", None),
+        "gatewayTlsPort": getattr(config, "gatewayTlsPort", None),
+        "managerPort": getattr(config, "managerPort", None),
+        "managerTlsPort": getattr(config, "managerTlsPort", None),
+        "lanIpStrategy": getattr(config, "lanIpStrategy", None),
+        "manualLanIp": getattr(config, "manualLanIp", None),
+        "instanceBindHost": getattr(config, "instanceBindHost", None),
+    }
+
+
+def visibility_authorization_digest(config: Any) -> str:
+    return digest_payload(visibility_authorization_snapshot(config))
+
+
 def _validate_unique_list(values: list[str], *, field_name: str) -> list[str]:
     if not isinstance(values, list):
         raise ValueError(f"{field_name} 必须是列表")

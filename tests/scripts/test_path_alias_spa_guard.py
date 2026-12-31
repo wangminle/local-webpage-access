@@ -497,6 +497,19 @@ def test_set_alias_python_host_build_follow_alias_hint_without_vite_in_stack(
     assert "lwa rebuild m5-demo --host-build" in msg
     assert "lwa configure m5-demo --no-follow-alias-base --build-env VITE_BASE=/translation-workbench/" in msg
 
+    # 回归：提示中的预构建命令必须能被真实 CLI 解析（--host-build 曾不是 rebuild 参数）
+    import click
+    import typer
+
+    from local_webpage_access.cli import app as cli_app
+
+    cmd = typer.main.get_command(cli_app)
+    group_ctx = click.Context(cmd, info_name="lwa")
+    rebuild_cmd = cmd.get_command(group_ctx, "rebuild")
+    assert rebuild_cmd is not None
+    parsed = rebuild_cmd.make_context("rebuild", ["m5-demo", "--host-build"])
+    assert parsed.params["host_build"] is True
+
 
 def test_set_alias_skip_compat_check_bypasses_html_guard_and_arms_host_build_pending(
     workspace, registry, config, monkeypatch

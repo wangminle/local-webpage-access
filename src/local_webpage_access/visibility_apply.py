@@ -78,6 +78,50 @@ def read_apply_state(workspace: Any) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def read_apply_state_strict(workspace: Any) -> dict[str, Any] | None:
+    """严格读取 apply state：区分文件不存在与读取/解析异常（BUG-1711/1712）。
+
+    * 状态文件不存在 → 返回 ``None``（有效空状态）；
+    * 文件存在但读盘 ``OSError``、JSON 损坏或顶层非 dict → 抛出
+      :class:`GatewayApplyError`（``stage="state_unreadable"``），fail-closed
+      禁止将读取异常误判为“无阻断/无待撤回记录”。
+    """
+    path = state_path(workspace)
+    try:
+        # 直接读，避免 Path.exists() 将权限或 I/O 错误也当成文件不存在。
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise GatewayApplyError(
+            "读取网关应用状态文件失败", stage="state_unreadable", detail=str(exc)
+        ) from exc
+
+    def valid_entry(entry: Any) -> bool:
+        if not isinstance(entry, dict):
+            return False
+        iid = entry.get("instance_id")
+        if not isinstance(iid, str) or not iid.strip():
+            return False
+        if not isinstance(entry.get("previous_static_enabled", False), bool):
+            return False
+        for field in ("host_port", "previous_host_port"):
+            port = entry.get(field)
+            if port is not None and (type(port) is not int or not 1 <= port <= 65535):
+                return False
+        return True
+
+    pending = data.get("pending_route_withdrawals", []) if isinstance(data, dict) else None
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("block_reuse", False), bool)
+        or not isinstance(pending, list)
+        or not all(valid_entry(entry) for entry in pending)
+    ):
+        raise GatewayApplyError("网关应用状态文件结构非法", stage="state_unreadable")
+    return data
+
+
 def _rewrite_state_root_paths(value: Any, old: str, new: str) -> Any:
     """Boundary-safe rewrite of workspace path strings inside apply state JSON."""
     import re
@@ -138,46 +182,52 @@ def rebase_apply_state_after_move(
 def record_restart_sync(workspace: Any, plan: Any) -> dict[str, Any]:
     """冷启动按当前授权重建路由后同步路由清单与 apply state。
 
-    - 仍处于 ``block_reuse`` 时只更新取证清单，绝不清除阻塞标记；
-    - 旧状态已验证且摘要一致时保持 ``verified``；
-    - 其它情况标记为 ``restart_unverified``，等待后续显式 apply/探活核实，
-      避免继续展示与当前配置不一致的旧 applied_digest。
+    BUG-1713：全程在统一网关锁内严格读取并更新状态文件，与 ``apply_route_plan``
+    及 ``_mark_route_withdraw_pending`` 严格串行化，绝不用旧状态覆盖并发写入的
+    ``block_reuse`` 或 ``pending_route_withdrawals``。
     """
+    from local_webpage_access.static_gateway import _gateway_mutation_lock
     from local_webpage_access.visibility_routes import write_route_manifest
 
-    existing = read_apply_state(workspace)
-    if isinstance(existing, dict) and existing.get("block_reuse"):
+    lock_ctx = (
+        _gateway_mutation_lock(workspace)
+        if hasattr(workspace, "static_gateway")
+        else contextlib.nullcontext()
+    )
+    with lock_ctx:
+        existing = read_apply_state_strict(workspace)
+        if isinstance(existing, dict) and existing.get("block_reuse"):
+            write_route_manifest(workspace, plan)
+            return {"manifestWritten": True, "statePreserved": True}
+        state: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
+        digest = plan.digest()
+        still_verified = (
+            state.get("status") == "verified"
+            and state.get("applied_digest") == digest
+            and not state.get("block_reuse")
+        )
+        timestamp = now_iso()
+        root = getattr(workspace, "root", workspace)
+        state.update(
+            {
+                "root": str(Path(root).resolve()),
+                "status": "verified" if still_verified else "restart_unverified",
+                "stage": state.get("stage") if still_verified else "restart",
+                "applied_digest": digest,
+                "source_digest": state.get("source_digest") if still_verified else None,
+                "applied_plan": plan.to_dict(),
+                "block_reuse": False,
+                "error": (
+                    state.get("error")
+                    if still_verified
+                    else "网关冷启动已按当前授权重建路由，尚未完成目标探活核实"
+                ),
+                "updated_at": timestamp,
+            }
+        )
+        _write_state(workspace, state)
         write_route_manifest(workspace, plan)
-        return {"manifestWritten": True, "statePreserved": True}
-    state: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
-    digest = plan.digest()
-    still_verified = (
-        state.get("status") == "verified"
-        and state.get("applied_digest") == digest
-        and not state.get("block_reuse")
-    )
-    timestamp = now_iso()
-    root = getattr(workspace, "root", workspace)
-    state.update(
-        {
-            "root": str(Path(root).resolve()),
-            "status": "verified" if still_verified else "restart_unverified",
-            "stage": state.get("stage") if still_verified else "restart",
-            "applied_digest": digest,
-            "source_digest": state.get("source_digest") if still_verified else None,
-            "applied_plan": plan.to_dict(),
-            "block_reuse": False,
-            "error": (
-                state.get("error")
-                if still_verified
-                else "网关冷启动已按当前授权重建路由，尚未完成目标探活核实"
-            ),
-            "updated_at": timestamp,
-        }
-    )
-    _write_state(workspace, state)
-    write_route_manifest(workspace, plan)
-    return {"manifestWritten": True, "status": state["status"], "digest": digest}
+        return {"manifestWritten": True, "status": state["status"], "digest": digest}
 
 
 def _write_state(workspace: Any, payload: dict[str, Any]) -> None:
@@ -1960,8 +2010,13 @@ def apply_route_plan(
     workspace_id = plan.workspace_id
     with _lock_for(gateway):
         assert_workspace_gateway_owned(gateway)
+        recovery_meta: dict[str, Any] | None = None
+        is_recovery = False
+        existing_state: dict[str, Any] | None = None
         if ws is not None:
-            existing_state = read_apply_state(ws)
+            # BUG-1711：锁内严格读取状态文件，读取失败直接中止，且复用已读快照
+            # 不做无谓二次盲读，防止瞬时 OSError 把保护字段清为空状态。
+            existing_state = read_apply_state_strict(ws)
             if existing_state and existing_state.get("block_reuse"):
                 if not _recovery_confirmed_by or not _recovery_reason:
                     raise GatewayApplyError(
@@ -1969,6 +2024,18 @@ def apply_route_plan(
                         stage="blocked",
                         diagnostics={"state": existing_state},
                     )
+                is_recovery = True
+            if reload_plan is not None:
+                # 必须在解除 block_reuse 之前完成锁内计划复核，避免并发变化抛出
+                # stale_plan 时提前清除阻断状态（BUG-1695）。
+                latest = reload_plan()
+                if latest is not None and latest.digest() != plan.digest():
+                    raise GatewayApplyError(
+                        "路由清单在等待网关锁期间已变化，请重新生成预览",
+                        stage="stale_plan",
+                        detail=f"expected={plan.digest()} latest={latest.digest()}",
+                    )
+            if is_recovery and _recovery_confirmed_by and _recovery_reason:
                 recovery_loader = runtime_config_loader or (
                     lambda: _load_runtime_config(gateway)
                 )
@@ -1988,37 +2055,23 @@ def apply_route_plan(
                         detail=type(recovery_runtime).__name__,
                         diagnostics={"state": existing_state},
                     )
+                # BUG-1706：受保护恢复在写备份/渲染/校验/reload/核实全部通过之前，
+                # 绝不提前把 block_reuse=False 落盘；仅暂存恢复审计字段待 verified 时提交。
                 recovery_started_at = now_iso()
-                existing_state.update(
-                    {
-                        "block_reuse": False,
-                        "status": "recovering",
-                        "stage": "recovery_confirmed",
-                        "error": None,
-                        "recovery_confirmed_by": _recovery_confirmed_by.strip(),
-                        "recovery_reason": _recovery_reason.strip(),
-                        "recovery_started_at": recovery_started_at,
-                        "recovery_target_digest": plan.digest(),
-                        "recovery_runtime_sha256": _sha256(
-                            json.dumps(
-                                recovery_runtime,
-                                ensure_ascii=False,
-                                sort_keys=True,
-                            )
-                        ),
-                        "updated_at": recovery_started_at,
-                    }
-                )
-                _write_state(ws, existing_state)
-            current = read_apply_state(ws)
-            if reload_plan is not None:
-                latest = reload_plan()
-                if latest is not None and latest.digest() != plan.digest():
-                    raise GatewayApplyError(
-                        "路由清单在等待网关锁期间已变化，请重新生成预览",
-                        stage="stale_plan",
-                        detail=f"expected={plan.digest()} latest={latest.digest()}",
-                    )
+                recovery_meta = {
+                    "recovery_confirmed_by": _recovery_confirmed_by.strip(),
+                    "recovery_reason": _recovery_reason.strip(),
+                    "recovery_started_at": recovery_started_at,
+                    "recovery_target_digest": plan.digest(),
+                    "recovery_runtime_sha256": _sha256(
+                        json.dumps(
+                            recovery_runtime,
+                            ensure_ascii=False,
+                            sort_keys=True,
+                        )
+                    ),
+                }
+            current = dict(existing_state) if isinstance(existing_state, dict) else None
         else:
             current = None
         previous_plan = None
@@ -2259,21 +2312,75 @@ def apply_route_plan(
                                     "已撤回端口仍在监听：" + ", ".join(withdrawn_open[:5])
                                 )
                             else:
+                                # BUG-1703/1706/1711：落盘 verified 前严格读取磁盘最新保护字段
+                                # （读失败中止写盘，不以空字典覆盖），保留 pending_route_withdrawals；
+                                # 若非本轮受保护恢复却检测到最新磁盘已被标为 block_reuse，不解除阻断。
+                                latest_disk_state = (
+                                    read_apply_state_strict(ws) if ws is not None else None
+                                ) or {}
+                                preserved_pending = latest_disk_state.get(
+                                    "pending_route_withdrawals"
+                                )
+                                if (
+                                    not (isinstance(preserved_pending, list) and preserved_pending)
+                                    and isinstance(existing_state, dict)
+                                ):
+                                    preserved_pending = existing_state.get(
+                                        "pending_route_withdrawals"
+                                    )
+                                if (
+                                    isinstance(preserved_pending, list)
+                                    and preserved_pending
+                                ):
+                                    state["pending_route_withdrawals"] = preserved_pending
+                                    source_for_keys = (
+                                        latest_disk_state
+                                        if latest_disk_state.get("pending_route_withdrawals")
+                                        else (existing_state or {})
+                                    )
+                                    for pkey in (
+                                        "pending_instance_id",
+                                        "pending_host_port",
+                                        "pending_previous_static_enabled",
+                                        "pending_previous_host_port",
+                                    ):
+                                        if pkey in source_for_keys:
+                                            state[pkey] = source_for_keys[pkey]
+                                if recovery_meta:
+                                    state.update(recovery_meta)
+                                still_blocked = bool(
+                                    not is_recovery
+                                    and latest_disk_state.get("block_reuse")
+                                )
                                 state.update(
                                     {
-                                        "status": "verified",
-                                        "stage": "verified",
+                                        "status": "unknown" if still_blocked else "verified",
+                                        "stage": (
+                                            latest_disk_state.get("stage") or "blocked"
+                                            if still_blocked
+                                            else "verified"
+                                        ),
                                         "applied_digest": plan.digest(),
                                         "source_digest": _source_digest,
                                         "applied_plan": plan.to_dict(),
-                                        "error": None,
-                                        "block_reuse": False,
+                                        "error": (
+                                            latest_disk_state.get("error")
+                                            if still_blocked
+                                            else None
+                                        ),
+                                        "block_reuse": still_blocked,
                                         "updated_at": now_iso(),
                                     }
                                 )
                                 if ws is not None:
                                     write_route_manifest(ws, plan)
                                     _write_state(ws, state)
+                                if still_blocked:
+                                    raise GatewayApplyError(
+                                        "网关状态在应用期间进入阻断态，拒绝覆盖阻断记录",
+                                        stage="blocked",
+                                        diagnostics={"state": state},
+                                    )
                                 return {
                                     "ok": True,
                                     "status": "verified",
@@ -2292,12 +2399,14 @@ def apply_route_plan(
         if failure_stage == "validate" and (
             previous_plan is None or rollback_plan.digest() == previous_plan.digest()
         ):
-            # 候选校验失败且没有需要撤销的旧路由：主配置保持原样，但记录失败状态。
+            # 候选校验失败且没有需要撤销的旧路由：主配置保持原样，但记录失败状态；
+            # 若本轮是受保护恢复，必须继续保持 block_reuse=True，允许再次发起恢复。
             state.update(
                 {
-                    "status": "failed",
+                    "status": "unknown" if is_recovery else "failed",
                     "stage": "validate",
                     "error": failure_detail or "候选 Caddy 配置校验失败",
+                    "block_reuse": True if is_recovery else bool(state.get("block_reuse")),
                     "updated_at": now_iso(),
                 }
             )
@@ -2445,15 +2554,28 @@ def apply_route_plan(
                 },
             ) from exc
 
+        latest_disk_state = (read_apply_state_strict(ws) if ws is not None else None) or {}
+        preserved_pending = latest_disk_state.get("pending_route_withdrawals")
+        if isinstance(preserved_pending, list) and preserved_pending:
+            state["pending_route_withdrawals"] = preserved_pending
+            for pkey in (
+                "pending_instance_id",
+                "pending_host_port",
+                "pending_previous_static_enabled",
+                "pending_previous_host_port",
+            ):
+                if pkey in latest_disk_state:
+                    state[pkey] = latest_disk_state[pkey]
+        keep_blocked = bool(is_recovery or latest_disk_state.get("block_reuse"))
         state.update(
             {
-                "status": "rolled_back",
+                "status": "unknown" if keep_blocked else "rolled_back",
                 "stage": "rolled_back",
                 "error": failure_detail,
                 "applied_digest": rollback_plan.digest(),
                 "source_digest": None,
                 "applied_plan": rollback_plan.to_dict(),
-                "block_reuse": False,
+                "block_reuse": keep_blocked,
                 "updated_at": now_iso(),
             }
         )
@@ -2499,7 +2621,7 @@ def recover_blocked_plan(
             "受保护恢复需要工作区网关状态文件",
             stage="recovery_requires_workspace",
         )
-    state = read_apply_state(ws)
+    state = read_apply_state_strict(ws)
     if not state or not state.get("block_reuse"):
         raise GatewayApplyError(
             "当前路由网关未处于 block_reuse 阻断状态",
@@ -2532,6 +2654,7 @@ __all__ = [
     "assert_workspace_gateway_owned",
     "conflict_report",
     "read_apply_state",
+    "read_apply_state_strict",
     "record_restart_sync",
     "rebase_apply_state_after_move",
     "recover_blocked_plan",

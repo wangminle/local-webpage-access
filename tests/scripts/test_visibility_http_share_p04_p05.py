@@ -1159,8 +1159,20 @@ def test_static_enable_and_reload_apply_verified_plan_without_legacy_fragments(t
     plans = []
 
     def apply(self, plan, **kwargs):
+        from local_webpage_access.visibility_apply import _write_state
+
         plans.append(plan)
         write_route_manifest(ws, plan)
+        _write_state(
+            ws,
+            {
+                "status": "verified",
+                "stage": "verified",
+                "applied_digest": plan.digest(),
+                "applied_plan": plan.to_dict(),
+                "block_reuse": False,
+            },
+        )
         return {"ok": True, "status": "verified"}
 
     monkeypatch.setattr(adapter.StaticVisibilityGateway, "_apply_with_probes", apply)

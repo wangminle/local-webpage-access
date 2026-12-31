@@ -166,6 +166,10 @@ def stop_instance(
         registry.set_static_enabled(instance_id, False)
         gateway = StaticGateway(workspace, config)
         gateway.disable(instance_id)
+        # BUG-1710：显式停机已将磁盘 manifest 落盘为 enabled=False 并禁用网关，
+        # 核实网关中无该实例静态路由后清理其遗留的待撤回标记，允许后续正常重启。
+        with contextlib.suppress(Exception):
+            _clear_pending_route_withdrawal(workspace, instance_id)
         if pending:
             registry.add_event(
                 instance_id,
@@ -2939,9 +2943,28 @@ def _ensure_static_port(
     调用方在本次启用失败时**不得**释放它（否则破坏 BUG-045 端口保留语义、
     可致跨实例内容混淆，BUG-182）。
     """
-    allocator = PortAllocator(config, registry)
+    from local_webpage_access.errors import GatewayError
+    from local_webpage_access.visibility_apply import GatewayApplyError
+
     row = registry.get_static_site(instance_id)
     existing = row.get("host_port") if row else None
+    try:
+        apply_state = _clear_pending_route_withdrawal(workspace, instance_id)
+    except (GatewayApplyError, OSError) as exc:
+        raise GatewayError(str(exc), instance_id=instance_id) from exc
+    pending_for_instance = any(
+        item["instance_id"] == instance_id
+        for item in apply_state.get("pending_route_withdrawals", [])
+    )
+    # BUG-1696：路由处于 block_reuse 或本实例仍有未核实撤回的候选端口时，
+    # 不得先释放/改写端口登记再交给网关拒绝，否则原端口登记会丢失。
+    if apply_state.get("block_reuse") or pending_for_instance:
+        raise GatewayError(
+            "工作区路由仍处于阻断或候选路由待撤回状态，禁止变更静态端口登记；"
+            "请先完成受保护恢复/实例状态恢复",
+            instance_id=instance_id,
+        )
+    allocator = PortAllocator(config, registry)
     if existing:
         port = int(existing)
         listening = is_port_listening(port)
@@ -3554,48 +3577,60 @@ def _enable_static(
         and existing_static.routeHost
     ):
         path_alias = existing_static.routeHost
-    # 端口分配：优先复用已登记端口（stop 后保留），否则全新分配（BUG-045）
-    host_port, fresh_port = _ensure_static_port(workspace, config, registry, instance_id)
-    allocator = PortAllocator(config, registry)
-
     # 不在 enable 前 disable：enable 会覆盖站点配置并停掉残留 builtin；
     # 若先 disable 再 enable 失败，会留下「既无旧也无新」的悬空实例。
+    # BUG-1673：先探测后端再分配端口，Full/严格模式缺 Caddy 时在分配端口前报错，
+    # 避免新分配端口泄漏在 registry 中。
     backend = gateway.detect_backend()
     # BUG-861：前端构建形态（有 entry.build，即 SPA）注入 try_files history
     # 路由回退，深链接刷新不再 404；纯静态站（无 entry.build）不加，保持
     # 缺失文件 404 语义（回退会把 miss 变成 index.html 200，可能掩盖断链）。
     spa_fallback = bool(manifest.entry.build)
-    # BUG-1667：与 stop_instance 对称，先持久化 static/network（enabled=True + hostPort）
-    # 再调用 gateway.enable。避免新模型下 enable 仅靠单次 override 生效后、host_static
-    # 尚未落盘前，其它实例触发工作区级 reload 读回旧 manifest 把刚启用站点的本机路由撤掉。
+    # 端口分配：优先复用已登记端口（stop 后保留），否则全新分配（BUG-045）
+    host_port, fresh_port = _ensure_static_port(workspace, config, registry, instance_id)
+    allocator = PortAllocator(config, registry)
+
+    # BUG-1667/1672/1673：端口分配后立刻纳入同一事务保护，覆盖准备、预写与启用全流程。
+    # 只要 manifest 曾预写落盘或进入过 gateway.enable，并发工作区 reload 就可能已加载
+    # 候选路由；失败回滚时路由撤回仅依赖磁盘 manifest 恢复（与 registry 恢复解耦），
+    # 端口释放则要求 manifest、registry 均已恢复且候选路由已核实撤回。
     prev_static = existing_static.model_copy(deep=True) if existing_static is not None else None
     prev_network = manifest.network.model_copy(deep=True) if manifest.network is not None else None
     prev_app_path = manifest.appPath
     prev_static_enabled = bool(existing_static.enabled) if existing_static is not None else False
     manifest_path = workspace.app_manifest_path(instance_id)
     prev_manifest_text: str | None = None
-    if manifest_path.is_file():
-        with contextlib.suppress(OSError):
-            prev_manifest_text = manifest_path.read_text(encoding="utf-8")
-
-    manifest.static = StaticConfig(
-        root="public",
-        gateway=backend,
-        routeMode=(RouteMode.NAME.value if path_alias else RouteMode.PORT.value),
-        routeHost=path_alias,
-        hostPort=host_port,
-        gatewayConfigPath=str(gateway.site_config_path(instance_id)),
-        enabled=True,
-        precompressed=bool(precompressed),
-    )
-    # BUG-422：防御性一致化派生路径（含 gatewayConfigPath / appPath）
-    _refresh_manifest_workspace_paths(workspace, manifest)
-    entry = build_network_entry(config, host_port, path_alias=path_alias, previous=manifest.network)
-    manifest.network = merge_network_entry(manifest.network, entry)
-    if prev_manifest_text is not None:
-        manifest.save(manifest_path)
-    registry.set_static_enabled(instance_id, True)
+    manifest_written = False
+    registry_updated = False
+    enable_attempted = False
     try:
+        if manifest_path.is_file():
+            with contextlib.suppress(OSError):
+                prev_manifest_text = manifest_path.read_text(encoding="utf-8")
+
+        manifest.static = StaticConfig(
+            root="public",
+            gateway=backend,
+            routeMode=(RouteMode.NAME.value if path_alias else RouteMode.PORT.value),
+            routeHost=path_alias,
+            hostPort=host_port,
+            gatewayConfigPath=str(gateway.site_config_path(instance_id)),
+            enabled=True,
+            precompressed=bool(precompressed),
+        )
+        # BUG-422：防御性一致化派生路径（含 gatewayConfigPath / appPath）
+        _refresh_manifest_workspace_paths(workspace, manifest)
+        entry = build_network_entry(
+            config, host_port, path_alias=path_alias, previous=manifest.network
+        )
+        manifest.network = merge_network_entry(manifest.network, entry)
+
+        if prev_manifest_text is not None:
+            manifest.save(manifest_path)
+            manifest_written = True
+        registry.set_static_enabled(instance_id, True)
+        registry_updated = True
+        enable_attempted = True
         gateway.enable(
             instance_id,
             host_port,
@@ -3604,21 +3639,90 @@ def _enable_static(
             spa_fallback=spa_fallback,
             precompressed=precompressed,
         )
-    except Exception:
-        # 网关启用失败：先回滚本次预落盘的 manifest/registry 字段，再仅释放本轮新分配
-        # 的端口，避免连续失败耗尽端口池（BUG-016 / BUG-1667）。复用的旧端口是上一轮
-        # 成功部署的登记，释放会破坏 BUG-045 端口保留语义、可致跨实例内容混淆（BUG-182）。
+    except Exception as exc:
+        # 启用/准备失败：先回滚本次预落盘的 manifest/registry 字段，再核实撤回网关中
+        # 可能已生效的候选路由，最后才释放本轮新分配端口，避免连续失败耗尽端口池
+        # （BUG-016 / BUG-1667 / BUG-1672 / BUG-1673 / BUG-1690）。复用的旧端口是上一轮成功部署
+        # 的登记，释放会破坏 BUG-045 端口保留语义、可致跨实例内容混淆（BUG-182）。
         manifest.static = prev_static
         manifest.network = prev_network
         manifest.appPath = prev_app_path
-        if prev_manifest_text is not None:
-            with contextlib.suppress(OSError):
+        manifest_restored = True
+        if manifest_written and prev_manifest_text is not None:
+            try:
                 tmp_path = manifest_path.with_suffix(".json.tmp")
                 tmp_path.write_text(prev_manifest_text, encoding="utf-8")
                 os.replace(tmp_path, manifest_path)
-        with contextlib.suppress(Exception):
-            registry.set_static_enabled(instance_id, prev_static_enabled)
-        if fresh_port:
+            except OSError:
+                manifest_restored = False
+                log.exception("实例 %s 静态启用失败后恢复 manifest 失败", instance_id)
+        registry_restored = True
+        if registry_updated:
+            try:
+                registry.set_static_enabled(instance_id, prev_static_enabled)
+            except Exception:  # noqa: BLE001 — 登记恢复失败须标记未恢复，避免误释放端口
+                registry_restored = False
+                log.exception("实例 %s 静态启用失败后恢复 registry 状态失败", instance_id)
+        candidate_exposed = manifest_written or enable_attempted
+        route_withdrawn = True
+        if candidate_exposed:
+            # 统一路由编译以磁盘 manifest 为准：只要磁盘 manifest 已恢复，无论
+            # registry 恢复是否失败都须尝试撤回网关中可能被并发 reload 或首轮回滚
+            # 加载的候选路由；核实撤回后再结合 registry_restored 决定是否释放端口。
+            if not manifest_restored:
+                route_withdrawn = False
+            else:
+                try:
+                    gateway.reapply_visibility_routes()
+                    if not prev_static_enabled and gateway.has_static_route(
+                        instance_id, host_port
+                    ):
+                        route_withdrawn = False
+                        log.warning(
+                            "实例 %s 静态启用失败重应用后，候选路由（端口 %d）仍在网关生效，保留端口登记",
+                            instance_id,
+                            host_port,
+                        )
+                except Exception as withdraw_exc:  # noqa: BLE001 — 保留原始启用异常
+                    route_withdrawn = False
+                    log.warning(
+                        "实例 %s 静态启用失败后撤回候选路由未通过核实：%s",
+                        instance_id,
+                        withdraw_exc,
+                    )
+        if candidate_exposed and not route_withdrawn:
+            # BUG-1690：此处 manifest 恢复失败时外层 _mark_failed 仍会把恢复后的
+            # 内存 manifest 写回磁盘；标记异常，待外层恢复磁盘权威状态后再次撤回
+            # 路由；若二次撤回也失败则显式写入待恢复状态，避免留下“已安全回滚”
+            # 的假象。
+            with contextlib.suppress(Exception):
+                setattr(exc, "_lwa_static_route_restore_pending", True)
+                setattr(exc, "_lwa_static_route_release_info", (host_port, fresh_port, prev_static_enabled))
+                previous_host_port = (
+                    prev_network.hostPort
+                    if prev_network is not None and prev_network.hostPort is not None
+                    else (
+                        prev_static.hostPort
+                        if prev_static is not None and prev_static.hostPort is not None
+                        else None
+                    )
+                )
+                setattr(
+                    exc,
+                    "_lwa_static_pending_details",
+                    {
+                        "instance_id": instance_id,
+                        "host_port": int(host_port),
+                        "root": str(public_dir),
+                        "previous_static_enabled": bool(prev_static_enabled),
+                        "previous_host_port": (
+                            int(previous_host_port)
+                            if previous_host_port is not None
+                            else None
+                        ),
+                    },
+                )
+        if fresh_port and manifest_restored and registry_restored and route_withdrawn:
             allocator.release(host_port)
         raise
 
@@ -4059,6 +4163,190 @@ def _infer_form(manifest: InstanceManifest) -> str:
     return "static"
 
 
+def _clear_pending_route_withdrawal(
+    workspace: Workspace,
+    instance_id: str | None,
+    *,
+    host_port: int | None = None,
+    expected_digest: str | None = None,
+) -> dict[str, Any]:
+    """在同一网关锁内核对当前计划与磁盘，再解除已撤回的候选并返回最新状态。"""
+    from local_webpage_access.static_gateway import _gateway_mutation_lock
+    from local_webpage_access.visibility_apply import _write_state, read_apply_state_strict
+    from local_webpage_access.visibility_gateway_adapter import _route_matches_pending_withdrawal
+    from local_webpage_access.visibility_routes import RoutePlan, manifest_route_target
+
+    with _gateway_mutation_lock(workspace):
+        state = read_apply_state_strict(workspace) or {}
+        pending = state.get("pending_route_withdrawals", [])
+        if not pending or state.get("block_reuse") or state.get("status") != "verified":
+            return state
+        try:
+            plan = RoutePlan.from_dict(state["applied_plan"])
+            digest = plan.digest()
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return state
+        if digest != state.get("applied_digest") or (
+            expected_digest is not None and digest != expected_digest
+        ):
+            return state
+
+        def resolved(entry: dict[str, Any]) -> bool:
+            iid = entry["instance_id"]
+            port = entry.get("host_port")
+            if instance_id is not None and iid != instance_id:
+                return False
+            if host_port is not None and port != host_port:
+                return False
+            if any(_route_matches_pending_withdrawal(r, entry) for r in plan.routes):
+                return False
+            try:
+                manifest = InstanceManifest.load(workspace.app_manifest_path(iid))
+                target = manifest_route_target(workspace, manifest, instance_id=iid)
+            except Exception:  # noqa: BLE001 — 无法确认时保留保护记录
+                return False
+            # 本机站点和反代端口可能来自不同字段，二者都须核对。
+            ports = {target.get("host_port"), (target.get("local_static") or {}).get("listenPort")}
+            ports.discard(None)
+            return not ports or (port is not None and port not in ports)
+
+        kept = [entry for entry in pending if not resolved(entry)]
+        if len(kept) == len(pending):
+            return state
+        state["pending_route_withdrawals"] = kept
+        for field in ("instance_id", "host_port", "previous_static_enabled", "previous_host_port"):
+            key = f"pending_{field}"
+            if kept:
+                state[key] = kept[-1].get(field)
+            else:
+                state.pop(key, None)
+        _write_state(workspace, state)
+        return state
+
+
+def _mark_route_withdraw_pending(
+    workspace: Workspace,
+    registry: Registry,
+    instance_id: str,
+    detail: str,
+    *,
+    pending_details: dict[str, Any] | None = None,
+) -> None:
+    """BUG-1690/1695/1703：在统一网关锁内写入候选路由待恢复阻断记录，防并发同步覆盖。"""
+    from local_webpage_access.logging import now_iso
+
+    message = f"实例 {instance_id} 失败回滚后候选路由未能核实撤回：{detail}"[:500]
+    details = dict(pending_details or {})
+    entry = {
+        "instance_id": str(details.get("instance_id") or instance_id),
+        "host_port": details.get("host_port"),
+        "root": details.get("root"),
+        "previous_static_enabled": bool(details.get("previous_static_enabled", False)),
+        "previous_host_port": details.get("previous_host_port"),
+        "stage": "route_withdraw_pending",
+        "marked_at": now_iso(),
+    }
+    try:
+        from local_webpage_access.static_gateway import _gateway_mutation_lock
+        from local_webpage_access.visibility_apply import (
+            GatewayApplyError, _write_state, read_apply_state_strict,
+        )
+
+        with _gateway_mutation_lock(workspace):
+            # 短暂读错误允许重试，绝不用空状态覆盖已有候选或已应用基线。
+            for attempt in range(3):
+                try:
+                    state = read_apply_state_strict(workspace) or {}
+                    break
+                except GatewayApplyError:
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.02 * (attempt + 1))
+            existing = state.get("pending_route_withdrawals")
+            entries: list[dict[str, Any]] = []
+            if isinstance(existing, list):
+                for item in existing:
+                    if not isinstance(item, dict):
+                        continue
+                    if (
+                        str(item.get("instance_id") or "") == entry["instance_id"]
+                        and item.get("host_port") == entry["host_port"]
+                    ):
+                        continue
+                    entries.append(dict(item))
+            entries.append(entry)
+            state.update(
+                {
+                    "status": "unknown",
+                    "stage": "route_withdraw_pending",
+                    "block_reuse": True,
+                    "error": message,
+                    "updated_at": now_iso(),
+                    "pending_route_withdrawals": entries,
+                    "pending_instance_id": entry["instance_id"],
+                    "pending_host_port": entry["host_port"],
+                    "pending_previous_static_enabled": entry["previous_static_enabled"],
+                    "pending_previous_host_port": entry["previous_host_port"],
+                }
+            )
+            _write_state(workspace, state)
+    except Exception:  # noqa: BLE001 — 标记失败仅告警，保留原始部署异常
+        log.exception("实例 %s 写入候选路由待恢复状态失败", instance_id)
+    with contextlib.suppress(Exception):
+        registry.add_event(instance_id, "route_withdraw_pending", message[:300])
+
+
+def _compensate_failed_static_route_restore(
+    workspace: Workspace,
+    registry: Registry,
+    instance_id: str,
+    exc: Exception,
+) -> None:
+    """BUG-1690：外层恢复磁盘 manifest 后，补偿撤回可能仍生效的候选路由。"""
+    if not getattr(exc, "_lwa_static_route_restore_pending", False):
+        return
+    pending_details = getattr(exc, "_lwa_static_pending_details", None) or {}
+    try:
+        from local_webpage_access.config import load_config
+        from local_webpage_access.ports import PortAllocator
+        from local_webpage_access.static_gateway import StaticGateway
+
+        fresh_config = load_config(workspace)
+        gateway = StaticGateway(workspace, fresh_config)
+        gateway.reapply_visibility_routes()
+        info = getattr(exc, "_lwa_static_route_release_info", None)
+        if not info:
+            return
+        host_port, fresh_port, prev_static_enabled = info
+        if not prev_static_enabled and gateway.has_static_route(instance_id, host_port):
+            _mark_route_withdraw_pending(
+                workspace,
+                registry,
+                instance_id,
+                "补偿后候选静态路由仍在网关生效",
+                pending_details=pending_details,
+            )
+            return
+        if fresh_port and registry.port_owner(int(host_port)) == instance_id:
+            PortAllocator(fresh_config, registry).release(int(host_port))
+        _clear_pending_route_withdrawal(
+            workspace, instance_id, host_port=int(host_port)
+        )
+    except Exception as withdraw_exc:  # noqa: BLE001 — 保留原始部署异常，但标记待恢复
+        log.warning(
+            "实例 %s 外层恢复 manifest 后撤回候选路由未通过核实：%s",
+            instance_id,
+            withdraw_exc,
+        )
+        _mark_route_withdraw_pending(
+            workspace,
+            registry,
+            instance_id,
+            str(withdraw_exc),
+            pending_details=pending_details,
+        )
+
+
 def _mark_failed(
     workspace: Workspace,
     registry: Registry,
@@ -4092,13 +4380,28 @@ def _mark_failed(
         "source": operation_source,
     }
     manifest.touch()
+    manifest_saved = False
     try:
         manifest.save(workspace.app_manifest_path(instance_id))
+        manifest_saved = True
         registry.upsert_from_manifest(manifest)
         registry.update_status(instance_id, Status.FAILED.value, last_error=error_summary)
         registry.add_event(instance_id, "error", error_summary)
     except Exception:  # noqa: BLE001
         log.exception("写入 failed 状态时出错")
+    if getattr(exc, "_lwa_static_route_restore_pending", False):
+        if manifest_saved:
+            _compensate_failed_static_route_restore(
+                workspace, registry, instance_id, exc
+            )
+        else:
+            _mark_route_withdraw_pending(
+                workspace,
+                registry,
+                instance_id,
+                "恢复磁盘 manifest 失败，无法核实撤回候选路由",
+                pending_details=getattr(exc, "_lwa_static_pending_details", None),
+            )
 
 
 __all__ = [

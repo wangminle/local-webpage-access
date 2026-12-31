@@ -461,6 +461,7 @@ _ERROR_STATUS: dict[str, int] = {
     "conflict": status.HTTP_409_CONFLICT,
     # S2-09 / BUG-751：乐观并发——实例 revision 与期望不符
     "revision_conflict": status.HTTP_409_CONFLICT,
+    "state_conflict": status.HTTP_409_CONFLICT,
     "data_nonempty": status.HTTP_409_CONFLICT,  # IMP-035：purge 非空 data/
     "destructive_build_hooks": status.HTTP_409_CONFLICT,  # issue #141
     "unauthorized": status.HTTP_401_UNAUTHORIZED,
@@ -2075,6 +2076,11 @@ def _register_routes(app: FastAPI) -> None:
             alias="expectedRevision",
             description="S2-09 乐观并发：列表快照里的 revision，不符返回 409 revision_conflict",
         ),
+        expected_desired_state: str | None = Query(
+            None,
+            alias="expectedDesiredState",
+            description="运行状态前置条件：取得实例锁后复核 manifest.desiredState，不符返回 409 state_conflict",
+        ),
         force: bool = Query(
             False,
             description="issue #141：确认继续执行会删除前端产物目录的旧 buildHooks",
@@ -2087,6 +2093,8 @@ def _register_routes(app: FastAPI) -> None:
         extra: dict[str, Any] = {}
         if force:
             extra["force_hooks"] = True
+        if expected_desired_state is not None:
+            extra["expected_desired_state"] = expected_desired_state
         result = _lifecycle_op(
             instance_id,
             rebuild_instance,
@@ -3215,6 +3223,8 @@ def _lwa_error_code(exc: LwaError) -> str:
     # LifecycleError→internal / ZipImportError→bad_request 吞掉）
     if getattr(exc, "code", None) == "revision_conflict":
         return "revision_conflict"
+    if getattr(exc, "code", None) == "state_conflict":
+        return "state_conflict"
     raw_code = getattr(exc, "code", None)
     if isinstance(raw_code, str) and raw_code:
         lowered = raw_code.lower()

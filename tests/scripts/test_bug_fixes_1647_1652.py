@@ -834,6 +834,8 @@ def test_bug1667_enable_static_persists_manifest_before_gateway_enable_and_rolls
             reg.upsert_from_manifest(m)
 
         def _fake_sync(self, *, local_static_overrides=None, **_kw):
+            from local_webpage_access.visibility_apply import _write_state
+
             r = Registry(ws.db_path)
             r.open()
             try:
@@ -843,6 +845,16 @@ def test_bug1667_enable_static_persists_manifest_before_gateway_enable_and_rolls
             finally:
                 r.close()
             write_route_manifest(ws, plan)
+            _write_state(
+                ws,
+                {
+                    "status": "verified",
+                    "stage": "verified",
+                    "applied_digest": plan.digest(),
+                    "applied_plan": plan.to_dict(),
+                    "block_reuse": False,
+                },
+            )
             return {"ok": True, "status": "verified"}
 
         monkeypatch.setattr(StaticVisibilityGateway, "sync_workspace_routes", _fake_sync)

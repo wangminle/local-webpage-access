@@ -5518,6 +5518,10 @@
                 self.refresh();
                 var rev = data.instance && data.instance.revision;
                 var rebuildUrl = opUrlWithRevision(savedId, "rebuild", rev);
+                // 运行状态前置条件：stop/start 不递增 revision，后端取得实例锁后
+                // 须复核 desiredState=running，避免被其它标签页/CLI 停止后又被重建拉起。
+                rebuildUrl += (rebuildUrl.indexOf("?") >= 0 ? "&" : "?") +
+                  "expectedDesiredState=" + encodeURIComponent("running");
                 return operationRequest(self, savedId, "rebuild", rebuildUrl, { method: "POST" })
                   .then(function () {
                     self.toast("路径别名已更新并重建完成", "success");
@@ -5525,7 +5529,14 @@
                     if (self.currentDetailId === savedId) self.openDetail(savedId);
                   })
                   .catch(function (e) {
-                    opErrorToast(self, "自动重建", e);
+                    if (e && e.code === "state_conflict") {
+                      self.toast(
+                        "路径别名已保存，但实例运行状态已变化，已取消自动重建；下次使用前请手动重建",
+                        "warn"
+                      );
+                    } else {
+                      opErrorToast(self, "自动重建", e);
+                    }
                     self.refresh();
                   });
               }

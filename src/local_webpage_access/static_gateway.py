@@ -1438,12 +1438,41 @@ class StaticGateway:
         self._clear_stale_static_pid(instance_id)
         log.info("静态站点已禁用：%s", instance_id)
 
-    def has_static_route(self, instance_id: str, port: int | None = None) -> bool:
-        """仅认可已应用清单中指向本实例 public 目录的回环站点。"""
-        from local_webpage_access.visibility_routes import load_route_manifest
+    def applied_route_plan(self):
+        """读取 apply state 中已核实并实际加载到网关的 ``RoutePlan``。
 
-        plan = load_route_manifest(self.ws)
-        return plan is not None and any(
+        ``visibility-routes.json`` 只是期望/取证清单（别名只刷新清单而不应用
+        网关的路径也会改写它），不能证明 Caddy 已加载。仅在
+        ``visibility-gateway-state.json`` 未阻断复用、状态为 ``verified`` 或
+        安全回滚后的 ``rolled_back``、``applied_plan`` 可解析且 ``applied_digest``
+        与计划摘要一致时才认可。
+        """
+        from local_webpage_access.visibility_apply import read_apply_state
+        from local_webpage_access.visibility_routes import RoutePlan
+
+        state = read_apply_state(self.ws)
+        if not isinstance(state, dict):
+            return None
+        if state.get("block_reuse") or state.get("status") not in ("verified", "rolled_back"):
+            return None
+        raw_plan = state.get("applied_plan")
+        if not isinstance(raw_plan, dict):
+            return None
+        try:
+            plan = RoutePlan.from_dict(raw_plan)
+        except Exception:  # noqa: BLE001 — 状态文件结构损坏时按未应用处理
+            return None
+        applied_digest = state.get("applied_digest")
+        if not isinstance(applied_digest, str) or applied_digest != plan.digest():
+            return None
+        return plan
+
+    def has_static_route(self, instance_id: str, port: int | None = None) -> bool:
+        """仅认可 apply state 已实际加载配置中指向本实例 public 目录的回环站点。"""
+        plan = self.applied_route_plan()
+        if plan is None:
+            return False
+        return any(
             r.instance_id == instance_id and r.scope == "local" and r.serve == "static"
             and r.listen_host == "127.0.0.1" and (port is None or r.listen_port == port)
             and r.root == str(self.ws.app_public(instance_id))
@@ -1460,11 +1489,15 @@ class StaticGateway:
           （BUG-078：在线改路径别名因此被跳过 reload）。
         """
         if self.detect_backend() == "caddy":
+            from local_webpage_access.visibility_apply import state_path
             from local_webpage_access.visibility_runtime import uses_visibility_model
 
             if uses_visibility_model(self.config):
-                # 首次迁移前可能只有旧片段。已建立清单后不再以旧片段推断运行态。
-                if (self.ws.static_gateway / "visibility-routes.json").is_file():
+                # 首次迁移前可能只有旧片段。已建立统一路由清单或应用状态后不再以旧片段推断运行态。
+                if (
+                    (self.ws.static_gateway / "visibility-routes.json").is_file()
+                    or state_path(self.ws).is_file()
+                ):
                     return self.has_static_route(instance_id)
             return self.site_config_path(instance_id).is_file()
         pid = self._read_pid(instance_id)
@@ -1735,33 +1768,80 @@ class StaticGateway:
         self, overrides: dict[str, dict[str, Any]] | None = None
     ) -> None:
         from local_webpage_access.visibility_gateway_adapter import StaticVisibilityGateway
+        from local_webpage_access.visibility_policy import VisibilityPolicyError
 
         adapter = StaticVisibilityGateway(self.ws, self.config)
-        result = (
-            adapter.sync_workspace_routes(local_static_overrides=overrides)
-            if overrides else adapter.sync_workspace_routes()
-        )
+        try:
+            result = (
+                adapter.sync_workspace_routes(local_static_overrides=overrides)
+                if overrides else adapter.sync_workspace_routes()
+            )
+        except GatewayError:
+            raise
+        except VisibilityPolicyError as exc:
+            # 适配层异常继承 ValueError 而非 LwaError：在网关边界统一转换为
+            # GatewayError，保留阶段/回滚诊断，避免仅捕获 GatewayError/LwaError
+            # 的调用方漏接异常或向用户输出 traceback。
+            raise GatewayError(
+                str(exc),
+                stage=getattr(exc, "stage", None),
+                detail=getattr(exc, "detail", None),
+                rolled_back=getattr(exc, "rolled_back", None),
+                diagnostics=getattr(exc, "diagnostics", None),
+            ) from exc
         if not result.get("ok") or result.get("status") != "verified":
             raise GatewayError(f"可见范围路由同步未通过核实：{result}")
 
+    def reapply_visibility_routes(self) -> None:
+        """按当前权威状态（manifest/registry）重新应用统一路由并核实。
+
+        供静态启用失败回滚在恢复实例状态后撤回本轮候选路由；builtin / 旧模型
+        无统一路由清单时为空操作。
+        """
+        from local_webpage_access.visibility_runtime import uses_visibility_model
+
+        if self.detect_backend() != "caddy" or not uses_visibility_model(self.config):
+            return
+        self._sync_visibility_routes()
+
+    def _refresh_disk_config(self) -> Config:
+        """冷启动/编译前刷新磁盘最新配置，避免旧内存对象复用已撤回授权（BUG-1701）。"""
+        cfg_path = getattr(self.ws, "config_path", None)
+        if cfg_path is not None and Path(cfg_path).is_file():
+            from local_webpage_access.config import load_config
+
+            fresh = load_config(self.ws)
+            self.config = fresh
+            return fresh
+        return self.config
+
     def _compile_visibility_plan(self):
-        """按当前配置/身份/授权/证据编译确定性路由清单；失败必须显式报错。"""
+        """按当前磁盘最新配置/身份/授权/证据编译确定性路由清单，并过滤待撤回候选。"""
         from local_webpage_access.errors import GatewayError
+        from local_webpage_access.visibility_gateway_adapter import (
+            filter_pending_candidate_routes,
+        )
         from local_webpage_access.visibility_routes import (
             compile_workspace_routes_from_state,
         )
 
+        fresh_config = self._refresh_disk_config()
         if self.ws.db_path.is_file():
             from local_webpage_access.registry import Registry
 
             reg = Registry(self.ws.db_path)
             try:
                 reg.open()
-                return compile_workspace_routes_from_state(
+                compiled = compile_workspace_routes_from_state(
                     self.ws,
-                    self.config,
+                    fresh_config,
                     reg,
                     local_static_overrides=self._visibility_site_overrides,
+                )
+                return filter_pending_candidate_routes(
+                    self.ws,
+                    compiled,
+                    local_static_overrides=self._visibility_site_overrides or None,
                 )
             except Exception as exc:  # noqa: BLE001 — 编译失败必须阻断，不能静默降级为空清单
                 raise GatewayError(f"编译可见范围路由清单失败：{exc}") from exc
@@ -1780,7 +1860,12 @@ class StaticGateway:
                 for iid, info in sorted(self._visibility_site_overrides.items())
             ]
             try:
-                return compile_workspace_plan(str(self.ws.root), apps=apps)
+                compiled = compile_workspace_plan(str(self.ws.root), apps=apps)
+                return filter_pending_candidate_routes(
+                    self.ws,
+                    compiled,
+                    local_static_overrides=self._visibility_site_overrides or None,
+                )
             except Exception as exc:  # noqa: BLE001
                 raise GatewayError(f"编译静态站点清单失败：{exc}") from exc
         from local_webpage_access.visibility_routes import RoutePlan
@@ -2089,6 +2174,7 @@ class StaticGateway:
         """最小 bootstrap 配置路径（admin 不依赖主 Caddyfile 时使用）。"""
         return self.ws.static_gateway / ".caddy-bootstrap"
 
+    @_serialized_gateway_mutation
     def caddy_start(self) -> bool:
         """启动 Caddy master（IMP-010；BUG-102 假失败兜底）。
 
@@ -2148,10 +2234,12 @@ class StaticGateway:
             except Exception as exc:  # noqa: BLE001
                 log.warning("legacy admin 迁移探测失败（不阻断启动）：%s", exc)
         main = self.main_config_path()
+        self._refresh_disk_config()
         from local_webpage_access.visibility_runtime import uses_visibility_model
 
         if uses_visibility_model(self.config):
-            # W04.06：新模型启动前按当前授权重新渲染主配置，绝不复用旧版本生成物。
+            # W04.06 / BUG-1701：新模型启动前按磁盘最新授权并过滤待撤回候选重新渲染主配置，
+            # 绝不复用旧版本配置或残留预写 manifest。
             plan = self._compile_visibility_plan()
             self._last_start_visibility_plan = plan
             _atomic_write_text(main, self._render_visibility_config(plan))

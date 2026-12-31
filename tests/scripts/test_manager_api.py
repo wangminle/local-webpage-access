@@ -2020,6 +2020,53 @@ def test_rebuild_operation_calls_lifecycle(manager_env: EnvBundle) -> None:
     assert "sourceStaleWarnings" not in resp.json()
 
 
+def test_rebuild_operation_forwards_expected_desired_state(
+    manager_env: EnvBundle,
+) -> None:
+    captured: dict[str, object] = {}
+
+    def _fake_rebuild(ws, cfg, reg, iid, out=None, expected_desired_state=None):
+        captured["expected_desired_state"] = expected_desired_state
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            "local_webpage_access.lifecycle.rebuild_instance", _fake_rebuild
+        )
+        resp = manager_env.client.post(
+            f"/api/instances/{manager_env.instance_id}/rebuild?expectedDesiredState=running",
+            headers=manager_env.auth_headers(),
+        )
+    assert resp.status_code == 200, resp.text
+    assert captured.get("expected_desired_state") == "running"
+
+
+def test_rebuild_state_conflict_maps_409(manager_env: EnvBundle) -> None:
+    from local_webpage_access.errors import LifecycleError
+
+    def _conflict(ws, cfg, reg, iid, out=None, expected_desired_state=None):
+        raise LifecycleError(
+            "运行状态已变化",
+            code="state_conflict",
+            expected=expected_desired_state,
+            actual="stopped",
+        )
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            "local_webpage_access.lifecycle.rebuild_instance", _conflict
+        )
+        resp = manager_env.client.post(
+            f"/api/instances/{manager_env.instance_id}/rebuild?expectedDesiredState=running",
+            headers=manager_env.auth_headers(),
+        )
+    assert resp.status_code == 409, resp.text
+    error = resp.json()["error"]
+    assert error["code"] == "state_conflict"
+    assert error.get("detail") == {"expected": "running", "actual": "stopped"}
+
+
+# ---- 评审 1/2/4/5/6/7/9/10/11 的其余回归见 test_review_fixes_v0119.py ----
+
 def test_rebuild_operation_surfaces_staleness_warnings(manager_env: EnvBundle) -> None:
     """issue #8：rebuild 响应携带源码陈旧警告字段（不阻断重建）。"""
 

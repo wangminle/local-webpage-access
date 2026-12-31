@@ -7,6 +7,7 @@ import socket
 import ssl
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,109 @@ from local_webpage_access.visibility_routes import (
 )
 
 
+def _route_matches_pending_withdrawal(
+    route: RouteEntry, entry: dict[str, Any]
+) -> bool:
+    """判断路由是否属于待撤回但仍残留在磁盘 manifest 的候选静态站点。
+
+    同时覆盖本机静态路由（``serve == "static"``，核对 ``listen_port``）与
+    指向该候选后端的反代路由（``serve == "proxy"``，核对 ``upstream_port``），
+    避免残留预写 manifest 通过 LAN/Tailscale/公网反代路由逃逸过滤。
+    """
+    instance_id = str(entry.get("instance_id") or "")
+    if not instance_id or str(route.instance_id or "") != instance_id:
+        return False
+    if route.scope == "management":
+        return False
+    route_port_raw = (
+        route.upstream_port if route.serve == "proxy" else route.listen_port
+    )
+    try:
+        route_port = int(route_port_raw) if route_port_raw is not None else None
+    except (TypeError, ValueError):
+        route_port = None
+    host_port = entry.get("host_port")
+    try:
+        candidate_port = int(host_port) if host_port is not None else None
+    except (TypeError, ValueError):
+        candidate_port = None
+    if candidate_port is not None and route_port != candidate_port:
+        return False
+    previous_enabled = bool(entry.get("previous_static_enabled", False))
+    previous_port_raw = entry.get("previous_host_port")
+    try:
+        previous_port = (
+            int(previous_port_raw) if previous_port_raw is not None else None
+        )
+    except (TypeError, ValueError):
+        previous_port = None
+    if previous_enabled and route_port is not None and previous_port == route_port:
+        # 原本就合法启用的同端口站点不是本次失败产生的候选路由。
+        return False
+    return True
+
+
+def filter_pending_candidate_routes(
+    workspace: Any,
+    plan: RoutePlan,
+    *,
+    local_static_overrides: dict[str, dict[str, Any]] | None = None,
+) -> RoutePlan:
+    """只读过滤待撤回候选静态路由（供适配器、网络刷新与冷启动统一调用）。
+
+    BUG-1695/1699/1701/1702/1712：编译与过滤过程严格只读，绝不因单次读取异常导致
+    清单缺项而删除 ``pending_route_withdrawals``；同时严格区分状态文件不存在与
+    读取/解析失败（fail-closed），已有状态文件无法读取时立即抛错中止应用。
+    """
+    from local_webpage_access.visibility_apply import read_apply_state_strict
+
+    state = read_apply_state_strict(workspace) or {}
+    raw = state.get("pending_route_withdrawals")
+    if not isinstance(raw, list) or not raw:
+        return plan
+    entries = [dict(item) for item in raw if isinstance(item, dict)]
+    if not entries:
+        return plan
+    filtered_routes: list[RouteEntry] = []
+    removed_any = False
+    for route in plan.routes:
+        if not any(_route_matches_pending_withdrawal(route, entry) for entry in entries):
+            filtered_routes.append(route)
+            continue
+        override = (
+            local_static_overrides.get(str(route.instance_id or ""))
+            if local_static_overrides and route.instance_id
+            else None
+        )
+        if override is not None:
+            try:
+                override_port = int(override.get("listenPort") or 0)
+            except (TypeError, ValueError):
+                override_port = 0
+            override_root = str(override.get("root") or "")
+            route_port = (
+                int(route.upstream_port)
+                if route.serve == "proxy" and route.upstream_port is not None
+                else int(route.listen_port)
+            )
+            if override_port == route_port and (
+                route.serve == "proxy"
+                or not override_root
+                or override_root == str(route.root or "")
+            ):
+                filtered_routes.append(route)
+                continue
+        removed_any = True
+    if not removed_any:
+        return plan
+    return RoutePlan(
+        workspace_id=plan.workspace_id,
+        routes=tuple(sorted(filtered_routes, key=RouteEntry.route_key)),
+        policy_revision=plan.policy_revision,
+        warnings=plan.warnings,
+    )
+
+
 class StaticVisibilityGateway:
     """绑定工作区 StaticGateway 的可见范围网关适配器。"""
 
@@ -49,6 +153,22 @@ class StaticVisibilityGateway:
         self._previous: dict[str, RoutePlan | None] = {}
         self._applied: dict[str, RoutePlan] = {}
         self._apply_errors: dict[str, Exception] = {}
+
+    @staticmethod
+    def _route_matches_pending_withdrawal(
+        route: RouteEntry, entry: dict[str, Any]
+    ) -> bool:
+        return _route_matches_pending_withdrawal(route, entry)
+
+    def _application_plan_without_pending_candidates(
+        self,
+        plan: RoutePlan,
+        *,
+        local_static_overrides: dict[str, dict[str, Any]] | None = None,
+    ) -> RoutePlan:
+        return filter_pending_candidate_routes(
+            self.ws, plan, local_static_overrides=local_static_overrides
+        )
 
     def _build_plan(self, plan: dict[str, Any]) -> RoutePlan:
         reg = Registry(self.ws.db_path)
@@ -89,14 +209,102 @@ class StaticVisibilityGateway:
             # 导致发布公网/撤回阶段把既有 LAN allowed_sources 改窄或放大。
             if target.get("lanNetworks") is not None:
                 compile_kwargs["override_lan_networks"] = target.get("lanNetworks")
-            return compile_workspace_routes_from_state(
+            compiled = compile_workspace_routes_from_state(
                 self.ws,
                 self.config,
                 reg,
                 **compile_kwargs,
             )
+            return self._application_plan_without_pending_candidates(compiled)
         finally:
             reg.close()
+
+    def _refresh_config(self, config_loader: Callable[[Any], Any] | None = None) -> Any:
+        cfg_path = getattr(self.ws, "config_path", None)
+        if cfg_path is not None and not Path(cfg_path).is_file():
+            return self.config
+        loader = config_loader or load_config
+        fresh = loader(self.ws)
+        self.config = fresh
+        with contextlib.suppress(Exception):
+            self.static.config = fresh
+        return fresh
+
+    def _compile_latest_workspace(
+        self,
+        *,
+        local_static_overrides: dict[str, dict[str, Any]] | None = None,
+        config_loader: Callable[[Any], Any] | None = None,
+        pass_overrides_keyword: bool = True,
+    ) -> RoutePlan:
+        fresh = self._refresh_config(config_loader)
+        reg = Registry(self.ws.db_path)
+        reg.open()
+        try:
+            if pass_overrides_keyword or local_static_overrides is not None:
+                compiled = compile_workspace_routes_from_state(
+                    self.ws,
+                    fresh,
+                    reg,
+                    local_static_overrides=local_static_overrides,
+                )
+            else:
+                compiled = compile_workspace_routes_from_state(self.ws, fresh, reg)
+            return self._application_plan_without_pending_candidates(
+                compiled, local_static_overrides=local_static_overrides
+            )
+        finally:
+            reg.close()
+
+    def _compile_operation_plan(self, plan: dict[str, Any]) -> RoutePlan:
+        from local_webpage_access.visibility_policy import (
+            visibility_authorization_digest,
+        )
+        from local_webpage_access.visibility_routes import ShareCandidateChanged
+
+        fresh = self._refresh_config()
+        expected_digest = plan.get("expected_config_digest")
+        if expected_digest is not None and visibility_authorization_digest(
+            fresh
+        ) != str(expected_digest):
+            raise ShareCandidateChanged("工作区可见范围配置已变更，请重新预览")
+        return self._build_plan(plan)
+
+    def _apply_with_authoritative_reload(
+        self,
+        compile_plan: Callable[[], RoutePlan],
+        *,
+        include_management: bool,
+        allow_stopped_backend: bool = False,
+        max_attempts: int = 3,
+    ) -> tuple[RoutePlan, dict[str, Any]]:
+        """在网关锁内复核权威计划；并发变化时按最新状态重编并有限重试。
+
+        所有工作区路由应用入口统一走本方法，避免静态启用回滚撤下候选路由后，
+        其他入口把锁外编译的过期计划重新写进网关。
+        """
+        from local_webpage_access.visibility_apply import GatewayApplyError
+
+        route_plan = compile_plan()
+        attempts = max(1, max_attempts)
+        for attempt in range(attempts):
+            try:
+                result = self._apply_with_probes(
+                    route_plan,
+                    include_management=include_management,
+                    allow_stopped_backend=allow_stopped_backend,
+                    reload_plan=compile_plan,
+                )
+                return route_plan, result
+            except GatewayApplyError as exc:
+                if (
+                    getattr(exc, "stage", None) == "stale_plan"
+                    and attempt + 1 < attempts
+                ):
+                    route_plan = compile_plan()
+                    continue
+                raise
+        raise AssertionError("unreachable")
 
     @staticmethod
     def _target_probes(
@@ -291,10 +499,12 @@ class StaticVisibilityGateway:
         *,
         include_management: bool = True,
         allow_stopped_backend: bool = False,
+        reload_plan: Callable[[], RoutePlan] | None = None,
     ) -> dict[str, Any]:
         return apply_route_plan(
             self.static,
             route_plan,
+            reload_plan=reload_plan,
             target_probes=self._target_probes(
                 route_plan,
                 include_management=include_management,
@@ -306,24 +516,42 @@ class StaticVisibilityGateway:
     def sync_workspace_routes(
         self, *, local_static_overrides: dict[str, dict[str, Any]] | None = None
     ) -> dict[str, Any]:
-        """按磁盘最新配置与 registry 状态重新编译并应用整个工作区路由清单。"""
-        fresh = load_config(self.ws)
-        self.config = fresh
-        with contextlib.suppress(Exception):
-            self.static.config = fresh
-        reg = Registry(self.ws.db_path)
-        reg.open()
-        try:
-            route_plan = compile_workspace_routes_from_state(
-                self.ws, fresh, reg, local_static_overrides=local_static_overrides
+        """按磁盘最新配置与 registry 状态重新编译并应用整个工作区路由清单。
+
+        通过 ``reload_plan`` 在网关锁内复核最新权威状态，杜绝并发同步把已撤回的
+        过期候选路由重新应用到网关；无外部 override 时遇到锁内并发变更自动按最新
+        权威状态重编重试（最多 2 次），带 override 或持续漂移则拒绝应用。
+
+        配置冲突/校验/reload/探针失败等 ``VisibilityPolicyError`` 在网关适配边界
+        转换为 :class:`GatewayError`（LwaError 家族），并保留阶段与回滚诊断，避免
+        只捕获 GatewayError / LwaError 的调用方漏接异常或输出 traceback。
+        """
+        from local_webpage_access.errors import GatewayError
+        from local_webpage_access.visibility_policy import VisibilityPolicyError
+
+        def _compile_latest() -> RoutePlan:
+            return self._compile_latest_workspace(
+                local_static_overrides=local_static_overrides
             )
-        finally:
-            reg.close()
-        result = self._apply_with_probes(
-            route_plan,
-            include_management=False,
-            allow_stopped_backend=True,
-        )
+
+        max_attempts = 1 if local_static_overrides else 3
+        try:
+            route_plan, result = self._apply_with_authoritative_reload(
+                _compile_latest,
+                include_management=False,
+                allow_stopped_backend=True,
+                max_attempts=max_attempts,
+            )
+        except GatewayError:
+            raise
+        except VisibilityPolicyError as exc:
+            raise GatewayError(
+                str(exc),
+                stage=getattr(exc, "stage", None),
+                detail=getattr(exc, "detail", None),
+                rolled_back=getattr(exc, "rolled_back", None),
+                diagnostics=getattr(exc, "diagnostics", None),
+            ) from exc
         return {
             "applied": True,
             "planDigest": result.get("digest") or route_plan.digest(),
@@ -331,52 +559,77 @@ class StaticVisibilityGateway:
         }
 
     def recover_blocked_routes(self, *, confirmed_by: str, reason: str) -> dict[str, Any]:
-        """受保护恢复 block_reuse：只重放当前仍授权且上次已应用的路由交集。"""
+        """受保护恢复 block_reuse：锁内复核当前权威授权与上次已应用路由的交集。"""
         from local_webpage_access.visibility_apply import GatewayApplyError
 
-        fresh = load_config(self.ws)
-        self.config = fresh
-        with contextlib.suppress(Exception):
-            self.static.config = fresh
-        reg = Registry(self.ws.db_path)
-        reg.open()
-        try:
-            fresh_plan = compile_workspace_routes_from_state(self.ws, fresh, reg)
-        finally:
-            reg.close()
-        previous = self._safe_previous_plan()
-        if previous is None:
+        def _compile_recovery_target() -> RoutePlan:
+            fresh = load_config(self.ws)
+            self.config = fresh
+            with contextlib.suppress(Exception):
+                self.static.config = fresh
+            reg = Registry(self.ws.db_path)
+            reg.open()
+            try:
+                fresh_plan = compile_workspace_routes_from_state(self.ws, fresh, reg)
+            finally:
+                reg.close()
+            fresh_plan = self._application_plan_without_pending_candidates(fresh_plan)
+            previous = self._safe_previous_plan()
+            if previous is None:
+                raise GatewayApplyError(
+                    "缺少已应用路由记录，无法确定受保护恢复交集",
+                    stage="recovery_no_baseline",
+                    diagnostics={"state": read_apply_state(self.ws)},
+                )
+            allowed = {_authorization_key(route) for route in previous.routes}
+            kept = tuple(
+                sorted(
+                    (
+                        route
+                        for route in fresh_plan.routes
+                        if _authorization_key(route) in allowed
+                    ),
+                    key=RouteEntry.route_key,
+                )
+            )
+            plan = RoutePlan(
+                workspace_id=fresh_plan.workspace_id,
+                routes=kept,
+                policy_revision=fresh_plan.policy_revision,
+            )
+            validate_route_plan(plan)
+            return plan
+
+        target = _compile_recovery_target()
+        result: dict[str, Any] | None = None
+        for attempt in range(3):
+            try:
+                result = recover_blocked_plan(
+                    self.static,
+                    target,
+                    confirmed_by=confirmed_by,
+                    reason=reason,
+                    reload_plan=_compile_recovery_target,
+                    runtime_config_loader=self._load_runtime_configuration,
+                    target_probes=self._target_probes(target, include_management=False),
+                    probe_runner=self._run_target_probe,
+                )
+                break
+            except GatewayApplyError as exc:
+                if getattr(exc, "stage", None) == "stale_plan" and attempt + 1 < 3:
+                    target = _compile_recovery_target()
+                    continue
+                raise
+        if result is None:
             raise GatewayApplyError(
-                "缺少已应用路由记录，无法确定受保护恢复交集",
-                stage="recovery_no_baseline",
-                diagnostics={"state": read_apply_state(self.ws)},
+                "受保护恢复计划在等待网关锁期间持续变化，未能完成恢复",
+                stage="stale_plan",
             )
-        allowed = {_authorization_key(route) for route in previous.routes}
-        kept = tuple(
-            sorted(
-                (
-                    route
-                    for route in fresh_plan.routes
-                    if _authorization_key(route) in allowed
-                ),
-                key=RouteEntry.route_key,
-            )
-        )
-        target = RoutePlan(
-            workspace_id=fresh_plan.workspace_id,
-            routes=kept,
-            policy_revision=fresh_plan.policy_revision,
-        )
-        validate_route_plan(target)
-        result = recover_blocked_plan(
-            self.static,
-            target,
-            confirmed_by=confirmed_by,
-            reason=reason,
-            runtime_config_loader=self._load_runtime_configuration,
-            target_probes=self._target_probes(target, include_management=False),
-            probe_runner=self._run_target_probe,
-        )
+        # BUG-1710：受保护恢复已核实通过后，逐条核验待撤回记录：仅当磁盘 manifest
+        # 可正常读取且明确不再启用该候选端口、且已核实计划中不含该路由时才解除记录，
+        # 打破“启动前要求清 pending、清理又依赖启动成功”的循环死锁。
+        if result.get("ok") and result.get("status") == "verified":
+            self._reconcile_resolved_pending_withdrawals(target)
         state = read_apply_state(self.ws) or {}
         return {
             "applied": True,
@@ -387,6 +640,12 @@ class StaticVisibilityGateway:
             "targetDigest": target.digest(),
             **result,
         }
+
+    def _reconcile_resolved_pending_withdrawals(self, verified_plan: RoutePlan) -> None:
+        """在受保护恢复核实通过后，仅清理已确证磁盘已恢复且路由已撤回的 pending 项。"""
+        from local_webpage_access.hosting import _clear_pending_route_withdrawal
+
+        _clear_pending_route_withdrawal(self.ws, None, expected_digest=verified_plan.digest())
 
     def port_conflict(
         self,
@@ -428,14 +687,19 @@ class StaticVisibilityGateway:
         return None
 
     def _safe_previous_plan(self) -> RoutePlan | None:
+        """仅认可 apply state 中带有效摘要的上次已应用计划，绝不回退取证清单（BUG-1705）。"""
         state = read_apply_state(self.ws) or {}
         raw = state.get("applied_plan")
-        if isinstance(raw, dict):
-            try:
-                return RoutePlan.from_dict(raw)
-            except Exception:  # noqa: BLE001
-                pass
-        return load_route_manifest(self.ws)
+        applied_digest = state.get("applied_digest")
+        if not isinstance(raw, dict) or not isinstance(applied_digest, str) or not applied_digest:
+            return None
+        try:
+            plan = RoutePlan.from_dict(raw)
+        except Exception:  # noqa: BLE001
+            return None
+        if plan.digest() != applied_digest:
+            return None
+        return plan
 
     def apply_visibility(self, plan: dict[str, Any]) -> dict[str, Any]:
         op_id = str(plan.get("operation_id") or "")
@@ -444,9 +708,11 @@ class StaticVisibilityGateway:
         if errors is None:
             errors = self._apply_errors = {}
         errors.pop(op_id, None)
-        route_plan = self._build_plan(plan)
         try:
-            result = self._apply_with_probes(route_plan, include_management=False)
+            route_plan, result = self._apply_with_authoritative_reload(
+                lambda: self._compile_operation_plan(plan),
+                include_management=False,
+            )
         except Exception as exc:  # noqa: BLE001 — 保留失败阶段供显式回滚核实
             errors[op_id] = exc
             raise
@@ -695,21 +961,35 @@ class StaticVisibilityGateway:
 
     def apply_management_route(self, *, target_policy: Any = None) -> dict[str, Any]:
         """按磁盘最新管理范围应用工作区路由，并核实新入口/证书/旧入口清理。"""
-        from local_webpage_access.config import load_config
         from local_webpage_access.visibility_apply import GatewayApplyError
 
-        fresh = load_config(self.ws)
-        self.config = fresh
-        with contextlib.suppress(Exception):
-            self.static.config = fresh
         previous_plan = self._safe_previous_plan()
-        reg = Registry(self.ws.db_path)
-        reg.open()
-        try:
-            route_plan = compile_workspace_routes_from_state(self.ws, fresh, reg)
-        finally:
-            reg.close()
-        target_scope = getattr(getattr(getattr(fresh, "visibility", None), "management", None), "scope", "local")
+
+        def _management_scope() -> str:
+            fresh = self.config
+            return str(
+                getattr(
+                    getattr(getattr(fresh, "visibility", None), "management", None),
+                    "scope",
+                    "local",
+                )
+            )
+
+        def _load_disk_config(ws: Any) -> Any:
+            # 管理入口沿用历史语义：每次按磁盘最新配置重编（动态查 config 模块以
+            # 兼容测试对 config.load_config 的替换）。
+            from local_webpage_access.config import load_config as disk_load_config
+
+            return disk_load_config(ws)
+
+        def _compile_latest() -> RoutePlan:
+            return self._compile_latest_workspace(
+                config_loader=_load_disk_config,
+                pass_overrides_keyword=False,
+            )
+
+        route_plan = _compile_latest()
+        target_scope = _management_scope()
         entries = self._management_entries(route_plan)
         if target_scope in ("lan", "tailscale") and not any(
             item["accessMode"] == target_scope for item in entries
@@ -721,7 +1001,35 @@ class StaticVisibilityGateway:
                 detail="; ".join(warnings) or "no_management_route",
             )
         try:
-            applied = self._apply_with_probes(route_plan, include_management=True)
+            for attempt in range(3):
+                try:
+                    applied = self._apply_with_probes(
+                        route_plan,
+                        include_management=True,
+                        reload_plan=_compile_latest,
+                    )
+                    break
+                except GatewayApplyError as exc:
+                    if (
+                        getattr(exc, "stage", None) == "stale_plan"
+                        and attempt + 1 < 3
+                    ):
+                        route_plan = _compile_latest()
+                        target_scope = _management_scope()
+                        entries = self._management_entries(route_plan)
+                        if target_scope in ("lan", "tailscale") and not any(
+                            item["accessMode"] == target_scope for item in entries
+                        ):
+                            warnings = list(route_plan.warnings)
+                            raise GatewayApplyError(
+                                "无法生成远程管理入口路由（缺少本机网络证据/内部 HTTPS/证书配置）",
+                                stage="validate",
+                                detail="; ".join(warnings) or "no_management_route",
+                            ) from exc
+                        continue
+                    raise
+            else:
+                raise GatewayApplyError("管理入口路由多次并发变化，未能完成应用", stage="stale_plan")
             # IPv6 隔离后，证书、旧入口清理及返回值必须基于实际生效的清单。
             if applied.get("digest") and applied["digest"] != route_plan.digest():
                 effective = load_route_manifest(self.ws)
@@ -857,7 +1165,60 @@ class StaticVisibilityGateway:
                 stage="rollback_unknown",
                 diagnostics={"state": state},
             )
-        safe_plan = rollback_intersection(previous, applied, applied.workspace_id)
+
+        target_instance_id = str(plan.get("instance_id") or "")
+
+        def _compile_current_safe_plan() -> RoutePlan:
+            current = self._compile_latest_workspace()
+            base_plan = rollback_intersection(
+                previous, applied, applied.workspace_id
+            )
+            allowed_current = {_authorization_key(route) for route in current.routes}
+            prev_keys = {
+                _authorization_key(route)
+                for route in (previous.routes if previous is not None else ())
+            }
+            applied_keys = {_authorization_key(route) for route in applied.routes}
+            if target_instance_id:
+                rollback_targets = {target_instance_id}
+            else:
+                rollback_targets = {
+                    str(route.instance_id or "")
+                    for route in applied.routes
+                    if route.instance_id and _authorization_key(route) not in prev_keys
+                } | {
+                    str(route.instance_id or "")
+                    for route in (previous.routes if previous is not None else ())
+                    if route.instance_id and _authorization_key(route) not in applied_keys
+                }
+
+            kept_by_key: dict[tuple[Any, ...], RouteEntry] = {}
+            # 1) 目标实例走 previous ∩ applied ∩ current，只回退目标变更且绝不复活
+            #    任何在当前权威清单中已消失（停机/撤销/manifest 缺失）的路由（BUG-1714）。
+            for route in base_plan.routes:
+                iid = str(route.instance_id or "")
+                if iid and iid not in rollback_targets:
+                    continue
+                key = _authorization_key(route)
+                if key in allowed_current:
+                    kept_by_key[key] = route
+            # 2) 非目标实例及管理路由以锁内最新权威计划 current 为准（BUG-1704/1714：
+            #    不误删并发刚启动的其他实例，也绝不复活并发已停止或缺失 manifest 的实例）。
+            for route in current.routes:
+                iid = str(route.instance_id or "")
+                if iid and iid in rollback_targets:
+                    continue
+                kept_by_key[_authorization_key(route)] = route
+
+            kept = tuple(sorted(kept_by_key.values(), key=RouteEntry.route_key))
+            return RoutePlan(
+                workspace_id=base_plan.workspace_id,
+                routes=kept,
+                policy_revision=base_plan.policy_revision,
+                warnings=base_plan.warnings,
+            )
+
+        safe_plan = _compile_current_safe_plan()
         # 无路由需要撤回：仅当运行态已核实为当前已应用清单（或已核实回滚到同一交集）时
         # 才可返回成功的空操作；否则仍需重新应用安全交集并由运行态核实结果决定。
         if safe_plan.digest() == applied.digest() and plan.get("removed"):
@@ -882,7 +1243,28 @@ class StaticVisibilityGateway:
                 "operation_id": op_id,
                 "planDigest": safe_plan.digest(),
             }
-        result = apply_route_plan(self.static, safe_plan)
+        result: dict[str, Any] | None = None
+        for attempt in range(3):
+            try:
+                result = apply_route_plan(
+                    self.static,
+                    safe_plan,
+                    reload_plan=_compile_current_safe_plan,
+                )
+                break
+            except GatewayApplyError as exc:
+                if (
+                    getattr(exc, "stage", None) == "stale_plan"
+                    and attempt + 1 < 3
+                ):
+                    safe_plan = _compile_current_safe_plan()
+                    continue
+                raise
+        if result is None:
+            raise GatewayApplyError(
+                "安全回滚计划在等待网关锁期间持续变化，未能完成回滚",
+                stage="stale_plan",
+            )
         return {
             "ok": bool(result.get("ok")),
             "verified": bool(result.get("ok")) and result.get("status") == "verified",
@@ -891,4 +1273,4 @@ class StaticVisibilityGateway:
             "planDigest": safe_plan.digest(),
         }
 
-__all__ = ["StaticVisibilityGateway"]
+__all__ = ["StaticVisibilityGateway", "filter_pending_candidate_routes"]

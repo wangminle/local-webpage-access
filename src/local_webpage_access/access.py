@@ -887,55 +887,66 @@ def sync_visibility_model_routes(
                 platform=platform,
                 runtime_path=runtime_path,
             )
-            try:
-                plan = compile_workspace_routes_from_state(
-                    workspace,
-                    fresh,
-                    reg,
-                    lan_evidence=candidates,
-                    tailscale_snapshot=snapshot,
-                )
-            except RouteConflictError as exc:
-                # 多网卡歧义只影响 LAN 入口本身；不得阻断已明确失效 Tailscale/
-                # 其他私网入口的安全收缩。先暂撤歧义 LAN 并继续撤回失效入口。
-                if "多个网卡/地址同时匹配已授权 LAN" not in str(exc):
-                    raise
-                plan = compile_workspace_routes_from_state(
-                    workspace,
-                    fresh,
-                    reg,
-                    lan_evidence=candidates,
-                    tailscale_snapshot=snapshot,
-                    defer_ambiguous_lan=True,
-                )
-            revoked_scopes = set(reconciliation.get("revokedScopes") or [])
-            if revoked_scopes:
-                kept = [
-                    route
-                    for route in plan.routes
-                    if not (
-                        route.scope == "private"
-                        and route.access_mode in revoked_scopes
-                    )
-                ]
-                if len(kept) != len(plan.routes):
-                    from local_webpage_access.visibility_routes import (
-                        RouteEntry,
-                        RoutePlan,
-                        validate_route_plan,
-                    )
+            from local_webpage_access.visibility_gateway_adapter import (
+                filter_pending_candidate_routes,
+            )
 
-                    plan = RoutePlan(
-                        workspace_id=plan.workspace_id,
-                        routes=tuple(sorted(kept, key=RouteEntry.route_key)),
-                        policy_revision=plan.policy_revision,
-                        warnings=plan.warnings
-                        + tuple(
-                            f"已按网络证据自动撤回失效私网入口：{scope}"
-                            for scope in sorted(revoked_scopes)
-                        ),
+            revoked_scopes = set(reconciliation.get("revokedScopes") or [])
+
+            def _compile_network_plan() -> Any:
+                latest_cfg = load_config(workspace)
+                try:
+                    compiled = compile_workspace_routes_from_state(
+                        workspace,
+                        latest_cfg,
+                        reg,
+                        lan_evidence=candidates,
+                        tailscale_snapshot=snapshot,
                     )
-                    validate_route_plan(plan)
+                except RouteConflictError as exc:
+                    # 多网卡歧义只影响 LAN 入口本身；不得阻断已明确失效 Tailscale/
+                    # 其他私网入口的安全收缩。先暂撤歧义 LAN 并继续撤回失效入口。
+                    if "多个网卡/地址同时匹配已授权 LAN" not in str(exc):
+                        raise
+                    compiled = compile_workspace_routes_from_state(
+                        workspace,
+                        latest_cfg,
+                        reg,
+                        lan_evidence=candidates,
+                        tailscale_snapshot=snapshot,
+                        defer_ambiguous_lan=True,
+                    )
+                if revoked_scopes:
+                    kept = [
+                        route
+                        for route in compiled.routes
+                        if not (
+                            route.scope == "private"
+                            and route.access_mode in revoked_scopes
+                        )
+                    ]
+                    if len(kept) != len(compiled.routes):
+                        from local_webpage_access.visibility_routes import (
+                            RouteEntry,
+                            RoutePlan,
+                            validate_route_plan,
+                        )
+
+                        compiled = RoutePlan(
+                            workspace_id=compiled.workspace_id,
+                            routes=tuple(sorted(kept, key=RouteEntry.route_key)),
+                            policy_revision=compiled.policy_revision,
+                            warnings=compiled.warnings
+                            + tuple(
+                                f"已按网络证据自动撤回失效私网入口：{scope}"
+                                for scope in sorted(revoked_scopes)
+                            ),
+                        )
+                        validate_route_plan(compiled)
+                # BUG-1699：统一过滤待撤回的失败静态站点候选，避免网络刷新复活候选路由。
+                return filter_pending_candidate_routes(workspace, compiled)
+
+            plan = _compile_network_plan()
             state = read_apply_state(workspace) or {}
             plan_digest = plan.digest()
             digest_matches = (
@@ -965,9 +976,42 @@ def sync_visibility_model_routes(
                 # 不触发 reload，避免 reload 风暴/状态分裂，仅更新指纹记录。
                 _write_visibility_fingerprint(reg, fp)
                 return False, None
-            from local_webpage_access.visibility_apply import apply_route_plan
+            from local_webpage_access.visibility_apply import (
+                GatewayApplyError,
+                apply_route_plan,
+            )
 
-            result = apply_route_plan(static, plan)
+            # BUG-1700：通过 reload_plan 在网关锁内复核最新权威计划，并发停止/撤回时
+            # 拒绝过期计划并按最新权威状态重编重试（最多 2 次）；同时兼容仅接收两参的旧测试桩。
+            import inspect
+
+            try:
+                sig = inspect.signature(apply_route_plan)
+                accepts_reload_plan = "reload_plan" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_reload_plan = True
+            result: dict[str, Any] | None = None
+            for attempt in range(3):
+                try:
+                    if accepts_reload_plan:
+                        result = apply_route_plan(
+                            static,
+                            plan,
+                            reload_plan=_compile_network_plan,
+                        )
+                    else:
+                        result = apply_route_plan(static, plan)
+                    break
+                except GatewayApplyError as exc:
+                    if getattr(exc, "stage", None) == "stale_plan" and attempt + 1 < 3:
+                        plan = _compile_network_plan()
+                        static.config = load_config(workspace)
+                        continue
+                    raise
+            assert result is not None
             _write_visibility_fingerprint(reg, fp)
             return bool(result.get("ok")), None if result.get("ok") else str(result.get("error") or "")
         except Exception as exc:  # noqa: BLE001 — 刷新失败记录警告，不推翻已落盘地址刷新

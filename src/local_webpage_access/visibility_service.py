@@ -41,6 +41,8 @@ from local_webpage_access.visibility_policy import (
     forbidden_port_reason,
     parse_instance_visibility,
     validate_listen_target,
+    visibility_authorization_digest,
+    visibility_authorization_snapshot,
 )
 from local_webpage_access.visibility_store import (
     ACTIVE_STATES,
@@ -104,6 +106,22 @@ def _workspace_from_context(gateway: Any = None, workspace: Any = None, registry
 
             return Workspace(Path(db_path).parent.parent)
     return None
+
+
+def _disk_visibility_authorization_snapshot(workspace: Any) -> Any:
+    """读取磁盘配置的授权快照（文件不存在/不可读时返回确定性占位）。"""
+    if workspace is None:
+        return None
+    cfg_path = getattr(workspace, "config_path", None)
+    if cfg_path is None or not Path(cfg_path).is_file():
+        return None
+    try:
+        from local_webpage_access.config_edit import load_visibility_config_snapshot
+
+        disk_config, _raw_digest = load_visibility_config_snapshot(workspace)
+        return visibility_authorization_snapshot(disk_config)
+    except Exception as exc:  # noqa: BLE001 — 由调用方现有的配置加载路径决定错误口径
+        return {"unreadable": True, "error": type(exc).__name__}
 
 
 def operation_locked(fn: Any) -> Any:
@@ -1611,6 +1629,11 @@ def preview_instance_policy(
             if getattr(config, "portPool", None) is not None
             else None
         ),
+        # BUG-1693：管理范围/网段等授权配置变化必须使旧预览摘要失效。
+        "authorizationConfig": visibility_authorization_snapshot(config),
+        "workspaceDiskAuthorizationConfig": _disk_visibility_authorization_snapshot(
+            _workspace_from_context(gateway=gateway, registry=registry)
+        ),
     }
     summary_payload = {
         "instance_id": instance_id,
@@ -1808,12 +1831,36 @@ def apply_policy_change(
     fresh_config = config
     ws_obj = _workspace_from_context(gateway=gateway, registry=registry)
     cfg_path = getattr(ws_obj, "config_path", None) if ws_obj is not None else None
+    expected_config_digest: str | None = None
     if cfg_path is not None and Path(cfg_path).is_file():
         from local_webpage_access.config_edit import load_visibility_config_snapshot
 
         disk_config, _raw_cfg_digest = load_visibility_config_snapshot(ws_obj)
         if fresh_config is None:
             fresh_config = disk_config
+        else:
+            fresh_management = visibility_authorization_snapshot(fresh_config).get(
+                "management"
+            )
+            disk_management = visibility_authorization_snapshot(disk_config).get(
+                "management"
+            )
+            if (
+                fresh_management is not None
+                and disk_management is not None
+                and fresh_management != disk_management
+            ):
+                # BUG-1693：CLI 等调用方可能在排队/执行前已读取旧的 LAN 管理范围，
+                # 期间管理范围被收紧为 local；旧请求必须重新预览，不能沿用旧配置。
+                raise _error(
+                    "工作区管理可见范围配置已变更，请重新预览",
+                    code=VisibilityServiceCode.STALE_PREVIEW,
+                )
+        # 锁内网关复核以磁盘授权配置为准；旧预览摘要已包含预览时的磁盘
+        # 配置快照，因此配置在此期间变化会在下方摘要校验直接报 STALE_PREVIEW。
+        expected_config_digest = visibility_authorization_digest(disk_config)
+    if expected_config_digest is None:
+        expected_config_digest = visibility_authorization_digest(fresh_config)
 
     # W10.02 / BUG-1311：未通过摘要、修订与确认校验前不创建操作记录。
     fresh = preview_instance_policy(
@@ -1935,6 +1982,7 @@ def apply_policy_change(
             "removed": fresh["removed"],
             "http_share_candidates": fresh["http_share_candidates"],
             "alias": fresh.get("alias"),
+            "expected_config_digest": expected_config_digest,
         }
         resolved_alias = fresh.get("alias")
         workspace_ctx = _workspace_from_context(gateway=gateway, registry=registry)
@@ -2036,6 +2084,7 @@ def apply_policy_change(
                     }
                 ],
                 "alias": resolved_alias,
+                "expected_config_digest": expected_config_digest,
             }
             try:
                 retract_result = apply_fn(retract_plan)
