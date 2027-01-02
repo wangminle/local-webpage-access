@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import json
-import os
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
@@ -907,16 +906,16 @@ class InstanceManifest(BaseModel):
     def save(self, path: Path) -> None:
         """写入 ``local-web.json``（美化格式）。
 
-        评审-组7：临时文件 + ``os.replace`` 原子替换——中途崩溃不再留下
-        损坏的 manifest（后续 load 抛 SchemaError 会让实例不可读）。
+        评审-组7：原子替换——中途崩溃不再留下损坏的 manifest。
+        W05/H6：沿用实例操作锁（调用方持锁）；文件写入使用同目录唯一临时文件
+        （先 0600 创建）、fsync、替换并同步父目录，多个写者不再共用固定临时名。
         """
         data = self.to_dict()
         text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
         if isinstance(path, Path):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".json.tmp")
-            tmp.write_text(text, encoding="utf-8")
-            os.replace(tmp, path)
+            from local_webpage_access.atomic_io import atomic_write_text
+
+            atomic_write_text(path, text)
         else:
             # 非 Path（测试桩 / PathLike 以外）：保持直写
             path.write_text(text, encoding="utf-8")

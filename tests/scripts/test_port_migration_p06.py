@@ -1538,3 +1538,346 @@ def test_stopped_container_runtime_recreate_does_not_call_docker(
 
     monkeypatch.setattr(pm.subprocess, "run", unexpected)
     pm._recreate_migrated_container(ws, "demo", 18031)
+
+
+# ---- W02/H8 迁移自动/手动回滚共用入口、日志先行与逐阶段中断恢复 ---------------
+
+
+def _h8_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import local_webpage_access.port_migration as pm
+
+    monkeypatch.setattr(pm, "_port_bindable", lambda host, port: True)
+    monkeypatch.setattr(pm, "_migration_listener_state", lambda host, port: "closed")
+    ws, reg, _ = _seed_workspace(tmp_path)
+    reg_state = {
+        "ports": sorted(reg.instance_ports("demo")),
+        "owner19000": reg.port_owner(19000),
+        "mapping": json.loads(
+            reg._fetchone(
+                "SELECT value FROM workspace_meta WHERE key = ?",
+                ("visibility_private_gateway_ports",),
+            )["value"]
+        ),
+        "reservations": [
+            dict(r)
+            for r in reg._fetchall(
+                "SELECT * FROM visibility_reservations WHERE state = 'reserved'"
+            )
+        ],
+    }
+    reg.close()
+    preview = _preview(ws)
+    before = {
+        "config": ws.config_path.read_text(encoding="utf-8"),
+        "routes": (ws.static_gateway / "visibility-routes.json").read_text(
+            encoding="utf-8"
+        ),
+        "manifest": ws.app_manifest_path("demo").read_text(encoding="utf-8"),
+    }
+    return ws, preview, before, reg_state
+
+
+def _h8_assert_consistent(ws: Workspace, before: dict, reg_state: dict) -> None:
+    assert ws.config_path.read_text(encoding="utf-8") == before["config"]
+    assert (
+        ws.static_gateway / "visibility-routes.json"
+    ).read_text(encoding="utf-8") == before["routes"]
+    assert ws.app_manifest_path("demo").read_text(encoding="utf-8") == before["manifest"]
+    cfg = load_config(ws)
+    assert cfg.managerPort == 17801 and cfg.staticGatewayPort == 8080
+    assert (cfg.portPool.start, cfg.portPool.end) == (18000, 19999)
+    reg = Registry(ws.db_path)
+    reg.open()
+    try:
+        assert sorted(reg.instance_ports("demo")) == reg_state["ports"]
+        assert reg.port_owner(19000) == reg_state["owner19000"]
+        mapping = json.loads(
+            reg._fetchone(
+                "SELECT value FROM workspace_meta WHERE key = ?",
+                ("visibility_private_gateway_ports",),
+            )["value"]
+        )
+        assert mapping == reg_state["mapping"]
+        assert (
+            reg._fetchall(
+                "SELECT * FROM visibility_reservations WHERE state = 'reserved'"
+            )
+            == []
+        )
+    finally:
+        reg.close()
+    with contextlib.closing(_host_connect()) as h:
+        rows = h.execute(
+            "SELECT port FROM host_visibility_reservations WHERE state = 'reserved' "
+            "AND instance_id = 'demo'"
+        ).fetchall()
+    assert all(int(r["port"]) in (19999, 19998) for r in rows)
+
+
+def test_h8_write_rollback_journal_failure_stops_before_steps_and_blocks_forward(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import local_webpage_access.port_migration as pm
+
+    ws, preview, before, reg_state = _h8_setup(tmp_path, monkeypatch)
+    real_write = pm._write_journal
+    write_state = {"rollback_failed": False}
+    release_calls = {"n": 0}
+    real_release = pm._release_tracked_reservations
+
+    def _flaky_write(ws_arg, journal):
+        if journal.get("status") == "rolling_back" and not write_state["rollback_failed"]:
+            write_state["rollback_failed"] = True
+            raise OSError("simulated journal write failure")
+        return real_write(ws_arg, journal)
+
+    def _count_release(ws_arg, journal):
+        release_calls["n"] += 1
+        return real_release(ws_arg, journal)
+
+    monkeypatch.setattr(pm, "_write_journal", _flaky_write)
+    monkeypatch.setattr(pm, "_release_tracked_reservations", _count_release)
+
+    def _fault(stage: str):
+        return RuntimeError(f"injected {stage}") if stage == "verify" else None
+
+    with pytest.raises(PortMigrationError) as exc:
+        apply_port_migration(
+            ws,
+            preview_digest=preview["digest"],
+            confirmed=True,
+            operation_id="op-h8-write",
+            route_applier=lambda w, c: {"ok": True, "status": "verified"},
+            service_restarter=lambda *a: {"ok": True},
+            fault_injector=_fault,
+            listeners=[],
+        )
+    assert (exc.value.result or {}).get("status") == "rollback_failed"
+    # 回滚日志写失败：资源恢复步骤一次都未执行
+    assert release_calls["n"] == 0
+    journal = read_port_migration_journal(ws)
+    assert journal is not None and journal["status"] == "rollback_failed"
+    assert journal["failedStage"] == "verify"
+
+    # 重开工作区（重新读取磁盘日志）后不得继续正向迁移
+    with pytest.raises(PortMigrationError) as guard:
+        apply_port_migration(
+            ws,
+            preview_digest=preview["digest"],
+            confirmed=True,
+            operation_id="op-h8-write",
+            route_applier=lambda w, c: {"ok": True, "status": "verified"},
+            service_restarter=lambda *a: {"ok": True},
+            listeners=[],
+        )
+    assert guard.value.code == "rollback_incomplete"
+
+    # 手动回滚续做：使用同一回滚入口完成恢复，最终状态一致
+    applied_configs: list[tuple[int, int]] = []
+
+    def _route(w, cfg):
+        applied_configs.append((cfg.managerPort, cfg.staticGatewayPort))
+        return {"ok": True, "status": "verified"}
+
+    result = rollback_port_migration(
+        ws,
+        operation_id="op-h8-write",
+        route_applier=_route,
+        service_restarter=lambda *a: {"ok": True},
+    )
+    assert result["status"] == "rolled_back"
+    assert applied_configs and applied_configs[-1] == (17801, 8080)
+    assert release_calls["n"] == 1
+    journal2 = read_port_migration_journal(ws)
+    assert journal2 is not None and journal2["status"] == "rolled_back"
+    assert journal2["rollback"]["completedSteps"] == [
+        "reservations_released",
+        "files_restored",
+        "containers_recreated",
+        "routes_restored",
+        "services_restarted",
+        "listeners_verified",
+    ]
+    _h8_assert_consistent(ws, before, reg_state)
+
+
+@pytest.mark.parametrize(
+    "crash_step",
+    [
+        "reservations_released",
+        "files_restored",
+        "containers_recreated",
+        "routes_restored",
+        "services_restarted",
+        "listeners_verified",
+    ],
+)
+def test_h8_interrupt_after_each_restore_step_resumes_without_repeating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crash_step: str
+) -> None:
+    import local_webpage_access.port_migration as pm
+
+    ws, preview, before, reg_state = _h8_setup(tmp_path, monkeypatch)
+    real_mark = pm._mark_rollback_step
+    real_release = pm._release_tracked_reservations
+    real_restore = pm._restore_snapshot_files
+    real_routes = pm._apply_routes_for_config
+    marked: list[str] = []
+    counts = {"release": 0, "restore": 0, "rollback_routes": 0, "crashed": False}
+
+    def _flaky_mark(ws_arg, journal, step, payload=None):
+        real_mark(ws_arg, journal, step, payload)
+        marked.append(step)
+        if step == crash_step and not counts["crashed"]:
+            counts["crashed"] = True
+            raise RuntimeError(f"simulated crash after {step}")
+
+    def _count_release(ws_arg, journal):
+        counts["release"] += 1
+        return real_release(ws_arg, journal)
+
+    def _count_restore(*args, **kwargs):
+        counts["restore"] += 1
+        return real_restore(*args, **kwargs)
+
+    def _count_routes(ws_arg, cfg, *, route_applier=None, gateway=None, stage="reload"):
+        if stage == "rollback":
+            counts["rollback_routes"] += 1
+        return real_routes(
+            ws_arg, cfg, route_applier=route_applier, gateway=gateway, stage=stage
+        )
+
+    monkeypatch.setattr(pm, "_mark_rollback_step", _flaky_mark)
+    monkeypatch.setattr(pm, "_release_tracked_reservations", _count_release)
+    monkeypatch.setattr(pm, "_restore_snapshot_files", _count_restore)
+    monkeypatch.setattr(pm, "_apply_routes_for_config", _count_routes)
+
+    def _fault(stage: str):
+        return RuntimeError(f"injected {stage}") if stage == "verify" else None
+
+    with pytest.raises(PortMigrationError) as exc:
+        apply_port_migration(
+            ws,
+            preview_digest=preview["digest"],
+            confirmed=True,
+            operation_id="op-h8-step",
+            route_applier=lambda w, c: {"ok": True, "status": "verified"},
+            service_restarter=lambda *a: {"ok": True},
+            fault_injector=_fault,
+            listeners=[],
+        )
+    assert (exc.value.result or {}).get("status") == "rollback_failed"
+    journal = read_port_migration_journal(ws)
+    assert journal is not None and journal["status"] == "rollback_failed"
+    assert crash_step in journal["rollback"]["completedSteps"]
+
+    # 重开工作区后正向迁移必须被阻止
+    with pytest.raises(PortMigrationError) as guard:
+        apply_port_migration(
+            ws,
+            preview_digest=preview["digest"],
+            confirmed=True,
+            operation_id="op-h8-step",
+            route_applier=lambda w, c: {"ok": True, "status": "verified"},
+            service_restarter=lambda *a: {"ok": True},
+            listeners=[],
+        )
+    assert guard.value.code == "rollback_incomplete"
+
+    # 手动回滚从下一未完成步骤续做，不重复已完成的释放/恢复
+    result = rollback_port_migration(
+        ws,
+        operation_id="op-h8-step",
+        route_applier=lambda w, c: {"ok": True, "status": "verified"},
+        service_restarter=lambda *a: {"ok": True},
+    )
+    assert result["status"] in ("rolled_back", "rolled_back_with_risk")
+    assert result["status"] == "rolled_back", result
+    assert marked.count(crash_step) == 1, f"已完成的 {crash_step} 不应重复执行"
+    assert counts["release"] == 1
+    assert counts["restore"] == 1
+    assert counts["rollback_routes"] == 1
+    journal2 = read_port_migration_journal(ws)
+    assert journal2 is not None and journal2["status"] == "rolled_back"
+    assert journal2["rollback"]["completedSteps"] == [
+        "reservations_released",
+        "files_restored",
+        "containers_recreated",
+        "routes_restored",
+        "services_restarted",
+        "listeners_verified",
+    ]
+    _h8_assert_consistent(ws, before, reg_state)
+
+
+def test_h8_auto_and_manual_share_entry_and_persist_rollback_before_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import local_webpage_access.port_migration as pm
+
+    ws, preview, before, reg_state = _h8_setup(tmp_path, monkeypatch)
+    real_begin = pm._begin_rollback_journal
+    real_rollback = pm._rollback_runtime_and_files
+    sources: list[str] = []
+    observed_disk: list[dict] = []
+    state = {"aborted": False}
+
+    def _trace_begin(ws_arg, journal, *, reason, source, preserve_tightened=False):
+        sources.append(source)
+        return real_begin(
+            ws_arg,
+            journal,
+            reason=reason,
+            source=source,
+            preserve_tightened=preserve_tightened,
+        )
+
+    def _abort_before_steps(ws_arg, journal, **kwargs):
+        if not state["aborted"]:
+            state["aborted"] = True
+            disk = read_port_migration_journal(ws_arg)
+            observed_disk.append(disk or {})
+            raise RuntimeError("simulated crash after rollback journal persisted")
+        return real_rollback(ws_arg, journal, **kwargs)
+
+    monkeypatch.setattr(pm, "_begin_rollback_journal", _trace_begin)
+    monkeypatch.setattr(pm, "_rollback_runtime_and_files", _abort_before_steps)
+
+    def _fault(stage: str):
+        return RuntimeError(f"injected {stage}") if stage == "verify" else None
+
+    with pytest.raises(PortMigrationError) as exc:
+        apply_port_migration(
+            ws,
+            preview_digest=preview["digest"],
+            confirmed=True,
+            operation_id="op-h8-shared",
+            route_applier=lambda w, c: {"ok": True, "status": "verified"},
+            service_restarter=lambda *a: {"ok": True},
+            fault_injector=_fault,
+            listeners=[],
+        )
+    assert (exc.value.result or {}).get("status") == "rollback_failed"
+    assert sources == ["auto"]
+    assert observed_disk and observed_disk[0].get("status") == "rolling_back"
+    rb = observed_disk[0].get("rollback") or {}
+    assert rb.get("operationId") == "op-h8-shared"
+    assert rb.get("pendingSteps") == [
+        "reservations_released",
+        "files_restored",
+        "containers_recreated",
+        "routes_restored",
+        "services_restarted",
+        "listeners_verified",
+    ]
+    assert rb.get("resources", {}).get("reserved") is not None
+
+    result = rollback_port_migration(
+        ws,
+        operation_id="op-h8-shared",
+        route_applier=lambda w, c: {"ok": True, "status": "verified"},
+        service_restarter=lambda *a: {"ok": True},
+    )
+    assert sources == ["auto", "manual"]
+    assert result["status"] == "rolled_back"
+    _h8_assert_consistent(ws, before, reg_state)

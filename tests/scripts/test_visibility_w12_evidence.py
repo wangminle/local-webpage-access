@@ -2564,10 +2564,24 @@ def test_w12_03_caddy_rollback_instance_end_to_end_and_compensation(
             def down(self, iid: str) -> None:
                 type(self).down_calls.append(iid)
 
+        tags: list[tuple[str, str]] = []
+
+        def _tag(src_ref: str, dst_ref: str) -> None:
+            tags.append((src_ref, dst_ref))
+
+        def _latest(repo: str) -> str | None:
+            suffix = f"{repo}:latest"
+            for src_ref, dst_ref in reversed(tags):
+                if dst_ref == suffix:
+                    return str(src_ref).removeprefix("sha256:")
+            return None
+
         monkeypatch.setattr(StaticGateway, "detect_backend", lambda self: "caddy")
         monkeypatch.setattr(StaticVisibilityGateway, "sync_workspace_routes", fake_sync)
         monkeypatch.setattr(hosting_mod, "stop_or_abort", lambda *_a, **_k: None)
-        monkeypatch.setattr(rebuild_txn, "tag_image", lambda *_a, **_k: None)
+        monkeypatch.setattr(rebuild_txn, "tag_image", _tag)
+        monkeypatch.setattr(versions, "image_exists", lambda ref: True)
+        monkeypatch.setattr(versions, "resolve_repo_image_id", _latest)
         monkeypatch.setattr(
             rollback,
             "_validate_target",
@@ -2614,7 +2628,7 @@ def test_w12_03_caddy_rollback_instance_end_to_end_and_compensation(
             rollback.rollback_instance(
                 ws, config, reg, "demo", to_build_id=1, run_alias_guard=False
             )
-        assert len(sync_calls) == 2  # 回滚后同步一次 + 失败补偿同步一次
+        assert len(sync_calls) == 3  # 目标同步 + 补偿启动前隔离 + 补偿成功恢复路由
         assert not [
             r
             for r in active_reservations(reg)

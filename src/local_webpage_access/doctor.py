@@ -1358,7 +1358,20 @@ def check_caddy_health(
     if admin_ok and registry is not None:
         # 别名入口 :staticGatewayPort——仅当存在路径别名时才应监听（无别名时该端口空闲）
         try:
-            aliases = registry.list_route_hosts()
+            raw_aliases = registry.list_route_hosts()
+            aliases: dict[str, str] = {}
+            for alias, owner_id in raw_aliases.items():
+                owner = str(owner_id)
+                site = registry.get_static_site(owner)
+                if site is not None:
+                    # 停服静态站点会保留别名用于唯一性校验，但网关配置已禁用，不应探活。
+                    if site.get("enabled"):
+                        aliases[alias] = owner_id
+                    continue
+                instance = registry.get_instance(owner)
+                if instance is not None and str(instance.get("status") or "").lower() == "stopped":
+                    continue
+                aliases[alias] = owner_id
         except Exception:  # noqa: BLE001 — registry 不可用则跳过入口/站点探测
             aliases = {}
         # BUG-720：TLS 模式下明文 :8080 站点块不再生成——入口端口必须跟随
@@ -3945,12 +3958,26 @@ def check_gateway_tls(
             if reg is not None:
                 from local_webpage_access.visibility_routes import load_route_manifest
                 from local_webpage_access.visibility_status import (
+                    build_visibility_probes,
                     collect_visibility_snapshot,
                     evaluate_http_share_doctor,
                 )
 
+                # 与状态快照/管理页使用同一组核验探针；否则已停服实例的
+                # 后端端口状态只能得到 unknown，无法归类为 inactive，doctor 会误报入口缺失。
+                probes = build_visibility_probes(
+                    ws, config, reg, include_platform=False
+                )
                 share_snapshot = collect_visibility_snapshot(
-                    ws, config=config, registry=reg
+                    ws,
+                    config=config,
+                    registry=reg,
+                    runtime_loader=probes.get("runtime_loader"),
+                    listener_checker=probes.get("listener_checker"),
+                    host_ports=probes.get("host_ports"),
+                    host_port_checker=probes.get("host_port_checker"),
+                    gateway_running=probes.get("gateway_running"),
+                    auto_detect_gateway=False,
                 )
                 try:
                     plan_for_share = load_route_manifest(ws)

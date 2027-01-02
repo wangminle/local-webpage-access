@@ -14,10 +14,19 @@ from __future__ import annotations
 
 import gzip
 import logging
+import os
 import shutil
+import stat
 import subprocess
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+
+from local_webpage_access.restricted_fs import (
+    RestrictedPathError,
+    lstat_inside,
+    open_regular_inside,
+)
 
 log = logging.getLogger(__name__)
 
@@ -183,21 +192,191 @@ def _sidecar_path(original: Path, kind: str) -> Path:
     return original.with_name(original.name + _ENCODER_SUFFIX[kind])
 
 
-def _validate_existing_sidecar(
-    sidecar: Path, original: Path, original_data: bytes, kind: str
-) -> None:
+def _probe_inside(root: Path, rel: str) -> os.stat_result | None:
     try:
-        restored = _decompress(kind, sidecar.read_bytes())
-    except OSError as exc:
-        raise StaticPrecompressError(f"读取已有压缩文件失败：{sidecar}：{exc}") from exc
-    except Exception as exc:  # noqa: BLE001
-        raise StaticPrecompressError(
-            f"{kind} 已有同名压缩文件但无法校验：{sidecar}：{exc}"
-        ) from exc
-    if restored != original_data:
-        raise StaticPrecompressError(
-            f"{kind} 已有同名压缩文件但内容与原文件不一致：{sidecar}（原文件 {original}）"
+        return lstat_inside(root, rel)
+    except RestrictedPathError as exc:
+        if exc.reason == "missing":
+            return None
+        raise StaticPrecompressError(f"受限读取被拒绝：{exc}") from exc
+
+
+def _open_restricted(root: Path, rel: str):
+    try:
+        fd = open_regular_inside(root, rel)
+    except RestrictedPathError as exc:
+        raise StaticPrecompressError(f"拒绝读取不受信任路径 {rel}：{exc}") from exc
+    return os.fdopen(fd, "rb")
+
+
+def _iter_bounded(stream, max_output: int, kind: str, label: str) -> Iterator[bytes]:
+    """流式读取解压输出；超过原文件长度预算立即中止，绝不无界读入内存。"""
+    total = 0
+    while True:
+        chunk = stream.read(65536)
+        if not chunk:
+            return
+        total += len(chunk)
+        if total > max_output:
+            raise StaticPrecompressError(
+                f"{kind} 压缩文件解压输出超出预算（原文件长度 {max_output} 字节）：{label}"
+            )
+        yield chunk
+
+
+def _iter_cli_stream(
+    args: list[str], stdin_fh, max_output: int, kind: str, label: str, what: str
+) -> Iterator[bytes]:  # noqa: ANN001
+    try:
+        proc = subprocess.Popen(
+            args,
+            stdin=stdin_fh,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
+    except OSError as exc:
+        raise StaticPrecompressError(f"{what} 启动失败：{exc}") from exc
+    assert proc.stdout is not None and proc.stderr is not None
+    total = 0
+    finished = False
+    try:
+        while True:
+            chunk = proc.stdout.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_output:
+                raise StaticPrecompressError(
+                    f"{kind} 压缩文件解压输出超出预算（原文件长度 {max_output} 字节）：{label}"
+                )
+            yield chunk
+        proc.stdout.close()
+        err = proc.stderr.read()
+        code = proc.wait()
+        finished = True
+        if code != 0:
+            detail = err.decode("utf-8", "replace")[:200]
+            raise StaticPrecompressError(f"{what} 失败（退出码 {code}）：{detail}")
+    finally:
+        if not finished and proc.poll() is None:
+            proc.kill()
+            with __import__("contextlib").suppress(Exception):
+                proc.wait(timeout=5)
+        for stream in (proc.stdout, proc.stderr):
+            with __import__("contextlib").suppress(Exception):
+                if stream is not None:
+                    stream.close()
+
+
+def _decompress_stream(
+    kind: str, fh, max_output: int, label: str
+) -> Iterator[bytes]:  # noqa: ANN001
+    """按编码流式解压 ``fh``；``max_output`` 是允许的最大解压字节数（原件长度）。"""
+    if kind == "gzip":
+        gz = gzip.GzipFile(fileobj=fh)
+        try:
+            yield from _iter_bounded(gz, max_output, kind, label)
+        finally:
+            with __import__("contextlib").suppress(Exception):
+                gz.close()
+        return
+    if kind == "zstd":
+        try:
+            from compression import zstd
+        except Exception:  # noqa: BLE001
+            cli = _zstd_cli()
+            if cli is None:
+                raise StaticPrecompressError(
+                    "缺少 zstd 解压能力（compression.zstd 或 zstd CLI）"
+                ) from None
+            yield from _iter_cli_stream(
+                [cli, "-d", "-q", "-c"], fh, max_output, kind, label, "zstd 校验解压"
+            )
+        else:
+            stream = zstd.ZstdFile(fh, "rb")
+            try:
+                yield from _iter_bounded(stream, max_output, kind, label)
+            finally:
+                with __import__("contextlib").suppress(Exception):
+                    stream.close()
+        return
+    if kind == "br":
+        cli = _brotli_binary()
+        if cli is None:
+            raise StaticPrecompressError("缺少 brotli CLI，无法校验 .br 侧车文件")
+        yield from _iter_cli_stream(
+            [cli, "-d", "-c"], fh, max_output, kind, label, "brotli 校验解压"
+        )
+        return
+    raise StaticPrecompressError(f"未知预压缩编码：{kind}")
+
+
+def _validate_existing_sidecar_restricted(
+    root: Path, original_rel: str, sidecar_rel: str, kind: str
+) -> None:
+    """流式校验已有压缩副本：受限打开原件与副本，限制输出并核对长度与内容。"""
+    original_st = _probe_inside(root, original_rel)
+    if original_st is None:
+        raise StaticPrecompressError(f"读取原始文件失败：{original_rel}：文件不存在")
+    if stat.S_ISLNK(original_st.st_mode) or not stat.S_ISREG(original_st.st_mode):
+        raise StaticPrecompressError(
+            f"拒绝校验链接或非普通原件：{original_rel}"
+        )
+    original_size = int(original_st.st_size)
+    try:
+        with _open_restricted(root, original_rel) as original_fh, _open_restricted(
+            root, sidecar_rel
+        ) as sidecar_fh:
+            remaining = original_size
+            try:
+                for chunk in _decompress_stream(kind, sidecar_fh, original_size, sidecar_rel):
+                    expected = original_fh.read(len(chunk))
+                    if len(expected) != len(chunk) or expected != chunk:
+                        raise StaticPrecompressError(
+                            f"{kind} 已有同名压缩文件但内容与原文件不一致：{sidecar_rel}"
+                            f"（原文件 {original_rel}）"
+                        )
+                    remaining -= len(chunk)
+                if remaining != 0:
+                    raise StaticPrecompressError(
+                        f"{kind} 已有同名压缩文件但内容与原文件不一致：{sidecar_rel}"
+                        f"（原文件 {original_rel}）"
+                    )
+            except StaticPrecompressError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                raise StaticPrecompressError(
+                    f"{kind} 已有同名压缩文件但无法校验：{sidecar_rel}：{exc}"
+                ) from exc
+    except OSError as exc:
+        raise StaticPrecompressError(f"读取已有压缩文件失败：{sidecar_rel}：{exc}") from exc
+
+
+def _regular_files_inside(root: Path) -> list[str]:
+    """枚举根内普通文件相对路径（跳过符号链接目录与文件本身）。"""
+    found: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        kept_dirs: list[str] = []
+        for name in sorted(dirnames):
+            full = os.path.join(dirpath, name)
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                kept_dirs.append(name)
+        dirnames[:] = kept_dirs
+        for name in sorted(filenames):
+            full = os.path.join(dirpath, name)
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                continue
+            rel = os.path.relpath(full, root).replace("\\", "/")
+            found.append(rel)
+    return sorted(found)
 
 
 def precompress_directory(
@@ -226,38 +405,59 @@ def precompress_directory(
 
     # BUG-1605：Caddy 对所有文件扩展名协商编码，生成白名单不能限制已有副本的校验。
     # 从已有副本反查原件，孤立下载资产不动，也无需为校验读取没有副本的大文件。
-    originals: list[Path] = []
+    # W03/H3：已有副本与原件一律受限打开（不跟随链接），解压输出限制为原件长度。
+    root = Path(root)
+    regular = _regular_files_inside(root)
+    originals: list[str] = []
     by_suffix = {suffix: kind for kind, suffix in _ENCODER_SUFFIX.items()}
-    for path in sorted(root.rglob("*")):
-        if path.is_symlink() or not path.is_file():
-            continue
-        if is_precompressible(path):
-            originals.append(path)
-        kind = by_suffix.get(path.suffix.lower())
+    for rel in regular:
+        rel_path = Path(rel)
+        if is_precompressible(rel_path):
+            originals.append(rel)
+        kind = by_suffix.get(rel_path.suffix.lower())
         if kind is None:
             continue
-        original = path.with_suffix("")
-        if not original.is_file():
+        suffix = _ENCODER_SUFFIX[kind]
+        original_rel = rel_path.with_suffix("").as_posix()
+        if not original_rel or original_rel == rel:
             continue
-        if path.suffix != _ENCODER_SUFFIX[kind]:
+        original_st = _probe_inside(root, original_rel)
+        if original_st is None:
+            continue  # 孤立下载资产（如 release.tar.gz）：无原件，不解析
+        if stat.S_ISLNK(original_st.st_mode) or not stat.S_ISREG(original_st.st_mode):
+            raise StaticPrecompressError(f"拒绝校验链接或非普通原件：{original_rel}")
+        if rel_path.suffix != suffix:
             # 在大小写敏感的卷上，.BR 是独立资产；仅校验按 .br 查找会命中的同一文件。
-            lookup = _sidecar_path(original, kind)
-            if not lookup.is_file() or not lookup.samefile(path):
+            # 大小写不敏感卷上 app.js.br 与 app.js.BR 指向同一 inode，需要按 sidecar 自身比较。
+            sidecar_st = _probe_inside(root, rel)
+            lookup_rel = original_rel + suffix
+            lookup_st = _probe_inside(root, lookup_rel)
+            if (
+                lookup_st is None
+                or sidecar_st is None
+                or not stat.S_ISREG(lookup_st.st_mode)
+                or (lookup_st.st_dev, lookup_st.st_ino)
+                != (sidecar_st.st_dev, sidecar_st.st_ino)
+            ):
                 continue
-        try:
-            data = original.read_bytes()
-        except OSError as exc:
-            raise StaticPrecompressError(f"读取原始文件失败：{original}：{exc}") from exc
-        _validate_existing_sidecar(path, original, data, kind)
+        _validate_existing_sidecar_restricted(root, original_rel, rel, kind)
     counts = {kind: 0 for kind in selected}
-    for path in originals:
+    for rel in originals:
+        path = root / rel
         try:
-            data = path.read_bytes()
+            with _open_restricted(root, rel) as fh:
+                data = fh.read()
+        except StaticPrecompressError:
+            raise
         except OSError as exc:
             raise StaticPrecompressError(f"读取原始文件失败：{path}：{exc}") from exc
         for kind in selected:
-            sidecar = _sidecar_path(path, kind)
-            if sidecar.exists():
+            sidecar_rel = rel + _ENCODER_SUFFIX[kind]
+            sidecar = root / sidecar_rel
+            sidecar_st = _probe_inside(root, sidecar_rel)
+            if sidecar_st is not None:
+                if stat.S_ISLNK(sidecar_st.st_mode) or not stat.S_ISREG(sidecar_st.st_mode):
+                    raise StaticPrecompressError(f"拒绝写入链接或非普通压缩副本：{sidecar}")
                 continue
             compressed = _compress(kind, data)
             try:
@@ -269,7 +469,19 @@ def precompress_directory(
             if restored != data:
                 raise StaticPrecompressError(f"{kind} 预压缩内容与原文件不一致：{path}")
             try:
-                sidecar.write_bytes(compressed)
+                sidecar.parent.mkdir(parents=True, exist_ok=True)
+                out_fd = os.open(
+                    str(sidecar),
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    0o644,
+                )
+                with os.fdopen(out_fd, "wb") as handle:
+                    handle.write(compressed)
+                    handle.flush()
+                    os.fsync(handle.fileno())
             except OSError as exc:
                 raise StaticPrecompressError(f"写入压缩副本失败：{sidecar}：{exc}") from exc
             counts[kind] += 1

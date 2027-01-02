@@ -196,3 +196,192 @@ def test_get_access_urls_observed_at_without_live_probe(
     assert lan.url == "http://192.168.1.8:21001/"
     local = next(e for e in result.urls if e.audience == "localhost")
     assert "127.0.0.1:21001" in local.url
+
+
+# ---- W03/H2 Agent 快照受限复制、失败零残留与应用期复核 ------------------------
+
+
+def _h2_config(allowed: Path) -> Config:
+    from local_webpage_access.config import AgentConfig
+
+    return Config(
+        staticGateway="builtin",
+        agent=AgentConfig(allowedSourceRoots=[allowed]),
+    )
+
+
+def _h2_outside(tmp_path: Path) -> Path:
+    outside = tmp_path / "outside"
+    outside.mkdir(parents=True, exist_ok=True)
+    (outside / "secret.txt").write_text("OUTSIDE-MARKER-H2", encoding="utf-8")
+    return outside
+
+
+def _h2_plan_dirs(workspace: Workspace) -> list[Path]:
+    root = workspace.root / "run" / "agent-plans"
+    if not root.exists():
+        return []
+    return sorted(root.rglob("*"))
+
+
+def test_w03_2_h2_directory_source_escaping_symlink_rejected_no_plan_or_residue(
+    workspace: Workspace, registry, tmp_path: Path
+) -> None:
+    from local_webpage_access.agent.contracts import PlanDeploymentInput, ServerDirectorySource
+    from local_webpage_access.agent.service import AgentServiceError
+
+    allowed = tmp_path / "approved"
+    src = allowed / "site"
+    src.mkdir(parents=True)
+    (src / "index.html").write_text("ok", encoding="utf-8")
+    outside = _h2_outside(tmp_path)
+    (src / "leak.txt").symlink_to(outside / "secret.txt")
+    config = _h2_config(allowed)
+    svc = _service(workspace, registry, config=config)
+    with pytest.raises(AgentServiceError) as exc:
+        svc.plan_deployment(
+            PlanDeploymentInput(
+                source=ServerDirectorySource(type="server_directory", path=str(src)),
+                intent="create",
+            )
+        )
+    assert exc.value.code == "source_not_allowed"
+    assert registry._fetchall("SELECT plan_id FROM agent_plans") == []
+    residue = _h2_plan_dirs(workspace)
+    assert residue == [], f"失败后不应残留快照/计划目录：{residue}"
+
+
+def test_w03_2_h2_git_source_escaping_symlink_rejected_no_plan_or_residue(
+    workspace: Workspace, registry, tmp_path: Path, monkeypatch
+) -> None:
+    from contextlib import contextmanager
+
+    from local_webpage_access.agent.contracts import GitSource, PlanDeploymentInput
+    from local_webpage_access.agent.service import AgentServiceError
+    from local_webpage_access.git_source import CloneResult
+
+    allowed = tmp_path / "approved"
+    allowed.mkdir()
+    staged = tmp_path / "clone"
+    staged.mkdir()
+    (staged / "index.html").write_text("from git", encoding="utf-8")
+    outside = _h2_outside(tmp_path)
+    (staged / "leak.txt").symlink_to(outside / "secret.txt")
+
+    @contextmanager
+    def fake_clone(*_a, **_k):
+        yield CloneResult(
+            commit="a" * 40, ref="main", ref_kind="branch", directory=staged
+        )
+
+    monkeypatch.setattr("local_webpage_access.git_source.stage_git_clone", fake_clone)
+    config = _h2_config(allowed)
+    svc = _service(workspace, registry, config=config)
+    with pytest.raises(AgentServiceError) as exc:
+        svc.plan_deployment(
+            PlanDeploymentInput(
+                source=GitSource(
+                    type="git", url="https://github.com/example/repo"
+                ),
+                intent="create",
+            )
+        )
+    assert exc.value.code == "source_not_allowed"
+    assert registry._fetchall("SELECT plan_id FROM agent_plans") == []
+    assert _h2_plan_dirs(workspace) == []
+
+
+def test_w03_2_h2_normal_snapshots_have_stable_digest_and_apply_rechecks(
+    workspace: Workspace, registry, tmp_path: Path, monkeypatch
+) -> None:
+    from local_webpage_access.agent.contracts import (
+        ApplyDeploymentInput,
+        PlanDeploymentInput,
+        ServerDirectorySource,
+    )
+    from local_webpage_access.agent.operations import (
+        AgentOperationService,
+        AgentWorker,
+    )
+
+    allowed = tmp_path / "approved"
+    src = allowed / "site"
+    src.mkdir(parents=True)
+    (src / "index.html").write_text("stable site", encoding="utf-8")
+    (src / "app.js").write_text("console.log(1)", encoding="utf-8")
+    config = _h2_config(allowed)
+    svc = _service(workspace, registry, config=config)
+    plan_a = svc.plan_deployment(
+        PlanDeploymentInput(
+            source=ServerDirectorySource(type="server_directory", path=str(src)),
+            intent="create",
+        )
+    )
+    plan_b = svc.plan_deployment(
+        PlanDeploymentInput(
+            source=ServerDirectorySource(type="server_directory", path=str(src)),
+            intent="create",
+        )
+    )
+    assert plan_a.sourceDigest == plan_b.sourceDigest
+    snapshot_a = svc.plan_snapshot_path(plan_a.planId)
+    assert snapshot_a.is_dir()
+    assert (snapshot_a / "index.html").read_text(encoding="utf-8") == "stable site"
+
+    # 篡改应用期快照：计划摘要与快照内容不一致必须拒绝部署，不创建实例
+    (snapshot_a / "index.html").write_text("tampered", encoding="utf-8")
+    ops = AgentOperationService(
+        workspace, config, registry, _principal()
+    )
+    accepted = ops.apply_deployment(
+        ApplyDeploymentInput(planId=plan_a.planId, idempotencyKey="h2-tamper")
+    )
+    worker = AgentWorker(workspace, config, registry)
+    record = worker.claim_next()
+    assert record is not None
+    worker._execute(record)
+    view = ops.get_operation(accepted.operationId)
+    assert view.status.value in ("failed", "needs_input")
+    assert view.error is not None
+    assert "快照标识" in view.error.message or "不可信" in view.error.message
+    assert not workspace.app_manifest_path("site").exists()
+
+
+def test_w03_2_h2_normal_git_snapshot_digest_stable(
+    workspace: Workspace, registry, tmp_path: Path, monkeypatch
+) -> None:
+    """Git 正常来源：两次计划摘要稳定（commit:hash），快照内容一致且不含链接。"""
+    from contextlib import contextmanager
+
+    from local_webpage_access.agent.contracts import GitSource, PlanDeploymentInput
+    from local_webpage_access.git_source import CloneResult
+
+    staged = tmp_path / "clone"
+    staged.mkdir()
+    (staged / "index.html").write_text("stable git site", encoding="utf-8")
+    (staged / ".git").mkdir()
+    (staged / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+    commit = "c" * 40
+
+    @contextmanager
+    def fake_clone(*_a, **_k):
+        yield CloneResult(
+            commit=commit, ref="main", ref_kind="branch", directory=staged
+        )
+
+    monkeypatch.setattr("local_webpage_access.git_source.stage_git_clone", fake_clone)
+    config = _h2_config(tmp_path)
+    svc = _service(workspace, registry, config=config)
+    request = PlanDeploymentInput(
+        source=GitSource(type="git", url="https://github.com/example/repo"),
+        intent="create",
+    )
+    plan_a = svc.plan_deployment(request)
+    plan_b = svc.plan_deployment(request)
+    assert plan_a.sourceDigest == plan_b.sourceDigest
+    assert plan_a.sourceDigest.startswith(f"{commit}:")
+    for plan in (plan_a, plan_b):
+        snap = svc.plan_snapshot_path(plan.planId)
+        assert (snap / "index.html").read_text(encoding="utf-8") == "stable git site"
+        assert not (snap / ".git").exists()
+        assert not any(p.is_symlink() for p in snap.rglob("*"))

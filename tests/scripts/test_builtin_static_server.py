@@ -108,3 +108,68 @@ def test_builtin_static_server_main_parses_args_and_closes_on_interrupt(
     assert bound[0][0] == ("127.0.0.1", 0)
     assert bound[0][1].keywords == {"directory": str(tmp_path), "spa_fallback": True}
     assert closed == [True]
+
+
+# ---- W03/H3 受限静态读取：链接与越界不可读出根外标记 --------------------------
+
+
+def test_w03_3_h3_direct_and_head_symlink_cannot_read_outside_marker(
+    tmp_path: Path,
+) -> None:
+    site = tmp_path / "public"
+    site.mkdir()
+    (site / "index.html").write_text("safe-index", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("OUTSIDE-MARKER-H3", encoding="utf-8")
+    (site / "leak.txt").symlink_to(outside / "secret.txt")
+    with _serve_dir(site, spa_fallback=False) as base:
+        for method in ("GET", "HEAD"):
+            status, body = _request(f"{base}/leak.txt", method=method)
+            assert "OUTSIDE-MARKER-H3" not in body
+            assert status in (403, 404)
+        # 正常文件与 head 仍工作
+        assert _request(f"{base}/index.html")[0] == 200
+        head_status, head_body = _request(f"{base}/index.html", method="HEAD")
+        assert head_status == 200 and head_body == ""
+
+
+def test_w03_3_h3_directory_index_and_spa_root_index_symlink_never_escape(
+    tmp_path: Path,
+) -> None:
+    site = tmp_path / "public"
+    (site / "sub").mkdir(parents=True)
+    (site / "sub" / "ok.txt").write_text("ok-sub", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.html").write_text("OUTSIDE-MARKER-H3-INDEX", encoding="utf-8")
+    (site / "sub" / "index.html").symlink_to(outside / "secret.html")
+    with _serve_dir(site, spa_fallback=False) as base:
+        # 目录首页可为安全目录列表，但不得读取链接指向的根外内容
+        status, body = _request(f"{base}/sub/")
+        assert status in (200, 403, 404)
+        assert "OUTSIDE-MARKER-H3-INDEX" not in body
+        leak_status, leak_body = _request(f"{base}/sub/index.html")
+        assert leak_status in (403, 404)
+        assert "OUTSIDE-MARKER-H3-INDEX" not in leak_body
+    # 根 index 链接：直连与 SPA 回退均不得返回根外标记
+    site2 = tmp_path / "public2"
+    site2.mkdir()
+    (site2 / "asset.txt").write_text("asset-ok", encoding="utf-8")
+    (site2 / "index.html").symlink_to(outside / "secret.html")
+    with _serve_dir(site2, spa_fallback=True) as base:
+        for path in ("/", "/route/deep"):
+            status, body = _request(f"{base}{path}")
+            assert "OUTSIDE-MARKER-H3-INDEX" not in body
+        assert _request(f"{base}/asset.txt") == (200, "asset-ok")
+
+
+def test_w03_3_h3_normal_site_direct_dir_index_and_spa_still_served(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "index.html").write_text("spa-root", encoding="utf-8")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "index.html").write_text("sub-index", encoding="utf-8")
+    with _serve_dir(tmp_path, spa_fallback=True) as base:
+        assert _request(f"{base}/sub/") == (200, "sub-index")
+        assert _request(f"{base}/route") == (200, "spa-root")

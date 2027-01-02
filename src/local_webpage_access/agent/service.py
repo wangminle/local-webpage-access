@@ -57,6 +57,7 @@ from local_webpage_access.logging import get_logger
 from local_webpage_access.models import InstanceManifest, Runtime
 from local_webpage_access.paths import Workspace
 from local_webpage_access.registry import Registry
+from local_webpage_access.restricted_fs import RestrictedPathError
 
 log = get_logger("agent.service")
 
@@ -910,15 +911,25 @@ class AgentService:
         observed = data.get("checkedAt") or fallback_at
         return runtime, str(observed)
 
+    def _copy_snapshot_tree(self, source_root: Path, dest: Path) -> None:
+        """受限复制快照（H2）：复用 H1 的逐项无链接读取，拒绝越界链接与特殊文件。"""
+        from local_webpage_access.restricted_fs import copy_tree_restricted
+
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists() or dest.is_symlink():
+            shutil.rmtree(dest, ignore_errors=True)
+        copy_tree_restricted(
+            source_root,
+            dest,
+            ignore_names=(".git", ".hg", ".svn"),
+        )
+
     def _snapshot_source(self, source: DeploySource, dest: Path) -> tuple[str, DeploySource]:
         if isinstance(source, ArtifactSource):
             raise AgentServiceError(
                 "M1 不支持 artifact 源；请使用 server_directory 或 git",
                 code=AgentErrorCode.source_not_allowed.value,
             )
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if dest.exists():
-            shutil.rmtree(dest, ignore_errors=True)
         if isinstance(source, ServerDirectorySource):
             try:
                 real = validate_source_root(source.path, self.config.agent.allowedSourceRoots)
@@ -933,7 +944,14 @@ class AgentService:
                     f"server_directory 不是可读目录: {source.path}",
                     code=AgentErrorCode.source_not_allowed.value,
                 )
-            shutil.copytree(real, dest, ignore=_ignore_vcs, dirs_exist_ok=False)
+            try:
+                self._copy_snapshot_tree(real, dest)
+            except (OSError, RestrictedPathError) as exc:
+                shutil.rmtree(dest.parent, ignore_errors=True)
+                raise AgentServiceError(
+                    f"server_directory 快照被拒绝（含符号链接或越界/特殊文件）：{exc}",
+                    code=AgentErrorCode.source_not_allowed.value,
+                ) from exc
             return compute_source_hash(dest), source
         return self._snapshot_git(source, dest)
 
@@ -964,7 +982,14 @@ class AgentService:
                             f"git subdir 不存在: {source.subdir}",
                             code=AgentErrorCode.source_not_allowed.value,
                         )
-                shutil.copytree(tree, dest, ignore=_ignore_vcs, dirs_exist_ok=False)
+                try:
+                    self._copy_snapshot_tree(tree, dest)
+                except (OSError, RestrictedPathError) as exc:
+                    shutil.rmtree(dest.parent, ignore_errors=True)
+                    raise AgentServiceError(
+                        f"git 源快照被拒绝（含符号链接或越界/特殊文件）：{exc}",
+                        code=AgentErrorCode.source_not_allowed.value,
+                    ) from exc
                 digest = f"{cloned.commit}:{compute_source_hash(dest)}"
                 stored = GitSource(
                     type="git",

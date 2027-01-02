@@ -150,6 +150,14 @@ def _normalize_image_id(value: Any) -> str | None:
     return versions.normalize_image_id(value)
 
 
+def _repo_latest_image_id(repo: str) -> str | None:
+    """``repo:latest`` 当前实际镜像 ID（W02/H7 补偿启动前核实标签指向）。"""
+    try:
+        return versions.resolve_repo_image_id(repo)
+    except Exception:  # noqa: BLE001 — 查询失败按未核实处理（不得视为已确认）
+        return None
+
+
 def select_rollback_target(
     workspace: Workspace,
     registry: Registry,
@@ -332,6 +340,187 @@ def _sync_visibility_routes_after_rollback(
         from local_webpage_access.visibility_routes import refresh_workspace_route_manifest
 
         refresh_workspace_route_manifest(workspace, config, registry)
+
+
+_ROLLBACK_ROUTE_ISOLATION_STAGE = "rollback_compensation_isolation"
+
+
+def _set_rollback_route_isolation_marker(
+    workspace: Workspace, instance_id: str, host_port: int | None, *, present: bool
+) -> None:
+    """在统一网关锁内写入/移除回滚补偿期的转发隔离标记（保留其他待撤回项）。"""
+    from local_webpage_access.logging import now_iso
+    from local_webpage_access.static_gateway import _gateway_mutation_lock
+    from local_webpage_access.visibility_apply import _write_state, read_apply_state_strict
+
+    with _gateway_mutation_lock(workspace):
+        state = read_apply_state_strict(workspace) or {}
+        raw = state.get("pending_route_withdrawals")
+        entries = [dict(item) for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+        kept = [
+            item
+            for item in entries
+            if not (
+                item.get("stage") == _ROLLBACK_ROUTE_ISOLATION_STAGE
+                and str(item.get("instance_id") or "") == instance_id
+                and item.get("host_port") == host_port
+            )
+        ]
+        if present:
+            kept.append(
+                {
+                    "instance_id": instance_id,
+                    "host_port": int(host_port) if host_port else None,
+                    "root": None,
+                    "previous_static_enabled": False,
+                    "previous_host_port": None,
+                    "stage": _ROLLBACK_ROUTE_ISOLATION_STAGE,
+                    "marked_at": now_iso(),
+                }
+            )
+        if kept == entries and state.get("stage") != _ROLLBACK_ROUTE_ISOLATION_STAGE:
+            if not present:
+                return
+        if kept:
+            state["pending_route_withdrawals"] = kept
+            last = kept[-1]
+            state["pending_instance_id"] = last.get("instance_id")
+            state["pending_host_port"] = last.get("host_port")
+            state["pending_previous_static_enabled"] = bool(
+                last.get("previous_static_enabled", False)
+            )
+            state["pending_previous_host_port"] = last.get("previous_host_port")
+        else:
+            state.pop("pending_route_withdrawals", None)
+            for key in (
+                "pending_instance_id",
+                "pending_host_port",
+                "pending_previous_static_enabled",
+                "pending_previous_host_port",
+            ):
+                state.pop(key, None)
+        state["updated_at"] = now_iso()
+        _write_state(workspace, state)
+
+
+def _verify_rollback_route_isolation(
+    workspace: Workspace, instance_id: str, host_port: int | None
+) -> tuple[bool, str]:
+    """核实补偿期转发隔离：标记仍在且已应用路由不含该实例目标端口。"""
+    try:
+        from local_webpage_access.visibility_apply import read_apply_state_strict
+        from local_webpage_access.visibility_routes import RoutePlan
+
+        state = read_apply_state_strict(workspace) or {}
+        raw = state.get("pending_route_withdrawals")
+        entries = [dict(item) for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+        marker = any(
+            item.get("stage") == _ROLLBACK_ROUTE_ISOLATION_STAGE
+            and str(item.get("instance_id") or "") == instance_id
+            and item.get("host_port") == (int(host_port) if host_port else None)
+            for item in entries
+        )
+        if not marker:
+            return False, "缺少回滚补偿转发隔离记录"
+        applied_raw = state.get("applied_plan")
+        if isinstance(applied_raw, dict):
+            plan = RoutePlan.from_dict(applied_raw)
+            for route in plan.routes:
+                if route.scope == "management" or str(route.instance_id or "") != instance_id:
+                    continue
+                route_port = (
+                    int(route.upstream_port)
+                    if route.serve == "proxy" and route.upstream_port is not None
+                    else int(route.listen_port)
+                )
+                if host_port is None or route_port == int(host_port):
+                    return False, f"已应用路由仍指向实例 {instance_id} 端口 {route_port}"
+        return True, ""
+    except Exception as exc:  # noqa: BLE001
+        return False, str(exc)
+
+
+def _isolate_visibility_routes_for_compensation(
+    workspace: Workspace, config: Any, registry: Registry, instance_id: str, host_port: int | None
+) -> tuple[bool, str]:
+    from local_webpage_access.visibility_runtime import uses_visibility_model
+
+    if not uses_visibility_model(config):
+        return True, ""
+    try:
+        _set_rollback_route_isolation_marker(workspace, instance_id, host_port, present=True)
+        from local_webpage_access.static_gateway import StaticGateway
+
+        gateway = StaticGateway(workspace, config)
+        if gateway.detect_backend() == "caddy":
+            gateway.reapply_visibility_routes()
+        return _verify_rollback_route_isolation(workspace, instance_id, host_port)
+    except Exception as exc:  # noqa: BLE001
+        return False, str(exc)
+
+
+def _restore_visibility_routes_for_compensation(
+    workspace: Workspace, config: Any, registry: Registry, instance_id: str, host_port: int | None
+) -> tuple[bool, str]:
+    from local_webpage_access.visibility_runtime import uses_visibility_model
+
+    if not uses_visibility_model(config):
+        _sync_visibility_routes_after_rollback(workspace, config, registry, instance_id)
+        return True, ""
+    try:
+        _set_rollback_route_isolation_marker(workspace, instance_id, host_port, present=False)
+        _sync_visibility_routes_after_rollback(workspace, config, registry, instance_id)
+        return True, ""
+    except Exception as exc:  # noqa: BLE001
+        # 恢复失败时重新确保隔离保持，绝不让路由在未核实情况下指向旧端口。
+        iso_ok, iso_detail = _isolate_visibility_routes_for_compensation(
+            workspace, config, registry, instance_id, host_port
+        )
+        message = f"原版本恢复后的可见范围路由同步失败：{exc}"
+        if not iso_ok:
+            message += f"；隔离复核失败：{iso_detail}"
+        return False, message
+
+
+def _stop_compensation_container_and_verify_isolation(
+    runtime: Any,
+    workspace: Workspace,
+    config: Any,
+    registry: Registry,
+    instance_id: str,
+    host_port: int | None,
+    residual: list[str],
+) -> tuple[bool, bool]:
+    """验证失败/异常时停下补偿容器并核实路由隔离；返回 (已确认停止, 隔离核实通过)。"""
+    stop_error = ""
+    try:
+        runtime.down(instance_id)
+    except Exception as exc:  # noqa: BLE001
+        stop_error = str(exc)
+        residual.append(f"补偿容器停止失败：{exc}")
+    running_known: bool | None = None
+    checker = getattr(runtime, "is_running", None)
+    if callable(checker):
+        try:
+            value = checker(instance_id)
+            if isinstance(value, bool):
+                running_known = value
+        except Exception:  # noqa: BLE001
+            running_known = None
+    stopped = not stop_error and running_known is False
+    if not stopped:
+        residual.append("补偿容器未确认停止，保留实际容器身份与风险")
+    from local_webpage_access.visibility_runtime import uses_visibility_model
+
+    if uses_visibility_model(config):
+        iso_ok, iso_detail = _verify_rollback_route_isolation(
+            workspace, instance_id, host_port
+        )
+        if not iso_ok:
+            residual.append(f"补偿失败后转发隔离未核实：{iso_detail}")
+    else:
+        iso_ok = True
+    return stopped, iso_ok
 
 
 def _cleanup_rollback_reservations(
@@ -677,59 +866,152 @@ def rollback_instance(
                         residual.append(f"原镜像打回 latest 失败：{texc}")
                 else:
                     residual.append("缺少原镜像 ID，无法确认镜像已恢复")
-                route_synced = True
-                try:
-                    if uses_visibility_model(config):
-                        _validate_restored_compose_loopback(
-                            workspace, config, instance_id, files=current_files
-                        )
-                    runtime.up(instance_id)
-                    compensated_up = True
-                except Exception as upexc:  # noqa: BLE001
-                    residual.append(f"原版本重新拉起失败：{upexc}")
-                if compensated_up:
+                # W02/H7：补偿启动前必须核实原镜像身份、生成物与运行参数。
+                # 任一项不满足就不启动（避免把仍占用 latest 的故障目标版本再拉起来）。
+                restart_args_ok = False
+                if not files_restored:
+                    if not any("生成物" in item for item in residual):
+                        residual.append("生成物未确认恢复，拒绝补偿启动")
+                elif not current_image:
+                    residual.append("缺少原镜像 ID，拒绝补偿启动")
+                elif not image_retagged:
+                    # tag 失败或 latest 指向不符时，image_retagged 已为 False；
+                    # 绝不在标签未确认时启动（否则可能拉起仍占用 latest 的故障版本）。
+                    if not any("latest" in item or "原镜像" in item for item in residual):
+                        residual.append("原镜像未确认打回 latest，拒绝补偿启动")
+                else:
                     try:
-                        _sync_visibility_routes_after_rollback(
-                            workspace, config, registry, instance_id
-                        )
-                    except Exception as rexc:  # noqa: BLE001
-                        route_synced = False
-                        residual.append(f"原版本恢复后的可见范围路由同步失败：{rexc}")
+                        if not versions.image_exists(current_image):
+                            residual.append("原镜像不存在，拒绝补偿启动")
+                        else:
+                            latest_actual = _normalize_image_id(
+                                _repo_latest_image_id(repo)
+                            )
+                            if latest_actual != _normalize_image_id(current_image):
+                                residual.append(
+                                    "原镜像未确认打回 latest（latest 指向不一致），拒绝补偿启动"
+                                )
+                            else:
+                                if uses_visibility_model(config):
+                                    _validate_restored_compose_loopback(
+                                        workspace,
+                                        config,
+                                        instance_id,
+                                        files=current_files,
+                                    )
+                                restart_args_ok = True
+                    except Exception as pre_exc:  # noqa: BLE001
+                        residual.append(f"补偿启动前核实失败，拒绝启动：{pre_exc}")
+                # W02/R03：补偿启动前先隔离原有转发，防止未核实版本继续接收流量。
+                route_isolated, route_isolation_detail = (
+                    _isolate_visibility_routes_for_compensation(
+                        workspace, config, registry, instance_id, host_port
+                    )
+                )
+                if not route_isolated:
+                    residual.append(f"原有转发未确认隔离：{route_isolation_detail}")
+                if restart_args_ok and route_isolated:
+                    try:
+                        runtime.up(instance_id)
+                        compensated_up = True
+                    except Exception as upexc:  # noqa: BLE001
+                        residual.append(f"原版本重新拉起失败：{upexc}")
+                # 启动后核实镜像身份与健康，核实通过前绝不恢复可见范围路由/流量。
+                route_synced = False
                 restored = False
                 observed_cid = None
                 observed_image = None
+                service_recovered = False
+                image_id_matches = False
+                keep_container_identity = False
                 if compensated_up:
                     with contextlib.suppress(Exception):
                         observed_cid = runtime.container_id(instance_id)
                     with contextlib.suppress(Exception):
                         observed_image = runtime.image_id(instance_id)
-                    # 探针通过不够：目标镜像可能仍占着 latest，第二次 up 会把它
-                    # 拉起来。必须同时确认生成物已写回、原镜像已打回 latest，
-                    # 且观测到的 image ID 等于原镜像。
-                    try:
-                        compensation_verification = (
-                            hosting_mod._evaluate_container_verification(
-                                host_port, manifest, workspace, registry, instance_id
-                            )
-                        )
-                        service_recovered = (
-                            compensation_verification.get("overall_status") != "failed"
-                        )
-                    except Exception as excv:  # noqa: BLE001 — 验证异常按未恢复处理
-                        residual.append(f"原版本恢复验证异常：{excv}")
-                        service_recovered = False
                     observed_norm = _normalize_image_id(observed_image)
                     original_norm = _normalize_image_id(current_image)
                     image_id_matches = (
                         original_norm is not None and observed_norm == original_norm
                     )
-                    if not service_recovered:
-                        residual.append("原版本拉起后验证未通过（服务未确认恢复）")
-                    elif not image_retagged:
-                        if not any("镜像" in item for item in residual):
-                            residual.append("原镜像未确认打回 latest")
-                    elif not image_id_matches:
-                        residual.append("观测到的镜像与原镜像不一致，不能视为已恢复原版本")
+                    if not image_id_matches:
+                        residual.append(
+                            "观测到的镜像与原镜像不一致，不能视为已恢复原版本"
+                        )
+                        # 隔离错误版本：停止错误容器并核实停止与转发隔离。
+                        stopped_ok, _isolation_ok = (
+                            _stop_compensation_container_and_verify_isolation(
+                                runtime,
+                                workspace,
+                                config,
+                                registry,
+                                instance_id,
+                                host_port,
+                                residual,
+                            )
+                        )
+                        if not stopped_ok:
+                            keep_container_identity = True
+                    else:
+                        try:
+                            compensation_verification = (
+                                hosting_mod._evaluate_container_verification(
+                                    host_port,
+                                    manifest,
+                                    workspace,
+                                    registry,
+                                    instance_id,
+                                )
+                            )
+                            service_recovered = (
+                                compensation_verification.get("overall_status")
+                                != "failed"
+                            )
+                        except Exception as excv:  # noqa: BLE001 — 验证异常按未恢复处理
+                            residual.append(f"原版本恢复验证异常：{excv}")
+                            service_recovered = False
+                        if not service_recovered:
+                            residual.append(
+                                "原版本拉起后验证未通过（服务未确认恢复）"
+                            )
+                            # W02/R03：验证失败或异常必须停下补偿容器并核实路由隔离。
+                            stopped_ok, _isolation_ok = (
+                                _stop_compensation_container_and_verify_isolation(
+                                    runtime,
+                                    workspace,
+                                    config,
+                                    registry,
+                                    instance_id,
+                                    host_port,
+                                    residual,
+                                )
+                            )
+                            if not stopped_ok:
+                                keep_container_identity = True
+                        elif not image_retagged:
+                            if not any("镜像" in item for item in residual):
+                                residual.append("原镜像未确认打回 latest")
+                        elif (
+                            service_recovered
+                            and files_restored
+                            and image_retagged
+                            and image_id_matches
+                        ):
+                            # 只有镜像身份与健康都核实通过后才恢复路由流量。
+                            route_ok, route_detail = (
+                                _restore_visibility_routes_for_compensation(
+                                    workspace,
+                                    config,
+                                    registry,
+                                    instance_id,
+                                    host_port,
+                                )
+                            )
+                            if route_ok:
+                                route_synced = True
+                            else:
+                                residual.append(route_detail)
+                                keep_container_identity = True
                     if (
                         service_recovered
                         and files_restored
@@ -745,9 +1027,15 @@ def rollback_instance(
                         manifest.desiredState = DesiredState.RUNNING
                         restored = True
                     else:
-                        # 身份不可信：清 containerId，避免下次 start 对错误镜像
-                        # 做 compose start（BUG-300）。也不把目标镜像登记成原版本。
-                        manifest.container.containerId = None
+                        # 补偿失败：停止已核实则清 containerId 防误 start（BUG-300）；
+                        # 未确认停止或路由隔离失败时保留实际身份与风险，绝不假装已清理。
+                        if keep_container_identity:
+                            if observed_cid:
+                                manifest.container.containerId = observed_cid
+                            if observed_image:
+                                manifest.container.imageId = observed_image
+                        else:
+                            manifest.container.containerId = None
                         manifest.status = Status.FAILED
                         manifest.desiredState = DesiredState.RUNNING
                 else:

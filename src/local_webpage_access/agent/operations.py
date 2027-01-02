@@ -696,9 +696,42 @@ class AgentWorker:
                         instanceId=target,
                     )
         snapshot = self._service().plan_snapshot_path(plan.planId)
-        if not snapshot.is_dir():
+        if not snapshot.exists() and not snapshot.is_symlink():
             raise AgentServiceError(
                 "计划快照不存在（可能已被清理），请重新计划",
+                code=AgentErrorCode.needs_input.value,
+                planId=plan.planId,
+            )
+        # H2：应用阶段重复验证快照标识与结构（不得是链接、不得含链接/越界文件，
+        # 内容摘要必须与计划期记录的 sourceDigest 一致），防止快照被替换后部署。
+        from local_webpage_access.folder_source import compute_source_hash
+        from local_webpage_access.restricted_fs import (
+            RestrictedPathError,
+            verify_tree_no_links,
+        )
+
+        try:
+            verify_tree_no_links(snapshot)
+            if not snapshot.is_dir():
+                raise RestrictedPathError(
+                    f"计划快照不是目录：{snapshot}", reason="not_regular"
+                )
+            snapshot_hash = compute_source_hash(snapshot)
+        except (OSError, RestrictedPathError) as exc:
+            raise AgentServiceError(
+                f"计划快照不可信，拒绝应用：{exc}",
+                code=AgentErrorCode.needs_input.value,
+                planId=plan.planId,
+            ) from exc
+        expected_digest = str(getattr(plan, "sourceDigest", "") or "")
+        expected_hash = (
+            expected_digest.rsplit(":", 1)[-1]
+            if expected_digest.count(":") >= 1
+            else expected_digest
+        )
+        if not expected_hash or snapshot_hash != expected_hash:
+            raise AgentServiceError(
+                "计划快照标识与计划记录不一致，请重新生成部署计划",
                 code=AgentErrorCode.needs_input.value,
                 planId=plan.planId,
             )

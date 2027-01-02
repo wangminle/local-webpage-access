@@ -3413,3 +3413,349 @@ def test_w11_review_p2_revoke_noop_operation_and_workspace_hashes(env) -> None:
     )
     state = get_instance_state(reg, "demo")
     assert state is not None and state["private_scope_source"] == "manual"
+
+
+# ---- W01/H5 出口关闭：意图/清理状态/核实分离、原子续做与代次保护 --------------
+
+
+class _H5Gateway:
+    """可控失败与调用计数的网关替身。"""
+
+    def __init__(self) -> None:
+        self.apply_calls: list[str] = []
+        self.verify_calls: list[str] = []
+        self.sync_calls = 0
+        self.fail_apply_instances: set[str] = set()
+        self.fail_sync = False
+        self.open_hosts: set[str] = set()
+        self.listener_calls: list[tuple[str, int]] = []
+
+    def apply_visibility(self, plan: dict[str, Any]) -> dict[str, Any]:
+        iid = str(plan.get("instance_id") or "")
+        self.apply_calls.append(iid)
+        if iid in self.fail_apply_instances:
+            raise RuntimeError(f"injected apply failure for {iid}")
+        return {"applied": True, "operation_id": plan.get("operation_id")}
+
+    def verify_visibility(self, plan: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+        self.verify_calls.append(str(plan.get("instance_id") or ""))
+        return {"ok": True}
+
+    def rollback_visibility(self, plan: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": True, "verified": True, "rolledBack": True}
+
+    def verify_retracted_listener(self, binding: dict[str, Any]) -> bool:
+        host = str(binding.get("listen_host") or "").strip("[]")
+        port = int(binding.get("listen_port") or 0)
+        self.listener_calls.append((host, port))
+        return host not in self.open_hosts
+
+    def sync_workspace_routes(self) -> dict[str, Any]:
+        self.sync_calls += 1
+        if self.fail_sync:
+            raise RuntimeError("injected gateway sync failure")
+        return {"ok": True, "status": "verified"}
+
+
+def _h5_prepare_two_public_entries(env, gateway: _H5Gateway):
+    ws, reg, _ = env
+    config = load_config(ws)
+    on = preview_outlet_change(ws, reg, True, config=config, gateway=gateway)
+    apply_outlet_change(
+        ws, reg, True, preview_digest=on["confirmationDigest"], config=config, gateway=gateway
+    )
+    config = load_config(ws)
+    for iid, mode, host, port in (
+        ("demo", "direct", "203.0.113.10", 41000),
+        ("blog", "loopback", "127.0.0.1", 42000),
+    ):
+        p = preview_publish(
+            ws,
+            reg,
+            iid,
+            mode=mode,
+            listen_host=host,
+            listen_port=port,
+            config=config,
+            gateway=gateway,
+        )
+        apply_publish(
+            ws,
+            reg,
+            iid,
+            mode=mode,
+            listen_host=host,
+            listen_port=port,
+            preview_digest=p["confirmation_digest"],
+            confirmed=True,
+            config=config,
+            gateway=gateway,
+        )
+    config = load_config(ws)
+    off = preview_outlet_change(ws, reg, False, config=config, gateway=gateway)
+    return ws, reg, config, off
+
+
+def _h5_disable(
+    ws, reg, config, off, gateway, *, operation_id: str, digest: str | None = None,
+    confirmed: bool = True,
+):
+    return apply_outlet_change(
+        ws,
+        reg,
+        False,
+        preview_digest=digest or off["confirmationDigest"],
+        confirmed=confirmed,
+        config=config,
+        gateway=gateway,
+        operation_id=operation_id,
+    )
+
+
+def test_w01_1_h5_partial_failure_persists_cleanup_and_retry_cleans_only_remaining_once(
+    env,
+) -> None:
+    from local_webpage_access.visibility_store import get_operation
+
+    ws, reg, config, off = _h5_prepare_two_public_entries(env, _H5Gateway())
+    gateway = _H5Gateway()
+    gateway.fail_apply_instances = {"demo"}
+    first = _h5_disable(
+        ws, reg, config, off, gateway, operation_id="op-h5-partial"
+    )
+    assert first["enabled"] is False
+    assert "demo" in first["failed"]
+    assert first["possiblyPublic"] is True
+    cleanup = first["cleanup"]
+    assert [p["instance_id"] for p in cleanup["pending"]] == ["demo"]
+    assert cleanup["complete"] is False
+    assert cleanup["revoked"] == ["blog"]
+    assert "demo" not in cleanup["revoked"]
+    op = get_operation(reg, "op-h5-partial")
+    assert op is not None
+    assert op["status"] == "failed"
+    assert op["stage"] == "partial_failure"
+    assert (op.get("error") or {}).get("code") == "outlet_partial_failure"
+    # 出口关闭意图已独立持久化，清理失败不得把出口重新打开
+    assert load_config(ws).visibility.outlet.enabled is False
+    assert get_instance_state(reg, "demo")["public_mode"] is not None
+    # 未核实入口保留风险与占用（授权/保留记录仍在）
+    demo_grants = [
+        g for g in list_grants(reg, instance_id="demo") if g["scope"] == "public"
+    ]
+    assert any(g["status"] in ("pending", "active", "revoking") for g in demo_grants)
+
+    # 同一操作 ID 重试：只清理仍失败的 demo 一次，博客不重复撤回
+    gateway.fail_apply_instances.clear()
+    before = list(gateway.apply_calls)
+    retry = _h5_disable(
+        ws, reg, config, off, gateway, operation_id="op-h5-partial"
+    )
+    added = gateway.apply_calls[len(before):]
+    assert added == ["demo"], f"重试只应清理剩余入口，实际：{added}"
+    assert retry["failed"] == {}
+    assert retry["possiblyPublic"] is False
+    assert set(retry["revoked"]) == {"demo", "blog"}
+    assert retry["cleanup"]["complete"] is True
+    assert retry["cleanup"]["pending"] == []
+    op2 = get_operation(reg, "op-h5-partial")
+    assert op2 is not None and op2["status"] == "succeeded"
+    assert op2["stage"] == "verified"
+    assert get_instance_state(reg, "demo")["public_mode"] is None
+    assert get_instance_state(reg, "blog")["public_mode"] is None
+    assert load_config(ws).visibility.outlet.enabled is False
+
+    # 已完成后再重放同一 ID：幂等缓存，不再调用网关
+    before_replay = len(gateway.apply_calls)
+    replay = _h5_disable(
+        ws, reg, config, off, gateway, operation_id="op-h5-partial"
+    )
+    assert replay.get("idempotent") is True
+    assert len(gateway.apply_calls) == before_replay
+
+
+def test_w01_1_h5_concurrent_retry_same_id_cleans_remaining_only_once(env) -> None:
+    ws, reg, config, off = _h5_prepare_two_public_entries(env, _H5Gateway())
+    gateway = _H5Gateway()
+    gateway.fail_apply_instances = {"demo"}
+    first = _h5_disable(ws, reg, config, off, gateway, operation_id="op-h5-race")
+    assert "demo" in first["failed"]
+    gateway.fail_apply_instances.clear()
+    before = len(gateway.apply_calls)
+    barrier = threading.Barrier(2)
+    results: list[object] = []
+    errors: list[BaseException] = []
+
+    def _retry() -> None:
+        try:
+            barrier.wait(timeout=5)
+            results.append(
+                _h5_disable(
+                    ws, reg, config, off, gateway, operation_id="op-h5-race"
+                )
+            )
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_retry) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15)
+    assert not errors, errors
+    added = gateway.apply_calls[before:]
+    assert added == ["demo"], f"并发重试只应撤回一次剩余入口，实际：{added}"
+    assert len(results) == 2
+    assert any(r.get("idempotent") is True for r in results if isinstance(r, dict))
+    assert all(
+        r.get("failed") == {} for r in results if isinstance(r, dict)
+    )
+    assert get_instance_state(reg, "demo")["public_mode"] is None
+    assert load_config(ws).visibility.outlet.enabled is False
+
+
+def test_w01_1_h5_restart_resume_with_new_registry_and_gateway(env) -> None:
+    ws, reg, config, off = _h5_prepare_two_public_entries(env, _H5Gateway())
+    failing = _H5Gateway()
+    failing.fail_apply_instances = {"demo"}
+    first = _h5_disable(ws, reg, config, off, failing, operation_id="op-h5-restart")
+    assert "demo" in first["failed"]
+    failing.fail_apply_instances.clear()
+    applied_before = len(failing.apply_calls)
+    # 模拟进程重启：重新打开 SQLite Registry，并使用新的网关对象续做
+    reg2 = Registry(ws.db_path)
+    reg2.open()
+    fresh_gateway = _H5Gateway()
+    try:
+        resumed = _h5_disable(
+            ws, reg2, config, off, fresh_gateway, operation_id="op-h5-restart"
+        )
+        assert resumed["failed"] == {}
+        assert resumed["possiblyPublic"] is False
+        assert fresh_gateway.apply_calls == ["demo"]
+        assert len(failing.apply_calls) == applied_before  # 旧进程对象不再被调用
+        assert load_config(ws).visibility.outlet.enabled is False
+        assert get_instance_state(reg2, "demo")["public_mode"] is None
+    finally:
+        reg2.close()
+
+
+def test_w01_1_h5_different_params_same_operation_id_rejected(env) -> None:
+    from local_webpage_access.visibility_policy import VisibilityConflictError
+
+    ws, reg, config, off = _h5_prepare_two_public_entries(env, _H5Gateway())
+    gateway = _H5Gateway()
+    gateway.fail_apply_instances = {"demo"}
+    first = _h5_disable(ws, reg, config, off, gateway, operation_id="op-h5-conflict")
+    assert "demo" in first["failed"]
+    before = list(gateway.apply_calls)
+    with pytest.raises(VisibilityConflictError):
+        _h5_disable(
+            ws,
+            reg,
+            config,
+            off,
+            gateway,
+            operation_id="op-h5-conflict",
+            digest="different-preview-digest",
+        )
+    with pytest.raises(VisibilityConflictError):
+        _h5_disable(
+            ws,
+            reg,
+            config,
+            off,
+            gateway,
+            operation_id="op-h5-conflict",
+            confirmed=False,
+        )
+    assert gateway.apply_calls == before
+    assert load_config(ws).visibility.outlet.enabled is False
+
+
+def test_w01_1_h5_listener_verification_failure_keeps_pending_until_confirmed(env) -> None:
+    ws, reg, config, off = _h5_prepare_two_public_entries(env, _H5Gateway())
+    gateway = _H5Gateway()
+    gateway.open_hosts = {"127.0.0.1"}
+    first = _h5_disable(ws, reg, config, off, gateway, operation_id="op-h5-listener")
+    assert first["failed"].keys() == {"blog"}
+    assert "核实关闭" in first["failed"]["blog"]
+    assert first["possiblyPublic"] is True
+    assert any(
+        item["instance_id"] == "blog"
+        for item in first["cleanup"]["pending"] + first["cleanup"]["listeners"]
+    )
+    assert first["cleanup"]["complete"] is False
+    assert load_config(ws).visibility.outlet.enabled is False
+    assert any(
+        g["status"] in ("pending", "active", "revoking")
+        for g in list_grants(reg, instance_id="blog")
+        if g["scope"] == "public"
+    )
+
+    gateway.open_hosts.clear()
+    before_apply = list(gateway.apply_calls)
+    before_listeners = len(gateway.listener_calls)
+    retry = _h5_disable(
+        ws, reg, config, off, gateway, operation_id="op-h5-listener"
+    )
+    added = gateway.apply_calls[len(before_apply):]
+    assert added == ["blog"]  # 只重试未核实的 blog，不重复撤回 demo
+    assert retry["failed"] == {}
+    assert retry["possiblyPublic"] is False
+    assert retry["cleanup"]["complete"] is True
+    assert retry["cleanup"]["listeners"] == []
+    assert retry["cleanup"]["pending"] == []
+    assert len(gateway.listener_calls) > before_listeners  # 重新核实旧监听
+    from local_webpage_access.visibility_store import get_operation
+
+    assert get_operation(reg, "op-h5-listener")["status"] == "succeeded"
+
+
+def test_w01_1_h5_reauthorized_new_generation_untouched_by_old_task(env) -> None:
+    from local_webpage_access.visibility_store import get_operation
+
+    ws, reg, config, off = _h5_prepare_two_public_entries(env, _H5Gateway())
+    gateway = _H5Gateway()
+    gateway.fail_apply_instances = {"demo"}
+    first = _h5_disable(ws, reg, config, off, gateway, operation_id="op-h5-gen")
+    assert "demo" in first["failed"]
+    # 模拟 demo 在同一端点被重新授权为新代次：身份轮换 + 新公网授权记录
+    old_grant = reg._fetchone(
+        "SELECT * FROM visibility_grants WHERE instance_id = ? AND scope = 'public' "
+        "ORDER BY created_at DESC LIMIT 1",
+        ("demo",),
+    )
+    assert old_grant is not None
+    new_identity = "new-generation-identity-h5"
+    with reg.txn() as tx:
+        tx.execute(
+            "UPDATE visibility_identities SET identity = ?, updated_at = ? "
+            "WHERE instance_id = ?",
+            (new_identity, "2027-01-01T00:00:00Z", "demo"),
+        )
+        row = dict(old_grant)
+        row["grant_id"] = "grant-new-generation-h5"
+        row["instance_identity"] = new_identity
+        row["status"] = "active"
+        cols = ", ".join(row.keys())
+        placeholders = ", ".join("?" for _ in row)
+        tx.execute(
+            f"INSERT INTO visibility_grants ({cols}) VALUES ({placeholders})",
+            tuple(row.values()),
+        )
+    before = list(gateway.apply_calls)
+    gateway.fail_apply_instances.clear()
+    retry = _h5_disable(ws, reg, config, off, gateway, operation_id="op-h5-gen")
+    assert gateway.apply_calls == before, "旧任务不得触碰重新授权的新代次入口"
+    assert "demo" in retry.get("superseded", [])
+    assert retry["failed"] == {}
+    # 新身份与新授权记录保持原样，出口保持关闭
+    assert get_instance_state(reg, "demo")["identity"] == new_identity
+    new_grant = reg._fetchone(
+        "SELECT status FROM visibility_grants WHERE grant_id = ?",
+        ("grant-new-generation-h5",),
+    )
+    assert new_grant is not None and new_grant["status"] == "active"
+    assert load_config(ws).visibility.outlet.enabled is False
+    assert get_operation(reg, "op-h5-gen")["status"] == "succeeded"

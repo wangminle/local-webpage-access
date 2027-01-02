@@ -508,7 +508,9 @@ def test_worker_deploy_git_source_writes_back_git_identity(
 
     def fake_snapshot_git(svc, source, dest):
         _shutil.copytree(src, dest)
-        return f"{commit}:{'ab' * 16}", GitSource(
+        from local_webpage_access.folder_source import compute_source_hash
+
+        return f"{commit}:{compute_source_hash(dest)}", GitSource(
             type="git",
             url=source.url,
             ref="v1",

@@ -723,7 +723,13 @@ def migrate_config_defaults(ws: Workspace, config: Config) -> tuple[list[str], b
             raw = config_path.read_text(encoding="utf-8")
             plan = _plan_config_migration(raw, defaults)
             missing = plan.missing
-            if not plan.missing and not plan.legacy_nginx:
+            # M24：顶层缺键、嵌套缺子键与实际改写（nginx 旧值迁移）共用同一变更判定；
+            # 仅缺嵌套配置时也必须写回，不能让空 missing 走无变更返回。
+            if (
+                not plan.missing
+                and not plan.nested_done
+                and not plan.legacy_nginx
+            ):
                 return [], False
             problem = _verify_migrated_config(
                 plan.updated,
@@ -735,7 +741,7 @@ def migrate_config_defaults(ws: Workspace, config: Config) -> tuple[list[str], b
                 return skipped(problem)
             backup = config_path.with_suffix(".yml.bak")
             try:
-                backup.write_text(raw, encoding="utf-8")
+                atomic_write_text(backup, raw, mode=0o600)
             except OSError as exc:
                 return skipped(f"备份失败（{exc}）")
             atomic_write_text(config_path, plan.updated)

@@ -865,7 +865,9 @@ def test_bug1063_start_builtin_passes_spa_fallback_flag(
     assert "--spa-fallback" in captured[-1]
 
     gw._start_builtin("plain1", 28102, root)
-    assert "http.server" in captured[-1]
+    # H3：统一受限读取内置服务，不再回退标准库 http.server
+    assert "local_webpage_access.builtin_static_server" in captured[-1]
+    assert "http.server" not in captured[-1]
     assert "--spa-fallback" not in captured[-1]
 
 

@@ -387,30 +387,50 @@ def _take_snapshot(
     return snap
 
 
+_GATEWAY_CONFIG_FIELDS = ("staticGateway", "gatewayTls", "gatewayTlsSuspended")
+
+
 def _backup_yml(workspace: Workspace, yml_text: str | None) -> Path | None:
     if yml_text is None:
         return None
+    from local_webpage_access.atomic_io import atomic_write_text
+
     backup = workspace.config_path.with_suffix(".yml.bak")
-    backup.write_text(yml_text, encoding="utf-8")
+    # 备份可能含构建代理凭据：与正文一致私有原子写，首次与已有宽权限都收紧。
+    atomic_write_text(backup, yml_text, mode=0o600)
     return backup
 
 
-def _write_config_backend(workspace: Workspace, config: Config, backend: str) -> Config:
-    config.staticGateway = backend
+def _apply_gateway_fields(target: Config, backend: str) -> None:
+    target.staticGateway = backend
     if backend == "builtin":
-        if getattr(config, "gatewayTls", "off") == "internal":
+        if getattr(target, "gatewayTls", "off") == "internal":
             # builtin 后端不支持内部 HTTPS；暂停并记录原值，切回 caddy 时恢复。
-            config.gatewayTls = "off"
-            config.gatewayTlsSuspended = "internal"
+            target.gatewayTls = "off"
+            target.gatewayTlsSuspended = "internal"
     else:
         if (
-            getattr(config, "gatewayTls", "off") == "off"
-            and getattr(config, "gatewayTlsSuspended", None) == "internal"
+            getattr(target, "gatewayTls", "off") == "off"
+            and getattr(target, "gatewayTlsSuspended", None) == "internal"
         ):
-            config.gatewayTls = "internal"
-        config.gatewayTlsSuspended = None
-    config.save(workspace.config_path)
-    return load_config(workspace)
+            target.gatewayTls = "internal"
+        target.gatewayTlsSuspended = None
+
+
+def _write_config_backend(workspace: Workspace, config: Config, backend: str) -> Config:
+    """保存网关后端字段：锁内重读磁盘最新配置，只改网关字段，保留并发更新。"""
+    from local_webpage_access.atomic_io import atomic_write_text
+    from local_webpage_access.config_edit import config_save_lock
+
+    path = workspace.config_path
+    with config_save_lock(path):
+        if path.is_file():
+            latest = Config.from_file(path)
+        else:
+            latest = config.model_copy(deep=True)
+        _apply_gateway_fields(latest, backend)
+        atomic_write_text(path, latest.to_yaml())
+        return latest
 
 
 def _sync_manifests_gateway(
@@ -580,7 +600,55 @@ def _restore_snapshot(
     workspace: Workspace, registry: Registry, snap: GatewaySwitchSnapshot
 ) -> None:
     if snap.yml_text is not None:
-        workspace.config_path.write_text(snap.yml_text, encoding="utf-8")
+        import yaml
+
+        from local_webpage_access.atomic_io import atomic_write_text
+        from local_webpage_access.config_edit import config_save_lock
+
+        path = workspace.config_path
+        with config_save_lock(path):
+            current_text: str | None = None
+            if path.is_file():
+                try:
+                    current_text = path.read_text(encoding="utf-8")
+                except OSError:
+                    current_text = None
+            target_text: str | None = None
+            if current_text is None or current_text == snap.yml_text:
+                if current_text != snap.yml_text:
+                    target_text = snap.yml_text
+            else:
+                # W05/R09：按字段比对回滚，保留快照之后并发写入的其他配置字段。
+                try:
+                    current_data = yaml.safe_load(current_text) or {}
+                    snap_data = yaml.safe_load(snap.yml_text) or {}
+                except yaml.YAMLError:
+                    current_data = None
+                    snap_data = None
+                if isinstance(current_data, dict) and isinstance(snap_data, dict):
+                    non_gateway_keys = (
+                        set(current_data) | set(snap_data)
+                    ) - set(_GATEWAY_CONFIG_FIELDS)
+                    if all(
+                        current_data.get(key) == snap_data.get(key)
+                        for key in non_gateway_keys
+                    ):
+                        target_text = snap.yml_text
+                    else:
+                        merged = dict(current_data)
+                        for field in _GATEWAY_CONFIG_FIELDS:
+                            if field in snap_data:
+                                merged[field] = snap_data[field]
+                            else:
+                                merged.pop(field, None)
+                        try:
+                            target_text = Config.from_dict(merged).to_yaml()
+                        except Exception:  # noqa: BLE001 — 合并结果无法校验则不覆盖并中止回滚
+                            raise
+                else:
+                    target_text = snap.yml_text
+            if target_text is not None and target_text != current_text:
+                atomic_write_text(path, target_text)
     gw_path = workspace.run / "gateway.json"
     if snap.gateway_json_text is not None:
         gw_path.parent.mkdir(parents=True, exist_ok=True)

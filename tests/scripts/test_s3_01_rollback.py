@@ -132,8 +132,19 @@ def rt(monkeypatch):
     tags: list[tuple[str, str]] = []
     runtime.container_id.return_value = "old-container"
     runtime.image_id.return_value = "img-old"
-    runtime.down.side_effect = lambda *a, **k: order.append("down")
-    runtime.up.side_effect = lambda *a, **k: order.append("up")
+    running = {"state": True}
+
+    def _down(*a, **k):
+        order.append("down")
+        running["state"] = False
+
+    def _up(*a, **k):
+        order.append("up")
+        running["state"] = True
+
+    runtime.down.side_effect = _down
+    runtime.up.side_effect = _up
+    runtime.is_running.side_effect = lambda *a, **k: running["state"]
     monkeypatch.setattr(rollback, "DockerRuntime", MagicMock(return_value=runtime))
     monkeypatch.setattr(
         rebuild_txn, "tag_image", lambda src, dst: tags.append((src, dst))
@@ -142,6 +153,15 @@ def rt(monkeypatch):
         path_alias, "maybe_verify_alias_after_start", lambda *a, **k: True
     )
     monkeypatch.setattr("local_webpage_access.versions.image_exists", lambda ref: True)
+
+    def _resolve_latest(repo):
+        suffix = f"{repo}:latest"
+        for src, dst in reversed(tags):
+            if dst == suffix:
+                return str(src).removeprefix("sha256:")
+        return None
+
+    monkeypatch.setattr(versions, "resolve_repo_image_id", _resolve_latest)
     monkeypatch.setattr(
         hosting, "stop_or_abort", lambda *a, **k: order.append("stop")
     )
@@ -244,6 +264,7 @@ def test_rollback_compensation_verification_failure_reports_unrecovered(
 ) -> None:
     """BUG-812：补偿 up 成功不代表服务存活——原版本验证不过时不得登记 running。"""
     runtime, order, tags = rt
+    runtime.image_id.return_value = "img-current"
     outcomes = [_verify("failed"), _verify("failed")]
 
     def _verify_seq(*a, **k):
@@ -255,8 +276,8 @@ def test_rollback_compensation_verification_failure_reports_unrecovered(
 
     assert "未能恢复原版本" in str(excinfo.value)
     assert "验证未通过" in str(excinfo.value)
-    assert order == ["stop", "up", "down", "up"]
-    # 未确认恢复：不得谎报 running，身份不可信须清 containerId（BUG-300 语义）
+    assert order == ["stop", "up", "down", "up", "down"]
+    # 未确认恢复：补偿健康验证失败后停下容器并核实路由隔离；确认停止后清 containerId
     saved = InstanceManifest.load(workspace.app_manifest_path("demo"))
     assert saved.status == Status.FAILED
     assert saved.container is not None and saved.container.containerId is None
@@ -3813,3 +3834,127 @@ def test_rollback_mechanism_restores_old_content(stack: dict) -> None:
     body = _http_body(stack["port"])
     assert b"version-one" in body
     assert b"version-two" not in body
+
+
+# ---- W02/H7 补偿启动前核实镜像身份、生成物与路由时序 -------------------------
+
+
+def _h7_instrument(monkeypatch, order, outcomes):
+    """把 verify 与 route 同步追加到共享顺序表，便于断言调用时序。"""
+
+    def _verify_recorded(*a, **k):
+        order.append("verify")
+        return outcomes.pop(0)
+
+    def _route_recorded(*a, **k):
+        order.append("route")
+
+    monkeypatch.setattr(hosting, "_evaluate_container_verification", _verify_recorded)
+    monkeypatch.setattr(rollback, "_sync_visibility_routes_after_rollback", _route_recorded)
+
+
+def test_h7_compensation_tag_restore_failure_does_not_start(
+    workspace, registry, config, deployed, rt, monkeypatch
+) -> None:
+    runtime, order, tags = rt
+    runtime.image_id.return_value = "img-current"
+    _h7_instrument(monkeypatch, order, [_verify("failed")])
+    calls = {"n": 0}
+
+    def _tag_restore_fails(src, dst):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            tags.append((src, dst))
+            return
+        raise DockerError("补偿打标签失败", instance_id="demo", action="tag")
+
+    monkeypatch.setattr(rebuild_txn, "tag_image", _tag_restore_fails)
+    with pytest.raises(HostingError) as excinfo:
+        rollback.rollback_instance(workspace, config, registry, "demo")
+    assert "原镜像打回 latest 失败" in str(excinfo.value)
+    # 目标 up 之后标签恢复失败：补偿仅 down，不得再次 up，也不得同步补偿路由
+    assert order == ["stop", "up", "route", "verify", "down"]
+    assert tags == [("lwa-demo-app:b1", "lwa-demo-app:latest")]
+    saved = InstanceManifest.load(workspace.app_manifest_path("demo"))
+    assert saved.status == Status.FAILED
+    assert saved.container is not None and saved.container.containerId is None
+    events = registry._fetchall(
+        "SELECT event_type FROM events WHERE instance_id = ? ORDER BY id", ("demo",)
+    )
+    assert any(row["event_type"] == "rollback_failed" for row in events)
+
+
+def test_h7_compensation_missing_image_does_not_start(
+    workspace, registry, config, deployed, rt, monkeypatch
+) -> None:
+    runtime, order, tags = rt
+    runtime.image_id.return_value = "img-current"
+    _h7_instrument(monkeypatch, order, [_verify("failed")])
+    # 目标镜像仍存在以通过选目标；补偿阶段原镜像查询为缺失
+    monkeypatch.setattr(
+        versions, "image_exists", lambda ref: ref == "lwa-demo-app:b1"
+    )
+    with pytest.raises(HostingError) as excinfo:
+        rollback.rollback_instance(workspace, config, registry, "demo")
+    assert "原镜像不存在" in str(excinfo.value)
+    assert order == ["stop", "up", "route", "verify", "down"]
+    assert len(tags) == 2  # 目标打回 + 补偿打回尝试；标签指向不符/缺失阻断启动
+    saved = InstanceManifest.load(workspace.app_manifest_path("demo"))
+    assert saved.status == Status.FAILED
+    assert saved.container is not None and saved.container.containerId is None
+
+
+def test_h7_compensation_observed_wrong_image_isolates_without_routes(
+    workspace, registry, config, deployed, rt, monkeypatch
+) -> None:
+    runtime, order, tags = rt
+    # 目标启动/健康通过前失败；补偿启动后观测到的实际容器镜像与原件不符
+    runtime.image_id.return_value = "img-wrong"
+    _h7_instrument(monkeypatch, order, [_verify("failed")])
+    with pytest.raises(HostingError) as excinfo:
+        rollback.rollback_instance(workspace, config, registry, "demo")
+    assert "观测到的镜像与原镜像不一致" in str(excinfo.value)
+    # 目标 stop/up/route/verify → 补偿 down/up → 镜像不符再次 down 隔离；无补偿路由
+    assert order == ["stop", "up", "route", "verify", "down", "up", "down"]
+    assert order.count("route") == 1
+    assert order.count("verify") == 1
+    saved = InstanceManifest.load(workspace.app_manifest_path("demo"))
+    assert saved.status == Status.FAILED
+    assert saved.container is not None and saved.container.containerId is None
+
+
+def test_h7_compensation_health_failure_keeps_routes_unavailable(
+    workspace, registry, config, deployed, rt, monkeypatch
+) -> None:
+    runtime, order, tags = rt
+    runtime.image_id.return_value = "img-current"
+    _h7_instrument(monkeypatch, order, [_verify("failed"), _verify("failed")])
+    with pytest.raises(HostingError) as excinfo:
+        rollback.rollback_instance(workspace, config, registry, "demo")
+    assert "验证未通过" in str(excinfo.value)
+    # 健康复验未通过：补偿启动之后不得恢复路由；验证失败后再次停下并核实隔离
+    assert order == ["stop", "up", "route", "verify", "down", "up", "verify", "down"]
+    assert order.count("route") == 1
+    saved = InstanceManifest.load(workspace.app_manifest_path("demo"))
+    assert saved.status == Status.FAILED
+    assert saved.container is not None and saved.container.containerId is None
+    assert tags[-1] == ("img-current", "lwa-demo-app:latest")
+
+
+def test_h7_compensation_success_verifies_image_before_routes(
+    workspace, registry, config, deployed, rt, monkeypatch
+) -> None:
+    runtime, order, tags = rt
+    runtime.image_id.return_value = "img-current"
+    _h7_instrument(monkeypatch, order, [_verify("failed"), _verify("passed")])
+    with pytest.raises(HostingError, match="已恢复原版本"):
+        rollback.rollback_instance(workspace, config, registry, "demo")
+    # 补偿 up 之后先 verify 健康/镜像，通过后才同步路由
+    assert order == ["stop", "up", "route", "verify", "down", "up", "verify", "route"]
+    assert tags == [
+        ("lwa-demo-app:b1", "lwa-demo-app:latest"),
+        ("img-current", "lwa-demo-app:latest"),
+    ]
+    saved = InstanceManifest.load(workspace.app_manifest_path("demo"))
+    assert saved.status == Status.RUNNING
+    assert saved.container is not None and saved.container.containerId == "old-container"

@@ -260,7 +260,7 @@ def test_sync_dir_copy_failure_preserves_previous_public_tree(tmp_path: Path, mo
     (src / "new.txt").write_text("new", encoding="utf-8")
     (dst / "old.txt").write_text("old", encoding="utf-8")
     monkeypatch.setattr(
-        "local_webpage_access.hosting.shutil.copy2",
+        "local_webpage_access.restricted_fs.copy_regular_file_fd",
         lambda *args, **kwargs: (_ for _ in ()).throw(OSError("disk full")),
     )
     with pytest.raises(OSError, match="disk full"):
@@ -4216,10 +4216,12 @@ def test_migrate_writes_inside_save_lock_with_atomic_replace(
         yield
         events.append("lock-exit")
 
-    def _atomic(path, text):
+    def _atomic(path, text, *, mode=None):
+        if path != workspace.config_path:
+            return real_atomic(path, text, mode=mode)
         assert events == ["lock-enter"], "写盘必须发生在锁内"
         events.append("atomic-write")
-        real_atomic(path, text)
+        real_atomic(path, text, mode=mode)
 
     monkeypatch.setattr(upd, "config_save_lock", _lock)
     monkeypatch.setattr(upd, "atomic_write_text", _atomic)
@@ -5207,3 +5209,136 @@ def test_static_success_replaces_failed_operation_and_observes_folder(workspace,
         assert instance_status(workspace, config, registry, "demo").to_dict()["sourceDirAvailable"]
     finally:
         stop_instance(workspace, config, registry, "demo")
+
+
+# ---- W03/H1 受限发布复制：链接/越界不落盘，旧站保留 ---------------------------
+
+
+def _h1_outside_marker(tmp_path: Path) -> Path:
+    outside = tmp_path / "outside"
+    outside.mkdir(parents=True, exist_ok=True)
+    (outside / "secret.txt").write_text("OUTSIDE-MARKER-H1", encoding="utf-8")
+    return outside
+
+
+def _h1_old_dst(tmp_path: Path) -> Path:
+    dst = tmp_path / "public"
+    dst.mkdir(parents=True, exist_ok=True)
+    (dst / "old.txt").write_text("old-site-ok", encoding="utf-8")
+    return dst
+
+
+@pytest.mark.parametrize(
+    "case", ["file_link", "dir_link", "broken_link", "link_loop", "nested_dir_link"]
+)
+def test_w03_1_h1_sync_dir_rejects_links_and_preserves_old_site(
+    tmp_path: Path, case: str
+) -> None:
+    from local_webpage_access.restricted_fs import RestrictedPathError
+
+    outside = _h1_outside_marker(tmp_path)
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "index.html").write_text("new-ok", encoding="utf-8")
+    if case == "file_link":
+        (src / "leak.txt").symlink_to(outside / "secret.txt")
+    elif case == "dir_link":
+        (src / "leakdir").symlink_to(outside, target_is_directory=True)
+    elif case == "broken_link":
+        (src / "broken.txt").symlink_to(outside / "missing-target.txt")
+    elif case == "link_loop":
+        (src / "loop-a").symlink_to(src / "loop-b")
+        (src / "loop-b").symlink_to(src / "loop-a")
+    elif case == "nested_dir_link":
+        sub = src / "sub"
+        sub.mkdir()
+        (sub / "ok.txt").write_text("ok", encoding="utf-8")
+        (sub / "leak.txt").symlink_to(outside / "secret.txt")
+    dst = _h1_old_dst(tmp_path)
+    with pytest.raises(RestrictedPathError):
+        sync_dir(src, dst)
+    assert (dst / "old.txt").read_text(encoding="utf-8") == "old-site-ok"
+    assert not (dst / "index.html").exists()
+    all_text = "".join(
+        p.read_text(encoding="utf-8", errors="ignore")
+        for p in dst.rglob("*")
+        if p.is_file() and not p.is_symlink()
+    )
+    assert "OUTSIDE-MARKER-H1" not in all_text
+    # 暂存目录失败后清理，不残留兄弟临时目录
+    leftovers = [p for p in dst.parent.iterdir() if p.name.startswith(".public.new-")]
+    assert leftovers == []
+
+
+def test_w03_1_h1_sync_dir_rejects_link_swapped_after_check(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from local_webpage_access import restricted_fs
+
+    outside = _h1_outside_marker(tmp_path)
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.txt").write_text("a-ok", encoding="utf-8")
+    (src / "b.txt").write_text("b-ok", encoding="utf-8")
+    dst = _h1_old_dst(tmp_path)
+    real_copy = restricted_fs.copy_regular_file_fd
+    swapped = {"done": False}
+
+    def _race_copy(src_fd, target, **kwargs):
+        real_copy(src_fd, target, **kwargs)
+        if not swapped["done"] and Path(target).name == "a.txt":
+            swapped["done"] = True
+            (src / "b.txt").unlink()
+            (src / "b.txt").symlink_to(outside / "secret.txt")
+
+    monkeypatch.setattr(restricted_fs, "copy_regular_file_fd", _race_copy)
+    with pytest.raises(restricted_fs.RestrictedPathError):
+        sync_dir(src, dst)
+    assert swapped["done"] is True
+    assert (dst / "old.txt").read_text(encoding="utf-8") == "old-site-ok"
+    assert not (dst / "a.txt").exists() and not (dst / "b.txt").exists()
+    leftovers = [p for p in dst.parent.iterdir() if p.name.startswith(".public.new-")]
+    assert leftovers == []
+
+
+def test_w03_1_h1_sync_dir_publishes_normal_tree(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "index.html").write_text("new-ok", encoding="utf-8")
+    (src / "assets").mkdir()
+    (src / "assets" / "app.js").write_text("console.log(1)", encoding="utf-8")
+    dst = _h1_old_dst(tmp_path)
+    sync_dir(src, dst)
+    assert (dst / "index.html").read_text(encoding="utf-8") == "new-ok"
+    assert (dst / "assets" / "app.js").read_text(encoding="utf-8") == "console.log(1)"
+    assert not (dst / "old.txt").exists()
+
+
+def test_w03_1_h1_copy_item_and_promote_reject_links_and_preserve_target(
+    tmp_path: Path,
+) -> None:
+    from local_webpage_access import hosting
+    from local_webpage_access.restricted_fs import RestrictedPathError
+
+    outside = _h1_outside_marker(tmp_path)
+    public = tmp_path / "public"
+    public.mkdir()
+    (public / "old.txt").write_text("old-site-ok", encoding="utf-8")
+    # 单文件链接复制：拒绝且旧目标保留
+    link_file = tmp_path / "linked.html"
+    link_file.symlink_to(outside / "secret.txt")
+    target_old = public / "index.html"
+    target_old.write_text("old-index", encoding="utf-8")
+    with pytest.raises(RestrictedPathError):
+        hosting._copy_item(link_file, target_old)
+    assert target_old.read_text(encoding="utf-8") == "old-index"
+    # promote 子目录含链接：拒绝且 public 旧内容保持
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    (nested / "ok.txt").write_text("new-nested", encoding="utf-8")
+    (nested / "leak.txt").symlink_to(outside / "secret.txt")
+    with pytest.raises(RestrictedPathError):
+        hosting._promote_to_root(nested, public)
+    assert (public / "old.txt").read_text(encoding="utf-8") == "old-site-ok"
+    assert not (public / "ok.txt").exists()
+    assert not (public / "leak.txt").exists()

@@ -91,6 +91,7 @@ _DOCKER_SOCKET_PATHS = (
     "/var/run/docker.sock",
     "/run/docker.sock",
     "/var/run/docker",
+    "/run/docker",
 )
 
 # 宿主敏感目录：禁止作为 bind mount 源
@@ -108,6 +109,8 @@ _HOST_SENSITIVE_DIRS = (
     "/opt",
     "/srv",
     "/var/lib/docker",
+    "/run",
+    "/var/run",
 )
 _WINDOWS_HOST_SENSITIVE_DIRS = (
     "c:/",
@@ -241,7 +244,7 @@ def _audit_service(
             )
         )
 
-    # volumes
+    # volumes：短格式/长格式/dict 形式统一解析为同一挂载模型后审计。
     volumes = svc.get("volumes") or []
     if isinstance(volumes, list):
         for vol in volumes:
@@ -249,17 +252,252 @@ def _audit_service(
     elif isinstance(volumes, dict):
         for target, vol_spec in volumes.items():
             _audit_volume(name, vol_spec, allowed_host_mounts, out, target=target)
-
-    # user
-    user = str(svc.get("user", "")).strip().lower()
-    if user in ("root", "0"):
+    elif volumes:
         out.append(
             SecurityFinding(
                 LEVEL_WARN,
-                "root_user",
-                f"服务 {name} 以 root 运行，建议使用非 root 用户",
+                "mount_unparsed",
+                f"服务 {name} 的 volumes 段无法解析，无法核实挂载边界",
+                detail=str(volumes)[:200],
             )
         )
+
+    # 宿主命名空间：pid / ipc / uts / userns / cgroup
+    for field_name in ("pid", "ipc", "uts", "userns_mode", "cgroup"):
+        value = str(svc.get(field_name, "") or "").strip().lower()
+        if value == "host" or (field_name == "userns_mode" and value == "host"):
+            out.append(
+                SecurityFinding(
+                    LEVEL_WARN,
+                    "host_namespace",
+                    f"服务 {name} 使用宿主 {field_name} 命名空间（{field_name}: host）",
+                )
+            )
+
+    # 继承卷：无法静态核实来源容器的挂载边界
+    volumes_from = svc.get("volumes_from") or []
+    if isinstance(volumes_from, str):
+        volumes_from = [volumes_from]
+    if isinstance(volumes_from, list) and volumes_from:
+        out.append(
+            SecurityFinding(
+                LEVEL_WARN,
+                "volumes_from",
+                f"服务 {name} 通过 volumes_from 继承其他容器的卷，无法静态核实挂载边界",
+                detail=", ".join(str(item) for item in volumes_from)[:200],
+            )
+        )
+
+    # 设备直通：宿主设备文件可直接访问内核/磁盘
+    devices = svc.get("devices") or []
+    if isinstance(devices, list) and devices:
+        for device in devices:
+            out.append(
+                SecurityFinding(
+                    LEVEL_CRITICAL,
+                    "host_device",
+                    f"服务 {name} 直通宿主设备：{device}",
+                )
+            )
+
+    # user / user 组：解析 root 与危险用户组
+    raw_user = svc.get("user")
+    user = str(raw_user if raw_user is not None else "").strip().lower()
+    if user:
+        user_part = user.split(":", 1)[0].strip()
+        group_part = user.split(":", 1)[1].strip() if ":" in user else ""
+        if user_part in ("root", "0", "0.0"):
+            out.append(
+                SecurityFinding(
+                    LEVEL_WARN,
+                    "root_user",
+                    f"服务 {name} 以 root 运行，建议使用非 root 用户",
+                )
+            )
+        if group_part in ("root", "0"):
+            out.append(
+                SecurityFinding(
+                    LEVEL_WARN,
+                    "privileged_group",
+                    f"服务 {name} 以 root 用户组运行：{raw_user}",
+                )
+            )
+    group_add = svc.get("group_add") or []
+    if isinstance(group_add, str):
+        group_add = [group_add]
+    if isinstance(group_add, list):
+        for group in group_add:
+            text = str(group).strip().lower()
+            if text in ("0", "root", "sudo", "wheel", "docker", "admin"):
+                out.append(
+                    SecurityFinding(
+                        LEVEL_WARN,
+                        "privileged_group",
+                        f"服务 {name} 加入特权用户组：{group}",
+                    )
+                )
+
+
+@dataclass(frozen=True)
+class _MountSpec:
+    """统一挂载模型：短格式、长格式与 dict 形式先解析到同一结构再审计。"""
+
+    type: str  # bind / volume / tmpfs / npipe
+    source: str | None
+    target: str | None
+    raw: str
+
+
+def _windows_norm(path: str) -> str:
+    norm = path.replace("\\", "/")
+    drive = norm[0].lower()
+    rest = norm[2:] or "/"
+    tail = posixpath.normpath("/" + rest.lstrip("/"))
+    return f"{drive}:{tail}".lower()
+
+
+def _normalize_bind_source(src: str) -> tuple[str, str, bool]:
+    """归一化 bind source；返回 (归一化路径, 类别 posix/windows/relative, 是否不可展开)。"""
+    norm = src.replace("\\", "/")
+    if _is_windows_abs_path(norm):
+        return _windows_norm(src), "windows", False
+    if norm.startswith("/"):
+        cleaned = "/" + posixpath.normpath(norm).lstrip("/")
+        if cleaned != "/":
+            cleaned = cleaned.rstrip("/") or "/"
+        return cleaned, "posix", False
+    unexpandable = norm.startswith("~") or norm.startswith("$") or ("$" in norm or "~" in norm)
+    rel = posixpath.normpath(norm) if norm else norm
+    return rel, "relative", unexpandable
+
+
+def _relative_escape_candidate(rel: str) -> str | None:
+    """把相对路径穿越近似解析为宿主绝对路径（与历史 BUG-304 口径一致）。"""
+    if rel == ".." or rel.startswith("../"):
+        tail = rel
+        while tail.startswith("../"):
+            tail = tail[3:]
+        if tail in ("", ".", ".."):
+            return "/"
+        return "/" + tail
+    return None
+
+
+def _is_docker_socket_path(path: str) -> bool:
+    norm = path.replace("\\", "/").lower().rstrip("/")
+    base = posixpath.basename(norm)
+    if base in ("docker.sock", "docker_engine"):
+        return True
+    if "pipe/docker" in norm:
+        return True
+    for sock in _DOCKER_SOCKET_PATHS:
+        if norm == sock or norm.startswith(sock + "/"):
+            return True
+    return False
+
+
+def _parse_mount(vol: Any, *, target: str | None = None) -> tuple[_MountSpec | None, str | None]:
+    """解析单个 volume 条目为统一挂载模型；无法解析返回诊断原因。"""
+    if isinstance(vol, str):
+        raw = vol
+        if target is not None:
+            source = vol
+            target_val: str | None = target
+        else:
+            text = vol
+            if _is_windows_abs_path(text.replace("\\", "/")):
+                sep = text.find(":", 2)
+                if sep <= 0:
+                    return None, f"短格式挂载缺少目标：{raw!r}"
+                source = text[:sep]
+                rest = text[sep + 1 :]
+                target_val = rest.split(":", 1)[0] if rest else None
+            else:
+                parts = text.split(":", 2)
+                if len(parts) == 1:
+                    # 仅目标路径：匿名卷，不涉及宿主路径
+                    return _MountSpec("volume", None, parts[0], raw), None
+                source = parts[0]
+                target_val = parts[1]
+        if not source:
+            return None, f"挂载 source 为空：{raw!r}"
+        if (
+            _is_windows_abs_path(source.replace("\\", "/"))
+            or source.startswith("/")
+            or source.startswith(".")
+            or source.startswith("~")
+            or source.startswith("$")
+            or "/" in source
+            or "\\" in source
+        ):
+            return _MountSpec("bind", source, target_val, raw), None
+        return _MountSpec("volume", source, target_val, raw), None
+    if isinstance(vol, dict):
+        raw = repr(vol)
+        vtype = str(vol.get("type", "") or "").strip().lower()
+        source_val = vol.get("source")
+        target_val = vol.get("target", target)
+        target_str = str(target_val) if target_val is not None else None
+        if vtype == "bind":
+            if not isinstance(source_val, str) or not source_val:
+                return None, f"bind 挂载缺少 source：{raw}"
+            return _MountSpec("bind", source_val, target_str, raw), None
+        if vtype == "volume":
+            if source_val is None:
+                return _MountSpec("volume", None, target_str, raw), None
+            if not isinstance(source_val, str):
+                return None, f"volume 挂载 source 类型无效：{raw}"
+            if "/" in source_val or "\\" in source_val or source_val.startswith("."):
+                return None, f"volume 挂载 source 不是命名卷名：{raw}"
+            return _MountSpec("volume", source_val, target_str, raw), None
+        if vtype == "tmpfs":
+            return _MountSpec("tmpfs", None, target_str, raw), None
+        if vtype == "npipe":
+            return _MountSpec("npipe", str(source_val or ""), target_str, raw), None
+        return None, f"不支持的挂载类型 type={vtype or '<缺失>'}：{raw}"
+    return None, f"挂载条目类型不支持：{type(vol).__name__}"
+
+
+def _sensitive_absolute_finding(svc: str, src: str, abs_path: str) -> SecurityFinding | None:
+    """宿主绝对路径是否命中敏感目录策略。"""
+    home_root = next((p for p in ("/home/", "/Users/") if abs_path.startswith(p)), None)
+    if abs_path.rstrip("/") in ("/home", "/Users"):
+        return SecurityFinding(
+            LEVEL_CRITICAL,
+            "host_sensitive_mount",
+            f"服务 {svc} 挂载了宿主敏感目录：{src}",
+        )
+    if home_root is not None:
+        home_rel = abs_path[len(home_root) :].rstrip("/")
+        if "/" not in home_rel:
+            return SecurityFinding(
+                LEVEL_CRITICAL,
+                "host_sensitive_mount",
+                f"服务 {svc} 挂载了整个用户家目录：{src}",
+            )
+        if any(frag in abs_path.lower() for frag in _SENSITIVE_HOME_FRAGMENTS):
+            return SecurityFinding(
+                LEVEL_CRITICAL,
+                "host_sensitive_mount",
+                f"服务 {svc} 挂载了家目录下的敏感路径：{src}",
+            )
+        return None
+    for sens in _HOST_SENSITIVE_DIRS:
+        if sens == "/":
+            if abs_path == "/":
+                return SecurityFinding(
+                    LEVEL_CRITICAL,
+                    "host_sensitive_mount",
+                    f"服务 {svc} 挂载了宿主根目录：{src}",
+                )
+            continue
+        if abs_path == sens or abs_path.startswith(sens.rstrip("/") + "/"):
+            return SecurityFinding(
+                LEVEL_CRITICAL,
+                "host_sensitive_mount",
+                f"服务 {svc} 挂载了宿主敏感目录：{src}",
+            )
+    return None
 
 
 def _audit_volume(
@@ -270,54 +508,63 @@ def _audit_volume(
     *,
     target: str | None = None,
 ) -> None:
-    """审计单个 volume 条目（支持字符串和长格式）。"""
-    src: str | None = None
-    if isinstance(vol, str):
-        if target is not None:
-            # Compose dict 形式：volumes: {"/container/path": "./host/path"}
-            src = vol
-        else:
-            # 短格式：source:target[:mode]；需兼容 Windows 盘符。
-            src = _split_volume_source(vol)
-    elif isinstance(vol, dict):
-        vtype = str(vol.get("type", "")).lower()
-        if vtype == "bind":
-            src = str(vol.get("source", "") or "")
-        elif vtype in ("", "volume", "tmpfs"):
-            return  # 命名卷 / tmpfs 不涉及宿主路径
-    else:
+    """审计单个 volume 条目（短格式、长格式与 dict 形式统一模型）。"""
+    mount, diagnostic = _parse_mount(vol, target=target)
+    if mount is None:
+        out.append(
+            SecurityFinding(
+                LEVEL_WARN,
+                "mount_unparsed",
+                f"服务 {svc} 的挂载条目无法解析：{diagnostic}",
+                detail=str(vol)[:200],
+            )
+        )
         return
-
-    if not src:
+    if mount.type in ("volume", "tmpfs"):
         return
-
-    # Docker socket
-    src_norm = src.replace("\\", "/")
-    src_lower = src_norm.lower()
-    for sock in _DOCKER_SOCKET_PATHS:
-        if src_norm == sock or src_norm.startswith(sock + "/"):
+    if mount.type == "npipe":
+        source_text = mount.source or ""
+        if _is_docker_socket_path(source_text):
             out.append(
                 SecurityFinding(
                     LEVEL_CRITICAL,
                     "docker_socket_mount",
-                    f"服务 {svc} 挂载了 Docker socket：{src}",
+                    f"服务 {svc} 挂载了 Docker 命名管道：{source_text}",
                 )
             )
-            return
+        else:
+            out.append(
+                SecurityFinding(
+                    LEVEL_WARN,
+                    "mount_unparsed",
+                    f"服务 {svc} 挂载了宿主命名管道（npipe），无法静态核实边界：{source_text}",
+                )
+            )
+        return
+    src = mount.source or ""
+    norm, kind, unexpandable = _normalize_bind_source(src)
 
-    is_windows_abs = _is_windows_abs_path(src_norm)
-    relative_norm = posixpath.normpath(src_norm) if src.startswith(".") else None
+    # 1) Docker socket：在归一化之后匹配（覆盖 /var/run/../run/docker.sock、// 前缀、
+    # 相对穿越、rootless /run/user/<uid>/docker.sock 与 Windows 命名管道）。
+    candidates = [norm]
+    if kind == "relative":
+        escape = _relative_escape_candidate(norm)
+        if escape is not None:
+            candidates.append(escape)
+    if any(_is_docker_socket_path(candidate) for candidate in candidates):
+        out.append(
+            SecurityFinding(
+                LEVEL_CRITICAL,
+                "docker_socket_mount",
+                f"服务 {svc} 挂载了 Docker socket：{src}",
+            )
+        )
+        return
 
-    # BUG-184：~ / ${VAR} 形式的 source 经 docker compose 渲染为 bind 挂载，
-    # 不得按"命名卷"放行。无法静态展开：命中已知敏感名片段 → critical；其余 → warn。
-    # 评审-组7：`./${HOME}` 这类"相对路径内嵌变量"同样无法静态展开，一并纳入
-    # （此前只查 startswith，前缀带 ./ 的变量路径按普通相对路径放行）。
-    _unexpandable = src.startswith("~") or src.startswith("$") or (
-        not src.startswith("/")
-        and not is_windows_abs
-        and ("$" in src or "~" in src)
-    )
-    if _unexpandable:
+    src_lower = src.replace("\\", "/").lower()
+
+    # 2) 变量/家目录展开：无法静态展开，敏感片段 critical、其余 warn。
+    if unexpandable:
         if any(frag in src_lower for frag in _SENSITIVE_HOME_FRAGMENTS):
             out.append(
                 SecurityFinding(
@@ -337,132 +584,62 @@ def _audit_volume(
             )
         return
 
-    # 命名卷（不以 /、. 或 Windows 盘符开头）允许
-    if not src.startswith("/") and not src.startswith(".") and not is_windows_abs:
-        return  # 命名卷
+    if kind == "windows":
+        lower = norm.lower()
+        for sens in _WINDOWS_HOST_SENSITIVE_DIRS:
+            # "c:/" 仅表示盘符根目录，不能把它当成所有 C: 路径的前缀。
+            root_only = sens.endswith(":/")
+            matches = lower == sens if root_only else (
+                lower == sens or lower.startswith(sens.rstrip("/") + "/")
+            )
+            if matches:
+                out.append(
+                    SecurityFinding(
+                        LEVEL_CRITICAL,
+                        "host_sensitive_mount",
+                        f"服务 {svc} 挂载了宿主敏感目录：{src}",
+                    )
+                )
+                return
+        out.append(
+            SecurityFinding(
+                LEVEL_WARN,
+                "unexpected_host_mount",
+                f"服务 {svc} 挂载了非 data/ 的宿主路径：{src}",
+                detail="实例只应挂载自己的 data/ 目录",
+            )
+        )
+        return
 
-    # 宿主敏感目录
-    # CHK-225 高危5：先做 normpath 归一化，否则 /home//<user>、/home/./<user>、
-    # /Users/<user>/../<user> 等等价于整家目录的挂载会绕过下方判定被静默放行。
-    # BUG-791：normpath 会保留恰好两个前导斜杠（POSIX 实现定义），//etc 归一化后
-    # 仍是 //etc——折叠前导多斜杠，否则 //、//etc、//home/<u>/.ssh 整体绕过审计
-    # （Linux 上 //etc 与 /etc 是同一目录）。
-    src_abs = posixpath.normpath(src_norm) if src.startswith("/") else None
-    if src_abs:
-        src_abs = "/" + src_abs.lstrip("/")
-        # issue#1：家目录整体挂载 critical（/home、/Users、以及某用户的整个
-        # 家目录 /home/<user>——后者含 .ssh/.aws 等全部凭据，等价于 /home）；
-        # 家目录下的普通业务子目录（container.extraVolumes 的典型场景，如
-        # /home/<user>/.openclaw/workspace）与 BUG-184 的 ~/ 展开路径同规则：
-        # 仅命中敏感名片段（.ssh/.aws/…）才 critical，否则与其它显式绝对路径
-        # 同等放行。
-        home_root = next((p for p in ("/home/", "/Users/") if src_abs.startswith(p)), None)
-        if src_abs.rstrip("/") in ("/home", "/Users"):
+    if kind == "posix":
+        finding = _sensitive_absolute_finding(svc, src, norm)
+        if finding is not None:
+            out.append(finding)
+        return
+
+    # 3) 相对路径：先看穿越后是否落入敏感目录，再按实例 data/ 白名单判定。
+    escape = _relative_escape_candidate(norm)
+    if escape is not None:
+        if escape == "/":
             out.append(
                 SecurityFinding(
                     LEVEL_CRITICAL,
                     "host_sensitive_mount",
-                    f"服务 {svc} 挂载了宿主敏感目录：{src}",
+                    f"服务 {svc} 通过相对路径穿越挂载宿主根目录：{src}",
                 )
             )
             return
-        if home_root is not None:
-            home_rel = src_abs[len(home_root) :].rstrip("/")
-            # BUG-532：家目录本身（/home/<user>，无更深子路径）同样 critical
-            if "/" not in home_rel:
-                out.append(
-                    SecurityFinding(
-                        LEVEL_CRITICAL,
-                        "host_sensitive_mount",
-                        f"服务 {svc} 挂载了整个用户家目录：{src}",
-                    )
-                )
-                return
-            if any(frag in src_lower for frag in _SENSITIVE_HOME_FRAGMENTS):
-                out.append(
-                    SecurityFinding(
-                        LEVEL_CRITICAL,
-                        "host_sensitive_mount",
-                        f"服务 {svc} 挂载了家目录下的敏感路径：{src}",
-                    )
-                )
-            return
-        for sens in _HOST_SENSITIVE_DIRS:
-            # BUG-784：裸 "/" 只精确匹配「挂载宿主根目录」本身——
-            # 前缀展开后 startswith("/") 会判死一切非家目录绝对路径。
-            if sens == "/":
-                if src_abs == "/":
-                    out.append(
-                        SecurityFinding(
-                            LEVEL_CRITICAL,
-                            "host_sensitive_mount",
-                            f"服务 {svc} 挂载了宿主根目录：{src}",
-                        )
-                    )
-                    return
-                continue
-            if src_abs == sens or src_abs.startswith(sens.rstrip("/") + "/"):
-                out.append(
-                    SecurityFinding(
-                        LEVEL_CRITICAL,
-                        "host_sensitive_mount",
-                        f"服务 {svc} 挂载了宿主敏感目录：{src}",
-                    )
-                )
-                return
-    if is_windows_abs:
-        for sens in _WINDOWS_HOST_SENSITIVE_DIRS:
-            if src_lower == sens or src_lower.startswith(sens.rstrip("/") + "/"):
-                out.append(
-                    SecurityFinding(
-                        LEVEL_CRITICAL,
-                        "host_sensitive_mount",
-                        f"服务 {svc} 挂载了宿主敏感目录：{src}",
-                    )
-                )
-                return
-
-    # 相对路径：只允许实例自己的 data/
-    if src.startswith("."):
-        # BUG-304：先 normpath，再按绝对敏感目录规则匹配（含子路径）。
-        # 不把裸 "/" 当作前缀匹配——否则 ../data 也会被误伤。
-        if relative_norm is not None and relative_norm.startswith("../"):
-            escaped_tail = relative_norm
-            while escaped_tail.startswith("../"):
-                escaped_tail = escaped_tail[3:]
-            if escaped_tail in ("", ".", ".."):
-                out.append(
-                    SecurityFinding(
-                        LEVEL_CRITICAL,
-                        "host_sensitive_mount",
-                        f"服务 {svc} 通过相对路径穿越挂载宿主根目录：{src}",
-                    )
-                )
-                return
-            candidate = "/" + escaped_tail
-            for sens in _HOST_SENSITIVE_DIRS:
-                if sens == "/":
-                    continue
-                if candidate == sens or candidate.startswith(sens.rstrip("/") + "/"):
-                    out.append(
-                        SecurityFinding(
-                            LEVEL_CRITICAL,
-                            "host_sensitive_mount",
-                            f"服务 {svc} 通过相对路径穿越挂载宿主敏感目录：{src}",
-                        )
-                    )
-                    return
-        if not _is_instance_data_mount(src, allowed_host_mounts):
+        finding = _sensitive_absolute_finding(svc, src, escape)
+        if finding is not None:
             out.append(
                 SecurityFinding(
-                    LEVEL_WARN,
-                    "unexpected_host_mount",
-                    f"服务 {svc} 挂载了非 data/ 的宿主路径：{src}",
-                    detail="实例只应挂载自己的 data/ 目录",
+                    LEVEL_CRITICAL,
+                    "host_sensitive_mount",
+                    f"服务 {svc} 通过相对路径穿越挂载宿主目录：{src}",
                 )
             )
-
-    if is_windows_abs:
+            return
+    if not _is_instance_data_mount(src, allowed_host_mounts):
         out.append(
             SecurityFinding(
                 LEVEL_WARN,

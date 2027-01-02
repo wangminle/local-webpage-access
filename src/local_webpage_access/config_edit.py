@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import threading
 import time
 from collections.abc import Iterable, Iterator
 from pathlib import Path
@@ -22,6 +23,9 @@ _SAVE_LOCK_INTERVAL_S = 0.05
 _FLOW_NO_WRAP_WIDTH = 1_000_000
 
 
+_save_lock_state = threading.local()
+
+
 @contextlib.contextmanager
 def config_save_lock(path: Path) -> Iterator[None]:
     """配置保存互斥：保护「读-改-校验-替换」全程（BUG-1000）。
@@ -29,8 +33,25 @@ def config_save_lock(path: Path) -> Iterator[None]:
     锁文件与配置同目录、独立 inode，持锁期间不 unlink（见
     :mod:`local_webpage_access.file_lock` 约定）。flock 按 open-file-description
     互斥，同进程线程与跨进程由同一把锁覆盖。
+
+    W05/H6：区分「已持锁」与「自行加锁」入口——同一线程已持有同一配置文件的
+    保存锁时直接重入（例如外层合并写调用 :meth:`Config.save`），不重复 flock。
     """
     lock_path = path.with_name(f".{path.name}.save-lock")
+    key = str(lock_path.resolve())
+    active = getattr(_save_lock_state, "active", None)
+    if active is None:
+        active = {}
+        _save_lock_state.active = active
+    if active.get(key):
+        active[key] += 1
+        try:
+            yield
+        finally:
+            active[key] -= 1
+            if active[key] <= 0:
+                active.pop(key, None)
+        return
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         deadline = time.monotonic() + _SAVE_LOCK_TIMEOUT_S
@@ -43,9 +64,11 @@ def config_save_lock(path: Path) -> Iterator[None]:
                     raise ConfigError("另一个配置保存操作进行中，请稍后重试") from None
                 time.sleep(_SAVE_LOCK_INTERVAL_S)
         file_lock.ensure_lockable(fd)
+        active[key] = 1
         try:
             yield
         finally:
+            active.pop(key, None)
             file_lock.release_exclusive(fd)
     finally:
         os.close(fd)

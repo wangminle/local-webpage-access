@@ -8808,6 +8808,48 @@ def test_stopped_instance_http_share_is_inactive_not_missing_risk(
     assert snap_alive_backend["instances"]["demo"]["httpShare"]["status"] == "missing"
 
 
+def test_doctor_stopped_http_share_uses_visibility_probes_not_false_fail(
+    env__visibility_w08_round7_fixes, monkeypatch
+) -> None:
+    """doctor 必须带上统一探针：停服实例已核实的 inactive 分享不得误报入口缺失。"""
+    ws, reg, cfg = env__visibility_w08_round7_fixes
+    cfg = cfg.model_copy(update={"gatewayTls": "internal"})
+    set_instance_policy(
+        reg, "demo", InstanceVisibilityPolicy(private=["lan"], httpShareScopes=["lan"], public=None)
+    )
+    reg.update_status("demo", "stopped", desired_state="stopped")
+    plan = compile_route_plan("ws", [])
+    write_route_manifest(ws, plan)
+    _write_state(ws, {
+        "status": "verified", "block_reuse": False,
+        "applied_plan": plan.to_dict(), "applied_digest": plan.digest(),
+    })
+    probes = {
+        "runtime_loader": lambda: {"apps": {}},
+        "listener_checker": lambda _p: False,
+        "host_ports": {"demo": 21001},
+        "host_port_checker": lambda *_a: False,
+        "gateway_running": True,
+    }
+    monkeypatch.setattr(status_mod, "build_visibility_probes", lambda *_a, **_k: probes)
+    monkeypatch.setattr(
+        "local_webpage_access.static_gateway.caddy_root_cert_fingerprint",
+        lambda _ws: "a" * 64,
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.gateway_service.verify_tls_entries_report",
+        lambda *_a, **_k: {
+            "legacy": False,
+            "management": {"status": "skipped", "targets": [], "errors": []},
+            "application": {"status": "skipped", "targets": [], "errors": []},
+            "localManagement": {"status": "skipped", "targets": [], "errors": []},
+        },
+    )
+    result = check_gateway_tls(ws, cfg, registry=reg)
+    assert "私网 HTTP 分享诊断失败" not in result.message, result.message
+    assert result.status != "fail", result.message
+
+
 @pytest.mark.parametrize("case", ["unknown_port", "offline", "failed", "reset", "invalid", "bad_digest"])
 def test_chk681_inactive_requires_positive_evidence(env__visibility_w08_round7_fixes, case):
     from local_webpage_access.visibility_status import evaluate_http_share_doctor

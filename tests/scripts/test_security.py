@@ -1138,3 +1138,224 @@ def _make_zip(zip_path: Path, files: dict[str, str]) -> None:
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for name, content in files.items():
             zf.writestr(name, content)
+
+
+# ---- W04/H4 统一挂载模型、路径归一化与设备/命名空间/用户组策略 ----------------
+
+_H4_BASE = """\
+services:
+  app:
+    image: x
+{extra}"""
+
+
+def _h4_compose(extra: str) -> str:
+    return _H4_BASE.format(extra=extra)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "/var/run/docker.sock:/var/run/docker.sock:ro",
+        "/var/run/../run/docker.sock:/sock",
+        "//run/docker.sock:/sock",
+        "/run/user/1000/docker.sock:/sock",
+        "../../run/docker.sock:/sock",
+        "./../../run/docker.sock:/sock",
+    ],
+)
+def test_w04_1_h4_docker_socket_equivalent_paths_all_critical(source: str) -> None:
+    findings = audit_compose(
+        _h4_compose(f"    volumes:\n      - {source}\n")
+    )
+    assert "docker_socket_mount" in _critical_codes(findings), source
+
+
+def test_w04_1_h4_docker_socket_short_long_dict_same_verdict() -> None:
+    short = audit_compose(
+        _h4_compose("    volumes:\n      - /var/run/docker.sock:/sock:ro\n")
+    )
+    long = audit_compose(
+        _h4_compose(
+            "    volumes:\n"
+            "      - type: bind\n"
+            "        source: /var/run/../run/docker.sock\n"
+            "        target: /sock\n"
+        )
+    )
+    dict_form = audit_compose(
+        _h4_compose("    volumes:\n      /sock: /var/run/docker.sock\n")
+    )
+    for findings in (short, long, dict_form):
+        assert "docker_socket_mount" in _critical_codes(findings)
+
+
+def test_w04_1_h4_windows_npipe_and_drive_equivalent() -> None:
+    npipe = audit_compose(
+        _h4_compose(
+            "    volumes:\n"
+            "      - type: npipe\n"
+            "        source: '\\\\.\\pipe\\docker_engine'\n"
+            "        target: '\\\\.\\pipe\\docker_engine'\n"
+        )
+    )
+    assert "docker_socket_mount" in _critical_codes(npipe)
+    # 其他宿主命名管道无法静态核实 → 诊断告警
+    other_pipe = audit_compose(
+        _h4_compose(
+            "    volumes:\n"
+            "      - type: npipe\n"
+            "        source: '\\\\.\\pipe\\something_else'\n"
+            "        target: /pipe\n"
+        )
+    )
+    assert "mount_unparsed" in _codes(other_pipe)
+    # Windows 盘符等价路径：敏感目录统一 critical，普通目录 warn
+    win_sens = audit_compose(
+        _h4_compose("    volumes:\n      - C:\\Users\\alice:/home\n")
+    )
+    assert "host_sensitive_mount" in _critical_codes(win_sens)
+    win_business = audit_compose(
+        _h4_compose("    volumes:\n      - 'C:\\data\\app:/data:ro'\n")
+    )
+    assert "unexpected_host_mount" in _codes(win_business)
+    assert "host_sensitive_mount" not in _critical_codes(win_business)
+
+
+@pytest.mark.parametrize(
+    "source", ["/run", "/var/run", "/run/../run", "/var/run/../run:ro"]
+)
+def test_w04_1_h4_runtime_dirs_are_sensitive_critical(source: str) -> None:
+    findings = audit_compose(
+        _h4_compose(f"    volumes:\n      - {source}:/host-runtime\n")
+    )
+    assert "host_sensitive_mount" in _critical_codes(findings), source
+
+
+@pytest.mark.parametrize(
+    "short,long,expected",
+    [
+        ("/etc:/host", "type: bind\n        source: /etc\n        target: /host", "host_sensitive_mount"),
+        (
+            "../data:/app/data",
+            "type: bind\n        source: ../data\n        target: /app/data",
+            None,
+        ),
+    ],
+)
+def test_w04_1_h4_short_long_and_dict_equivalent_verdicts(
+    short: str, long: str, expected: str | None
+) -> None:
+    dict_source = "/etc" if expected else "../data"
+    dict_target = "/host" if expected else "/app/data"
+    findings_short = audit_compose(_h4_compose(f"    volumes:\n      - {short}\n"))
+    findings_long = audit_compose(
+        _h4_compose(f"    volumes:\n      - {long}\n")
+    )
+    findings_dict = audit_compose(
+        _h4_compose(f"    volumes:\n      {dict_target}: {dict_source}\n")
+    )
+    for findings in (findings_short, findings_long, findings_dict):
+        if expected:
+            assert expected in _critical_codes(findings)
+        else:
+            assert _critical_codes(findings) == []
+            assert "unexpected_host_mount" not in _codes(findings)
+
+
+def test_w04_1_h4_named_volume_and_instance_data_pass() -> None:
+    findings = audit_compose(
+        _h4_compose(
+            "    volumes:\n"
+            "      - ../data:/app/data\n"
+            "      - ./data:/app/data2\n"
+            "      - app_data:/app/extra\n"
+            "      - type: volume\n"
+            "        source: other_data\n"
+            "        target: /var/lib/other\n"
+            "volumes:\n  app_data: {}\n  other_data: {}\n"
+        )
+    )
+    assert _critical_codes(findings) == []
+    assert "unexpected_host_mount" not in _codes(findings)
+
+
+def test_w04_1_h4_devices_critical_and_volumes_from_warn() -> None:
+    findings = audit_compose(
+        _h4_compose(
+            "    devices:\n"
+            "      - /dev/sda:/dev/sda\n"
+            "      - /dev/kmsg:/dev/kmsg\n"
+            "    volumes_from:\n"
+            "      - other_container:ro\n"
+        )
+    )
+    assert _critical_codes(findings) == ["host_device", "host_device"]
+    assert "volumes_from" in _codes(findings)
+    assert "volumes_from" not in _critical_codes(findings)
+
+
+@pytest.mark.parametrize("field", ["pid", "ipc", "uts", "userns_mode", "cgroup"])
+def test_w04_1_h4_host_namespaces_warn(field: str) -> None:
+    findings = audit_compose(
+        _h4_compose(f"    {field}: host\n")
+    )
+    assert "host_namespace" in _codes(findings)
+    assert "host_namespace" not in _critical_codes(findings)
+
+
+@pytest.mark.parametrize(
+    "user_line,expected_codes",
+    [
+        ("root", ["root_user"]),
+        ("0", ["root_user"]),
+        ("'0:0'", ["root_user", "privileged_group"]),
+        ("root:root", ["root_user", "privileged_group"]),
+        ("'1000:root'", ["privileged_group"]),
+        ("'1000:0'", ["privileged_group"]),
+        ("node", []),
+    ],
+)
+def test_w04_1_h4_user_and_group_policies(
+    user_line: str, expected_codes: list[str]
+) -> None:
+    findings = audit_compose(
+        _h4_compose(f"    user: {user_line}\n")
+    )
+    for code in expected_codes:
+        assert code in _codes(findings)
+    if not expected_codes:
+        assert _codes(findings) == []
+
+
+def test_w04_1_h4_group_add_privileged_groups_warn() -> None:
+    findings = audit_compose(
+        _h4_compose("    group_add:\n      - docker\n      - wheel\n      - '0'\n      - sudo\n")
+    )
+    assert _codes(findings).count("privileged_group") == 4
+    assert "privileged_group" not in _critical_codes(findings)
+    safe = audit_compose(_h4_compose("    group_add:\n      - '1001'\n"))
+    assert "privileged_group" not in _codes(safe)
+
+
+def test_w04_1_h4_unparsed_mount_entries_emit_diagnostics() -> None:
+    missing_source = audit_compose(
+        _h4_compose(
+            "    volumes:\n"
+            "      - type: bind\n"
+            "        target: /x\n"
+        )
+    )
+    assert "mount_unparsed" in _codes(missing_source)
+    bad_type = audit_compose(
+        _h4_compose(
+            "    volumes:\n"
+            "      - type: mystery\n"
+            "        source: /x\n"
+            "        target: /y\n"
+        )
+    )
+    assert "mount_unparsed" in _codes(bad_type)
+    bad_section = audit_compose(_h4_compose("    volumes: 'not-a-list'\n"))
+    assert "mount_unparsed" in _codes(bad_section)
+    assert "mount_unparsed" not in _critical_codes(missing_source)

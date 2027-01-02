@@ -609,3 +609,74 @@ def test_mixed_case_sidecar_follows_filesystem_lookup(tmp_path: Path) -> None:
     else:
         precompress_directory(tmp_path, encoders=())
     assert asset.read_bytes() == b"invalid-brotli"
+
+
+# ---- W03/H3 预压缩副本受限校验、输出预算与正常压缩对照 -------------------------
+
+
+def test_w03_3_h3_existing_sidecar_symlink_rejected_without_reading_outside(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "public"
+    root.mkdir()
+    (root / "app.js").write_text("console.log('safe')", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_compressed = outside / "secret.js.gz"
+    outside_compressed.write_bytes(gzip.compress(b"OUTSIDE-MARKER-H3-GZ"))
+    (root / "app.js.gz").symlink_to(outside_compressed)
+    with pytest.raises(StaticPrecompressError, match="链接|非普通"):
+        precompress_directory(root, encoders=("gzip",))
+    # 根外侧车未被改写，原件仍保留
+    assert gzip.decompress(outside_compressed.read_bytes()) == b"OUTSIDE-MARKER-H3-GZ"
+    assert (root / "app.js").read_text(encoding="utf-8") == "console.log('safe')"
+
+
+def test_w03_3_h3_existing_sidecar_for_symlink_original_rejected(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "public"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    marker = outside / "secret.js"
+    marker.write_text("OUTSIDE-MARKER-H3-ORIG", encoding="utf-8")
+    (root / "secret.js").symlink_to(marker)
+    (root / "secret.js.gz").write_bytes(
+        gzip.compress(b"OUTSIDE-MARKER-H3-ORIG")
+    )
+    with pytest.raises(StaticPrecompressError, match="链接|非普通原件"):
+        precompress_directory(root, encoders=("gzip",))
+    assert not any(
+        "OUTSIDE-MARKER-H3-ORIG" in p.read_bytes().decode("utf-8", "ignore")
+        for p in root.rglob("*")
+        if p.is_file() and not p.is_symlink() and p.suffix != ".gz"
+    )
+
+
+def test_w03_3_h3_sidecar_over_output_budget_aborts_validation(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "public"
+    root.mkdir()
+    original = root / "data.txt"
+    original.write_text("TINY", encoding="utf-8")
+    # 压缩数据解压后远大于原件长度（5 字节），超过流式校验输出预算
+    bomb = root / "data.txt.gz"
+    bomb.write_bytes(gzip.compress(b"A" * 200_000))
+    with pytest.raises(StaticPrecompressError, match="预算|不一致|超出"):
+        precompress_directory(root, encoders=("gzip",))
+    assert original.read_text(encoding="utf-8") == "TINY"
+    assert bomb.read_bytes() == gzip.compress(b"A" * 200_000)
+
+
+def test_w03_3_h3_normal_compressed_site_still_matches(tmp_path: Path) -> None:
+    root = tmp_path / "public"
+    root.mkdir()
+    (root / "index.html").write_text("<h1>ok</h1>", encoding="utf-8")
+    (root / "app.js").write_text("console.log('match')", encoding="utf-8")
+    report = precompress_directory(root, encoders=("gzip",))
+    assert report.gzip_files == 2
+    for name in ("index.html", "app.js"):
+        original = (root / name).read_bytes()
+        assert gzip.decompress((root / (name + ".gz")).read_bytes()) == original

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import copy
 import ipaddress
 import os
 import stat
@@ -604,6 +605,362 @@ def preview_outlet_change(
     }
 
 
+def _entry_generation_tokens(
+    registry: Any,
+    workspace: Any,
+    instance_id: str,
+    binding: dict[str, Any],
+    *,
+    all_bindings: bool = False,
+    cutoff: str | None = None,
+    identity_override: str | None = None,
+    include_routes: bool = True,
+) -> list[str]:
+    """W01/H5：记录入口代次令牌（授权/路由/清单/保留/身份），用于区分旧入口与重新授权的新代次。
+
+    ``all_bindings=True`` 用于实例级撤回判定：同一实例任一活动公网授权的 ID、
+    身份、完整绑定、保留或路由变化都构成新代次，旧任务不得按实例盲目撤回。
+    ``cutoff`` 仅用于重建旧版操作缺少代次时的历史快照（只采信操作完成前
+    已存在且未被后续更新的授权/保留）。
+    """
+    from local_webpage_access.visibility_store import (
+        active_reservations,
+        get_instance_state,
+        list_grants,
+    )
+
+    def _in_cutoff(*values: Any) -> bool:
+        if cutoff is None:
+            return True
+        for value in values:
+            text = str(value or "")
+            if text and text > cutoff:
+                return False
+        return True
+
+    host = str(binding.get("listen_host") or "").strip("[]").lower()
+    port_int = 0
+    try:
+        port_int = int(binding.get("listen_port") or 0)
+    except (TypeError, ValueError):
+        port_int = 0
+    mode = str(binding.get("mode") or "")
+    tokens: list[str] = []
+    try:
+        state = get_instance_state(registry, instance_id) or {}
+    except Exception:  # noqa: BLE001
+        state = {}
+    identity_token = str(identity_override or state.get("identity") or "")
+    if identity_token:
+        # 身份令牌只记录身份本身：撤回后 public_mode 清空/切换属于本次清理结果，
+        # 不是新代次；身份轮换或新增授权/保留/路由才算重新授权的新代次。
+        tokens.append(f"identity:{identity_token}")
+    try:
+        grants = list_grants(registry, instance_id=instance_id)
+    except Exception:  # noqa: BLE001
+        grants = []
+    for grant in grants:
+        if grant.get("scope") != "public":
+            continue
+        if not _in_cutoff(grant.get("created_at"), grant.get("updated_at")):
+            continue
+        if not all_bindings:
+            if mode and grant.get("public_mode") != mode:
+                continue
+            grant_host = str(grant.get("listen_host") or "").strip("[]").lower()
+            if host and grant_host != host:
+                continue
+            if port_int and int(grant.get("listen_port") or 0) != port_int:
+                continue
+        tokens.append(
+            "grant:"
+            f"{grant.get('grant_id')}:{grant.get('instance_identity')}:"
+            f"{grant.get('public_mode')}:{grant.get('protocol')}:"
+            f"{grant.get('address_family')}:{str(grant.get('listen_host') or '').strip('[]').lower()}:"
+            f"{int(grant.get('listen_port') or 0)}"
+        )
+    try:
+        reservations = active_reservations(registry)
+    except Exception:  # noqa: BLE001
+        reservations = []
+    for row in reservations:
+        if row.get("instance_id") != instance_id or str(row.get("purpose") or "") != "public":
+            continue
+        if not _in_cutoff(row.get("reserved_at")):
+            continue
+        if not all_bindings:
+            if host and str(row.get("listen_host") or "").strip("[]").lower() != host:
+                continue
+            if port_int and int(row.get("port") or 0) != port_int:
+                continue
+        tokens.append(
+            f"reservation:{row.get('port')}:{row.get('listen_host')}:{row.get('address_family')}:{row.get('reserved_at')}"
+        )
+    if workspace is not None and include_routes:
+        try:
+            from local_webpage_access.visibility_routes import load_route_manifest
+
+            manifest = load_route_manifest(workspace)
+            for route in manifest.routes:
+                if route.scope != "public" or str(route.instance_id or "") != instance_id:
+                    continue
+                if not all_bindings:
+                    if host and str(route.listen_host or "").strip("[]").lower() != host:
+                        continue
+                    if port_int and int(route.listen_port or 0) != port_int:
+                        continue
+                tokens.append(
+                    f"route:{route.entry_id}:{route.instance_identity}:{route.access_mode}:"
+                    f"{route.protocol}:{route.listen_host}:{route.listen_port}"
+                )
+        except Exception:  # noqa: BLE001
+            pass
+    return sorted(set(tokens))
+
+
+def _result_fully_verified(result: Any) -> bool:
+    """仅完整清理并核实的成功结果可直接幂等重放（旧版部分失败成功记录不算）。"""
+    if not isinstance(result, dict):
+        return False
+    cleanup = result.get("cleanup")
+    if cleanup is None:
+        # 启用出口与无依赖的停用空操作不生成清理清单；只要结果未标记任何
+        # 残留/失败风险，就是完整核实结果，可直接幂等重放。
+        return not result.get("possiblyPublic") and not result.get("failed") and not result.get("pending") and not result.get("listeners")
+    if not isinstance(cleanup, dict):
+        return False
+    if result.get("possiblyPublic") or result.get("failed"):
+        return False
+    if cleanup.get("pending") or cleanup.get("listeners"):
+        return False
+    return bool(cleanup.get("complete") is True)
+
+
+def _legacy_outlet_cleanup_state(
+    workspace: Any,
+    registry: Any,
+    existing_op: dict[str, Any],
+) -> dict[str, Any] | None:
+    """为旧版“成功但部分失败且缺少代次清单”的操作重建可核实清理状态。
+
+    没有历史代次时只采信操作完成时间点之前已存在且此后未被更新的授权/保留；
+    之后重新授权的新代次进入 ``superseded``，绝不盲目撤回。
+    """
+    stored_result = existing_op.get("result")
+    if not isinstance(stored_result, dict):
+        return None
+    cutoff = str(existing_op.get("updated_at") or "").strip()
+    if not cutoff:
+        return None
+    failed_map = stored_result.get("failed")
+    if not isinstance(failed_map, dict):
+        failed_map = {}
+    target_ids = [
+        str(iid)
+        for iid in failed_map
+        if str(iid) and not str(iid).startswith("_")
+    ]
+    pending: list[dict[str, Any]] = []
+    listeners: list[dict[str, Any]] = []
+    superseded: list[str] = []
+    seen_endpoints: set[tuple[str, int, str]] = set()
+    try:
+        outlet_currently_enabled = bool(load_config(workspace).visibility.outlet.enabled)
+    except Exception:  # noqa: BLE001
+        outlet_currently_enabled = False
+    if outlet_currently_enabled:
+        # 出口已被重新启用：说明旧版遗留入口已经由其他操作清理并重新授权，
+        # 缺少代次快照的旧记录绝不按实例名单盲撤当前新授权。
+        return {
+            "pending": [],
+            "listeners": [],
+            "revoked": [],
+            "verified": [],
+            "superseded": sorted(set(target_ids)),
+            "outletDisabled": True,
+            "legacy": True,
+        }
+    for iid in target_ids:
+        try:
+            all_grants = [
+                g
+                for g in list_grants(registry, instance_id=iid, include_revoked=True)
+                if g.get("scope") == "public"
+            ]
+        except Exception:  # noqa: BLE001
+            all_grants = []
+        grants = [
+            g
+            for g in all_grants
+            if g.get("status") in ("pending", "active", "revoking")
+        ]
+        revoked_before = [
+            g
+            for g in all_grants
+            if g.get("status") == "revoked"
+            and str(g.get("created_at") or "") <= cutoff
+        ]
+        if grants and revoked_before:
+            # 目标实例的旧授权已被其他操作撤回，现存活动授权属于之后的新代次。
+            superseded.append(iid)
+            continue
+        old_grants = [
+            g
+            for g in grants
+            if str(g.get("created_at") or "") <= cutoff
+            and str(g.get("updated_at") or "") <= cutoff
+        ]
+        if not old_grants:
+            if grants:
+                superseded.append(iid)
+            continue
+        grant = old_grants[0]
+        old_identity = str(grant.get("instance_identity") or "")
+        binding = {
+            "mode": grant.get("public_mode") or "",
+            "protocol": grant.get("protocol") or "",
+            "address_family": grant.get("address_family") or "",
+            "listen_host": grant.get("listen_host") or "",
+            "listen_port": int(grant.get("listen_port") or 0),
+        }
+        generation = _entry_generation_tokens(
+            registry,
+            workspace,
+            iid,
+            binding,
+            all_bindings=True,
+            cutoff=cutoff,
+            identity_override=old_identity or None,
+        )
+        pending.append(
+            {"instance_id": iid, "binding": binding, "generation": generation}
+        )
+        raw_host = str(binding.get("listen_host") or "").strip("[]")
+        port = int(binding.get("listen_port") or 0)
+        if raw_host and port > 0:
+            key = (raw_host.lower(), port, str(binding.get("address_family") or ""))
+            if key not in seen_endpoints:
+                seen_endpoints.add(key)
+                listeners.append(
+                    {
+                        "instance_id": iid,
+                        "binding": {
+                            "listen_host": raw_host,
+                            "listen_port": port,
+                            "address_family": binding.get("address_family") or "",
+                            "protocol": binding.get("protocol") or "http",
+                        },
+                        "generation": _entry_generation_tokens(
+                            registry,
+                            workspace,
+                            iid,
+                            binding,
+                            all_bindings=False,
+                            cutoff=cutoff,
+                            identity_override=old_identity or None,
+                        ),
+                    }
+                )
+    return {
+        "pending": pending,
+        "listeners": listeners,
+        "revoked": [
+            str(x)
+            for x in (stored_result.get("revoked") or [])
+            if str(x) not in {item["instance_id"] for item in pending}
+        ],
+        "verified": [],
+        "superseded": superseded,
+        "outletDisabled": True,
+        "legacy": True,
+    }
+
+
+def _entry_superseded(
+    recorded: list[str], current: list[str]
+) -> bool:
+    """当前状态出现记录代次之外的新令牌 = 已重新授权的新代次，旧任务不得触碰。"""
+    if not current:
+        return False
+    return any(token not in set(recorded) for token in current)
+
+
+def _build_outlet_cleanup_state(
+    workspace: Any, registry: Any, preview: dict[str, Any]
+) -> dict[str, Any]:
+    """从预览依赖生成逐实例撤回任务与逐端点监听核实任务（含入口代次令牌）。"""
+    pending: list[dict[str, Any]] = []
+    listeners: list[dict[str, Any]] = []
+    seen_instances: set[str] = set()
+    for dep in preview.get("dependencies") or []:
+        if dep.get("residual") and dep.get("reason") == "public_port_reservation":
+            continue
+        iid = str(dep.get("instance_id") or "")
+        if not iid or iid in seen_instances:
+            continue
+        seen_instances.add(iid)
+        binding = {
+            "mode": dep.get("mode") or "",
+            "protocol": dep.get("protocol") or "",
+            "address_family": dep.get("address_family") or "",
+            "listen_host": dep.get("listen_host") or "",
+            "listen_port": dep.get("listen_port") or 0,
+        }
+        pending.append(
+            {
+                "instance_id": iid,
+                "binding": binding,
+                "generation": _entry_generation_tokens(
+                    registry, workspace, iid, binding, all_bindings=True
+                ),
+            }
+        )
+    seen_endpoints: set[tuple[str, int, str]] = set()
+    for dep in preview.get("dependencies") or []:
+        raw_host = str(dep.get("listen_host") or "").strip("[]")
+        try:
+            port = int(dep.get("listen_port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        if not raw_host or port <= 0:
+            continue
+        key = (raw_host.lower(), port, str(dep.get("address_family") or ""))
+        if key in seen_endpoints:
+            continue
+        seen_endpoints.add(key)
+        iid = str(dep.get("instance_id") or "_listener")
+        binding = {
+            "listen_host": raw_host,
+            "listen_port": port,
+            "address_family": dep.get("address_family") or "",
+            "protocol": dep.get("protocol") or "http",
+        }
+        listeners.append(
+            {
+                "instance_id": iid,
+                "binding": binding,
+                "generation": _entry_generation_tokens(
+                    registry,
+                    workspace,
+                    iid,
+                    {
+                        "mode": dep.get("mode") or "",
+                        "listen_host": raw_host,
+                        "listen_port": port,
+                    },
+                ),
+            }
+        )
+    return {
+        "pending": pending,
+        "listeners": listeners,
+        "revoked": [],
+        "verified": [],
+        "superseded": [],
+        "outletDisabled": False,
+    }
+
+
 def _apply_outlet_change_locked(
     workspace: Any,
     registry: Any,
@@ -615,10 +972,13 @@ def _apply_outlet_change_locked(
     cfg: Any,
     gateway: Any,
     operation_id: str | None,
+    cleanup_state: dict[str, Any] | None = None,
+    resuming: bool = False,
+    on_progress: Any = None,
 ) -> dict[str, Any]:
     from local_webpage_access.config_edit import save_workspace_visibility
 
-    if not preview["changed"]:
+    if not resuming and not preview["changed"]:
         failed_noop: dict[str, str] = {}
         if not enabled and gateway is not None:
             sync_fn = getattr(gateway, "sync_workspace_routes", None)
@@ -638,7 +998,29 @@ def _apply_outlet_change_locked(
             "failed": failed_noop,
             "possiblyPublic": bool(failed_noop),
         }
-    if bool(visibility.outlet.enabled) != bool(enabled):
+    cleanup_preview = cleanup_state if isinstance(cleanup_state, dict) else None
+    outlet_intent_saved = bool(
+        cleanup_preview and cleanup_preview.get("outletDisabled", False)
+    )
+    if (
+        not enabled
+        and (not resuming or not outlet_intent_saved)
+        and bool(visibility.outlet.enabled) != bool(enabled)
+    ):
+        new_policy = visibility.model_copy(
+            update={"outlet": visibility.outlet.model_copy(update={"enabled": False})}
+        )
+        # 出口意图（禁止新发布）先独立持久化；后续清理失败不回滚该关闭意图。
+        # 续做时若已记录关闭意图（outletDisabled=True），即使出口被新代次重新
+        # 启用也不得再次覆盖；只有中断在保存意图之前才补落下关闭意图。
+        save_workspace_visibility(
+            workspace,
+            new_policy,
+            expected_digest=raw_digest,
+        )
+        if isinstance(cleanup_state, dict):
+            cleanup_state["outletDisabled"] = True
+    elif not resuming and bool(visibility.outlet.enabled) != bool(enabled):
         new_policy = visibility.model_copy(
             update={"outlet": visibility.outlet.model_copy(update={"enabled": bool(enabled)})}
         )
@@ -647,6 +1029,10 @@ def _apply_outlet_change_locked(
             new_policy,
             expected_digest=raw_digest,
         )
+    if isinstance(cleanup_state, dict) and not bool(visibility.outlet.enabled):
+        cleanup_state["outletDisabled"] = True
+    if callable(on_progress) and isinstance(cleanup_state, dict):
+        on_progress(cleanup_state)
     if enabled:
         return {
             "changed": True,
@@ -659,36 +1045,73 @@ def _apply_outlet_change_locked(
         }
     revoked: list[str] = []
     failed: dict[str, str] = {}
-    # 同一实例可能同时存在“生效授权”与旧端口保留等残留条目：按实例去重后
-    # 只撤回一次；仅端口保留记录不触发撤回（由停用后的残留复检与网关同步处理），
-    # 其余残留（身份 public_mode/路由清单/未完成操作）仍需撤回以收敛状态。
-    revoke_targets: list[str] = []
-    for dep in preview["dependencies"]:
-        if dep.get("residual") and dep.get("reason") == "public_port_reservation":
+    cleanup = cleanup_state if isinstance(cleanup_state, dict) else _build_outlet_cleanup_state(
+        workspace, registry, preview
+    )
+    cleanup.setdefault("pending", [])
+    cleanup.setdefault("listeners", [])
+    cleanup.setdefault("revoked", [])
+    cleanup.setdefault("verified", [])
+    cleanup.setdefault("superseded", [])
+    attempt = int(cleanup.get("attempt") or 0) + 1
+    cleanup["attempt"] = attempt
+    # 1) 逐实例撤回剩余清理项：只处理尚未完成且代次未变化的入口。
+    # 进度落盘必须保留尚未遍历的后续条目，否则中途崩溃后会丢失剩余待撤回实例。
+    pending_items = list(cleanup["pending"])
+    remaining_pending: list[dict[str, Any]] = []
+    for idx, item in enumerate(pending_items):
+        iid = str(item.get("instance_id") or "")
+        if not iid:
             continue
-        iid = str(dep.get("instance_id") or "")
-        if not iid or iid in revoke_targets:
+        binding = item.get("binding") if isinstance(item.get("binding"), dict) else {}
+        current_tokens = _entry_generation_tokens(
+            registry, workspace, iid, binding, all_bindings=True
+        )
+        if _entry_superseded(list(item.get("generation") or []), current_tokens):
+            if iid not in cleanup["superseded"]:
+                cleanup["superseded"].append(iid)
+            cleanup["pending"] = [*remaining_pending, *pending_items[idx + 1 :]]
+            if callable(on_progress):
+                on_progress(cleanup)
             continue
-        revoke_targets.append(iid)
-    for iid in revoke_targets:
         try:
             if gateway is None:
                 raise VisibilityBlockedError("缺少网关适配器，无法撤回专用监听")
             from local_webpage_access.visibility_service import revoke_public_visibility
 
+            revoke_op_id = None
+            if operation_id:
+                from local_webpage_access.visibility_store import get_operation
+
+                base_revoke_op_id = f"{operation_id}-revoke-{iid}"
+                revoke_op_id = base_revoke_op_id
+                if attempt > 1:
+                    # 重试使用新子操作 ID，避免复用上次失败子操作的幂等/判断缓存。
+                    revoke_op_id += f"-a{attempt}"
+                collision = 0
+                while get_operation(registry, revoke_op_id) is not None:
+                    collision += 1
+                    revoke_op_id = f"{base_revoke_op_id}-r{attempt}-{collision}"
             revoke_public_visibility(
                 registry,
                 iid,
                 gateway=gateway,
                 config=cfg,
                 confirmed=True,
-                operation_id=f"{operation_id}-revoke-{iid}" if operation_id else None,
+                operation_id=revoke_op_id,
             )
-            revoked.append(iid)
+            if iid not in cleanup["revoked"]:
+                cleanup["revoked"].append(iid)
         except Exception as exc:  # noqa: BLE001 — 保留停用结果并逐项报告失败
             failed[iid] = str(exc)
-    # 即使依赖为空也必须调用网关重新编译/核实 Caddy，确认没有残留公网监听。
-    sync_fn = getattr(gateway, "sync_workspace_routes", None)
+            remaining_pending.append(item)
+        cleanup["pending"] = [*remaining_pending, *pending_items[idx + 1 :]]
+        if callable(on_progress):
+            on_progress(cleanup)
+    cleanup["pending"] = remaining_pending
+    revoked = sorted(str(x) for x in cleanup["revoked"])
+    # 2) 网关重新编译/核实 Caddy，确认没有残留公网监听。
+    sync_fn = getattr(gateway, "sync_workspace_routes", None) if gateway is not None else None
     gateway_synced = False
     if callable(sync_fn):
         try:
@@ -699,7 +1122,20 @@ def _apply_outlet_change_locked(
                 gateway_synced = True
         except Exception as exc:  # noqa: BLE001
             failed["_gateway"] = str(exc)
-    # 网关同步后再次核对：任何残留公网依赖或未关闭监听都不得报告成功。
+    elif gateway is not None:
+        # 仅实现可见范围 apply/verify 的网关替身不管理整表同步；保持既有契约。
+        gateway_synced = True
+    else:
+        failed["_gateway"] = "缺少网关适配器，无法核实公网监听已清理"
+    # 3) 网关同步后再次核对：任何残留公网依赖（代次未变化且属于本次目标）都不得报告成功。
+    target_ids = {
+        str(item.get("instance_id") or "")
+        for item in cleanup["pending"]
+    } | {
+        str(item.get("instance_id") or "")
+        for item in (preview.get("dependencies") or [])
+        if not (item.get("residual") and item.get("reason") == "public_port_reservation")
+    } | {i for i in revoked}
     if not failed:
         try:
             remaining_deps = _outlet_dependency_list(registry)
@@ -707,62 +1143,104 @@ def _apply_outlet_change_locked(
             remaining_deps = []
             failed["_residual_check"] = f"残留依赖复检失败：{exc}"
         for dep in remaining_deps:
-            # 纯端口保留不阻止出口停用收敛：保留记录由状态/支持区继续追踪释放，
-            # 若监听仍开放会由下方 verify_retracted_listener 明确拦截。
             if dep.get("residual") and dep.get("reason") == "public_port_reservation":
                 continue
             iid = str(dep.get("instance_id") or "_residual")
-            failed.setdefault(
-                iid,
+            if iid in cleanup["superseded"] or iid not in target_ids:
+                continue
+            binding = {
+                "mode": dep.get("mode") or "",
+                "protocol": dep.get("protocol") or "",
+                "address_family": dep.get("address_family") or "",
+                "listen_host": dep.get("listen_host") or "",
+                "listen_port": dep.get("listen_port") or 0,
+            }
+            tokens = _entry_generation_tokens(registry, workspace, iid, binding)
+            message = (
                 "残留公网依赖尚未清理："
                 + str(dep.get("listen_host") or "-")
                 + ":"
-                + str(dep.get("listen_port") or "-"),
+                + str(dep.get("listen_port") or "-")
             )
-    if not failed and gateway_synced:
-        listener_verifier = getattr(gateway, "verify_retracted_listener", None)
-        if callable(listener_verifier):
-            for dep in preview["dependencies"]:
-                host = str(dep.get("listen_host") or "").strip("[]")
+            failed.setdefault(iid, message)
+            if not any(str(p.get("instance_id")) == iid for p in cleanup["pending"]):
+                cleanup["pending"].append(
+                    {"instance_id": iid, "binding": binding, "generation": tokens}
+                )
+    # 4) 逐端点核实旧公网监听确实关闭；未核实保持待处理。
+    if gateway_synced and not failed:
+        listener_verifier = (
+            getattr(gateway, "verify_retracted_listener", None)
+            if gateway is not None
+            else None
+        )
+        listener_items = list(cleanup["listeners"])
+        remaining_listeners: list[dict[str, Any]] = []
+        for idx, item in enumerate(listener_items):
+            iid = str(item.get("instance_id") or "_listener")
+            binding = item.get("binding") if isinstance(item.get("binding"), dict) else {}
+            host = str(binding.get("listen_host") or "").strip("[]")
+            try:
+                port = int(binding.get("listen_port") or 0)
+            except (TypeError, ValueError):
+                port = 0
+            if not host or port <= 0:
+                continue
+            current_tokens = _entry_generation_tokens(
+                registry, workspace, iid, binding
+            )
+            if _entry_superseded(list(item.get("generation") or []), current_tokens):
+                if iid not in cleanup["superseded"]:
+                    cleanup["superseded"].append(iid)
+                cleanup["listeners"] = [*remaining_listeners, *listener_items[idx + 1 :]]
+                if callable(on_progress):
+                    on_progress(cleanup)
+                continue
+            if callable(listener_verifier):
                 try:
-                    port = int(dep.get("listen_port") or 0)
-                except (TypeError, ValueError):
-                    port = 0
-                if not host or port <= 0:
-                    continue
-                iid = str(dep.get("instance_id") or "_listener")
-                binding = {
-                    "listen_host": host,
-                    "listen_port": port,
-                    "address_family": dep.get("address_family") or "",
-                    "protocol": dep.get("protocol") or "http",
-                }
-                try:
-                    closed = bool(listener_verifier(binding))
+                    closed = bool(listener_verifier(dict(binding)))
                     err = ""
                 except Exception as exc:  # noqa: BLE001
                     closed = False
                     err = str(exc)
-                if not closed:
-                    failed.setdefault(
-                        iid,
-                        f"旧公网监听仍未确认关闭：{host}:{port}"
-                        + (f"（{err}）" if err else ""),
-                    )
+            else:
+                closed = True
+            if not closed:
+                failed.setdefault(
+                    iid,
+                    f"旧公网监听仍未确认关闭：{host}:{port}" + (f"（{err}）" if err else ""),
+                )
+                remaining_listeners.append(item)
+            elif iid not in cleanup["verified"]:
+                cleanup["verified"].append(iid)
+            cleanup["listeners"] = [*remaining_listeners, *listener_items[idx + 1 :]]
+            if callable(on_progress):
+                on_progress(cleanup)
+        cleanup["listeners"] = remaining_listeners
+    cleanup["failed"] = failed if failed else {}
+    incomplete = bool(failed) or bool(cleanup["pending"]) or bool(cleanup["listeners"])
+    cleanup["complete"] = not incomplete
+    try:
+        live_enabled = bool(_load_visibility(load_config(workspace)).outlet.enabled)
+    except Exception:  # noqa: BLE001
+        live_enabled = bool(visibility.outlet.enabled)
     return {
         "changed": True,
-        "enabled": False,
-        "revoked": sorted(revoked),
+        "enabled": live_enabled,
+        "revoked": revoked,
         "failed": failed,
+        "superseded": sorted(str(x) for x in cleanup["superseded"]),
+        "cleanup": cleanup,
         "gatewaySynced": gateway_synced,
-        "possiblyPublic": bool(failed),
+        "possiblyPublic": bool(failed) or bool(cleanup["pending"]) or bool(cleanup["listeners"]),
         "note": (
-            "出口已停用；部分实例撤回失败，可能仍公开，请重试或停机排查"
-            if failed
-            else "出口已停用，关联实例公网入口已撤回"
+            "出口已停用；部分实例撤回或监听核实未完成，可能仍公开，请用原操作重试或停机排查"
+            if incomplete
+            else "出口已停用，关联实例公网入口已撤回并核实关闭"
         ),
         "reenableRule": "重新启用出口不会恢复旧授权",
     }
+
 
 @operation_locked
 def apply_outlet_change(
@@ -782,6 +1260,7 @@ def apply_outlet_change(
 
     from local_webpage_access.config_edit import load_visibility_config_snapshot
     from local_webpage_access.visibility_store import (
+        claim_operation_retry,
         create_operation,
         get_operation,
         update_operation,
@@ -799,54 +1278,163 @@ def apply_outlet_change(
     request_hash = digest_payload(op_payload)
     op_id = operation_id or f"vis-outlet-{uuid.uuid4().hex[:12]}"
     existing_op = get_operation(registry, op_id) if operation_id else None
+    cleanup_state: dict[str, Any] | None = None
+    resuming = False
+    preview: dict[str, Any] | None = None
     if existing_op is not None:
         if existing_op["request_hash"] != request_hash:
             raise VisibilityConflictError(f"操作 {op_id} 已存在但请求参数不同")
-        if existing_op["status"] == "succeeded":
+        if existing_op["status"] == "succeeded" and _result_fully_verified(
+            existing_op.get("result")
+        ):
             result = dict(existing_op.get("result") or {})
             result["operation_id"] = op_id
             result["idempotent"] = True
             return result
-        if existing_op["status"] in ("pending", "running"):
+        existing_stage = str(existing_op.get("stage") or "partial_failure")
+        stored_result = existing_op.get("result") if isinstance(existing_op.get("result"), dict) else {}
+        stored_cleanup = (
+            stored_result.get("cleanup")
+            if isinstance(stored_result, dict) and isinstance(stored_result.get("cleanup"), dict)
+            else None
+        )
+        if stored_cleanup is not None and "outletDisabled" not in stored_cleanup:
+            # 兼容旧记录：已完成失败阶段的任务视为已落盘关闭意图；仅在尚未
+            # 越过 previewed/cleanup 的 pending/running 中断才允许重补关闭意图。
+            stored_cleanup["outletDisabled"] = bool(
+                existing_op["status"] in ("failed", "succeeded")
+                or existing_stage in ("partial_failure", "verified", "retrying")
+            )
+        if not enabled and existing_op["status"] in (
+            "pending",
+            "running",
+            "failed",
+            "succeeded",
+        ):
+            if stored_cleanup is None and existing_op["status"] == "succeeded":
+                # W01/R08：旧版“成功但部分失败”记录缺少逐项代次清单，按操作完成
+                # 时间点重建；之后新授权的代次只进入 superseded，绝不盲目撤回。
+                stored_cleanup = _legacy_outlet_cleanup_state(
+                    workspace, registry, existing_op
+                )
+                if stored_cleanup is None:
+                    raise _confirmation_error(
+                        "旧版清理记录缺少入口代次，无法核实归属；请重新预览停用出口后再确认",
+                        "stale_preview",
+                    )
+            if stored_cleanup is not None:
+                # W01/H5：同一操作 ID/请求摘要/入口代次原子领取剩余清理任务。
+                if not claim_operation_retry(
+                    registry,
+                    op_id,
+                    request_hash=request_hash,
+                    stages=tuple(
+                        dict.fromkeys(
+                            (
+                                existing_stage,
+                                "partial_failure",
+                                "cleanup",
+                                "previewed",
+                                "retrying",
+                            )
+                        )
+                    ),
+                ):
+                    retry_op = get_operation(registry, op_id)
+                    if retry_op is not None and retry_op["status"] == "succeeded":
+                        if _result_fully_verified(retry_op.get("result")):
+                            result = dict(retry_op.get("result") or {})
+                            result["operation_id"] = op_id
+                            result["idempotent"] = True
+                            return result
+                    raise VisibilityBlockedError(
+                        f"操作 {op_id} 正在进行中，不能并发重试；请稍后查询操作状态"
+                    )
+                cleanup_state = stored_cleanup
+                resuming = True
+            elif existing_op["status"] in ("failed",):
+                raise VisibilityBlockedError(
+                    f"操作 {op_id} 缺少可续做的清理清单，请重新预览停用出口后再确认"
+                )
+            # pending/running 且尚未持久化清理清单：上次在保存关闭意图前中断，
+            # 当前仍持有工作区操作锁，按原请求重新校验预览并继续。
+        elif existing_op["status"] in ("pending", "running"):
             raise VisibilityBlockedError(
                 f"操作 {op_id} 正在进行中，不能并发重试；请稍后查询操作状态"
             )
     cfg, raw_digest = load_visibility_config_snapshot(workspace)
     visibility = _load_visibility(cfg)
-
-    if expected_revision is not None and workspace_visibility_revision(cfg) != expected_revision:
-        raise _confirmation_error(
-            "工作区可见范围已变更，请重新预览后再确认", "stale_preview"
-        )
-    preview = preview_outlet_change(workspace, registry, enabled, config=cfg, gateway=gateway)
-    if not preview_digest:
-        raise _confirmation_error("出口变更缺少预览确认摘要，请先执行预览", "missing_confirmation")
-    if preview["confirmationDigest"] != preview_digest:
-        raise _confirmation_error("出口变更预览已过期，请重新预览", "stale_preview")
-    if preview["blocked"]:
-        raise VisibilityBlockedError("出口变更被阻止：" + "；".join(preview["blockedReasons"]))
-    if preview["requiresConfirmation"] and not confirmed:
-        exc = VisibilityBlockedError("停用出口将撤回全部公开实例，需要显式确认")
-        exc.code = "confirmation_required"  # type: ignore[attr-defined]
-        raise exc
-    if not enabled and gateway is None:
-        raise VisibilityBlockedError(
-            "停用公网出口缺少网关适配器，无法核实清理 Caddy 公网监听"
-        )
-    if existing_op is None:
-        create_operation(
-            registry,
-            operation_id=op_id,
-            kind="visibility.outlet",
-            payload=op_payload,
-            request_hash=request_hash,
-            workspace_id=scope.get("workspace_id"),
-            stage="previewed",
-            status="pending",
-        )
+    if resuming:
+        # 续做只清理已记录代次的剩余项，不覆盖已写入的关闭意图，也不重新确认旧摘要。
+        preview = {
+            "changed": True,
+            "enabled": False,
+            "dependencies": [],
+            "requiresConfirmation": False,
+            "confirmationDigest": preview_digest,
+        }
     else:
-        update_operation(registry, op_id, stage="previewed", status="pending")
+        if expected_revision is not None and workspace_visibility_revision(cfg) != expected_revision:
+            raise _confirmation_error(
+                "工作区可见范围已变更，请重新预览后再确认", "stale_preview"
+            )
+        preview = preview_outlet_change(workspace, registry, enabled, config=cfg, gateway=gateway)
+        if not preview_digest:
+            raise _confirmation_error("出口变更缺少预览确认摘要，请先执行预览", "missing_confirmation")
+        if preview["confirmationDigest"] != preview_digest:
+            raise _confirmation_error("出口变更预览已过期，请重新预览", "stale_preview")
+        if preview["blocked"]:
+            raise VisibilityBlockedError("出口变更被阻止：" + "；".join(preview["blockedReasons"]))
+        if preview["requiresConfirmation"] and not confirmed:
+            exc = VisibilityBlockedError("停用出口将撤回全部公开实例，需要显式确认")
+            exc.code = "confirmation_required"  # type: ignore[attr-defined]
+            raise exc
+        if not enabled and gateway is None:
+            raise VisibilityBlockedError(
+                "停用公网出口缺少网关适配器，无法核实清理 Caddy 公网监听"
+            )
+        if existing_op is None:
+            create_operation(
+                registry,
+                operation_id=op_id,
+                kind="visibility.outlet",
+                payload=op_payload,
+                request_hash=request_hash,
+                workspace_id=scope.get("workspace_id"),
+                stage="previewed",
+                status="pending",
+            )
+        else:
+            update_operation(
+                registry, op_id, stage="previewed", status="pending", clear_error=True
+            )
+    assert preview is not None
+
+    def _persist_cleanup_progress(state: dict[str, Any]) -> None:
+        update_operation(
+            registry,
+            op_id,
+            stage="cleanup",
+            status="running",
+            result={"cleanup": copy.deepcopy(state)},
+            clear_error=True,
+        )
+
     try:
+        if not enabled:
+            if cleanup_state is None:
+                # W01/R07：先保存原入口代次与清理任务，再保存关闭意图并执行变更；
+                # 任一步中断后均可凭已落盘任务核实归属并继续。
+                cleanup_state = _build_outlet_cleanup_state(workspace, registry, preview)
+            if not resuming:
+                update_operation(
+                    registry,
+                    op_id,
+                    stage="cleanup",
+                    status="running",
+                    result={"cleanup": cleanup_state},
+                    clear_error=True,
+                )
         result = _apply_outlet_change_locked(
             workspace,
             registry,
@@ -857,6 +1445,9 @@ def apply_outlet_change(
             cfg=cfg,
             gateway=gateway,
             operation_id=op_id,
+            cleanup_state=cleanup_state,
+            resuming=resuming,
+            on_progress=_persist_cleanup_progress if not enabled else None,
         )
     except VisibilityPolicyError as exc:
         op = get_operation(registry, op_id)
@@ -886,14 +1477,38 @@ def apply_outlet_change(
     stored = dict(result)
     stored["operation_id"] = op_id
     stored["idempotent"] = False
-    update_operation(
-        registry,
-        op_id,
-        stage="verified" if not stored.get("failed") else "partial_failure",
-        status="succeeded",
-        result=stored,
+    cleanup_out = stored.get("cleanup") if isinstance(stored.get("cleanup"), dict) else None
+    incomplete = bool(
+        stored.get("failed")
+        or stored.get("possiblyPublic")
+        or (
+            cleanup_out is not None
+            and (cleanup_out.get("pending") or cleanup_out.get("listeners") or not cleanup_out.get("complete", True))
+        )
     )
+    if incomplete:
+        update_operation(
+            registry,
+            op_id,
+            stage="partial_failure",
+            status="failed",
+            result=stored,
+            error={
+                "code": "outlet_partial_failure",
+                "message": "停用公网出口未能完全清理部分入口；相关清理保持待处理，可用原操作 ID 重试",
+            },
+        )
+    else:
+        update_operation(
+            registry,
+            op_id,
+            stage="verified",
+            status="succeeded",
+            result=stored,
+            clear_error=True,
+        )
     return stored
+
 
 def _probe_local_upstream(workspace: Any, instance_id: str) -> dict[str, Any] | None:
     """直连本机实例上游读取根路径响应头（不经代理、不跟随重定向）。"""

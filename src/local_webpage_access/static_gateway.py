@@ -3036,7 +3036,9 @@ class StaticGateway:
                 raise GatewayError(str(exc), instance_id=instance_id) from exc
         else:
             bind_host = getattr(self.config, "instanceBindHost", "0.0.0.0") or "0.0.0.0"
-        module = "local_webpage_access.builtin_static_server" if spa_fallback else "http.server"
+        # H3：所有内置静态服务统一走受限读取模块（不再回退标准库 http.server，
+        # 标准处理器会跟随站点内符号链接越出站点根）。
+        module = "local_webpage_access.builtin_static_server"
         cmd = [
             sys.executable,
             "-u",

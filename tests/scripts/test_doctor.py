@@ -1298,6 +1298,33 @@ def test_check_caddy_health_ok_when_all_sites_reachable(env, monkeypatch) -> Non
     assert r.status == STATUS_OK
 
 
+def test_check_caddy_health_skips_disabled_static_alias(env, monkeypatch) -> None:
+    """停服/禁用静态站点保留别名记录但网关路由已移除，不应被别名活验证误报。"""
+    from local_webpage_access import path_alias
+
+    ws, config, reg = env
+    config.staticGateway = "caddy"
+    _seed_static_for_doctor(ws, reg, "demo", host_port=21100, alias="myapp")
+    reg.set_static_enabled("demo", False)
+    called: list[str] = []
+
+    def _verify(config_, alias, **kwargs):
+        called.append(alias)
+        return path_alias.AliasLiveVerifyResult()
+
+    monkeypatch.setattr(path_alias, "verify_alias_live", _verify)
+    _patch_static_gateway(
+        monkeypatch, ws, backend="caddy", admin_alive=True, health=lambda *a, **k: True
+    )
+    main = ws.static_gateway / "Caddyfile"
+    main.parent.mkdir(parents=True, exist_ok=True)
+    main.write_text(":8080 {}\n")
+    runner = _runner_from_map({("caddy", "validate"): _proc(0, stdout="valid")})
+    r = check_caddy_health(ws, config, runner=runner, registry=reg)
+    assert r.status == STATUS_OK, r.message
+    assert called == []
+
+
 # ---- 建议项 F：lan_url_stale / backend_handoff / port_contention -----------
 
 

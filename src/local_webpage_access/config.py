@@ -695,8 +695,18 @@ class Config(BaseModel):
         return yaml.safe_dump(data, allow_unicode=True, sort_keys=False, default_flow_style=False)
 
     def save(self, path: Path) -> None:
+        """锁内原子保存配置（W05/H6）。
+
+        写盘走 :func:`atomic_io.atomic_write_text`：同目录唯一临时文件先设私有
+        权限、写入后 fsync 再替换并同步目录；配置可能含代理凭据，最终权限收紧为
+        仅属主可读写。持锁入口可重入（见 :func:`config_edit.config_save_lock`）。
+        """
+        from local_webpage_access.atomic_io import atomic_write_text
+        from local_webpage_access.config_edit import config_save_lock
+
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(self.to_yaml(), encoding="utf-8")
+        with config_save_lock(path):
+            atomic_write_text(path, self.to_yaml())
 
 
 def tls_enabled(config: Config) -> bool:

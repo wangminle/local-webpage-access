@@ -1007,7 +1007,18 @@ def build_and_host_frontend(
         # sync_dir 只有完整复制并切换成功才算产物替换；失败时旧版本仍在服务。
         # P1 试点：仅构建产物可按配置生成/清理预压缩侧车，校验通过后整批切换。
         precompress = bool(getattr(config, "staticPrecompress", False))
-        sync_dir(dist, public_dir, precompress=precompress)
+        try:
+            dist_relative = dist.relative_to(current_dir)
+        except ValueError as exc:
+            raise BuildError(
+                f"构建产物目录不在已核实项目根内：{dist}",
+                instance_id=instance_id,
+            ) from exc
+        # W03/R05：从已核实项目根按相对路径逐级打开产物目录并复用目录句柄，
+        # 防止产物根自身为符号链接或在校验后被替换为外部目录。
+        sync_dir_from_root(
+            current_dir, dist_relative, public_dir, precompress=precompress
+        )
         content_sync_started = True
         _record_stage(workspace, registry, instance_id, "sync_done")
         registry.finish_build(build_id, status="success")
@@ -3793,54 +3804,47 @@ def _ensure_public_index(public_dir: Path, entry: Path, current_dir: Path) -> No
         shutil.copy2(src, dest)
 
 
+def _checked_build_candidate(project_dir: Path, relative: str | Path) -> Path | None:
+    """按受限目录规则核实候选产物目录：从项目根逐级不跟随链接且必须非空。"""
+    from local_webpage_access.restricted_fs import directory_relative_if_nonempty
+
+    label = directory_relative_if_nonempty(project_dir, relative)
+    if label is None:
+        return None
+    return project_dir.joinpath(*label.split("/"))
+
+
 def find_build_output(project_dir: Path, hint: str | None = None) -> Path | None:
     """识别构建产物目录（dist/、build/、out/ 等）。
 
     若 *hint* 非空（monorepo 子包的产物相对路径，如 packages/web/dist），
     优先检查该路径；hint 带子目录且精确路径不存在时，先在子包目录内按
     常规候选名找（BUG-887），再回退到根级常规扫描。
+
+    W03/R05：提示路径、常规回退与子包回退一律从已核实项目根逐级打开检查，
+    拒绝符号链接、链接跳转、越界与特殊文件；拒绝时返回 ``None``（调用方保留旧站）。
     """
     if hint:
-        candidate = project_dir / hint
-        if candidate.is_dir():
-            try:
-                # BUG-508：拒绝越界 hint（如 ../shared/dist），防止把仓库外目录当产物对外服务。
-                if any(candidate.iterdir()) and candidate.resolve().is_relative_to(
-                    project_dir.resolve()
-                ):
-                    return candidate
-            except (PermissionError, OSError):
-                pass
+        checked = _checked_build_candidate(project_dir, hint)
+        if checked is not None:
+            return checked
         # BUG-887：hint 带子目录（monorepo 子包，如 excalidraw-app/dist）且该
         # 精确路径不存在时，先在子包目录内按常规候选名找（如 excalidraw-app/
         # build）——真实项目会把产物输出到非 dist 目录（vite build.outDir、
         # CRA/Docusaurus 的 build/），直接回退根级扫描会误报未找到产物。
         hint_parent = Path(hint).parent
         if str(hint_parent) not in ("", "."):
-            parent_dir = project_dir / hint_parent
-            try:
-                in_bounds = parent_dir.resolve().is_relative_to(project_dir.resolve())
-            except OSError:
-                in_bounds = False
-            if in_bounds and parent_dir.is_dir():
-                for name in _BUILD_OUTPUT_DIRS:
-                    sub_candidate = parent_dir / name
-                    if sub_candidate.is_dir():
-                        try:
-                            if any(sub_candidate.iterdir()):
-                                return sub_candidate
-                        except (PermissionError, OSError):
-                            continue
+            for name in _BUILD_OUTPUT_DIRS:
+                checked = _checked_build_candidate(
+                    project_dir, hint_parent / name
+                )
+                if checked is not None:
+                    return checked
     for name in _BUILD_OUTPUT_DIRS:
-        candidate = project_dir / name
-        if candidate.is_dir():
-            try:
-                if any(candidate.iterdir()):
-                    return candidate
-            except (PermissionError, OSError):
-                continue
+        checked = _checked_build_candidate(project_dir, name)
+        if checked is not None:
+            return checked
     return None
-
 
 def sync_static_to_public(current_dir: Path, public_dir: Path) -> None:
     """把 current/ 的静态文件同步到 public/（跳过非静态工程文件）。"""
@@ -3881,20 +3885,47 @@ def sync_dir(
 ) -> None:
     """先完整复制到临时目录，再切换；失败时保留原 dst。
 
+    受限复制（H1）：逐项检查并以不跟随链接的方式读取源根，源树含符号链接、
+    断链、循环或特殊文件时整体拒绝，越界内容不落盘且旧站点保持可用。
+
     ``precompress=True`` 仅用于 LWA 控制的构建产物：在 staging 目录生成/清理
     压缩侧车并解压校验一致后，才随目录一起原子替换。
     """
     from uuid import uuid4
 
+    from local_webpage_access.restricted_fs import copy_tree_restricted
+
     skip = skip or set()
     dst.parent.mkdir(parents=True, exist_ok=True)
     staging = dst.with_name(f".{dst.name}.new-{uuid4().hex}")
     try:
-        staging.mkdir()
-        for item in src.iterdir():
-            if item.name in skip:
-                continue
-            _copy_item(item, staging / item.name)
+        copy_tree_restricted(src, staging, skip_root_names=skip)
+        if precompress:
+            from local_webpage_access.static_precompress import precompress_directory
+
+            precompress_directory(staging)
+        _replace_path(staging, dst)
+    finally:
+        if staging.exists():
+            _remove_path(staging)
+
+
+def sync_dir_from_root(
+    src_root: Path,
+    relative: str | Path,
+    dst: Path,
+    *,
+    precompress: bool = False,
+) -> None:
+    """从已核实源根按相对路径逐级打开目录句柄，再完整复制并原子切换。"""
+    from uuid import uuid4
+
+    from local_webpage_access.restricted_fs import copy_tree_from_root
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    staging = dst.with_name(f".{dst.name}.new-{uuid4().hex}")
+    try:
+        copy_tree_from_root(src_root, relative, staging)
         if precompress:
             from local_webpage_access.static_precompress import precompress_directory
 
@@ -3906,20 +3937,20 @@ def sync_dir(
 
 
 def _copy_item(src: Path, dst: Path) -> None:
-    """复制单个文件/目录到临时路径后替换，复制失败不删除原目标。"""
+    """复制单个文件/目录到临时路径后替换，复制失败不删除原目标（受限读取）。"""
     from uuid import uuid4
 
+    from local_webpage_access.restricted_fs import copy_entry_inside
+
     dst.parent.mkdir(parents=True, exist_ok=True)
-    staging = dst.with_name(f".{dst.name}.new-{uuid4().hex}")
+    staging_dir = dst.parent / f".{dst.name}.stage-{uuid4().hex}"
     try:
-        if src.is_dir():
-            shutil.copytree(src, staging)
-        else:
-            shutil.copy2(src, staging)
-        _replace_path(staging, dst)
+        staging_dir.mkdir(parents=True, exist_ok=False)
+        copied = copy_entry_inside(src.parent, src.name, staging_dir)
+        _replace_path(copied, dst)
     finally:
-        if staging.exists():
-            _remove_path(staging)
+        if staging_dir.exists():
+            _remove_path(staging_dir)
 
 
 def _promote_to_root(src: Path, public_dir: Path) -> None:
@@ -3929,7 +3960,7 @@ def _promote_to_root(src: Path, public_dir: Path) -> None:
     ``current/``，再把 ``index`` 所在子目录的内容额外铺到 ``public/`` 根，
     使首页与同级资源既可从根访问、也保留原子目录路径（BUG-004 边界）。
     """
-    for item in src.iterdir():
+    for item in sorted(src.iterdir()):
         if item.name in _STATIC_SKIP:
             continue
         _copy_item(item, public_dir / item.name)
@@ -4417,5 +4448,6 @@ __all__ = [
     "find_build_output",
     "sync_static_to_public",
     "sync_dir",
+    "sync_dir_from_root",
     "run_command",
 ]

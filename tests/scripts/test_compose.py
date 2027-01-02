@@ -1048,3 +1048,123 @@ def test_ensure_env_local_secrets_aborts_when_example_unreadable(
     with pytest.raises(ConfigError):
         ensure_env_local_secrets(tmp_path)
     assert not (tmp_path / ".env.local").exists()
+
+
+# ---- W04/H10 SQLite 源文件位置受限与目标不覆盖 --------------------------------
+
+
+def _h10_manifest(*, db_filename: str = "bookshelf.db", source_subdir: str | None = None):
+    m = _mk_manifest(has_database=True, database_type="sqlite")
+    assert m.database is not None
+    m.database.dbFilename = db_filename
+    if source_subdir is not None:
+        m.sourceSubdir = source_subdir
+    return m
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "/etc/passwd",
+        "../outside.db",
+        "backend/../../outside.db",
+        "sub/../../../outside.db",
+        "C:/Windows/System32/data.db",
+        "..\\outside.db",
+        "a\x00b.db",
+    ],
+)
+def test_w04_2_h10_rejects_absolute_parent_and_bad_db_filenames(
+    workspace: Workspace, bad_name: str
+) -> None:
+    m = _h10_manifest(db_filename="placeholder.db")
+    assert m.database is not None
+    m.database.dbFilename = bad_name  # 模拟不可信 manifest 字段绕过模型构造
+    with pytest.raises(ConfigError):
+        generate_env(m, workspace, host_port=18000)
+    assert not any(workspace.app_data("api").glob("**/*")) if workspace.app_data("api").exists() else True
+
+
+def test_w04_2_h10_rejects_symlink_source_db_and_preserves_target(
+    workspace: Workspace,
+) -> None:
+    outside = workspace.root / "outside-secret.db"
+    outside.write_bytes(b"OUTSIDE-MARKER-H10")
+    workspace.ensure_app_dirs("api")
+    src_dir = workspace.app_current("api")
+    (src_dir / "bookshelf.db").symlink_to(outside)
+    m = _h10_manifest(db_filename="bookshelf.db")
+    with pytest.raises(ConfigError):
+        generate_env(m, workspace, host_port=18000)
+    assert not (workspace.app_data("api") / "bookshelf.db").exists()
+    assert outside.read_bytes() == b"OUTSIDE-MARKER-H10"
+
+
+@pytest.mark.parametrize("subdir", ["../outside", "/abs/path", "missing-dir"])
+def test_w04_2_h10_rejects_bad_source_subdir(
+    workspace: Workspace, subdir: str
+) -> None:
+    workspace.ensure_app_dirs("api")
+    m = _h10_manifest(db_filename="bookshelf.db")
+    # 直接赋值绕过 pydantic 构造校验，验证 compose 自身的拒绝路径
+    m.sourceSubdir = subdir
+    with pytest.raises(ConfigError):
+        generate_env(m, workspace, host_port=18000)
+
+
+def test_w04_2_h10_rejects_symlink_source_subdir(workspace: Workspace) -> None:
+    workspace.ensure_app_dirs("api")
+    outside = workspace.root / "outside-src"
+    outside.mkdir()
+    (outside / "bookshelf.db").write_bytes(b"OUTSIDE-MARKER-H10-SUBDIR")
+    src_dir = workspace.app_current("api")
+    (src_dir / "backend").symlink_to(outside, target_is_directory=True)
+    m = _h10_manifest(db_filename="bookshelf.db", source_subdir="backend")
+    with pytest.raises(ConfigError):
+        generate_env(m, workspace, host_port=18000)
+    assert not (workspace.app_data("api") / "bookshelf.db").exists()
+
+
+def test_w04_2_h10_legal_nested_db_first_copy_then_preserve_user_data(
+    workspace: Workspace,
+) -> None:
+    workspace.ensure_app_dirs("api")
+    src_dir = workspace.app_current("api")
+    nested = src_dir / "backend" / "instance" / "data"
+    nested.mkdir(parents=True)
+    source_db = nested / "bookshelf.db"
+    source_db.write_bytes(b"SOURCE-DATA-H10")
+    # 同名文件在源码根其他位置不应当被误选：只按已核实子目录打开
+    m = _h10_manifest(
+        db_filename="instance/data/bookshelf.db", source_subdir="backend"
+    )
+    env_path = generate_env(m, workspace, host_port=18000)
+    assert "DATABASE_URL=sqlite:////app/data/bookshelf.db" in env_path.read_text(
+        encoding="utf-8"
+    )
+    target = workspace.app_data("api") / "bookshelf.db"
+    assert target.read_bytes() == b"SOURCE-DATA-H10"
+
+    # 二次执行：即使用户修改目标且删除旧 .env 重新走复制分支，也绝不覆盖
+    target.write_bytes(b"USER-MODIFIED-DATA-H10")
+    env_path.unlink()
+    generate_env(m, workspace, host_port=18000)
+    assert target.read_bytes() == b"USER-MODIFIED-DATA-H10"
+
+
+def test_w04_2_h10_existing_target_symlink_is_never_overwritten(
+    workspace: Workspace,
+) -> None:
+    workspace.ensure_app_dirs("api")
+    src_dir = workspace.app_current("api")
+    (src_dir / "bookshelf.db").write_bytes(b"SOURCE-NEW-H10")
+    data_dir = workspace.app_data("api")
+    data_dir.mkdir(parents=True, exist_ok=True)
+    outside = workspace.root / "user-db-target.db"
+    outside.write_bytes(b"USER-EXISTING-H10")
+    target = data_dir / "bookshelf.db"
+    target.symlink_to(outside)
+    m = _h10_manifest(db_filename="bookshelf.db")
+    generate_env(m, workspace, host_port=18000)
+    assert target.is_symlink()
+    assert outside.read_bytes() == b"USER-EXISTING-H10"

@@ -22,6 +22,8 @@ compose.yaml 用字符串模板而非 ``yaml.safe_dump`` 渲染，保证 ``${}``
 
 from __future__ import annotations
 
+import contextlib
+
 import ast
 import json
 import os
@@ -32,6 +34,7 @@ import time
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from local_webpage_access.errors import ConfigError, PathError
 
@@ -41,7 +44,7 @@ except ImportError:  # pragma: no cover
     Config = None  # type: ignore[assignment, misc]
 from local_webpage_access.logging import get_logger
 from local_webpage_access.models import InstanceManifest
-from local_webpage_access.paths import Workspace, resolve_source_workdir
+from local_webpage_access.paths import Workspace
 from local_webpage_access.security import is_os_metadata_name
 
 log = get_logger("compose")
@@ -708,6 +711,58 @@ def parse_sqlite_url(value: str) -> tuple[str, str, str] | None:
     return (dir_part, name, parsed.query)
 
 
+def _validate_sqlite_source_relpath(raw: Any) -> str:
+    """H10：校验 SQLite 源文件路径为源码根内的相对路径，返回规范化 POSIX 相对路径。"""
+    if raw is None:
+        return _SQLITE_DEFAULT_DB_FILENAME
+    if not isinstance(raw, str) or not raw.strip():
+        raise ConfigError(f"SQLite 源文件名无效：{raw!r}")
+    text = raw.strip()
+    if "\x00" in text:
+        raise ConfigError(f"SQLite 源文件名包含非法字符：{raw!r}")
+    normalized = text.replace("\\", "/")
+    if normalized.startswith("/") or (
+        len(normalized) >= 2 and normalized[1] == ":" and normalized[0].isalpha()
+    ):
+        raise ConfigError(f"SQLite 源文件名必须是源码根内的相对路径：{raw!r}")
+    parts: list[str] = []
+    for part in normalized.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            raise ConfigError(f"SQLite 源文件名不得包含上级目录：{raw!r}")
+        parts.append(part)
+    if not parts:
+        raise ConfigError(f"SQLite 源文件名无效：{raw!r}")
+    return "/".join(parts)
+
+
+def _resolve_sqlite_source_subdir(source_dir: Path, source_subdir: str) -> Path:
+    """H10：解析并核实 sourceSubdir；无效路径、链接或不存在目录直接报错。"""
+    from local_webpage_access import restricted_fs
+    from local_webpage_access.paths import validate_source_subdir
+    from local_webpage_access.restricted_fs import RestrictedPathError
+
+    try:
+        sanitized = validate_source_subdir(source_subdir)
+    except PathError as exc:
+        raise ConfigError(f"无效的 sourceSubdir {source_subdir!r}：{exc}") from exc
+    if sanitized is None:
+        return Path(source_dir)
+    try:
+        fd = restricted_fs.open_directory_inside(source_dir, sanitized)
+    except RestrictedPathError as exc:
+        raise ConfigError(
+            f"无效的 sourceSubdir {source_subdir!r}（必须为源码根内存在的普通目录）：{exc}"
+        ) from exc
+    os.close(fd)
+    base_resolved = Path(source_dir).resolve()
+    candidate = (base_resolved / sanitized).resolve()
+    if not candidate.is_relative_to(base_resolved):
+        raise ConfigError(f"sourceSubdir {source_subdir!r} 越出源码目录")
+    return candidate
+
+
 def generate_env(
     manifest: InstanceManifest,
     workspace: Workspace,
@@ -809,39 +864,96 @@ def generate_env(
                     if manifest.database and manifest.database.dbFilename
                     else _SQLITE_DEFAULT_DB_FILENAME
                 )
-                # CHK-192/P1：scanner 可能保存相对路径（如 "data/app.sqlite"），
-                # 直接拼接到 /app/data/ 会导致路径重复（/app/data/data/app.sqlite）。
-                # 只取 basename 作为容器内文件名。
-                db_filename = Path(raw_db_filename).name
+                # H10：dbFilename 必须是源码根内相对路径（允许合法嵌套），拒绝绝对路径、
+                # 上级目录、链接与特殊文件；只取 basename 作为容器内文件名。
+                source_db_rel = _validate_sqlite_source_relpath(raw_db_filename)
+                db_filename = Path(source_db_rel).name
+                if (
+                    not db_filename
+                    or db_filename in (".", "..")
+                    or "/" in db_filename
+                    or "\\" in db_filename
+                ):
+                    raise ConfigError(
+                        f"实例 {manifest.id} 的 SQLite 文件名不合法：{raw_db_filename!r}"
+                    )
 
                 # CHK-192/P1：把源 SQLite 文件复制到宿主 data 目录（apps/<id>/data/），
                 # 该目录通过 compose 挂载为 /app/data。若不复制，容器启动时指向空库，
                 # 既有数据丢失。仅在源文件存在且目标不存在时复制（避免覆盖用户修改）。
-                # （host_data_dir 已在 consumes_db_url 分支顶部统一创建。）
-                # CHK-193/P1：构造源 SQLite 文件路径时需包含 sourceSubdir。
-                # 当 sourceSubdir="backend" 时，dbFilename 相对于 backend/，
-                # 源文件在 current/backend/<dbFilename>，而非 current/<dbFilename>。
+                # CHK-193/P1：sourceSubdir 指向源码子目录；H10 要求无效子目录直接报错，
+                # 不再静默回退到源码根。
                 source_subdir = getattr(manifest, "sourceSubdir", None)
                 source_root = source_dir
                 if source_subdir:
-                    try:
-                        source_root = resolve_source_workdir(source_dir, source_subdir)
-                    except PathError:
-                        source_root = source_dir
-                source_db_path = source_root / raw_db_filename
-                target_db_path = host_data_dir / db_filename
-                if source_db_path.is_file() and not target_db_path.exists():
-                    import shutil
+                    source_root = _resolve_sqlite_source_subdir(source_dir, source_subdir)
+                # H10：源文件受限打开（逐级 O_NOFOLLOW）：链接/越界直接拒绝。
+                import uuid as _uuid
 
+                from local_webpage_access.restricted_fs import (
+                    RestrictedPathError,
+                    copy_regular_file_fd,
+                    open_regular_inside,
+                    publish_new_file_no_overwrite,
+                )
+
+                source_fd: int | None = None
+                try:
+                    source_fd = open_regular_inside(source_root, source_db_rel)
+                except RestrictedPathError as exc:
+                    if exc.reason != "missing":
+                        raise ConfigError(
+                            f"实例 {manifest.id} 的 SQLite 源文件路径被拒绝"
+                            f"（{raw_db_filename!r}）：{exc}"
+                        ) from exc
+                    source_fd = None
+                target_db_path = host_data_dir / db_filename
+                target_exists = False
+                try:
+                    os.lstat(target_db_path)
+                    target_exists = True
+                except FileNotFoundError:
+                    target_exists = False
+                except OSError:
+                    target_exists = True
+                if source_fd is not None:
+                    temp_db_path: Path | None = None
                     try:
-                        shutil.copy2(source_db_path, target_db_path)
-                        log.info(
-                            "已复制源 SQLite 文件 %s -> %s",
-                            source_db_path,
-                            target_db_path,
-                        )
-                    except OSError as exc:
-                        log.warning("复制源 SQLite 文件失败（忽略）：%s", exc)
+                        if not target_exists:
+                            host_data_dir.mkdir(parents=True, exist_ok=True)
+                            temp_db_path = host_data_dir / (
+                                f".{db_filename}.{os.getpid()}.{_uuid.uuid4().hex}.tmp"
+                            )
+                            # W04/R06：先完整复制到同目录独立临时文件并校验字节数，
+                            # 再以不覆盖方式发布；失败清理临时文件并中止 .env 生成。
+                            copy_regular_file_fd(source_fd, temp_db_path)
+                            published = publish_new_file_no_overwrite(
+                                temp_db_path, target_db_path
+                            )
+                            if published:
+                                temp_db_path = None
+                                log.info(
+                                    "已复制源 SQLite 文件 %s -> %s",
+                                    source_root / source_db_rel,
+                                    target_db_path,
+                                )
+                            else:
+                                # 并发创建：目标已存在，绝不覆盖已有数据。
+                                with contextlib.suppress(OSError):
+                                    temp_db_path.unlink()
+                                temp_db_path = None
+                    except FileExistsError:
+                        # 并发创建：目标已存在，绝不覆盖已有数据。
+                        pass
+                    except (OSError, RestrictedPathError) as exc:
+                        raise ConfigError(
+                            f"实例 {manifest.id} 复制源 SQLite 文件失败，已中止环境生成：{exc}"
+                        ) from exc
+                    finally:
+                        if temp_db_path is not None:
+                            with contextlib.suppress(OSError):
+                                temp_db_path.unlink()
+                        os.close(source_fd)
 
                 # issue #15：注入前对账宿主 data/ 已有库文件——绝不让已有数据的
                 # 实例静默切到新空库（可能改写 db_filename 或 fail-closed）。

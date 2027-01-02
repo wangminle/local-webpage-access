@@ -785,6 +785,7 @@ def update_operation(
     status: str | None = None,
     result: Any = None,
     error: Any = None,
+    clear_error: bool = False,
 ) -> dict[str, Any]:
     if status is not None and status not in OPERATION_STATUSES:
         raise VisibilityPolicyError(f"非法操作状态：{status!r}")
@@ -799,7 +800,9 @@ def update_operation(
     if result is not None:
         sets.append("result_json = ?")
         params.append(canonical_json(result))
-    if error is not None:
+    if clear_error:
+        sets.append("error_json = NULL")
+    elif error is not None:
         sets.append("error_json = ?")
         params.append(canonical_json(error))
     params.append(operation_id)
@@ -813,6 +816,38 @@ def update_operation(
     updated = get_operation(registry, operation_id)
     assert updated is not None
     return updated
+
+
+def claim_operation_retry(
+    registry: Any,
+    operation_id: str,
+    *,
+    request_hash: str,
+    kinds: tuple[str, ...] = ("visibility.outlet",),
+    stages: tuple[str, ...] = ("partial_failure", "retrying", "cleanup"),
+    statuses: tuple[str, ...] = ("pending", "running", "failed", "succeeded"),
+) -> bool:
+    """W01/H5：原子领取指定操作 ID/请求摘要/阶段代次的剩余清理任务。
+
+    仅当操作仍存在、请求摘要一致、属于可重试类别且处于可恢复阶段时把状态
+    转为 ``running``/``retrying``；并发重试只有一个调用方能领取成功。
+    ``succeeded`` 仅用于旧版“成功但未完整核实”的残留清理记录（调用方须先
+    确认结果并非完整核实，才允许重放清理）。
+    """
+    if not stages:
+        return False
+    marks_kind = ",".join("?" for _ in kinds)
+    marks_stage = ",".join("?" for _ in stages)
+    marks_status = ",".join("?" for _ in statuses)
+    with registry.txn() as tx:
+        cur = tx.execute(
+            "UPDATE visibility_operations SET status = 'running', stage = 'retrying', "
+            f"updated_at = ? WHERE operation_id = ? AND request_hash = ? "
+            f"AND kind IN ({marks_kind}) AND stage IN ({marks_stage}) "
+            f"AND status IN ({marks_status})",
+            (now_iso(), operation_id, request_hash, *kinds, *stages, *statuses),
+        )
+        return cur.rowcount == 1
 
 
 def get_operation(registry: Any, operation_id: str) -> dict[str, Any] | None:
@@ -1477,6 +1512,7 @@ __all__ = [
     "ensure_instance_identity",
     "get_instance_state",
     "get_operation",
+    "claim_operation_retry",
     "PRIVATE_SCOPE_SOURCE_LABELS",
     "has_unfinished_operations",
     "host_ledger_path",

@@ -3794,7 +3794,10 @@ def test_frontend_sync_failure_preserves_old_version(
     def fail_copy(*a, **k):
         raise OSError("disk full during sync")
 
-    monkeypatch.setattr(hosting, "_copy_item", fail_copy)
+    # H1：sync_dir 使用受限逐文件复制，失败注入点改为受限复制函数
+    monkeypatch.setattr(
+        "local_webpage_access.restricted_fs.copy_regular_file_fd", fail_copy
+    )
     with pytest.raises(OSError, match="disk full during sync"):
         hosting.build_and_host_frontend(workspace, config, registry, "spa")
 

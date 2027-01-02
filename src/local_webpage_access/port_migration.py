@@ -4228,6 +4228,115 @@ def _reserve_new_port_risk(workspace: Any, journal: dict[str, Any], link: dict[s
         reg.close()
 
 
+def _begin_rollback_journal(
+    workspace: Any,
+    journal: dict[str, Any],
+    *,
+    reason: str,
+    source: str,
+    preserve_tightened: bool = False,
+) -> dict[str, Any]:
+    """W02/H8：先把回滚操作 ID、阶段与待恢复资源持久化，再执行可重入步骤。
+
+    写日志失败直接上抛，调用方不得继续执行任何回滚资源改写。
+    """
+    from local_webpage_access.logging import now_iso
+
+    if preserve_tightened:
+        journal["preserveTightenedOnRollback"] = True
+    all_steps = [
+        "reservations_released",
+        "files_restored",
+        "containers_recreated",
+        "routes_restored",
+        "services_restarted",
+        "listeners_verified",
+    ]
+    previous = journal.get("rollback") if isinstance(journal.get("rollback"), dict) else {}
+    resumable = bool(
+        previous
+        and previous.get("operationId") == journal.get("operationId")
+        and (
+            str(previous.get("status") or "")
+            in ("rolling_back", "rollback_failed")
+            or previous.get("completedSteps")
+        )
+    )
+    completed_steps = list(previous.get("completedSteps") or []) if resumable else []
+    results = dict(previous.get("results") or {}) if resumable else {}
+    pending_steps = [step for step in all_steps if step not in completed_steps]
+    resources = (
+        previous.get("resources")
+        if resumable and isinstance(previous.get("resources"), dict)
+        else {
+            "reserved": list(journal.get("reserved") or []),
+            "recreatedInstances": list(journal.get("recreatedInstances") or []),
+            "restartedServices": list(journal.get("restartedServices") or []),
+            "routeApplied": bool(journal.get("routeApplied")),
+            "forwardStage": journal.get("stage"),
+        }
+    )
+    rollback_state = {
+        "status": "rolling_back",
+        "operationId": journal.get("operationId"),
+        "reason": reason,
+        "source": source,
+        "startedAt": (
+            previous.get("startedAt")
+            if resumable and previous.get("startedAt")
+            else now_iso()
+        ),
+        "stage": str(previous.get("stage") or "begin") if resumable else "begin",
+        "pendingSteps": pending_steps,
+        "completedSteps": completed_steps,
+        "results": results,
+        "resources": resources,
+    }
+    if resumable:
+        rollback_state["resumed"] = True
+    journal["status"] = "rolling_back"
+    journal["rollback"] = rollback_state
+    _write_journal(workspace, journal)
+    return rollback_state
+
+
+def _mark_rollback_step(
+    workspace: Any, journal: dict[str, Any], step: str, payload: Any = None
+) -> None:
+    rollback_state = journal.get("rollback")
+    if not isinstance(rollback_state, dict):
+        return
+    completed = rollback_state.setdefault("completedSteps", [])
+    if step not in completed:
+        completed.append(step)
+    pending = rollback_state.get("pendingSteps")
+    if isinstance(pending, list) and step in pending:
+        pending.remove(step)
+    rollback_state["stage"] = step
+    if payload is not None:
+        rollback_state.setdefault("results", {})[step] = payload
+    _write_journal(workspace, journal)
+
+
+def _record_rollback_attempt(
+    workspace: Any, journal: dict[str, Any], step: str, payload: Any = None
+) -> None:
+    """记录未通过核实/失败的尝试但不放入 completedSteps，供重试重做该步。"""
+    rollback_state = journal.get("rollback")
+    if not isinstance(rollback_state, dict):
+        return
+    pending = rollback_state.get("pendingSteps")
+    if not isinstance(pending, list):
+        pending = []
+        rollback_state["pendingSteps"] = pending
+    if step not in pending and step not in (rollback_state.get("completedSteps") or []):
+        pending.append(step)
+    rollback_state["stage"] = step
+    if payload is not None:
+        rollback_state.setdefault("results", {})[step] = payload
+    _write_journal(workspace, journal)
+
+
 def _rollback_runtime_and_files(
     workspace: Any,
     journal: dict[str, Any],
@@ -4239,114 +4348,239 @@ def _rollback_runtime_and_files(
 ) -> dict[str, Any]:
     snap_dir, manifest = _validate_snapshot_for_journal(workspace, journal)
     _check_no_post_migration_instances(workspace, snap_dir, manifest)
+    rollback_state = (
+        journal.get("rollback") if isinstance(journal.get("rollback"), dict) else {}
+    )
+    completed = set(str(x) for x in (rollback_state.get("completedSteps") or []))
+    results = rollback_state.get("results") if isinstance(rollback_state.get("results"), dict) else {}
+    all_steps = [
+        "reservations_released",
+        "files_restored",
+        "containers_recreated",
+        "routes_restored",
+        "services_restarted",
+        "listeners_verified",
+    ]
+    stage_idx = _stage_index(str(journal.get("stage") or "prepared"))
+    need_route_rollback = bool(
+        journal.get("routeApplied") or stage_idx >= _stage_index("config_written")
+    )
+    # W02/R04：只把已核实的步骤视为完成；失败/带风险步骤及其所有下游必须重做，
+    # 旧日志中“尝试过但未核实”的 routes_restored 也在此剔除。
+    sanitized = False
+    blocked_downstream = False
+    for step in all_steps:
+        if step not in completed:
+            blocked_downstream = True
+            continue
+        payload = results.get(step)
+        verified = isinstance(payload, dict)
+        if step == "routes_restored":
+            verified = (
+                verified
+                and not payload.get("route_error")
+                and (bool(payload.get("route_applied")) or not need_route_rollback)
+            )
+        elif step == "reservations_released":
+            verified = verified and not payload.get("temp_issues")
+        elif step == "containers_recreated":
+            verified = verified and not payload.get("container_risks")
+        elif step == "services_restarted":
+            verified = verified and not payload.get("service_risks")
+        elif step == "listeners_verified":
+            verified = verified and not payload.get("listener_risks")
+        if blocked_downstream or not verified:
+            if step in completed:
+                completed.discard(step)
+                sanitized = True
+            if step in results:
+                results.pop(step, None)
+                sanitized = True
+            blocked_downstream = True
+    if sanitized and isinstance(journal.get("rollback"), dict):
+        journal["rollback"]["completedSteps"] = [
+            step for step in all_steps if step in completed
+        ]
+        journal["rollback"]["pendingSteps"] = [
+            step for step in all_steps if step not in completed
+        ]
+        journal["rollback"]["results"] = results
+        _write_journal(workspace, journal)
+
+    def _step(step: str, payload: Any = None) -> None:
+        if isinstance(journal.get("rollback"), dict):
+            _mark_rollback_step(workspace, journal, step, payload)
+
     # 1) 释放本次新建的临时保留（旧保留从未释放，保持原样）
-    temp_issues = _release_tracked_reservations(workspace, journal)
+    if "reservations_released" in completed:
+        temp_issues = list((results.get("reservations_released") or {}).get("temp_issues") or [])
+    else:
+        temp_issues = _release_tracked_reservations(workspace, journal)
+        _step("reservations_released", {"temp_issues": temp_issues})
     # 2) 捕获现场授权撤销与实例停止意图，恢复快照后保留撤销与停止优先
-    live_auth = _capture_live_auth_state(workspace)
-    snap_default_lan = _snapshot_default_lan_networks(workspace, snap_dir)
-    _restore_snapshot_files(
-        workspace,
-        snap_dir,
-        manifest,
-        journal=journal,
-        preserve_tightened=preserve_tightened,
-    )
-    _preserve_stopped_instance_states(workspace, live_auth)
-    revocations = _preserve_live_revocations(
-        workspace, live_auth, snapshot_default_lan=snap_default_lan
-    )
-    _close_legacy_plaintext_after_restore(workspace, journal)
+    if "files_restored" in completed:
+        revocations = list((results.get("files_restored") or {}).get("revocations") or [])
+        snap_default_lan = None
+    else:
+        live_auth = _capture_live_auth_state(workspace)
+        snap_default_lan = _snapshot_default_lan_networks(workspace, snap_dir)
+        _restore_snapshot_files(
+            workspace,
+            snap_dir,
+            manifest,
+            journal=journal,
+            preserve_tightened=preserve_tightened,
+        )
+        _preserve_stopped_instance_states(workspace, live_auth)
+        revocations = _preserve_live_revocations(
+            workspace, live_auth, snapshot_default_lan=snap_default_lan
+        )
+        _close_legacy_plaintext_after_restore(workspace, journal)
+        _step("files_restored", {"revocations": revocations})
     restored_config = load_config(workspace)
-    container_risks: list[dict[str, Any]] = []
     backend_old_ports = {
         str(item.get("instance_id") or ""): int(item.get("currentPort") or 0)
         for item in (journal.get("plan") or {}).get("items") or []
         if item.get("kind") == "backend"
     }
-    for iid in journal.get("recreatedInstances") or []:
-        old_port = backend_old_ports.get(str(iid), 0)
-        if not old_port:
-            continue
-        try:
-            _recreate_migrated_container(workspace, str(iid), old_port)
-        except Exception as exc:  # noqa: BLE001 — 回滚风险须显式保留
-            container_risks.append(
-                {
-                    "instance_id": str(iid),
-                    "port": old_port,
-                    "reason": f"回滚后容器旧端口映射恢复失败：{exc}",
-                    "occupancyKept": True,
-                }
-            )
+    if "containers_recreated" in completed:
+        container_risks = list(
+            (results.get("containers_recreated") or {}).get("container_risks") or []
+        )
+    else:
+        container_risks = []
+        for iid in journal.get("recreatedInstances") or []:
+            old_port = backend_old_ports.get(str(iid), 0)
+            if not old_port:
+                continue
+            try:
+                _recreate_migrated_container(workspace, str(iid), old_port)
+            except Exception as exc:  # noqa: BLE001 — 回滚风险须显式保留
+                container_risks.append(
+                    {
+                        "instance_id": str(iid),
+                        "port": old_port,
+                        "reason": f"回滚后容器旧端口映射恢复失败：{exc}",
+                        "occupancyKept": True,
+                    }
+                )
+        _step("containers_recreated", {"container_risks": container_risks})
     route_error: str | None = None
     route_applied = False
-    stage_idx = _stage_index(str(journal.get("stage") or "prepared"))
-    need_route_rollback = bool(
-        journal.get("routeApplied")
-        or stage_idx >= _stage_index("config_written")
-    )
-    if need_route_rollback:
-        try:
-            _apply_routes_for_config(
-                workspace,
-                restored_config,
-                route_applier=route_applier,
-                gateway=gateway,
-                stage="rollback",
-            )
-            route_applied = True
-        except Exception as exc:  # noqa: BLE001
-            route_error = str(exc)
-    restarted = list(journal.get("restartedServices") or [])
-    service_risks: list[dict[str, Any]] = []
-    if restarted:
-        for name in restarted:
+    if "routes_restored" in completed:
+        stored_route = results.get("routes_restored") or {}
+        route_applied = bool(stored_route.get("route_applied"))
+        route_error = stored_route.get("route_error")
+    else:
+        if need_route_rollback:
             try:
-                if callable(service_restarter):
-                    result = service_restarter(name, workspace, restored_config)
-                else:
-                    result = _default_service_restarter(name, workspace, restored_config)
-                if result is False or (
-                    isinstance(result, dict)
-                    and (result.get("ok") is False or result.get("verified") is False)
-                ):
-                    service_risks.append(
-                        {"service": name, "reason": "回滚后服务切换旧端口失败"}
-                    )
+                _apply_routes_for_config(
+                    workspace,
+                    restored_config,
+                    route_applier=route_applier,
+                    gateway=gateway,
+                    stage="rollback",
+                )
+                route_applied = True
             except Exception as exc:  # noqa: BLE001
-                service_risks.append({"service": name, "reason": str(exc)})
+                route_error = str(exc)
+            if route_applied:
+                _step(
+                    "routes_restored",
+                    {"route_applied": True, "route_error": None},
+                )
+            elif isinstance(journal.get("rollback"), dict):
+                _record_rollback_attempt(
+                    workspace,
+                    journal,
+                    "routes_restored",
+                    {"route_applied": False, "route_error": route_error},
+                )
+        else:
+            _step(
+                "routes_restored",
+                {"route_applied": False, "route_error": None},
+            )
+    restarted = list(journal.get("restartedServices") or [])
+    if "services_restarted" in completed:
+        service_risks = list(
+            (results.get("services_restarted") or {}).get("service_risks") or []
+        )
+    elif route_error:
+        service_risks = []
+    else:
+        service_risks = []
+        if restarted:
+            for name in restarted:
+                try:
+                    if callable(service_restarter):
+                        result = service_restarter(name, workspace, restored_config)
+                    else:
+                        result = _default_service_restarter(name, workspace, restored_config)
+                    if result is False or (
+                        isinstance(result, dict)
+                        and (result.get("ok") is False or result.get("verified") is False)
+                    ):
+                        service_risks.append(
+                            {"service": name, "reason": "回滚后服务切换旧端口失败"}
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    service_risks.append({"service": name, "reason": str(exc)})
+        if service_risks:
+            if isinstance(journal.get("rollback"), dict):
+                _record_rollback_attempt(
+                    workspace, journal, "services_restarted", {"service_risks": service_risks}
+                )
+        else:
+            _step("services_restarted", {"service_risks": []})
     # 3) 核对新入口是否已关闭；未关闭则保留风险与占用
     plan_obj = journal.get("plan") or {}
     new_endpoint_map = _plan_new_endpoints(plan_obj)
     old_endpoints = _plan_old_endpoints(plan_obj)
-    risks: list[dict[str, Any]] = list(container_risks)
-    pre_open = {
-        str(x) for x in (journal.get("preOpenNewEndpoints") or [])
-    }
-    for host, port in sorted(set(new_endpoint_map) - old_endpoints):
-        if f"{host}:{port}" in pre_open:
-            # 迁移开始前既有的其他进程监听不属于本次残留，不错误占用/标记风险
-            continue
-        state = _migration_listener_state(host, port)
-        if state == "closed":
-            continue
-        context = new_endpoint_map[(host, port)]
-        reserved = False
-        try:
-            reserved = _reserve_new_port_risk(workspace, journal, context)
-        except Exception:  # noqa: BLE001
-            reserved = False
-        risks.append(
-            {
-                "host": host,
-                "port": port,
-                "scope": context.get("scope"),
-                "protocol": context.get("protocol"),
-                "kind": context.get("endpointKind") or context.get("kind"),
-                "reason": f"回滚后新监听仍未关闭（{state}），已保留风险与占用",
-                "occupancyKept": reserved,
-            }
+    if "listeners_verified" in completed:
+        listener_risks = list(
+            (results.get("listeners_verified") or {}).get("listener_risks") or []
         )
+    elif route_error:
+        listener_risks = []
+    else:
+        listener_risks = []
+        pre_open = {
+            str(x) for x in (journal.get("preOpenNewEndpoints") or [])
+        }
+        for host, port in sorted(set(new_endpoint_map) - old_endpoints):
+            if f"{host}:{port}" in pre_open:
+                # 迁移开始前既有的其他进程监听不属于本次残留，不错误占用/标记风险
+                continue
+            state = _migration_listener_state(host, port)
+            if state == "closed":
+                continue
+            context = new_endpoint_map[(host, port)]
+            reserved = False
+            try:
+                reserved = _reserve_new_port_risk(workspace, journal, context)
+            except Exception:  # noqa: BLE001
+                reserved = False
+            listener_risks.append(
+                {
+                    "host": host,
+                    "port": port,
+                    "scope": context.get("scope"),
+                    "protocol": context.get("protocol"),
+                    "kind": context.get("endpointKind") or context.get("kind"),
+                    "reason": f"回滚后新监听仍未关闭（{state}），已保留风险与占用",
+                    "occupancyKept": reserved,
+                }
+            )
+        if listener_risks:
+            if isinstance(journal.get("rollback"), dict):
+                _record_rollback_attempt(
+                    workspace, journal, "listeners_verified", {"listener_risks": listener_risks}
+                )
+        else:
+            _step("listeners_verified", {"listener_risks": []})
+    risks: list[dict[str, Any]] = list(container_risks)
+    risks.extend(listener_risks)
     risks.extend(
         {"port": item.get("port"), "reason": item.get("reason"), "occupancyKept": True}
         for item in temp_issues
@@ -4359,8 +4593,16 @@ def _rollback_runtime_and_files(
         rolled_status = "rolled_back_with_risk"
     else:
         rolled_status = "rolled_back"
+    final_state = (
+        journal.get("rollback") if isinstance(journal.get("rollback"), dict) else {}
+    )
     return {
         "status": rolled_status,
+        "operationId": final_state.get("operationId") or journal.get("operationId"),
+        "completedSteps": list(final_state.get("completedSteps") or []),
+        "pendingSteps": list(final_state.get("pendingSteps") or []),
+        "results": dict(final_state.get("results") or {}),
+        "resources": dict(final_state.get("resources") or {}),
         "restoredConfig": str(getattr(workspace, "config_path", "")),
         "revocationsPreserved": revocations,
         "routeRollbackApplied": route_applied,
@@ -4546,6 +4788,11 @@ def _auto_rollback(
     from local_webpage_access import logging as lwa_logging
 
     try:
+        # W02/H8：与手动回滚共用入口，先把回滚意图/操作 ID/待恢复资源落盘，
+        # 写日志失败即停止（不得在日志未落盘时改写文件/监听/登记）。
+        _begin_rollback_journal(
+            workspace, journal, reason=reason, source="auto"
+        )
         result = _rollback_runtime_and_files(
             workspace,
             journal,
@@ -4571,16 +4818,23 @@ def _auto_rollback(
         _write_journal(workspace, journal)
         return result
     except Exception as exc:  # noqa: BLE001
+        previous = (
+            journal.get("rollback") if isinstance(journal.get("rollback"), dict) else {}
+        )
         failed = {
+            **previous,
             "status": "rollback_failed",
+            "operationId": journal.get("operationId"),
             "reason": reason,
             "error": str(exc),
-            "risks": [{"reason": f"自动回滚失败：{exc}", "occupancyKept": True}],
+            "risks": list(previous.get("risks") or [])
+            + [{"reason": f"自动回滚失败：{exc}", "occupancyKept": True}],
             "at": lwa_logging.now_iso(),
         }
         journal["rollback"] = failed
         journal["status"] = "rollback_failed"
-        _write_journal(workspace, journal)
+        with contextlib.suppress(OSError):
+            _write_journal(workspace, journal)
         return failed
 
 
@@ -4650,6 +4904,22 @@ def apply_port_migration(
     with _port_migration_lock(workspace):
         existing = read_port_migration_journal(workspace)
         resuming = False
+        if existing and existing.get("status") == "in_progress" and (
+            existing.get("failedStage") or isinstance(existing.get("rollback"), dict)
+        ):
+            # W02/H8：正向执行已失败/回滚意图可能未完整落盘时，绝不得续跑正向迁移；
+            # 必须先完成回滚恢复。
+            raise PortMigrationError(
+                "上次端口迁移已失败且回滚未完成，禁止继续正向迁移；请先完成回滚恢复",
+                code="rollback_incomplete",
+                stage="preflight",
+                result={
+                    "status": existing.get("status"),
+                    "operationId": existing.get("operationId"),
+                    "stage": existing.get("stage"),
+                    "failedStage": existing.get("failedStage"),
+                },
+            )
         if existing and existing.get("status") == "in_progress":
             if op_input_id and str(existing.get("operationId")) != op_input_id:
                 # 已有未完成迁移时，不同 operation_id 一律拒绝（即使摘要相同），
@@ -5216,8 +5486,15 @@ def rollback_port_migration(
         )
         if was_completed:
             journal["preserveTightenedOnRollback"] = True
-        journal["status"] = "rolling_back"
-        _write_journal(workspace, journal)
+        # W02/H8：两条回滚路径共用入口：先持久化操作 ID/回滚阶段/待恢复资源，
+        # 写日志失败即停止，不执行任何资源恢复步骤。
+        _begin_rollback_journal(
+            workspace,
+            journal,
+            reason=reason or "manual rollback",
+            source="manual",
+            preserve_tightened=was_completed,
+        )
         try:
             result = _rollback_runtime_and_files(
                 workspace,
@@ -5245,17 +5522,25 @@ def rollback_port_migration(
             _write_journal(workspace, journal)
             return result
         except Exception as exc:
+            previous = (
+                journal.get("rollback")
+                if isinstance(journal.get("rollback"), dict)
+                else {}
+            )
             failed = {
+                **previous,
                 "status": "rollback_failed",
                 "operationId": journal.get("operationId"),
                 "reason": reason,
                 "error": str(exc),
-                "risks": [{"reason": f"回滚失败：{exc}", "occupancyKept": True}],
+                "risks": list(previous.get("risks") or [])
+                + [{"reason": f"回滚失败：{exc}", "occupancyKept": True}],
                 "at": lwa_logging.now_iso(),
             }
             journal["rollback"] = failed
             journal["status"] = "rollback_failed"
-            _write_journal(workspace, journal)
+            with contextlib.suppress(OSError):
+                _write_journal(workspace, journal)
             raise PortMigrationError(
                 f"端口迁移回滚失败：{exc}",
                 code="rollback_failed",
