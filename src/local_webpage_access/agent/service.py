@@ -742,6 +742,7 @@ class AgentService:
             self._require("deploy:create")
         else:
             self._require("deploy:update")
+        target_instance_created_at: str | None = None
         if request.intent == "update":
             assert request.targetInstanceId is not None
             assert request.expectedRevision is not None
@@ -759,6 +760,17 @@ class AgentService:
                     instanceId=request.targetInstanceId,
                     expected=request.expectedRevision,
                     actual=current,
+                )
+            # B09/M6：实例创建身份统一以 manifest.createdAt 为真源，缺失即拒绝，
+            # 不得回退 DB created_at 或在为空时放行。
+            target_instance_created_at = self._manifest_created_at(
+                request.targetInstanceId
+            )
+            if not target_instance_created_at:
+                raise AgentServiceError(
+                    f"目标实例 {request.targetInstanceId} 缺少创建身份，无法生成更新计划",
+                    code=AgentErrorCode.revision_conflict.value,
+                    instanceId=request.targetInstanceId,
                 )
             # BUG-690：git 源实例禁用 Agent zip 内容通道更新（update_zip 对
             # sourceKind=git 硬拒），在计划期就说清而不是受理后执行失败。
@@ -809,6 +821,7 @@ class AgentService:
             sourceDigest=digest,
             targetInstanceId=request.targetInstanceId,
             expectedRevision=request.expectedRevision,
+            targetInstanceCreatedAt=target_instance_created_at,
             displayName=request.displayName,
             options=request.options,
             policyVersion=PLAN_POLICY_VERSION,
@@ -829,7 +842,12 @@ class AgentService:
                 "target_instance_id": record.targetInstanceId,
                 "expected_revision": record.expectedRevision,
                 "display_name": record.displayName,
-                "options_json": canonical_json(record.options.model_dump(mode="json")),
+                "options_json": canonical_json(
+                    {
+                        **record.options.model_dump(mode="json"),
+                        "_targetInstanceCreatedAt": record.targetInstanceCreatedAt,
+                    }
+                ),
                 "policy_version": record.policyVersion,
                 "request_hash": record.requestHash,
                 "created_at": record.createdAt,
@@ -854,6 +872,10 @@ class AgentService:
                 planId=plan_id,
             )
         try:
+            options_payload = json.loads(row["options_json"] or "{}")
+            if not isinstance(options_payload, dict):
+                options_payload = {}
+            target_created_at = options_payload.pop("_targetInstanceCreatedAt", None)
             return PlanRecord(
                 planId=str(row["plan_id"]),
                 principalId=str(row["principal_id"]),
@@ -863,8 +885,11 @@ class AgentService:
                 sourceDigest=str(row["source_digest"]),
                 targetInstanceId=row.get("target_instance_id"),
                 expectedRevision=row.get("expected_revision"),
+                targetInstanceCreatedAt=(
+                    str(target_created_at) if target_created_at else None
+                ),
                 displayName=row.get("display_name"),
-                options=json.loads(row["options_json"] or "{}"),
+                options=options_payload,
                 policyVersion=str(row["policy_version"]),
                 requestHash=str(row["request_hash"]),
                 createdAt=str(row["created_at"]),
@@ -877,6 +902,78 @@ class AgentService:
                 f"计划 {plan_id} 数据不可用，请重新计划",
                 code=AgentErrorCode.needs_input.value,
                 planId=plan_id,
+            ) from exc
+
+    def _manifest_created_at(self, instance_id: str) -> str | None:
+        try:
+            from local_webpage_access.models import InstanceManifest
+
+            path = self.workspace.app_manifest_path(instance_id)
+            if path.is_file():
+                raw = str(InstanceManifest.load(path).createdAt or "").strip()
+                return raw or None
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
+    def current_instance_identity(self, instance_id: str) -> str | None:
+        """返回实例创建身份（统一来自 manifest.createdAt，用于识别删除后重建）。"""
+        return self._manifest_created_at(instance_id)
+
+    def assert_plan_target_identity(self, plan: PlanRecord) -> None:
+        """M6：目标实例被删除重建（创建身份变化）时拒绝旧计划；身份缺失 fail-closed。"""
+        if plan.intent != "update":
+            return
+        if not plan.targetInstanceId:
+            raise AgentServiceError(
+                "更新计划缺少目标实例",
+                code=AgentErrorCode.needs_input.value,
+                planId=plan.planId,
+            )
+        expected_created = str(getattr(plan, "targetInstanceCreatedAt", "") or "").strip()
+        if not expected_created:
+            raise AgentServiceError(
+                "更新计划缺少目标实例创建身份，拒绝应用",
+                code=AgentErrorCode.revision_conflict.value,
+                instanceId=plan.targetInstanceId,
+                planId=plan.planId,
+            )
+        current_created = self.current_instance_identity(plan.targetInstanceId)
+        if not current_created or str(current_created) != expected_created:
+            raise AgentServiceError(
+                "目标实例身份已变化（实例可能已被删除并重建），旧计划不能继续应用",
+                code=AgentErrorCode.revision_conflict.value,
+                instanceId=plan.targetInstanceId,
+                planId=plan.planId,
+            )
+
+    def assert_plan_source_authorized(self, plan: PlanRecord) -> None:
+        """M6 / D1：执行前重验目录源授权根；撤权后阻止尚未执行的旧快照部署。"""
+        from local_webpage_access.agent.auth import AgentAuthError, validate_source_root
+        from local_webpage_access.agent.contracts import GitSource, ServerDirectorySource
+
+        if isinstance(plan.source, GitSource):
+            # M6：Git 源同样在执行前重验主机允许名单/URL 规范（撤权或篡改后拒绝）。
+            from local_webpage_access import git_source
+
+            try:
+                git_source.parse_github_url(plan.source.url)
+            except GitSourceError as exc:
+                raise AgentServiceError(
+                    exc.message,
+                    code=AgentErrorCode.source_not_allowed.value,
+                    planId=plan.planId,
+                ) from exc
+            return
+        if not isinstance(plan.source, ServerDirectorySource):
+            return
+        try:
+            validate_source_root(plan.source.path, self.config.agent.allowedSourceRoots)
+        except AgentAuthError as exc:
+            raise AgentServiceError(
+                exc.message,
+                code=AgentErrorCode.source_not_allowed.value,
+                planId=plan.planId,
             ) from exc
 
     def assert_plan_fresh(self, plan: PlanRecord) -> None:

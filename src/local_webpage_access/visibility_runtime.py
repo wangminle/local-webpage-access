@@ -64,6 +64,148 @@ def _pid_is_alive(pid: int) -> bool:
         return False
 
 
+def _darwin_proc_start_identity(pid: int) -> str | None:
+    """macOS libproc 高精度启动时间（秒 + 微秒），不依赖 ps 的 locale/秒级精度。"""
+    try:
+        import ctypes
+
+        class _ProcBsdInfo(ctypes.Structure):
+            _fields_ = [
+                ("pbi_flags", ctypes.c_uint32),
+                ("pbi_status", ctypes.c_uint32),
+                ("pbi_xstatus", ctypes.c_uint32),
+                ("pbi_pid", ctypes.c_uint32),
+                ("pbi_ppid", ctypes.c_uint32),
+                ("pbi_uid", ctypes.c_uint32),
+                ("pbi_gid", ctypes.c_uint32),
+                ("pbi_ruid", ctypes.c_uint32),
+                ("pbi_rgid", ctypes.c_uint32),
+                ("pbi_svuid", ctypes.c_uint32),
+                ("pbi_svgid", ctypes.c_uint32),
+                ("rfu_1", ctypes.c_uint32),
+                ("pbi_comm", ctypes.c_char * 16),
+                ("pbi_name", ctypes.c_char * 32),
+                ("pbi_nfiles", ctypes.c_uint32),
+                ("pbi_pgid", ctypes.c_uint32),
+                ("pbi_pjobc", ctypes.c_uint32),
+                ("e_tdev", ctypes.c_uint32),
+                ("e_tpgid", ctypes.c_uint32),
+                ("pbi_nice", ctypes.c_int32),
+                ("pbi_start_tvsec", ctypes.c_uint64),
+                ("pbi_start_tvusec", ctypes.c_uint64),
+            ]
+
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+        libproc.proc_pidinfo.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        libproc.proc_pidinfo.restype = ctypes.c_int
+        info = _ProcBsdInfo()
+        size = ctypes.sizeof(info)
+        read = libproc.proc_pidinfo(int(pid), 3, 0, ctypes.byref(info), size)
+        if read != size or int(info.pbi_pid) != int(pid):
+            return None
+        return f"darwin-proc:{int(info.pbi_start_tvsec)}:{int(info.pbi_start_tvusec)}"
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _windows_proc_start_identity(pid: int) -> str | None:
+    """Windows GetProcessTimes 创建时间（100ns 精度）。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return None
+        try:
+            creation = wintypes.FILETIME()
+            exit_time = wintypes.FILETIME()
+            kernel_time = wintypes.FILETIME()
+            user_time = wintypes.FILETIME()
+            ok = kernel32.GetProcessTimes(
+                handle,
+                ctypes.byref(creation),
+                ctypes.byref(exit_time),
+                ctypes.byref(kernel_time),
+                ctypes.byref(user_time),
+            )
+            if not ok:
+                return None
+            value = (int(creation.dwHighDateTime) << 32) | int(creation.dwLowDateTime)
+            return f"win32-proc:{value}"
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _process_start_identity(pid: int) -> str | None:
+    """进程启动标识（M17）：PID 复用后启动时间/启动标识不同。
+
+    Linux 使用 ``/proc/<pid>/stat`` starttime + boot_id（boot_id 读取失败时
+    fail-closed 返回 None）；macOS 使用 libproc 微秒启动时间；Windows 使用
+    GetProcessTimes 创建时间。其它平台回退 ``ps`` 时固定 locale/TZ。
+    """
+    import os
+    import subprocess
+    import sys
+
+    if not _pid_is_alive(pid):
+        return None
+    if sys.platform == "darwin":
+        identity = _darwin_proc_start_identity(pid)
+        if identity:
+            return identity
+    if sys.platform == "win32":
+        identity = _windows_proc_start_identity(pid)
+        if identity:
+            return identity
+    if sys.platform.startswith("linux") or Path("/proc").is_dir():
+        try:
+            stat = Path(f"/proc/{int(pid)}/stat").read_text(
+                encoding="utf-8", errors="replace"
+            )
+            suffix = stat.rsplit(")", 1)[1].strip().split()
+            # /proc/<pid>/stat：')' 后第 0 项是 field 3 (state)，field 22 是 starttime。
+            starttime = suffix[19]
+        except (OSError, IndexError, ValueError):
+            starttime = None
+        if starttime is not None:
+            try:
+                boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(
+                    encoding="utf-8"
+                ).strip()
+            except OSError:
+                # Linux 无法取得 boot_id 时不得降级成可跨重启复用的 starttime。
+                return None
+            if not boot_id:
+                return None
+            return f"linux-proc:{boot_id}:{starttime}"
+    env = dict(os.environ)
+    env.update({"LC_ALL": "C", "LANG": "C", "TZ": "UTC"})
+    try:
+        result = subprocess.run(
+            ["ps", "-p", str(int(pid)), "-o", "lstart="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    value = " ".join((result.stdout or "").split())
+    if result.returncode != 0 or not value:
+        return None
+    return f"ps-lstart:{value}"
+
 @contextmanager
 def migration_start_window(workspace: Any):
     """W09-B10 / C02：允许迁移流程及它启动的子进程受控启动新版并核验。
@@ -86,16 +228,34 @@ def migration_start_window(workspace: Any):
     window_written = False
     try:
         window_path.parent.mkdir(parents=True, exist_ok=True)
+        if window_path.is_symlink():
+            raise VisibilityBlockedError(
+                "迁移启动窗口路径是符号链接，拒绝创建临时窗口"
+            )
+        owner_start_identity = _process_start_identity(os.getpid())
+        if not owner_start_identity:
+            raise VisibilityPolicyError(
+                "无法核实当前进程启动身份，拒绝创建临时迁移启动窗口"
+            )
         payload = {
             "version": 1,
             "workspaceRoot": key,
             "migrationId": migration_id,
             "ownerPid": os.getpid(),
+            "ownerStartIdentity": owner_start_identity,
             "createdAt": time.time(),
             "expiresAt": time.time() + _MIGRATION_START_WINDOW_TTL,
         }
         tmp = window_path.with_name(f"{window_path.name}.tmp-{migration_id[:8]}")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        if tmp.is_symlink():
+            raise VisibilityBlockedError("迁移启动窗口临时路径是符号链接，拒绝写入")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(tmp, 0o600)
         tmp.replace(window_path)
         window_written = True
         yield
@@ -103,6 +263,8 @@ def migration_start_window(workspace: Any):
         _MIGRATION_START_WINDOWS.reset(token)
         if window_written:
             try:
+                if window_path.is_symlink():
+                    raise OSError("window path replaced by symlink")
                 existing = json.loads(window_path.read_text(encoding="utf-8"))
                 if isinstance(existing, dict) and existing.get("migrationId") == migration_id:
                     window_path.unlink(missing_ok=True)
@@ -118,7 +280,7 @@ def migration_start_allowed(workspace: Any) -> bool:
     if key in _MIGRATION_START_WINDOWS.get():
         return True
     window_path = _migration_window_path(workspace)
-    if not window_path.is_file():
+    if window_path.is_symlink() or not window_path.is_file():
         return False
     try:
         payload = json.loads(window_path.read_text(encoding="utf-8"))
@@ -136,6 +298,12 @@ def migration_start_allowed(workspace: Any) -> bool:
     if time.time() > expires_at:
         return False
     if not _pid_is_alive(owner_pid):
+        return False
+    stored_identity = payload.get("ownerStartIdentity")
+    if not isinstance(stored_identity, str) or not stored_identity.strip():
+        return False
+    actual_identity = _process_start_identity(owner_pid)
+    if not actual_identity or actual_identity != stored_identity:
         return False
     return True
 

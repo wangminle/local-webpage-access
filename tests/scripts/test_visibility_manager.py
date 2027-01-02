@@ -2207,6 +2207,7 @@ def test_bug1298_lan_network_reduction_requires_confirmation(tmp_path: Path) -> 
             lanNetworks=["192.168.0.0/16"],
         ),
     )
+    cfg.save(ws.config_path)
     gateway = FakeGateway__visibility_w10_fixes()
     try:
         target = InstanceVisibilityPolicy(

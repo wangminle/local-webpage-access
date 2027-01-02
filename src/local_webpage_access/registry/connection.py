@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
@@ -19,7 +20,10 @@ from local_webpage_access.logging import get_logger
 
 log = get_logger("registry")
 
-CURRENT_SCHEMA_VERSION = 9
+CURRENT_SCHEMA_VERSION = 11
+# 可见范围模型引入版本：<=8 为旧模型，9 起为新模型。与 CURRENT 解耦，
+# 避免后续新增列/表（如 v10）时误把已有 v9 新模型工作区降级为旧模型。
+VISIBILITY_SCHEMA_VERSION = 9
 
 # ---- DDL --------------------------------------------------------------------
 
@@ -325,6 +329,15 @@ _SCHEMAS: dict[int, list[str]] = {
         "CREATE INDEX IF NOT EXISTS idx_visibility_reservations_instance ON visibility_reservations(instance_id)",
         "CREATE INDEX IF NOT EXISTS idx_visibility_operations_instance ON visibility_operations(instance_id)",
     ],
+    # M22（状态观测与错误分离）：观测错误的可公开说明独立保存，避免覆盖
+    # 最近一次部署/操作失败原因；观测恢复只清理观测自身留下的错误。
+    10: [
+        "ALTER TABLE instances ADD COLUMN observation_message TEXT",
+    ],
+    # M13/B10（异步回调持久化期望版本）：区分合法幂等重放与错参/乱序回调。
+    11: [
+        "ALTER TABLE visibility_operations ADD COLUMN expected_route_version INTEGER",
+    ],
 }
 
 
@@ -344,13 +357,23 @@ def connect(db_path: Path, *, wal: bool = True) -> sqlite3.Connection:
         isolation_level=None,  # 手动事务
     )
     conn.row_factory = sqlite3.Row
-    if wal:
-        conn.execute("PRAGMA journal_mode=WAL")
+    # BUG-363：显式 busy_timeout，避免与 pageviews 等并发写时立即抛 database is locked。
+    # 必须在 journal_mode=WAL 之前设置：并发首次打开/切 WAL 时该 PRAGMA 同样会
+    # 争用写锁，若先切 WAL 尚未启用 busy 等待，会在启动瞬间直接抛 locked。
+    conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA synchronous=NORMAL")
-    # BUG-363：显式 busy_timeout，避免与 pageviews 等并发写时立即抛 database is locked。
-    # （sqlite3.connect 默认 timeout=5.0 等价 5000ms，此处写明意图并与调用方对齐。）
-    conn.execute("PRAGMA busy_timeout=5000")
+    if wal:
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                break
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if ("locked" not in msg and "busy" not in msg) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
     return conn
 
 
@@ -491,6 +514,7 @@ def init_db(
 
 __all__ = [
     "CURRENT_SCHEMA_VERSION",
+    "VISIBILITY_SCHEMA_VERSION",
     "LEGACY_SCHEMA_VERSION",
     "connect",
     "transaction",

@@ -3386,13 +3386,17 @@ def test_check_health_success_records_timestamp(workspace__health_status, regist
     assert row["last_health_check_at"] is not None
 
 
-def test_check_health_failure_records_last_error(workspace__health_status, registry__health_status, config__health_status) -> None:
+def test_check_health_failure_records_observation_message(workspace__health_status, registry__health_status, config__health_status) -> None:
+    """M22：健康检查失败写观测错误/说明，不覆盖操作 last_error。"""
     port = _free_port()  # 无人监听
     _seed_container(workspace__health_status, registry__health_status, "api", host_port=port)
+    registry__health_status.update_last_error("api", "旧部署错误")
     result = check_health(workspace__health_status, config__health_status, registry__health_status, "api", timeout=1.0)
     assert result.ok is False
     row = registry__health_status.get_instance("api")
-    assert row["last_error"]
+    assert row.get("observation_error") == "health_check_failed"
+    assert "健康检查失败" in (row.get("observation_message") or "")
+    assert row["last_error"] == "旧部署错误"
     events = registry__health_status.list_events("api")
     assert any(e["event_type"] == "health_check" for e in events)
 
@@ -3426,7 +3430,8 @@ def test_check_health_failure_keeps_registry_status_despite_stale_manifest(
     assert result.ok is False
     row = registry__health_status.get_instance("api")
     assert row["status"] == "running"
-    assert row["last_error"]
+    assert "健康检查失败" in (row.get("observation_message") or "")
+    assert row["last_error"] is None
     assert row["updated_at"] == old_updated_at
 
 
@@ -3445,7 +3450,8 @@ def test_check_health_success_keeps_registry_status_despite_stale_manifest(
     assert result.ok is True
     row = registry__health_status.get_instance("api")
     assert row["status"] == "failed"
-    assert row["last_error"] is None
+    # M22：健康检查成功不得清空操作/部署失败原因
+    assert row["last_error"] == "旧错误"
 
 
 # ---- instance_status -------------------------------------------------------

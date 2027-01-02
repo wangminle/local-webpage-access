@@ -145,6 +145,8 @@ class MigrateResult:
     verify_notes: list[str] = field(default_factory=list)
     error: str | None = None
     planned_actions: list[str] = field(default_factory=list)
+    failures: list[str] = field(default_factory=list)
+    resume_from: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -160,6 +162,8 @@ class MigrateResult:
             "verify_notes": list(self.verify_notes),
             "error": self.error,
             "planned_actions": list(self.planned_actions),
+            "failures": list(self.failures),
+            "resume_from": self.resume_from,
         }
 
 
@@ -610,9 +614,77 @@ def write_backup(
 
 
 def _rewrite_str(value: str, old: str, new: str) -> str:
-    if value == old or value.startswith(old + os.sep) or value.startswith(old + "/"):
-        return new + value[len(old) :]
+    """M28：路径字段按完整路径组件改写，兼容 / 与 \\ 分隔符。"""
+    if not value or not old or old == new:
+        return value
+    old_clean = old.rstrip("/\\") or old
+    new_clean = new.rstrip("/\\") or new
+    value_norm = value.replace("\\", "/")
+    old_norm = old_clean.replace("\\", "/")
+    if value_norm == old_norm:
+        return new_clean
+    if value_norm.startswith(old_norm + "/"):
+        # old_clean 与规范化前缀等长（分隔符均单字符），保留原值后缀与分隔符。
+        return new_clean + value[len(old_clean):]
     return value
+
+
+_UNQUOTED_SIBLING_SEGMENT_RE = re.compile(
+    r"^[ \t]+[^\s\"'`#;{}()=,\-/\\]+[/\\]"
+)
+
+
+def _old_path_regex(old: str) -> re.Pattern[str]:
+    """M28/B12：路径组件按 `[/\\]` 统一匹配，左右边界覆盖 Unicode 词字符。
+
+    紧邻 Unicode 词字符、`.`、`-`（如 `/opt/lwa副本`、`/opt/lwa-backup`）视为
+    兄弟路径，不匹配；含空格的兄弟路径（如 `"/opt/lwa 2"`、`/opt/lwa 2/apps`）
+    由 :func:`_iter_old_path_spans` 结合引号与后续路径段区分，避免误伤
+    `--workspace /opt/lwa --foreground` 或 `path /opt/lwa # comment`。
+    """
+    old_clean = old.rstrip("/\\") or old
+    parts = [part for part in re.split(r"[/\\]", old_clean) if part]
+    if not parts:
+        return re.compile(r"(?!x)x")
+    leading_sep = bool(old_clean[:1] in ("/", "\\"))
+    drive_prefix = ""
+    if parts and re.fullmatch(r"[A-Za-z]:", parts[0]):
+        drive_prefix = re.escape(parts[0])
+        parts = parts[1:]
+    if not parts:
+        return re.compile(r"(?!x)x")
+    body = r"[/\\]".join(re.escape(part) for part in parts)
+    if leading_sep and not drive_prefix:
+        # 根分隔符保持平台边界：POSIX `/srv/lwa` 不得误改 Windows
+        # `D:\srv\lwa`；路径组件内部仍兼容混用分隔符。
+        body = re.escape(old_clean[0]) + body
+    elif drive_prefix:
+        body = drive_prefix + r"[/\\]" + body
+    return re.compile(r"(?<![\w.\-/\\])" + body + r"(?![\w.\-])")
+
+
+def _iter_old_path_spans(text: str, old: str) -> list[tuple[int, int]]:
+    """返回文本中所有命中完整路径边界的旧工作区前缀区间 ``(start, end)``。"""
+    spans: list[tuple[int, int]] = []
+    for match in _old_path_regex(old).finditer(text):
+        start, end = match.span()
+        rest = text[end:]
+        if rest[:1] in ("/", "\\"):
+            spans.append((start, end))
+            continue
+        quote_char = text[start - 1] if start > 0 and text[start - 1] in ('"', "'", "`") else None
+        if quote_char is not None:
+            # 引号包裹的路径（如 `"/opt/lwa 2"` 或 `"/opt/lwa copy/apps"`）只有在
+            # 紧邻闭合引号或分隔符时才表示完整工作区根。
+            if rest.startswith(quote_char):
+                spans.append((start, end))
+            continue
+        if _UNQUOTED_SIBLING_SEGMENT_RE.match(rest):
+            # 无引号文本中紧接含空格兄弟路径组件（如 `/opt/lwa 2/apps`）跳过；
+            # 命令行参数 `--flag`、注释 `# ...`、后续键 `next=1` 等仍正常命中。
+            continue
+        spans.append((start, end))
+    return spans
 
 
 def _rewrite_obj(obj: Any, old: str, new: str, *, only_keys: bool) -> Any:
@@ -669,19 +741,31 @@ def rewrite_registry_paths(db_path: Path, old: str, new: str) -> None:
             ("static_sites", ("gateway_config_path",)),
             ("builds", ("log_path", "config_snapshot")),
         )
+        old_clean = old.rstrip("/\\") or old
+        variants: list[str] = []
+        for candidate in (old_clean, old_clean.replace("\\", "/"), old_clean.replace("/", "\\")):
+            if candidate and candidate not in variants:
+                variants.append(candidate)
         for table, cols in updates:
             for col in cols:
-                # BUG-518/527：边界安全 + 幂等改写。用 substr 精确匹配 = old
-                # 或 old/、old\ 前缀，避免 LIKE 把路径中的 _/% 当通配符
-                # （用户名含下划线会多选出兄弟路径）。
+                # BUG-518/527：边界安全 + 幂等改写。用 substr 精确匹配正常化后的
+                # 旧路径或 old/、old\ 前缀，避免 LIKE 把路径中的 _/% 当通配符，
+                # 也覆盖尾斜杠与 /\ 混用。
+                conditions: list[str] = []
+                params: list[Any] = []
+                for variant in variants:
+                    prefix_len = len(variant) + 1
+                    conditions.append(f"{col} = ?")
+                    params.append(variant)
+                    conditions.append(f"substr({col}, 1, ?) = ?")
+                    params.extend((prefix_len, variant + "/"))
+                    conditions.append(f"substr({col}, 1, ?) = ?")
+                    params.extend((prefix_len, variant + "\\"))
                 try:
-                    prefix_len = len(old) + 1
                     rows = conn.execute(
                         f"SELECT rowid, {col} FROM {table} "
-                        f"WHERE {col} IS NOT NULL AND "
-                        f"({col} = ? OR substr({col}, 1, ?) = ? "
-                        f"OR substr({col}, 1, ?) = ?)",
-                        (old, prefix_len, old + "/", prefix_len, old + "\\"),
+                        f"WHERE {col} IS NOT NULL AND (" + " OR ".join(conditions) + ")",
+                        tuple(params),
                     ).fetchall()
                 except sqlite3.Error:
                     continue
@@ -707,21 +791,23 @@ def rewrite_registry_paths(db_path: Path, old: str, new: str) -> None:
 
 
 def _rewrite_text_paths(text: str, old: str, new: str) -> str:
-    """边界安全地替换文本中的工作区路径前缀（避免 /lwa 误伤 /lwa-backup）。"""
-    if old == new or not old:
+    """边界安全地字面量替换文本中的工作区路径前缀（避免 /lwa 误伤 /lwa-backup）。"""
+    if old == new or not old or not text:
         return text
-    out = text
-    for sep in ("/", "\\"):
-        needle = old + sep
-        if needle in out:
-            out = out.replace(needle, new + sep)
-    # 精确等于 old 的片段（其后非路径字符）
-    out = re.sub(
-        re.escape(old) + r"(?![A-Za-z0-9_./\\-])",
-        new,
-        out,
-    )
-    return out
+    # M28：左/右均要求完整路径边界，按字面量拼接避免解释 new 中反斜杠；
+    # 新路径按字面量保留，不能规范化掉其中的转义符或分隔符。
+    spans = _iter_old_path_spans(text, old)
+    if not spans:
+        return text
+    new_clean = new.rstrip("/\\") or new
+    parts: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        parts.append(text[cursor:start])
+        parts.append(new_clean)
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts)
 
 
 def _contains_old_path(text: str, old: str) -> bool:
@@ -730,12 +816,9 @@ def _contains_old_path(text: str, old: str) -> bool:
     BUG-519：裸 ``old in text`` 会把 ``old`` 为 ``new`` 前缀（``lwa→lwa2``）或兄弟
     目录（``/lwa-backup``）的情况误判为“仍含旧路径”，导致 verify 恒报失败。
     """
-    if not old:
+    if not old or not text:
         return False
-    for sep in ("/", "\\"):
-        if (old + sep) in text:
-            return True
-    return re.search(re.escape(old) + r"(?![A-Za-z0-9_./\\-])", text) is not None
+    return bool(_iter_old_path_spans(text, old))
 
 
 def rewrite_gateway_fragment_paths(workspace: Workspace, old: str, new: str) -> list[str]:
@@ -1485,6 +1568,8 @@ def _run_migrate_locked(
                 verify_ok=resume_verify_ok,
                 verify_notes=resume_verify_notes,
                 restored_ids=resume_started,
+                failures=[] if resume_verify_ok else list(resume_verify_notes),
+                resume_from=None if resume_verify_ok else "verify",
             )
             return MigrateResult(
                 ok=resume_verify_ok,
@@ -1496,6 +1581,8 @@ def _run_migrate_locked(
                 started=resume_started,
                 verify_ok=resume_verify_ok,
                 verify_notes=resume_verify_notes,
+                failures=[] if resume_verify_ok else list(resume_verify_notes),
+                resume_from=None if resume_verify_ok else "verify",
             )
 
         # BACKUP
@@ -1592,6 +1679,23 @@ def _run_migrate_locked(
             actions = regenerate_after_move(
                 ws, config, snapshot=snapshot, moved_from=old_r
             )
+            critical_failures = [
+                action
+                for action in actions
+                if action.startswith(
+                    ("caddy_sync_failed:", "manifest_sync_failed:", "autostart_repair_failed:")
+                )
+            ]
+            if critical_failures:
+                _save(
+                    MigratePhase.REGENERATE.value,
+                    regenerate_actions=actions,
+                    failures=critical_failures,
+                    resume_from=MigratePhase.REGENERATE.value,
+                )
+                raise MigrateError(
+                    "工作区路径再生成失败：" + "；".join(critical_failures)
+                )
             _save(MigratePhase.REGENERATE.value, regenerate_actions=actions)
             phase = MigratePhase.RESTORE.value
 
@@ -1637,6 +1741,8 @@ def _run_migrate_locked(
             verify_ok=verify_ok,
             verify_notes=verify_notes,
             restored_ids=started,
+            failures=[] if verify_ok else list(verify_notes),
+            resume_from=None if verify_ok else "verify",
         )
         return MigrateResult(
             ok=verify_ok,
@@ -1648,9 +1754,16 @@ def _run_migrate_locked(
             started=started,
             verify_ok=verify_ok,
             verify_notes=verify_notes,
+            failures=[] if verify_ok else list(verify_notes),
+            resume_from=None if verify_ok else "verify",
         )
     except Exception as exc:
         err = str(exc)
+        prior_failures = list((journal or {}).get("failures") or [])
+        current_failure = f"{phase}: {err}"
+        failures = list(dict.fromkeys([*prior_failures, current_failure]))
+        # M28：新异常发生在当前阶段，resume_from 不得沿用旧阶段遗留值。
+        resume_from = phase
         with contextlib.suppress(Exception):
             write_journal(
                 ws,
@@ -1661,6 +1774,8 @@ def _run_migrate_locked(
                     "snapshot": snapshot.to_dict(),
                     "backup_dir": backup_dir,
                     "error": err,
+                    "failures": failures,
+                    "resume_from": resume_from,
                 },
             )
         return MigrateResult(
@@ -1671,6 +1786,8 @@ def _run_migrate_locked(
             preflight=preflight,
             snapshot=snapshot,
             error=err,
+            failures=failures,
+            resume_from=resume_from,
         )
     except KeyboardInterrupt:
         # Ctrl-C 不是 Exception；必须落盘 journal 才能 --resume（BUG-387）
@@ -1722,6 +1839,9 @@ def _rollback_migrate(old: Path, new: Path, *, force_quiesce: bool = False) -> M
     j_new = Path(str(journal.get("new") or new_r))
     snap = MigrateSnapshot.from_dict(journal.get("snapshot") or {})
     notes: list[str] = []
+    failures: list[str] = []
+    resume_from: str | None = None
+    forced_failures: list[str] = []
     if j_new.exists() and not j_old.exists():
         # quiesce on new then rename back；停机未确认成功时中止搬移（BUG-765）
         stopped: QuiesceResult | None = None
@@ -1742,6 +1862,7 @@ def _rollback_migrate(old: Path, new: Path, *, force_quiesce: bool = False) -> M
                     code="MIGRATE_QUIESCE_INCOMPLETE",
                 ) from exc
             log.warning("回滚前停服失败（--force-quiesce 越过）：%s", exc)
+            forced_failures.append(f"quiesce: {exc}")
         if stopped is not None and stopped.failures:
             if not force_quiesce:
                 raise MigrateError(
@@ -1750,6 +1871,9 @@ def _rollback_migrate(old: Path, new: Path, *, force_quiesce: bool = False) -> M
                     code="MIGRATE_QUIESCE_INCOMPLETE",
                 )
             log.warning("回滚前停服未完成（--force-quiesce 越过）：%s", "；".join(stopped.failures))
+            forced_failures.append("quiesce: " + "；".join(stopped.failures))
+        if forced_failures:
+            notes.extend(f"强制越过非关键失败：{item}" for item in forced_failures)
         move_workspace_root(j_new, j_old)
         # 评审-组6：目录树已搬回 OLD，锁文件随之回到 OLD/run/；通知外层
         # migrate_lock 的 finally 按 OLD 路径释放（原按 NEW 删、静默失败留残留）
@@ -1763,6 +1887,8 @@ def _rollback_migrate(old: Path, new: Path, *, force_quiesce: bool = False) -> M
         except Exception as exc:  # noqa: BLE001
             log.warning("回滚反向改写失败：%s", exc)
             notes.append(f"反向改写失败：{exc}")
+            failures.append(f"rebind: {exc}")
+            resume_from = resume_from or "rebind"
 
         config = load_config(ws)
         try:
@@ -1770,9 +1896,19 @@ def _rollback_migrate(old: Path, new: Path, *, force_quiesce: bool = False) -> M
                 ws, config, snapshot=snap, moved_from=j_new
             )
             notes.append(f"regenerate: {', '.join(regen) or 'ok'}")
+            regen_failed = [
+                action
+                for action in regen
+                if action.startswith(("caddy_sync_failed:", "manifest_sync_failed:"))
+            ]
+            if regen_failed:
+                failures.extend(f"regenerate: {item}" for item in regen_failed)
+                resume_from = resume_from or "regenerate"
         except Exception as exc:  # noqa: BLE001
             log.warning("回滚 regenerate 失败：%s", exc)
             notes.append(f"regenerate 失败：{exc}")
+            failures.append(f"regenerate: {exc}")
+            resume_from = resume_from or "regenerate"
 
         started: list[str] = []
         reg = Registry(ws.db_path)
@@ -1782,12 +1918,30 @@ def _rollback_migrate(old: Path, new: Path, *, force_quiesce: bool = False) -> M
         except Exception as exc:  # noqa: BLE001
             log.warning("回滚后恢复实例失败：%s", exc)
             notes.append(f"恢复实例失败：{exc}")
+            failures.append(f"restore: {exc}")
+            resume_from = resume_from or "restore"
         finally:
             reg.close()
 
         try:
             rebind_saved_default_workspace(j_new, j_old)
         except OSError as exc:
+            failures.append(f"default_workspace: {exc}")
+            resume_from = resume_from or "default_workspace"
+            with contextlib.suppress(Exception):
+                write_journal(
+                    ws,
+                    {
+                        "phase": "rollback",
+                        "old": str(j_new),
+                        "new": str(j_old),
+                        "snapshot": snap.to_dict(),
+                        "rolled_back_at": now_iso(),
+                        "failures": failures,
+                        "resume_from": resume_from,
+                        "forced_failures": forced_failures,
+                    },
+                )
             raise MigrateError(
                 f"工作区已回滚到 {j_old}，但默认工作区同步失败：{exc}。"
                 f"请执行 lwa workspace use {j_old} 更新默认值。"
@@ -1802,18 +1956,25 @@ def _rollback_migrate(old: Path, new: Path, *, force_quiesce: bool = False) -> M
                     "new": str(j_old),
                     "snapshot": snap.to_dict(),
                     "rolled_back_at": now_iso(),
+                    "ok": not failures,
+                    "failures": failures,
+                    "resume_from": resume_from,
+                    "forced_failures": forced_failures,
                 },
             )
 
         notes.insert(0, "已将工作区 rename 回旧路径并反向改写配置")
         return MigrateResult(
-            ok=True,
+            ok=not failures,
             old=str(j_new),
             new=str(j_old),
             phase="rollback",
             snapshot=snap,
             started=started,
             verify_notes=notes,
+            error="；".join(failures) or None,
+            failures=failures,
+            resume_from=resume_from,
         )
     raise MigrateError("自动回滚条件不满足（需 NEW 在、OLD 不在）；请按 DOC-081 人工回滚")
 

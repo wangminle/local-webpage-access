@@ -33,6 +33,7 @@ from local_webpage_access.visibility_routes import (
     RoutePlan,
     _load_private_gateway_ports,
     release_orphan_private_gateway_ports,
+    route_response_marker,
 )
 from local_webpage_access.visibility_runtime import decide_gateway_backend
 from tests.scripts.test_audit_fixes_v0116_bugs import (
@@ -122,9 +123,14 @@ def _free_port() -> int:
 
 @contextlib.contextmanager
 def _gateway_answering(status: int):
+    marker: dict[str, str] = {"value": ""}
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
             self.send_response(status)
+            if marker["value"]:
+                # M15：停机后端 502/503/504 豁免必须带真实路由标记响应头。
+                self.send_header("X-LWA-Route-Marker", marker["value"])
             self.send_header("Content-Length", "0")
             self.end_headers()
 
@@ -134,7 +140,7 @@ def _gateway_answering(status: int):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        yield int(server.server_address[1])
+        yield int(server.server_address[1]), marker
     finally:
         server.shutdown()
         server.server_close()
@@ -144,7 +150,7 @@ def _failed_reapply(tmp_path: Path, *, status: int, allowed: str) -> dict:
     """先建立已应用基线，再让同一清单的真实目标探针失败，返回应用状态。"""
     ws, cfg, reg, identity = _seed_vis_workspace(tmp_path / "ws")
     reg.close()
-    with _gateway_answering(status) as port:
+    with _gateway_answering(status) as (port, marker):
         route = RouteEntry(
             entry_id="r-lan",
             workspace_id="ws-1",
@@ -162,6 +168,7 @@ def _failed_reapply(tmp_path: Path, *, status: int, allowed: str) -> dict:
             upstream_host="127.0.0.1",
             upstream_port=_free_port(),  # 无人监听：后端停机
         )
+        marker["value"] = route_response_marker(route)
         plan = RoutePlan(workspace_id="ws-1", routes=(route,), policy_revision=1)
         gateway = StaticGateway(ws, cfg)
         adapter = StaticVisibilityGateway(ws, cfg)

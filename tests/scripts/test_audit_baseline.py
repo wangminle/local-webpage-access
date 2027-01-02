@@ -57,17 +57,28 @@ if role == "p2":
         if time.time() > deadline:
             raise SystemExit("p2: 等待 p1 记录超时")
         time.sleep(0.01)
+commit = {}
 store.record_file_batch(
-    {"demo": hits}, "builtin", key, batch.next_offset, last_ts=batch.cursor_meta
+    {"demo": hits}, "builtin", key, batch.next_offset, last_ts=batch.cursor_meta,
+    expected_offset=batch.expected_offset,
+    expected_meta=batch.expected_meta,
+    expected_file_identity=batch.file_identity,
+    expected_size=batch.expected_size,
+    file_path=log_path,
+    commit_result=commit,
 )
 if role == "p1":
+    assert commit.get("committed") is True
     (ready / "p1.done").write_text("1", encoding="utf-8")
+elif hits:
+    # H9 新 CAS 契约：后提交者必须被识别为过期批次并丢弃，不得静默重复计数
+    assert commit.get("committed") is False, commit
 store.close()
 """
 
 
 def test_baseline_h9_two_processes_double_count_xfail(tmp_path: Path) -> None:
-    """H9 复现：两个进程都读到同一行（修复前双方各写 1 次，最终 hits=2）。"""
+    """两个进程携带完整 CAS 契约读到同一行：后提交者必须因 expected_offset 冲突丢弃。"""
     root = tmp_path / "ws"
     ws = Workspace(root)
     ws.ensure_workspace_dirs()
@@ -122,11 +133,6 @@ def test_baseline_h9_two_processes_double_count_xfail(tmp_path: Path) -> None:
     assert int(store_hits) == 1, f"H9 修复前复现：hits={store_hits}（期望目标 1）"
 
 
-test_baseline_h9_two_processes_double_count_xfail = pytest.mark.xfail(
-    strict=True, reason="H9 既有缺陷：文件游标读取与提交非原子，待 W12.1 修复"
-)(test_baseline_h9_two_processes_double_count_xfail)
-
-
 def test_baseline_h9_single_process_normal_control(tmp_path: Path) -> None:
     """正常对照：单进程一次摄入只计 1 次，游标推进后不重复。"""
     from local_webpage_access.pageviews import PageviewStore, _ingest_builtin, _InstanceSource
@@ -168,11 +174,6 @@ def test_baseline_m23_nested_txn_inner_failure_not_rolled_back_xfail(
     rows = [r["value"] for r in registry._fetchall("SELECT value FROM baseline_nested ORDER BY value")]
     # 修复前实际结果同时包含 outer 与 inner；目标语义应只保留 outer
     assert rows == ["outer"], f"M23 修复前反例：rows={rows}"
-
-
-test_baseline_m23_nested_txn_inner_failure_not_rolled_back_xfail = pytest.mark.xfail(
-    strict=True, reason="M23 既有语义：嵌套事务不设保存点，待 W12.2 修复"
-)(test_baseline_m23_nested_txn_inner_failure_not_rolled_back_xfail)
 
 
 def test_baseline_m23_non_nested_failure_rolls_back_control(

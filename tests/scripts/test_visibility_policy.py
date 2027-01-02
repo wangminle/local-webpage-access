@@ -390,8 +390,8 @@ def test_schema_v9_fresh_old_and_idempotent(tmp_path: Path) -> None:
     reg = Registry(db)
     reg.open()
     try:
-        assert CURRENT_SCHEMA_VERSION == 9
-        assert get_schema_version(reg.conn) == 9
+        assert CURRENT_SCHEMA_VERSION >= 9
+        assert get_schema_version(reg.conn) == CURRENT_SCHEMA_VERSION
         tables = {
             row[0]
             for row in reg.conn.execute(
@@ -404,13 +404,13 @@ def test_schema_v9_fresh_old_and_idempotent(tmp_path: Path) -> None:
             "visibility_operations",
             "visibility_reservations",
         } <= tables
-        assert get_schema_version(reg.conn) == 9
+        assert get_schema_version(reg.conn) == CURRENT_SCHEMA_VERSION
     finally:
         reg.close()
     # 二次打开/迁移幂等
     reg2 = Registry(db)
     reg2.open()
-    assert get_schema_version(reg2.conn) == 9
+    assert get_schema_version(reg2.conn) == CURRENT_SCHEMA_VERSION
     reg2.close()
 
 
@@ -700,7 +700,7 @@ def test_workspace_classification_and_markers(tmp_path: Path) -> None:
     reg = Registry(legacy.db_path)
     reg.open(migrate_schema=True)
     try:
-        assert get_schema_version(reg.conn) == 9
+        assert get_schema_version(reg.conn) == CURRENT_SCHEMA_VERSION
         mark_workspace_model_ready(reg)
         assert classify_workspace(legacy.root) == "current"
         reg.conn.execute(
@@ -1946,7 +1946,8 @@ def test_concurrent_changes_one_winner_and_stale_async_callback_rejected(
             expected_route_version=state["route_version"],
             verified=True,
         )
-    assert get_operation(public_instance, "async-op")["status"] == "rejected"
+    # M13：普通乱序回调只拒收本次请求，不终结仍可被合法回调完成的在途操作。
+    assert get_operation(public_instance, "async-op")["status"] == "pending"
     create_operation(
         public_instance,
         operation_id="async-op-2",

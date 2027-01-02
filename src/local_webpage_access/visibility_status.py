@@ -274,47 +274,18 @@ def _redact_text(value: Any, workspace_root: str | None = None) -> Any:
     return redact_text(value, workspace_root)
 
 
-_SENSITIVE_PAYLOAD_KEYS = (
-    "token",
-    "secret",
-    "password",
-    "passwd",
-    "pwd",
-    "passphrase",
-    "credential",
-    "authorization",
-    "cookie",
-    "apikey",
-    "accesskey",
-    "privatekey",
-    "sessionid",
-    "signingkey",
-    "signature",
-    "key",
-)
-
-
 def _sensitive_key(key: Any) -> bool:
-    raw = str(key or "").lower()
-    compact = "".join(ch for ch in raw if ch.isalnum())
-    return any(word in raw or word in compact for word in _SENSITIVE_PAYLOAD_KEYS)
+    """M7：与全局 redaction 字段策略统一（含 session_id/csrf_id 等会话凭据）。"""
+    from local_webpage_access.redaction import is_credential_field
+
+    return is_credential_field(key)
 
 
 def _redact_payload(value: Any, workspace_root: str | None = None) -> Any:
-    """递归脱敏快照输出：隐去令牌/密钥字段与工作区绝对路径（W08）。"""
-    if isinstance(value, dict):
-        cleaned: dict[str, Any] = {}
-        for key, item in value.items():
-            if _sensitive_key(key):
-                cleaned[key] = "[redacted]"
-            else:
-                cleaned[key] = _redact_payload(item, workspace_root)
-        return cleaned
-    if isinstance(value, (list, tuple)):
-        return [_redact_payload(item, workspace_root) for item in value]
-    if isinstance(value, str):
-        return _redact_text(value, workspace_root)
-    return value
+    """递归脱敏快照输出：收敛到共享 ``redaction.redact_payload``（W08/M7）。"""
+    from local_webpage_access.redaction import redact_payload
+
+    return redact_payload(value, workspace_root)
 
 
 def _redact_operation(op: dict[str, Any], workspace_root: str | None = None) -> dict[str, Any]:

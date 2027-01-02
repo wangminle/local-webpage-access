@@ -842,8 +842,34 @@ def _tls_workspace(tmp_path: Path, *, management_scope: str = "local") -> Worksp
     return _workspace(tmp_path, config_text=text)
 
 
+def _with_default_private_sources(routes: list[dict]) -> list[dict]:
+    """旧夹具未显式声明 private allowed_sources 时补齐合法默认网段。
+
+    生产编译链严格拒绝缺失授权来源的私网路由（M10）；这些历史用例只验证
+    状态/证书/监听行为，使用对应接入方式的合法来源网段补齐即可。
+    """
+    prepared: list[dict] = []
+    for route in routes:
+        if (
+            isinstance(route, dict)
+            and route.get("scope") == "private"
+            and not route.get("allowed_sources")
+        ):
+            route = dict(route)
+            if route.get("access_mode") == "tailscale":
+                route["allowed_sources"] = (
+                    ("fd7a:115c:a1e0::/48",)
+                    if route.get("address_family") == "ipv6"
+                    else ("100.64.0.0/10",)
+                )
+            else:
+                route["allowed_sources"] = ("192.168.1.0/24",)
+        prepared.append(route)
+    return prepared
+
+
 def _route_plan_from_raw(routes: list[dict]) -> object:
-    return compile_route_plan("ws", routes)
+    return compile_route_plan("ws", _with_default_private_sources(routes))
 
 
 def test_b06_local_management_checks_local_backend_not_9443(tmp_path, monkeypatch) -> None:
@@ -1300,7 +1326,7 @@ def _publish__visibility_w08_round2_fixes(
 
 
 def _plan(routes: list[dict]) -> object:
-    return compile_route_plan("ws", routes)
+    return compile_route_plan("ws", _with_default_private_sources(routes))
 
 
 def _public_route(
@@ -1791,7 +1817,12 @@ def test_w08_6_status_cli_new_model_does_not_sync_or_refresh_names(env__visibili
 def _workspace__visibility_w08_round3_fixes(tmp_path: Path) -> Workspace:
     ws = Workspace(tmp_path / "ws")
     ws.ensure_workspace_dirs()
-    ws.config_path.write_text(new_workspace_config_text(), encoding="utf-8")
+    config_text = new_workspace_config_text().replace(
+        "  version: 1\n",
+        "  version: 1\n  lanNetworks:\n    - 192.168.1.0/24\n",
+        1,
+    )
+    ws.config_path.write_text(config_text, encoding="utf-8")
     return ws
 
 
@@ -1896,6 +1927,7 @@ def _private_plan(identity: str) -> object:
                 "instance_id": "demo",
                 "instance_identity": identity,
                 "aliases": ("demo",),
+                "allowed_sources": ("192.168.1.0/24",),
             }
         ],
     )
@@ -2519,7 +2551,7 @@ def _route(iid: str, identity: str, port: int = 42000, **overrides) -> dict:
 
 
 def _plan__visibility_w08_round4_fixes(routes: list[dict]) -> object:
-    return compile_route_plan("ws", routes)
+    return compile_route_plan("ws", _with_default_private_sources(routes))
 
 
 def _revoke_public_grant(reg: Registry, identity: str) -> None:
@@ -3402,6 +3434,7 @@ def _private_route(
         "instance_id": iid,
         "instance_identity": identity,
         "aliases": (iid,),
+        "allowed_sources": ("192.168.1.0/24",),
     }
     if protocol == "https":
         route.update({"tls": "internal", "tls_names": (host,)})
@@ -3409,17 +3442,29 @@ def _private_route(
 
 
 def _server(
-    host: str, port: int, iid: str, identity: str, *, tls: bool = False
+    host: str,
+    port: int,
+    iid: str,
+    identity: str,
+    *,
+    tls: bool = False,
+    allowed_sources: tuple[str, ...] = ("192.168.1.0/24",),
 ) -> dict:
+    source_match = {"ranges": list(allowed_sources)} if allowed_sources else None
+    first_match: dict = {"path": [f"/{iid}"]}
+    proxy_match: dict = {"path": [f"/{iid}/*"]}
+    if source_match is not None:
+        first_match["remote_ip"] = dict(source_match)
+        proxy_match["remote_ip"] = dict(source_match)
     server = {
         "listen": [f"{host}:{port}"],
         "routes": [
             {
-                "match": [{"path": [f"/{iid}"]}],
+                "match": [first_match],
                 "handle": [{"handler": "static_response", "status_code": 308}],
             },
             {
-                "match": [{"path": [f"/{iid}/*"]}],
+                "match": [proxy_match],
                 "handle": [
                     {
                         "handler": "vars",
@@ -3544,7 +3589,14 @@ def test_w08_b07_single_instance_tls_fault_does_not_pollute_healthy_instance(
 ) -> None:
     ws = Workspace(tmp_path / "ws")
     ws.ensure_workspace_dirs()
-    ws.config_path.write_text(new_workspace_config_text(), encoding="utf-8")
+    ws.config_path.write_text(
+        new_workspace_config_text().replace(
+            "  version: 1\n",
+            "  version: 1\n  lanNetworks:\n    - 192.168.1.0/24\n",
+            1,
+        ),
+        encoding="utf-8",
+    )
     config = load_config(ws)
     reg = Registry(ws.db_path)
     reg.open()
@@ -4695,7 +4747,7 @@ def test_init_chain_wildcard_config_and_spawn_without_host_arg(
     conn = sqlite3.connect(ws.db_path)
     conn.row_factory = sqlite3.Row
     try:
-        assert get_schema_version(conn) == CURRENT_SCHEMA_VERSION == 9
+        assert get_schema_version(conn) == CURRENT_SCHEMA_VERSION >= 9
     finally:
         conn.close()
 
@@ -4930,8 +4982,8 @@ def test_legacy_registry_sample_migrates_from_schema8_without_visibility_schema(
     conn = sqlite3.connect(ws.db_path)
     conn.row_factory = sqlite3.Row
     try:
-        assert CURRENT_SCHEMA_VERSION == 9
-        assert get_schema_version(conn) == 9
+        assert CURRENT_SCHEMA_VERSION >= 9
+        assert get_schema_version(conn) == CURRENT_SCHEMA_VERSION
         ids = [r[0] for r in conn.execute("SELECT id FROM instances ORDER BY id")]
         assert ids == [
             "legacy-docker-a",
@@ -8770,6 +8822,7 @@ def test_stopped_instance_http_share_is_inactive_not_missing_risk(
         serve="proxy",
         upstream_host="127.0.0.1",
         upstream_port=21001,
+        allowed_sources=("100.64.0.0/10",),
     )
     write_route_manifest(ws, compile_route_plan("ws", [leaked_route]))
     snap_leaked = collect_visibility_snapshot(

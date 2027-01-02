@@ -814,6 +814,7 @@ def test_bug1609_preview_excludes_unauthorized_http_share_scopes_and_root_ports(
                     instance_identity=identity,
                     aliases=("demo",),
                     upstream_port=19000,
+                    allowed_sources=("192.168.1.0/24",),
                 ),
                 RouteEntry(
                     entry_id="r-ts-http-residual",
@@ -828,6 +829,7 @@ def test_bug1609_preview_excludes_unauthorized_http_share_scopes_and_root_ports(
                     instance_identity=identity,
                     aliases=("demo",),
                     upstream_port=19000,
+                    allowed_sources=("100.64.0.0/10",),
                 ),
                 RouteEntry(
                     entry_id="r-ts-root-residual",
@@ -842,6 +844,7 @@ def test_bug1609_preview_excludes_unauthorized_http_share_scopes_and_root_ports(
                     instance_identity=identity,
                     aliases=(),
                     upstream_port=19000,
+                    allowed_sources=("100.64.0.0/10",),
                 ),
             ),
             policy_revision=1,
@@ -1336,6 +1339,7 @@ def test_bug1626_tls_off_preview_keeps_primary_private_http_entry_open(
                     instance_identity=identity,
                     aliases=("demo",),
                     upstream_port=19000,
+                    allowed_sources=("192.168.1.0/24",),
                 ),
             ),
             policy_revision=1,

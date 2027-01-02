@@ -141,6 +141,7 @@ class AgentError(StrictModel):
     operationId: str | None = None
     nextActions: list[str] = Field(default_factory=list)
     retryAfterMs: StrictInt | None = Field(default=None, ge=0)
+    traceId: str | None = None
 
 
 def json_safe_issues(issues: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -395,6 +396,8 @@ class PlanRecord(StrictModel):
     sourceDigest: str
     targetInstanceId: str | None = None
     expectedRevision: StrictInt | None = Field(default=None, ge=1)
+    # M6：计划生成时目标的创建身份（createdAt）；删除重建同名实例后旧计划失效。
+    targetInstanceCreatedAt: str | None = None
     displayName: str | None = None
     options: DeployOptions
     policyVersion: str

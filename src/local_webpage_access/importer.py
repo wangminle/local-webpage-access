@@ -90,6 +90,8 @@ class ImportResult:
     sanitized: ZipSanitizeResult | None = None
     visibility: dict | None = None
     visibility_warnings: list[str] = dataclass_field(default_factory=list)
+    # M6：创建完成时的实例 revision（Agent create 启动/写回绑定用）。
+    revision: int | None = None
 
 
 @dataclass
@@ -762,6 +764,7 @@ class Importer:
                 sanitized=sanitized,
                 visibility=visibility_state,
                 visibility_warnings=visibility_warnings,
+                revision=self.registry.get_revision(instance_id),
             )
         except Exception as exc:
             log.error("导入 %s 失败，清理半成品：%s", instance_id, exc)
@@ -797,6 +800,7 @@ class Importer:
         allow_source_change: bool = False,
         confirm_continue_public: bool = False,
         source_identity: str | None = None,
+        expected_identity: str | None = None,
     ) -> UpdateResult:
         """用新 zip 原地更新已存在的实例（IMP-009）。
 
@@ -881,6 +885,7 @@ class Importer:
                 force_kind_change=force_kind_change,
                 expected_revision=expected_revision,
                 ignore_alias_guard=ignore_alias_guard,
+                expected_identity=expected_identity,
             )
             result.visibility_public = bool(guard.get("public"))
             if not result.dry_run and not result.skipped:
@@ -903,10 +908,38 @@ class Importer:
         force_kind_change: bool = False,
         expected_revision: int | None = None,
         ignore_alias_guard: bool = False,
+        expected_identity: str | None = None,
     ) -> UpdateResult:
         src = Path(zip_path).resolve()
         validate_zip(src)
         new_hash = compute_zip_hash(src)
+        expected_created_at: str | None = None
+        if expected_identity is not None:
+            expected_created_at = str(expected_identity).strip()
+            if not expected_created_at:
+                raise ZipImportError(
+                    f"实例 {instance_id} 缺少期望创建身份，拒绝更新",
+                    code="revision_conflict",
+                    instance_id=instance_id,
+                )
+
+        def _verify_instance_identity(manifest: InstanceManifest) -> None:
+            """B09/M6：锁内统一核对 manifest.createdAt（不混用 registry.created_at）。"""
+            if expected_created_at is None:
+                return
+            if str(manifest.id) != str(instance_id):
+                raise ZipImportError(
+                    f"实例 {instance_id} 身份不一致，拒绝更新",
+                    code="revision_conflict",
+                    instance_id=instance_id,
+                )
+            if str(manifest.createdAt) != expected_created_at:
+                raise ZipImportError(
+                    "目标实例创建身份已变化（实例可能已被删除并重建），"
+                    "旧计划不能继续更新",
+                    code="revision_conflict",
+                    instance_id=instance_id,
+                )
 
         if not self.registry.instance_exists(instance_id):
             raise ZipImportError(
@@ -943,6 +976,7 @@ class Importer:
 
         with instance_lock(self.ws, instance_id):
             old_manifest = InstanceManifest.load(manifest_path)
+            _verify_instance_identity(old_manifest)
             old_hash = getattr(old_manifest, "sourceZipHash", None)
             was_running = old_manifest.desiredState == DesiredState.RUNNING
             if expected_revision is not None:
@@ -1057,6 +1091,9 @@ class Importer:
                         expected=expected_revision,
                         actual=locked_revision,
                     )
+            # B09：锁内重读 manifest 并复核 createdAt，防止锁间删除重建同 ID 同 revision。
+            old_manifest = InstanceManifest.load(manifest_path)
+            _verify_instance_identity(old_manifest)
             current_dir = self.ws.app_current(instance_id)
             parent = current_dir.parent
             staging = parent / f"{current_dir.name}.new"

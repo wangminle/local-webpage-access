@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import threading
 import time
@@ -124,6 +125,132 @@ def _current_alias(manifest: InstanceManifest) -> str | None:
     ):
         return container.routeHost
     return None
+
+
+def _alias_recovery_path(workspace: Workspace, instance_id: str):
+    """M19：别名跨文件变更的待恢复记录；成功提交后删除。"""
+    return workspace.run / "alias-recovery" / f"{instance_id}.json"
+
+
+def _read_alias_recovery(
+    workspace: Workspace, instance_id: str
+) -> dict[str, Any] | None:
+    """读取别名待恢复记录；损坏文件按待恢复（pending）fail-closed 处理。"""
+    path = _alias_recovery_path(workspace, instance_id)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return {
+            "stage": "unreadable",
+            "pending_recovery": True,
+            "errors": [str(exc)],
+        }
+    if not isinstance(data, dict):
+        return {
+            "stage": "unreadable",
+            "pending_recovery": True,
+            "errors": ["别名待恢复记录结构非法"],
+        }
+    return data
+
+
+def _write_alias_recovery(
+    workspace: Workspace,
+    instance_id: str,
+    state: dict[str, Any],
+    *,
+    allow_pending: bool = False,
+) -> None:
+    path = _alias_recovery_path(workspace, instance_id)
+    if not allow_pending:
+        existing = _read_alias_recovery(workspace, instance_id)
+        if isinstance(existing, dict) and existing.get("pending_recovery"):
+            raise RecognitionError(
+                f"实例 {instance_id} 存在未完成的别名待恢复记录，拒绝覆盖；请先完成恢复/核对",
+                instance_id=instance_id,
+            )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {**state, "instance_id": instance_id, "updated_at": now_iso()}
+    atomic_write_bytes(
+        path,
+        (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+    )
+
+
+def _clear_alias_recovery(
+    workspace: Workspace, instance_id: str, *, force: bool = False
+) -> bool:
+    path = _alias_recovery_path(workspace, instance_id)
+    if not path.is_file():
+        return True
+    if not force:
+        existing = _read_alias_recovery(workspace, instance_id)
+        if isinstance(existing, dict) and existing.get("pending_recovery"):
+            # M19：待恢复记录必须由恢复流程显式处理，成功路径不得顺手删除。
+            return False
+    with contextlib.suppress(OSError):
+        path.unlink()
+    return True
+
+
+def _mark_alias_recovery_pending(
+    workspace: Workspace,
+    registry: Registry,
+    instance_id: str,
+    state: dict[str, Any],
+    *,
+    failed_stage: str,
+    errors: list[str],
+) -> None:
+    pending = {
+        **state,
+        "stage": "compensation_failed",
+        "failed_stage": failed_stage,
+        "pending_recovery": True,
+        "compensation_errors": list(errors),
+    }
+    with contextlib.suppress(Exception):
+        _write_alias_recovery(workspace, instance_id, pending, allow_pending=True)
+    with contextlib.suppress(Exception):
+        registry.add_event(
+            instance_id,
+            "path-alias",
+            f"别名变更在 {failed_stage} 失败且补偿未完成，已标记待恢复："
+            + "；".join(errors)[:240],
+        )
+
+
+def _restore_alias_manifest_and_registry(
+    workspace: Workspace,
+    registry: Registry,
+    previous_manifest: InstanceManifest,
+    *,
+    previous_manifest_bytes: bytes | None,
+    had_container_row: bool,
+    had_static_row: bool,
+) -> None:
+    """按变更前快照恢复 manifest 与登记子表；任一步失败向上抛出供标记待恢复。"""
+    mpath = workspace.app_manifest_path(previous_manifest.id)
+    if previous_manifest_bytes is not None:
+        atomic_write_bytes(mpath, previous_manifest_bytes)
+    if (
+        previous_manifest.runtime == Runtime.DOCKER_COMPOSE
+        and previous_manifest.container is not None
+    ):
+        if had_container_row:
+            registry.upsert_container(previous_manifest.id, previous_manifest.container.model_dump())
+        else:
+            registry.delete_container(previous_manifest.id)
+    else:
+        if had_static_row:
+            registry.upsert_static_site(
+                previous_manifest.id,
+                previous_manifest.static.model_dump() if previous_manifest.static else {},
+            )
+        else:
+            registry.delete_static_site(previous_manifest.id)
 
 
 def reject_alias_if_absolute_spa_assets(
@@ -1162,8 +1289,36 @@ def _set_visibility_alias_locked(
     from local_webpage_access.visibility_gateway_adapter import StaticVisibilityGateway
     from local_webpage_access.visibility_routes import refresh_workspace_route_manifest
 
+    pending_recovery = _read_alias_recovery(workspace, manifest.id)
+    if isinstance(pending_recovery, dict) and pending_recovery.get("pending_recovery"):
+        raise RecognitionError(
+            f"实例 {manifest.id} 存在未完成的别名待恢复记录，拒绝覆盖；请先恢复/核对 {_alias_recovery_path(workspace, manifest.id)}",
+            instance_id=manifest.id,
+        )
+    route_manifest_path = workspace.root / "static-gateway" / "visibility-routes.json"
+    previous_route_manifest_bytes = (
+        route_manifest_path.read_bytes() if route_manifest_path.is_file() else None
+    )
+
     previous = manifest.model_copy(deep=True)
     mpath = workspace.app_manifest_path(manifest.id)
+    previous_manifest_bytes = mpath.read_bytes() if mpath.is_file() else None
+    had_container_row = registry.get_container(manifest.id) is not None
+    had_static_row = registry.get_static_site(manifest.id) is not None
+    recovery_state: dict[str, Any] = {
+        "stage": "prepared",
+        "old_alias": current,
+        "target_alias": alias,
+        "previous_manifest": (
+            previous_manifest_bytes.decode("utf-8")
+            if previous_manifest_bytes is not None
+            else None
+        ),
+        "had_container_row": had_container_row,
+        "had_static_row": had_static_row,
+        "pending_recovery": False,
+    }
+    _write_alias_recovery(workspace, manifest.id, recovery_state)
     runtime = manifest.runtime.value
     gateway = StaticGateway(workspace, config)
     should_apply = bool(
@@ -1178,6 +1333,12 @@ def _set_visibility_alias_locked(
         value.save(mpath)
         registry.upsert_from_manifest(value)
 
+    def update_stage(stage: str, **extra: Any) -> None:
+        recovery_state.update(extra)
+        recovery_state["stage"] = stage
+        with contextlib.suppress(Exception):
+            _write_alias_recovery(workspace, manifest.id, dict(recovery_state))
+
     def apply_latest() -> None:
         nonlocal apply_attempted, verified_digest
         apply_attempted = True
@@ -1186,14 +1347,33 @@ def _set_visibility_alias_locked(
                 and result.get("applied") is True and result.get("status") == "verified"):
             verified_digest = result.get("planDigest")
 
-    def restore_previous(*, keep_desired: bool) -> bool:
+    def restore_previous(*, keep_desired: bool, failed_stage: str = "") -> bool:
         restored = previous.model_copy(deep=True)
         if keep_desired:
             restored.desiredAlias = alias
         try:
-            persist(restored)
+            if keep_desired:
+                persist(restored)
+            else:
+                _restore_alias_manifest_and_registry(
+                    workspace,
+                    registry,
+                    previous,
+                    previous_manifest_bytes=previous_manifest_bytes,
+                    had_container_row=had_container_row,
+                    had_static_row=had_static_row,
+                )
             if apply_attempted:
                 apply_latest()
+            else:
+                # 新模型 should_apply=False 时已刷新 route manifest；异常回滚
+                # 必须恢复旧清单文件内容（或恢复为原本不存在）。
+                if previous_route_manifest_bytes is not None:
+                    atomic_write_bytes(route_manifest_path, previous_route_manifest_bytes)
+                else:
+                    with contextlib.suppress(OSError):
+                        route_manifest_path.unlink()
+            _clear_alias_recovery(workspace, manifest.id)
             return True
         except Exception as rollback_exc:  # noqa: BLE001
             log.error("别名变更失败后恢复旧路由失败：%s", rollback_exc)
@@ -1211,6 +1391,14 @@ def _set_visibility_alias_locked(
                     }
                 )
                 _write_state(workspace, state)
+            _mark_alias_recovery_pending(
+                workspace,
+                registry,
+                manifest.id,
+                recovery_state,
+                failed_stage=failed_stage or "compensate",
+                errors=[str(rollback_exc)],
+            )
             return False
 
     _apply_manifest_alias(manifest, config, alias)
@@ -1220,14 +1408,17 @@ def _set_visibility_alias_locked(
     verify_outcome: AliasLiveVerifyResult | None = None
     gateway_reloaded = False
     try:
+        update_stage("persisting")
         persist(manifest)
         if should_apply:
+            update_stage("gateway_syncing")
             apply_latest()
             gateway_reloaded = True
         else:
             refresh_workspace_route_manifest(workspace, config, registry)
         if alias is not None and skip_compat_check:
             compat_skipped = True
+            update_stage("verification_event")
             registry.add_event(
                 manifest.id,
                 "path-alias",
@@ -1238,6 +1429,7 @@ def _set_visibility_alias_locked(
                 ),
             )
         elif alias is not None and gateway_reloaded:
+            update_stage("verifying")
             contract = getattr(manifest, "capabilityContract", None) or {}
             verify_outcome = verify_alias_live(
                 config,
@@ -1248,8 +1440,13 @@ def _set_visibility_alias_locked(
                 serves_ui=bool(contract.get("servesUi", True)),
             )
             live_verified = True
+        update_stage("verified")
     except Exception as exc:
-        if restore_previous(keep_desired=isinstance(exc, RecognitionError)):
+        failed_stage = "verify" if isinstance(exc, RecognitionError) else "persist_or_verify"
+        if restore_previous(
+            keep_desired=isinstance(exc, RecognitionError),
+            failed_stage=failed_stage,
+        ):
             release_failed_retraction("visibility alias apply/verification failed")
         raise
 
@@ -1271,16 +1468,20 @@ def _set_visibility_alias_locked(
         elif html_verified:
             _stamp_alias_guard(manifest, "passed")
     try:
+        update_stage("manifest_saving")
         manifest.save(mpath)
+        update_stage("event_recording")
+        registry.add_event(
+            manifest.id,
+            "path-alias",
+            f"路径别名：{current or '(无)'} → {alias or '(无)'}",
+        )
     except Exception:
-        if restore_previous(keep_desired=False):
+        if restore_previous(keep_desired=False, failed_stage="final_save_or_event"):
             release_failed_retraction("visibility alias final save failed")
         raise
-    registry.add_event(
-        manifest.id,
-        "path-alias",
-        f"路径别名：{current or '(无)'} → {alias or '(无)'}",
-    )
+    update_stage("committed")
+    _clear_alias_recovery(workspace, manifest.id)
     if verified_digest and callable(release_completed_retraction):
         release_completed_retraction(
             f"alias switched cleanly: {current or '(none)'} -> {alias or '(none)'}",
@@ -1313,8 +1514,18 @@ def _set_instance_path_alias_locked(
     require_desired_alias: str | None = None,
 ) -> PathAliasResult:
     """锁内实现：重新加载 manifest 后校验并落盘。"""
+    pending_recovery = _read_alias_recovery(workspace, instance_id)
+    if isinstance(pending_recovery, dict) and pending_recovery.get("pending_recovery"):
+        raise RecognitionError(
+            f"实例 {instance_id} 存在未完成的别名待恢复记录，拒绝覆盖；请先恢复/核对 {_alias_recovery_path(workspace, instance_id)}",
+            instance_id=instance_id,
+        )
     mpath = workspace.app_manifest_path(instance_id)
     manifest = InstanceManifest.load(mpath)
+    previous_manifest = manifest.model_copy(deep=True)
+    previous_manifest_bytes = mpath.read_bytes() if mpath.is_file() else None
+    had_container_row = registry.get_container(instance_id) is not None
+    had_static_row = registry.get_static_site(instance_id) is not None
 
     runtime = manifest.runtime
     if runtime not in (Runtime.SHARED_STATIC, Runtime.DOCKER_COMPOSE):
@@ -1425,6 +1636,22 @@ def _set_instance_path_alias_locked(
     fragment_path = workspace.app_alias_config(instance_id)
     had_fragment = fragment_path.is_file()
     previous_fragment = fragment_path.read_text(encoding="utf-8") if had_fragment else None
+    recovery_state: dict[str, Any] = {
+        "stage": "prepared",
+        "old_alias": current,
+        "target_alias": alias,
+        "had_fragment": had_fragment,
+        "previous_fragment": previous_fragment,
+        "previous_manifest": (
+            previous_manifest_bytes.decode("utf-8")
+            if previous_manifest_bytes is not None
+            else None
+        ),
+        "had_container_row": had_container_row,
+        "had_static_row": had_static_row,
+        "pending_recovery": False,
+    }
+    _write_alias_recovery(workspace, instance_id, recovery_state)
     retraction_created = False
     if current and current != alias:
         from local_webpage_access.visibility_store import (
@@ -1524,6 +1751,54 @@ def _set_instance_path_alias_locked(
             release_completed_retraction=_release_completed_retraction,
         )
 
+    gateway_reloaded = False
+
+    def _update_recovery_stage(stage: str, **extra: Any) -> None:
+        # M19：同步回写本地 recovery_state，避免后续阶段/待恢复标记丢失 extras。
+        recovery_state.update(extra)
+        recovery_state["stage"] = stage
+        with contextlib.suppress(Exception):
+            _write_alias_recovery(workspace, instance_id, dict(recovery_state))
+
+    def _compensate_legacy_alias(failed_stage: str, *, restore_gateway: bool) -> bool:
+        errors: list[str] = []
+        if restore_gateway:
+            rollback_ok = _rollback_alias_after_failed_live_verify(
+                workspace,
+                config,
+                instance_id,
+                previous_alias=current,
+                host_port=host_port,
+                runtime=runtime.value,
+                had_fragment=had_fragment,
+                previous_fragment=previous_fragment,
+            )
+            if not rollback_ok:
+                errors.append("gateway rollback failed")
+        try:
+            _restore_alias_manifest_and_registry(
+                workspace,
+                registry,
+                previous_manifest,
+                previous_manifest_bytes=previous_manifest_bytes,
+                had_container_row=had_container_row,
+                had_static_row=had_static_row,
+            )
+        except Exception as rb_exc:  # noqa: BLE001
+            errors.append(f"manifest/registry restore failed: {rb_exc}")
+        if errors:
+            _mark_alias_recovery_pending(
+                workspace,
+                registry,
+                instance_id,
+                recovery_state,
+                failed_stage=failed_stage,
+                errors=errors,
+            )
+            return False
+        _clear_alias_recovery(workspace, instance_id)
+        return True
+
     # 运行中 + Caddy：先网关重载，成功后再活验证与落盘
     try:
         alias_entry_enabled, gateway_reloaded = _apply_gateway_alias(
@@ -1535,24 +1810,38 @@ def _set_instance_path_alias_locked(
             previous_alias=current,
             runtime=runtime.value,
         )
-    except Exception:
-        _release_failed_retraction("gateway reload failed")
+    except Exception as exc:
+        if _compensate_legacy_alias("gateway_apply", restore_gateway=True):
+            _release_failed_retraction("gateway reload failed")
+        else:
+            exc.add_note("别名网关应用失败且补偿未完成，已保留待恢复标记与旧别名资源")
         raise
+    _update_recovery_stage("gateway_applied", gateway_reloaded=gateway_reloaded)
 
     live_verified = False
     compat_skipped = False
     verify_outcome: AliasLiveVerifyResult | None = None
     if alias is not None and skip_compat_check:
         compat_skipped = True
-        registry.add_event(
-            instance_id,
-            "path-alias",
-            (
-                f"别名 /{alias}/ 兼容检查与活验证已跳过（--skip-compat-check）"
-                if gateway_reloaded
-                else f"别名 /{alias}/ 兼容检查已跳过（--skip-compat-check）"
-            ),
-        )
+        try:
+            registry.add_event(
+                instance_id,
+                "path-alias",
+                (
+                    f"别名 /{alias}/ 兼容检查与活验证已跳过（--skip-compat-check）"
+                    if gateway_reloaded
+                    else f"别名 /{alias}/ 兼容检查已跳过（--skip-compat-check）"
+                ),
+            )
+        except Exception as exc:
+            if _compensate_legacy_alias(
+                "verification_event", restore_gateway=gateway_reloaded
+            ):
+                _release_failed_retraction("verification event failed")
+            else:
+                exc.add_note("别名事件记录失败且补偿未完成，已保留待恢复标记")
+            raise
+        _update_recovery_stage("verified_skipped")
     elif alias is not None and gateway_reloaded:
         try:
             contract = getattr(manifest, "capabilityContract", None) or {}
@@ -1565,8 +1854,10 @@ def _set_instance_path_alias_locked(
                 serves_ui=bool(contract.get("servesUi", True)),
             )
             live_verified = True
-        except RecognitionError:
-            _rollback_alias_after_failed_live_verify(
+        except Exception:
+            # M19：活验证任何异常（含非 RecognitionError 运行时/网络错误）都必须
+            # 走网关回滚与待恢复标记，不得把新片段/manifest 留在半应用状态。
+            rollback_ok = _rollback_alias_after_failed_live_verify(
                 workspace,
                 config,
                 instance_id,
@@ -1576,12 +1867,24 @@ def _set_instance_path_alias_locked(
                 had_fragment=had_fragment,
                 previous_fragment=previous_fragment,
             )
-            _release_failed_retraction("live verification failed")
             if alias is not None:
                 manifest.desiredAlias = alias
                 with contextlib.suppress(Exception):
                     manifest.save(mpath)
+            if rollback_ok:
+                _clear_alias_recovery(workspace, instance_id)
+                _release_failed_retraction("live verification failed")
+            else:
+                _mark_alias_recovery_pending(
+                    workspace,
+                    registry,
+                    instance_id,
+                    recovery_state,
+                    failed_stage="verify",
+                    errors=["gateway rollback failed"],
+                )
             raise
+        _update_recovery_stage("verified")
 
     _apply_manifest_alias(manifest, config, alias)
     # issue #35：期望别名独立于当前 routeHost，活验证失败回滚后仍可自动补登记。
@@ -1610,40 +1913,46 @@ def _set_instance_path_alias_locked(
             _stamp_alias_guard(manifest, "skipped(实例未运行)")
         elif html_verified:
             _stamp_alias_guard(manifest, "passed")
+    _update_recovery_stage("manifest_saving")
     try:
         manifest.save(mpath)
-    except Exception:
-        # 仅当本次确实改动并 reload 过网关时才回滚；否则（实例未运行、非 Caddy 等）
-        # 回滚会 reload_all() 拉起原本关闭的 Caddy，或凭空生成片段，改变服务状态。
-        if gateway_reloaded:
-            # best-effort：回滚自身的 OSError 等不得掩盖原始保存失败。
-            try:
-                _rollback_alias_after_failed_live_verify(
-                    workspace,
-                    config,
-                    instance_id,
-                    previous_alias=current,
-                    host_port=host_port,
-                    runtime=runtime.value,
-                    had_fragment=had_fragment,
-                    previous_fragment=previous_fragment,
-                )
-            except Exception as rollback_exc:  # noqa: BLE001
-                log.warning("manifest 保存失败后的别名回滚也失败：%s", rollback_exc)
+    except Exception as exc:
+        # M19：manifest 落盘失败统一恢复网关、manifest 快照与登记子表；
+        # 补偿失败保留待恢复标记，不释放旧别名资源。
+        if _compensate_legacy_alias(
+            "manifest_save", restore_gateway=gateway_reloaded
+        ):
             _release_failed_retraction("manifest save failed")
+        else:
+            exc.add_note("别名 manifest 保存失败且补偿未完成，已保留待恢复标记")
         raise
+    _update_recovery_stage("manifest_saved")
 
     # 持久化别名到对应子表：静态站点 / 容器实例（IMP-014 容器别名落 containers 表）
-    if runtime == Runtime.DOCKER_COMPOSE and manifest.container is not None:
-        registry.upsert_container(instance_id, manifest.container.model_dump())
-    else:
-        static_dump = manifest.static.model_dump() if manifest.static else {}
-        registry.upsert_static_site(instance_id, static_dump)
-    registry.add_event(
-        instance_id,
-        "path-alias",
-        f"路径别名：{current or '(无)'} → {alias or '(无)'}",
-    )
+    try:
+        _update_recovery_stage("registry_updating")
+        if runtime == Runtime.DOCKER_COMPOSE and manifest.container is not None:
+            registry.upsert_container(instance_id, manifest.container.model_dump())
+        else:
+            static_dump = manifest.static.model_dump() if manifest.static else {}
+            registry.upsert_static_site(instance_id, static_dump)
+        _update_recovery_stage("registry_updated")
+        _update_recovery_stage("event_recording")
+        registry.add_event(
+            instance_id,
+            "path-alias",
+            f"路径别名：{current or '(无)'} → {alias or '(无)'}",
+        )
+    except Exception as exc:
+        if _compensate_legacy_alias(
+            "registry_or_event", restore_gateway=gateway_reloaded
+        ):
+            _release_failed_retraction("registry or event failed")
+        else:
+            exc.add_note("别名登记或事件失败且补偿未完成，已保留待恢复标记")
+        raise
+    _update_recovery_stage("committed")
+    _clear_alias_recovery(workspace, instance_id)
     with contextlib.suppress(Exception):
         from local_webpage_access.visibility_routes import refresh_workspace_route_manifest
 
@@ -1676,8 +1985,8 @@ def _rollback_alias_after_failed_live_verify(
     runtime: str | None,
     had_fragment: bool,
     previous_fragment: str | None,
-) -> None:
-    """活验证失败后恢复别名片段到变更前状态。
+) -> bool:
+    """活验证失败后恢复别名片段到变更前状态；返回补偿是否完整成功。
 
     BUG-586：``had_fragment`` / ``previous_fragment`` 须为**写入新片段之前**
     捕获的快照；在此再读文件只能拿到刚写入的新片段，回滚无效。
@@ -1694,8 +2003,10 @@ def _rollback_alias_after_failed_live_verify(
             runtime=runtime,
         )
         gateway.reload_all()
-    except GatewayError as exc:
+        return True
+    except Exception as exc:  # noqa: BLE001 — M19 交由调用方标记待恢复
         log.warning("别名活验证失败后回滚 reload 失败：%s", exc)
+        return False
 
 
 def _rollback_deferred_alias_after_failed_live_verify(

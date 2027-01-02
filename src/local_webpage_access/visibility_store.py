@@ -477,6 +477,7 @@ def set_instance_policy(
     route_version: int | None = None,
     operation_stage: str = "stable",
     private_source: str | None = None,
+    workspace: Any = None,
 ) -> dict[str, Any]:
     """原子替换实例策略与授权绑定（修订号 CAS）。"""
     parsed = parse_instance_visibility(policy)
@@ -514,6 +515,35 @@ def set_instance_policy(
         now = now_iso()
         previous_private = sorted(str(item) for item in _decode_json(row["private_scope_json"], []))
         target_private = sorted(str(item) for item in parsed.private)
+        # B06：历史私网撤回处于 revoking 时必须核实或恢复后才能重新放行；
+        # 当前 apply 已暂存为 retracting 时，允许提交它自己的授权交集。
+        revoking_private = {
+            str(grant_row["scope"])
+            for grant_row in tx.execute(
+                "SELECT DISTINCT scope FROM visibility_grants WHERE instance_identity = ? "
+                "AND scope IN ('lan','tailscale') AND status = 'revoking'",
+                (row["identity"],),
+            ).fetchall()
+        }
+        if target_private and revoking_private.intersection(target_private):
+            raise VisibilityBlockedError(
+                "私网授权存在尚未核实的撤回（revoking/retracting），"
+                "禁止重新放行；请先完成核实/恢复流程"
+            )
+        if target_private and workspace is not None:
+            try:
+                from local_webpage_access.visibility_apply import read_apply_state_strict
+
+                apply_state = read_apply_state_strict(workspace)
+            except Exception as exc:  # noqa: BLE001 — 状态不可读时 fail-closed
+                raise VisibilityBlockedError(
+                    f"路由网关应用状态不可读，禁止重新放行私网授权：{exc}"
+                ) from exc
+            if isinstance(apply_state, dict) and apply_state.get("block_reuse"):
+                raise VisibilityBlockedError(
+                    "路由网关处于 block_reuse 阻断状态，禁止重新放行私网授权；"
+                    "请先完成受保护恢复"
+                )
         share_key = _http_share_scopes_meta_key(str(row["identity"]))
         prev_share_row = tx.execute(
             "SELECT value FROM workspace_meta WHERE key = ?", (share_key,)
@@ -728,6 +758,7 @@ def create_operation(
     instance_id: str | None = None,
     instance_identity: str | None = None,
     expected_revision: int | None = None,
+    expected_route_version: int | None = None,
     stage: str = "previewed",
     status: str = "pending",
 ) -> dict[str, Any]:
@@ -755,8 +786,9 @@ def create_operation(
         tx.execute(
             "INSERT INTO visibility_operations("
             "operation_id, workspace_id, kind, instance_id, instance_identity, request_hash, "
-            "payload_json, stage, status, expected_revision, result_json, error_json, created_at, updated_at"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)",
+            "payload_json, stage, status, expected_revision, expected_route_version, "
+            "result_json, error_json, created_at, updated_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)",
             (
                 operation_id,
                 ws_id,
@@ -768,6 +800,7 @@ def create_operation(
                 stage,
                 status,
                 expected_revision,
+                expected_route_version,
                 now,
                 now,
             ),
@@ -817,6 +850,216 @@ def update_operation(
     assert updated is not None
     return updated
 
+
+def complete_operation_callback(
+    registry: Any,
+    operation_id: str,
+    *,
+    expected_revision: int,
+    expected_route_version: int,
+    verified: bool,
+    result: dict[str, Any] | None = None,
+    error: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], str | None]:
+    """M13/B10：原子收口异步回调并约束身份/版本/在途状态。
+
+    返回 ``(操作记录, conflict_message)``。
+
+    - 终态操作：先核对调用参数与已持久化身份/版本/结果一致，合法重复回调
+      只读返回原记录；错参/错身份回调返回冲突且不改写任何记录。
+    - 在途操作：仅在数据库确认操作永久失效（实例身份已变、已记录期望版本
+      与当前状态不符）时才条件置 ``rejected``；普通乱序/错版本/错参回调只
+      返回冲突并拒收本次请求，不终结在途操作，后续合法回调仍可成功。
+    """
+    terminal = {"succeeded", "failed", "rejected", "rolled_back"}
+    with registry.txn() as tx:
+        row = tx.execute(
+            "SELECT * FROM visibility_operations WHERE operation_id = ?", (operation_id,)
+        ).fetchone()
+        if row is None:
+            raise VisibilityBlockedError(f"操作不存在：{operation_id}")
+        op = _operation_row(row)
+        status = str(op.get("status") or "")
+        now = now_iso()
+        instance_id = op.get("instance_id")
+        op_identity = str(op.get("instance_identity") or "")
+        state_row = (
+            tx.execute(
+                "SELECT identity, policy_revision, route_version FROM visibility_identities "
+                "WHERE instance_id = ?",
+                (instance_id,),
+            ).fetchone()
+            if instance_id
+            else None
+        )
+        state_identity = str(state_row["identity"]) if state_row is not None else ""
+        current_revision = (
+            int(state_row["policy_revision"]) if state_row is not None else None
+        )
+        current_route_version = (
+            int(state_row["route_version"]) if state_row is not None else None
+        )
+        identity_match = bool(
+            instance_id and op_identity and op_identity == state_identity
+        )
+        op_expected_revision = op.get("expected_revision")
+        op_expected_route_version = op.get("expected_route_version")
+        result_obj = op.get("result")
+        result_revision: int | None = None
+        result_route_version: int | None = None
+        if isinstance(result_obj, dict):
+            raw_policy = result_obj.get("policy_revision")
+            if isinstance(raw_policy, int) and not isinstance(raw_policy, bool):
+                result_revision = raw_policy
+            raw_route = result_obj.get("route_version")
+            if isinstance(raw_route, int) and not isinstance(raw_route, bool):
+                result_route_version = raw_route
+        recorded_revision = (
+            int(op_expected_revision)
+            if op_expected_revision is not None
+            else result_revision
+        )
+        recorded_route_version = (
+            int(op_expected_route_version)
+            if op_expected_route_version is not None
+            else result_route_version
+        )
+        revision_param_mismatch = bool(
+            op_expected_revision is not None
+            and int(op_expected_revision) != int(expected_revision)
+        )
+        route_param_mismatch = bool(
+            op_expected_route_version is not None
+            and int(op_expected_route_version) != int(expected_route_version)
+        )
+        param_mismatch = revision_param_mismatch or route_param_mismatch
+
+        if status in terminal:
+            if not identity_match:
+                return op, "操作身份已变化或实例已删除重建，回调不能改写终态结果"
+            if param_mismatch:
+                return op, "回调参数与已终态操作记录的期望版本不一致"
+            check_revision = (
+                recorded_revision if recorded_revision is not None else current_revision
+            )
+            check_route = (
+                recorded_route_version
+                if recorded_route_version is not None
+                else current_route_version
+            )
+            if (
+                check_revision is None
+                or check_route is None
+                or int(check_revision) != int(expected_revision)
+                or int(check_route) != int(expected_route_version)
+            ):
+                return op, "回调版本与已终态操作记录不一致"
+            if status == "succeeded" and not verified:
+                return op, "已成功操作的重复回调不能声明核实失败"
+            if status == "failed" and verified:
+                return op, "已失败操作的重复回调不能声明核实成功"
+            if status in ("rejected", "rolled_back"):
+                return op, "操作已结束且不可由迟到回调改写"
+            return op, None
+
+        if param_mismatch:
+            # 错参回调：拒收本次请求，但在途操作保持原状等待合法回调。
+            return op, "回调参数与操作记录的期望版本不一致"
+
+        # 仅在 DB 确认操作永久失效时终结为 rejected。
+        permanently_invalid = False
+        if not identity_match:
+            permanently_invalid = True
+        if (
+            op_expected_revision is not None
+            and current_revision is not None
+            and int(op_expected_revision) != int(current_revision)
+        ):
+            permanently_invalid = True
+        if (
+            op_expected_route_version is not None
+            and current_route_version is not None
+            and int(op_expected_route_version) != int(current_route_version)
+        ):
+            permanently_invalid = True
+        if permanently_invalid:
+            cur = tx.execute(
+                "UPDATE visibility_operations SET stage = ?, status = ?, error_json = ?, "
+                "updated_at = ? WHERE operation_id = ? AND status IN ('pending','running') "
+                "AND instance_identity = ?",
+                (
+                    "stale_callback",
+                    "rejected",
+                    canonical_json(
+                        {
+                            "code": "stale_callback",
+                            "message": "操作身份或期望版本已永久失效，旧回调被拒绝",
+                        }
+                    ),
+                    now,
+                    operation_id,
+                    op_identity,
+                ),
+            )
+            updated = tx.execute(
+                "SELECT * FROM visibility_operations WHERE operation_id = ?",
+                (operation_id,),
+            ).fetchone()
+            assert updated is not None
+            if cur.rowcount == 0:
+                # 并发合法回调已先完成：保持新结果，不改写。
+                return _operation_row(updated), None
+            return _operation_row(updated), "操作身份或期望版本已失效，旧回调被拒绝"
+
+        versions_match = bool(
+            state_row is not None
+            and current_revision is not None
+            and current_route_version is not None
+            and int(current_revision) == int(expected_revision)
+            and int(current_route_version) == int(expected_route_version)
+        )
+        if not versions_match:
+            # 乱序/旧版本回调：只拒收本次请求，不终结在途操作。
+            return op, "回调版本与当前实例状态不一致，旧回调不能覆盖新状态"
+
+        new_stage = "verified" if verified else "verify_failed"
+        new_status = "succeeded" if verified else "failed"
+        new_result = result if result is not None else ({"verified": True} if verified else None)
+        new_error = None if verified else (
+            error or {"code": "verify_failed", "message": "回调核实失败"}
+        )
+        cur = tx.execute(
+            "UPDATE visibility_operations SET stage = ?, status = ?, result_json = ?, "
+            "error_json = ?, updated_at = ? WHERE operation_id = ? "
+            "AND status IN ('pending','running') AND instance_identity = ? "
+            "AND (expected_revision IS NULL OR expected_revision = ?) "
+            "AND (expected_route_version IS NULL OR expected_route_version = ?)",
+            (
+                new_stage,
+                new_status,
+                canonical_json(new_result) if new_result is not None else None,
+                canonical_json(new_error) if new_error is not None else None,
+                now,
+                operation_id,
+                op_identity,
+                int(expected_revision),
+                int(expected_route_version),
+            ),
+        )
+        if cur.rowcount == 0:
+            # 并发回调已完成/状态已变：回读并只读返回，不改写新结果。
+            current = tx.execute(
+                "SELECT * FROM visibility_operations WHERE operation_id = ?",
+                (operation_id,),
+            ).fetchone()
+            if current is None:
+                raise VisibilityBlockedError(f"操作不存在：{operation_id}")
+            return _operation_row(current), None
+        updated = tx.execute(
+            "SELECT * FROM visibility_operations WHERE operation_id = ?", (operation_id,)
+        ).fetchone()
+        assert updated is not None
+        return _operation_row(updated), None
 
 def claim_operation_retry(
     registry: Any,
@@ -1972,11 +2215,15 @@ def begin_private_retraction(
 
 
 def restore_private_grants(
-    registry: Any, instance_id: str, scopes: Iterable[str]
+    registry: Any,
+    instance_id: str,
+    scopes: Iterable[str],
+    *,
+    operation_stage: str | None = None,
 ) -> None:
     """回滚已核实后恢复尚未提交缩减的私网授权（仅限 revoking 状态）。"""
     targets = [str(scope) for scope in dict.fromkeys(scopes) if str(scope) in ("lan", "tailscale")]
-    if not targets:
+    if not targets and operation_stage is None:
         return
     with registry.txn() as tx:
         row = tx.execute(
@@ -1990,6 +2237,12 @@ def restore_private_grants(
                 "UPDATE visibility_grants SET status = 'active', updated_at = ? "
                 "WHERE instance_identity = ? AND scope = ? AND status = 'revoking'",
                 (now, row["identity"], scope),
+            )
+        if operation_stage is not None:
+            tx.execute(
+                "UPDATE visibility_identities SET operation_stage = ?, updated_at = ? "
+                "WHERE instance_id = ? AND operation_stage = 'retracting'",
+                (operation_stage, now, instance_id),
             )
 
 

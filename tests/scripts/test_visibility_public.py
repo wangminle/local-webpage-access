@@ -415,6 +415,10 @@ def test_switch_mode_and_failure_keeps_old_state(env) -> None:
     assert public_grants and public_grants[0]["status"] == "revoking"
     assert 41000 in reserved_ports(reg)
     assert 42000 not in reserved_ports(reg)
+    # B06：先完成人工受保护恢复，再允许新预览；不得直接绕过 block_reuse。
+    recovered = apply_mod.read_apply_state_strict(ws) or {}
+    recovered.update({"status": "verified", "stage": "verified", "block_reuse": False, "error": None})
+    apply_mod._write_state(ws, recovered)
     p3 = preview_publish(
         ws, reg, "demo", mode="loopback", listen_host="127.0.0.1", listen_port=42001,
         config=config, gateway=gateway,
@@ -728,8 +732,11 @@ def test_switch_both_directions_failure_keeps_old_state_and_retry_succeeds(env__
     # 原生效端口 41020 保留；尚未进入新绑定阶段 41021 未占用
     assert 41020 in reserved_ports(reg)
     assert 41021 not in reserved_ports(reg)
-    # 重试 direct（新端口）
+    # B06：先完成人工受保护恢复，再重试 direct（新端口）。
     gateway.fail = False
+    recovered = apply_mod.read_apply_state_strict(ws) or {}
+    recovered.update({"status": "verified", "stage": "verified", "block_reuse": False, "error": None})
+    apply_mod._write_state(ws, recovered)
     third = preview_publish(
         ws, reg, "demo", mode="direct", listen_host="203.0.113.20",
         listen_port=41022, config=config, gateway=gateway,
@@ -873,6 +880,8 @@ def _route(
     }
     if alias is not None:
         entry["aliases"] = (alias,)
+    if scope == "private" and "allowed_sources" not in overrides:
+        entry["allowed_sources"] = ("192.168.1.0/24",)
     return entry
 
 
@@ -2076,6 +2085,7 @@ def test_w06_private_reduction_interruption_never_restores_old_grant(
                 lanNetworks=["192.168.1.0/24"], applicationDefault={"private": []},
             ),
         )
+        cfg.save(ws.config_path)
         target = InstanceVisibilityPolicy(private=[])
         gateway = _FakeGateway()
         preview = preview_instance_policy(reg, "demo", target, config=cfg, gateway=gateway)
@@ -2300,16 +2310,24 @@ def test_w06_network_refresh_replaces_stale_lan_listener(
 
         def candidates() -> list[dict[str, Any]]:
             address = current["address"]
-            return [{
-                **_candidate(address),
-                "network": f"{address.rsplit('.', 1)[0]}.0/24",
-            }]
+            other = "192.168.2.10" if address.startswith("192.168.1.") else "192.168.1.10"
+            return [
+                {
+                    **_candidate(address),
+                    "network": f"{address.rsplit('.', 1)[0]}.0/24",
+                },
+                {
+                    **_candidate(other),
+                    "interface": "eth-other",
+                    "network": f"{other.rsplit('.', 1)[0]}.0/24",
+                },
+            ]
 
         monkeypatch.setattr("local_webpage_access.lan_network.lan_candidates", candidates)
         monkeypatch.setattr("local_webpage_access.ports.resolve_lan_ip", lambda _cfg: current["address"])
         monkeypatch.setattr(
             "local_webpage_access.ports.resolve_lan_resolution",
-            lambda _cfg: type("R", (), {"reason": "ok", "probe_address": current["address"]})(),
+            lambda _cfg: type("R", (), {"ip": current["address"], "reason": "ok", "probe_address": current["address"]})(),
         )
         monkeypatch.setattr(
             "local_webpage_access.static_gateway.StaticGateway._admin_alive", lambda self: True
@@ -2321,8 +2339,11 @@ def test_w06_network_refresh_replaces_stale_lan_listener(
             return {"ok": True, "status": "verified"}
 
         monkeypatch.setattr(apply_mod, "apply_route_plan", sync)
+        cfg.lanIpStrategy = "manual"
+        cfg.manualLanIp = current["address"]
         assert access_mod.refresh_network_entries(ws, cfg, reg).caddy_reload_error is None
         current["address"] = "192.168.2.10"
+        cfg.manualLanIp = current["address"]
         assert access_mod.refresh_network_entries(ws, cfg, reg).caddy_reload_error is None
         assert seen == [["192.168.1.10"], ["192.168.2.10"]]
     finally:
@@ -2554,13 +2575,19 @@ def test_private_port_is_stable_across_dhcp_and_skips_cross_workspace_conflicts(
             _seed__visibility_round5_bugfixes(reg, ws, "demo", private=["lan"])
         _seed__visibility_round5_bugfixes(reg_b, ws_b, "v6app", private=["tailscale"])
         monkeypatch.setattr(routes_mod, "is_port_in_use", lambda port, **kwargs: False)
-        cfg = _config()
-        first = compile_workspace_routes_from_state(ws_a, cfg, reg_a, lan_evidence=[_candidate()])
+        cfg = _config().model_copy(
+            update={"lanIpStrategy": "manual", "manualLanIp": "192.168.1.10"}
+        )
+        evidence = [
+            _candidate(),
+            {**_candidate("192.168.2.10"), "network": "192.168.2.0/24"},
+        ]
+        first = compile_workspace_routes_from_state(ws_a, cfg, reg_a, lan_evidence=evidence)
         moved = compile_workspace_routes_from_state(
             ws_a,
-            cfg,
+            cfg.model_copy(update={"manualLanIp": "192.168.2.10"}),
             reg_a,
-            lan_evidence=[{**_candidate("192.168.2.10"), "network": "192.168.2.0/24"}],
+            lan_evidence=evidence,
         )
         old = next(r for r in first.by_scope("private") if r.instance_id == "demo")
         new = next(r for r in moved.by_scope("private") if r.instance_id == "demo")
@@ -2571,7 +2598,7 @@ def test_private_port_is_stable_across_dhcp_and_skips_cross_workspace_conflicts(
         assert len(rows) == 1
         assert rows[0]["listen_host"] == "192.168.2.10"
 
-        other = compile_workspace_routes_from_state(ws_b, cfg, reg_b, lan_evidence=[_candidate()])
+        other = compile_workspace_routes_from_state(ws_b, cfg, reg_b, lan_evidence=evidence)
         other_port = next(r for r in other.by_scope("private") if r.instance_id == "demo").listen_port
         assert other_port != old.listen_port
 
@@ -2613,7 +2640,7 @@ def test_private_port_is_stable_across_dhcp_and_skips_cross_workspace_conflicts(
                 "listenHost": "127.0.0.1",
                 "listenPort": other_port,
             },
-            lan_evidence=[_candidate()],
+            lan_evidence=evidence,
         )
         assert other_port in {r.listen_port for r in override.by_scope("public")}
         assert other_port not in {r.listen_port for r in override.by_scope("private")}
@@ -3341,6 +3368,7 @@ def test_w11_review_p2_revoke_noop_operation_and_workspace_hashes(env) -> None:
                     upstream_port=18001,
                     instance_id="demo",
                     instance_identity=demo_state2["identity"],
+                    allowed_sources=("10.0.0.0/24",),
                 ),
             ),
         ),

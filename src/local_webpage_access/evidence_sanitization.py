@@ -13,6 +13,12 @@ from typing import Any
 from local_webpage_access.redaction import redact_text
 
 _IPV4_RE = re.compile(r"(?<![0-9A-Za-z.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9A-Za-z]|\.[0-9A-Za-z])")
+_IPV6_RE = re.compile(
+    r"(?i)(?<![0-9a-f:])(?:[0-9a-f]{0,4}:){2,7}"
+    r"(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9a-f]{1,4})(?![0-9a-f:])"
+)
+_DOC_IPV6_NET = ipaddress.IPv6Network("2001:db8::/32")
+_TAILSCALE_V6_NET = ipaddress.IPv6Network("fd7a:115c:a1e0::/48")
 _ACCOUNT_RE = re.compile(
     r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9])"
 )
@@ -23,9 +29,6 @@ _PROCESS_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_])(?:pid|process(?:es)?)\s*[:#]?\s*\d+(?![0-9A-Za-z_])"
 )
 _PRODUCTION_PROCESS_RE = re.compile(r"生产进程(?!(?:信息已脱敏))(?:\s+\d+(?:/\d+)*)?")
-_TAILSCALE_V6_RE = re.compile(
-    r"(?i)(?<![0-9a-f:])fd7a:115c:a1e0:[0-9a-f:]*[0-9a-f](?![0-9a-f:])"
-)
 _CREDENTIAL_KEY_RE = re.compile(
     r"(?i)^(?:"
     r"(?:access|refresh|id|auth|api|bearer|session|csrf|manager|management|agent|client|x[-_]auth|x[-_]lwa(?:[-_](?:agent|manager))?|user|admin)[-_ ]?token|"
@@ -35,6 +38,7 @@ _CREDENTIAL_KEY_RE = re.compile(
     r"(?:api|x[-_]api|access|secret|private|signing)[-_ ]?key|apikey|"
     r"(?:proxy[-_ ]?)?authorization|signature|sig|"
     r"(?:set[-_ ])?cookie|"
+    r"(?:session|csrf)[-_ ]?id|"
     r"credentials?"
     r")$"
 )
@@ -49,8 +53,9 @@ class _SanitizationState:
     ipv4_map: dict[str, str] = field(default_factory=dict)
     ipv6_map: dict[str, str] = field(default_factory=dict)
     reserved_ipv4: set[str] = field(default_factory=set)
+    reserved_ipv6: set[str] = field(default_factory=set)
     counters: dict[str, int] = field(
-        default_factory=lambda: {"private": 0, "tailscale": 0, "public": 0}
+        default_factory=lambda: {"private": 0, "tailscale": 0, "public": 0, "v6": 0}
     )
 
     def _allocate_ipv4(self, bucket: str, prefix: str) -> str:
@@ -103,9 +108,44 @@ class _SanitizationState:
         self.ipv6_map[canonical] = replacement
         return replacement
 
+    def replace_ipv6(self, raw: str) -> str:
+        """任意 IPv6 地址稳定匿名化；Tailscale 与普通地址使用不同占位族。"""
+        try:
+            address = ipaddress.IPv6Address(raw)
+        except ipaddress.AddressValueError:
+            return raw
+        if address.is_loopback or address.is_unspecified:
+            return raw
+        canonical = address.compressed.lower()
+        if canonical in self.ipv6_map:
+            return self.ipv6_map[canonical]
+        if address in _DOC_IPV6_NET:
+            self.reserved_ipv6.add(canonical)
+            self.ipv6_map[canonical] = canonical
+            return canonical
+        if address in _TAILSCALE_V6_NET:
+            return self.replace_tailscale_v6(canonical)
+        while True:
+            self.counters["v6"] += 1
+            candidate = f"2001:db8::{0x10 + self.counters['v6']:x}"
+            if (
+                candidate not in self.reserved_ipv6
+                and candidate not in self.ipv6_map.values()
+            ):
+                self.ipv6_map[canonical] = candidate
+                return candidate
+
 
 def _seed_reserved_placeholders(value: Any, state: _SanitizationState) -> None:
     if isinstance(value, str):
+        for match in _IPV6_RE.finditer(value):
+            raw = match.group(0)
+            try:
+                address = ipaddress.IPv6Address(raw)
+            except ipaddress.AddressValueError:
+                continue
+            if address in _DOC_IPV6_NET:
+                state.reserved_ipv6.add(address.compressed.lower())
         for match in _IPV4_RE.finditer(value):
             raw = match.group(0)
             try:
@@ -173,7 +213,7 @@ def _sanitize_text(
             if name:
                 out = re.sub(re.escape(name), replacement, out, flags=re.IGNORECASE)
     out = _MDNS_HOST_RE.sub("<redacted-host>.local", out)
-    out = _TAILSCALE_V6_RE.sub(lambda m: state.replace_tailscale_v6(m.group(0)), out)
+    out = _IPV6_RE.sub(lambda m: state.replace_ipv6(m.group(0)), out)
     out = _PRODUCTION_PROCESS_RE.sub("生产进程信息已脱敏", out)
     out = _PROCESS_RE.sub("process <redacted>", out)
     out = _IPV4_RE.sub(lambda m: state.replace_ipv4(m.group(0)), out)

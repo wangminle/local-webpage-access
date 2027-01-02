@@ -659,6 +659,7 @@ def rollback_instance(
     to_build_id: int | None = None,
     yes: bool = False,
     expected_revision: int | None = None,
+    expected_desired_state: str | None = None,
     source: str = "cli",
     run_alias_guard: bool = True,
 ) -> InstanceManifest:
@@ -701,6 +702,30 @@ def rollback_instance(
     with instance_lock(workspace, instance_id):
         # 锁前读到的 manifest / 目标 / 补偿现场会盖掉等锁期间已完成的配置或回滚。
         manifest = InstanceManifest.load(workspace.app_manifest_path(instance_id))
+        if str(manifest.id) != str(instance_id):
+            from local_webpage_access.errors import LifecycleError
+
+            raise LifecycleError(
+                f"实例身份不一致（请求 {instance_id}，manifest.id={manifest.id}），已拒绝回滚",
+                code="instance_identity_mismatch",
+                instance_id=instance_id,
+            )
+        if expected_desired_state is not None:
+            from local_webpage_access.errors import LifecycleError
+
+            expected_desired = str(expected_desired_state).strip().lower()
+            actual_desired = str(
+                getattr(manifest.desiredState, "value", manifest.desiredState)
+            ).strip().lower()
+            if actual_desired != expected_desired:
+                raise LifecycleError(
+                    f"实例 {instance_id} 运行状态已变化（期望 desiredState={expected_desired}，"
+                    f"当前 {actual_desired}），操作被拒绝；请刷新后重试",
+                    code="state_conflict",
+                    instance_id=instance_id,
+                    expected=expected_desired,
+                    actual=actual_desired,
+                )
         if manifest.runtime.value != "docker-compose" or manifest.container is None:
             raise HostingError(
                 f"实例 {instance_id} 不是容器实例（runtime={manifest.runtime.value}），无法回滚镜像版本",
@@ -741,6 +766,21 @@ def rollback_instance(
             )
         _ensure_revision_locked(registry, instance_id, expected_revision)
         observed_revision = registry.get_revision(instance_id)
+        # M18：乐观并发 CAS 必须在任何破坏性副作用（停机/恢复快照/打 tag/up/
+        # manifest 落盘/撤回保留写入）之前完成；CAS 冲突时现场保持原样。
+        if observed_revision is not None:
+            from local_webpage_access.errors import LifecycleError, RegistryError
+
+            try:
+                registry.cas_increment_revision(instance_id, observed_revision)
+            except RegistryError as exc:
+                if exc.code == "revision_conflict":
+                    raise LifecycleError(
+                        f"实例 {instance_id} 已被其他通道更新（revision 冲突）",
+                        code="revision_conflict",
+                        instance_id=instance_id,
+                    ) from exc
+                raise
         # W02.05：版本回滚会重启容器并重放旧生成物；先持久化撤回意图/端口别名保留，
         # 防止切换/窗口期旧入口目标被复用（撤回优先，失败恢复也不丢审计）。
         from local_webpage_access.visibility_runtime import uses_visibility_model
@@ -1135,22 +1175,6 @@ def rollback_instance(
             f"已回滚到构建 #{target_id}（镜像 {target_ref}，源码哈希 "
             f"{(target.get('source_hash') or '?')[:12]}）；data/ 未回滚",
         )
-        if observed_revision is not None:
-            from local_webpage_access.errors import RegistryError
-
-            try:
-                registry.cas_increment_revision(instance_id, observed_revision)
-            except RegistryError as exc:
-                if exc.code == "revision_conflict":
-                    from local_webpage_access.errors import LifecycleError
-
-                    raise LifecycleError(
-                        f"实例 {instance_id} 已被其他通道更新（revision 冲突）",
-                        code="revision_conflict",
-                        instance_id=instance_id,
-                    ) from exc
-                raise
-
         if run_alias_guard:
             from local_webpage_access.path_alias import maybe_verify_alias_after_start
 

@@ -1041,8 +1041,12 @@ def test_observe_container_docker_permission_preserves_running(
     assert observed == Status.RUNNING
     row = registry.get_instance("api")
     assert row["status"] == "running"
-    assert row["last_error"] and "权限" in row["last_error"]
-    assert "newgrp" in row["last_error"] or "manager" in row["last_error"]
+    # M22：观测降级原因写入 observation_message，不再占用操作错误 last_error。
+    assert row["last_error"] is None
+    assert row["observation_message"] and "权限" in row["observation_message"]
+    assert (
+        "newgrp" in row["observation_message"] or "manager" in row["observation_message"]
+    )
     assert row.get("observed_state") == "unknown"
     assert row.get("observation_error") == "permission_denied"
     assert row.get("runtime_access") == "permission_denied"

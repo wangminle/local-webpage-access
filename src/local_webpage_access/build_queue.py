@@ -89,7 +89,9 @@ def get_build_queue(config: Config, registry: Registry) -> "BuildQueue":
 def _close_global_queue() -> None:
     global _global_queue
     if _global_queue is not None:
-        _global_queue._gate.close()  # noqa: SLF001
+        # B01：并发度/路径切换只能退役旧 gate，由在途 run 释放最后引用后再关闭，
+        # 不得直接 close 打断其槽位释放与终态落盘。
+        _global_queue._gate._retire()  # noqa: SLF001
         _global_queue = None
 
 
@@ -186,6 +188,8 @@ class CrossProcessBuildGate:
         self._pending_kills: list[tuple[int, int | None, str]] = []  # 评审-组3
         self._conn: sqlite3.Connection | None = None
         self._closed = False
+        self._retired = False
+        self._local_users = 0
         self._init_schema()
 
     def _conn_or_open(self) -> sqlite3.Connection:
@@ -400,12 +404,17 @@ class CrossProcessBuildGate:
         worker_identity: str | None = None,
         cancel_requested_at: float | None = None,
         replace_generation: bool = False,
+        reject_active_other: bool = False,
     ) -> bool:
         with self._lock:
             conn = self._conn_or_open()
             now = time.time()
             conn.execute("BEGIN IMMEDIATE")
             try:
+                if reject_active_other:
+                    # B02：上一次进程崩溃遗留的 queued/building/cancelling 行或槽位
+                    # 必须先在同一写事务内自愈，否则新任务会在 acquire 前被永久拒绝。
+                    self._reclaim_dead(conn)
                 row = conn.execute(
                     "SELECT * FROM build_tasks WHERE instance_id=?",
                     (instance_id,),
@@ -433,6 +442,19 @@ class CrossProcessBuildGate:
                 elif row["build_token"] != build_token:
                     if not replace_generation:
                         conn.execute("ROLLBACK")
+                        self._drain_pending_kills()
+                        return False
+                    if reject_active_other and (
+                        str(row["status"]) in ("queued", "building", "cancelling")
+                        or conn.execute(
+                            "SELECT 1 FROM build_slots WHERE instance_id=? LIMIT 1",
+                            (instance_id,),
+                        ).fetchone()
+                        is not None
+                    ):
+                        # M29：同实例已有活动代次/持有槽位时，新任务不得覆盖其行。
+                        conn.execute("ROLLBACK")
+                        self._drain_pending_kills()
                         return False
                     conn.execute(
                         "UPDATE build_tasks SET build_token=?, status=?, owner_pid=?, "
@@ -480,10 +502,13 @@ class CrossProcessBuildGate:
                         ),
                     )
                 conn.execute("COMMIT")
+                self._drain_pending_kills()
                 return True
             except Exception:
                 if conn.in_transaction:
-                    conn.execute("ROLLBACK")
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.execute("ROLLBACK")
+                self._drain_pending_kills()
                 raise
 
     def update_build_task(
@@ -501,53 +526,59 @@ class CrossProcessBuildGate:
         with self._lock:
             conn = self._conn_or_open()
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT * FROM build_tasks WHERE instance_id=? AND build_token=?",
-                (instance_id, build_token),
-            ).fetchone()
-            if row is None:
-                conn.execute("ROLLBACK")
-                return False
-            data = dict(row)
-            if status is not None:
-                allowed = _BUILD_TASK_TRANSITIONS.get(
-                    str(data["status"]), frozenset({str(data["status"])})
-                )
-                if status not in allowed:
+            try:
+                row = conn.execute(
+                    "SELECT * FROM build_tasks WHERE instance_id=? AND build_token=?",
+                    (instance_id, build_token),
+                ).fetchone()
+                if row is None:
                     conn.execute("ROLLBACK")
                     return False
-                data["status"] = status
-            if clear_worker:
-                data["worker_pid"] = None
-                data["worker_pgid"] = None
-                data["worker_identity"] = None
-            else:
-                if worker_pid is not None:
-                    data["worker_pid"] = worker_pid
-                if worker_pgid is not None:
-                    data["worker_pgid"] = worker_pgid
-                if worker_identity is not None:
-                    data["worker_identity"] = worker_identity
-            if cancel_requested_at is not None:
-                data["cancel_requested_at"] = cancel_requested_at
-            data["updated_at"] = time.time()
-            conn.execute(
-                "UPDATE build_tasks SET status=?, worker_pid=?, worker_pgid=?, "
-                "worker_identity=?, cancel_requested_at=?, updated_at=? "
-                "WHERE instance_id=? AND build_token=?",
-                (
-                    data["status"],
-                    data["worker_pid"],
-                    data["worker_pgid"],
-                    data["worker_identity"],
-                    data["cancel_requested_at"],
-                    data["updated_at"],
-                    instance_id,
-                    build_token,
-                ),
-            )
-            conn.execute("COMMIT")
-            return True
+                data = dict(row)
+                if status is not None:
+                    allowed = _BUILD_TASK_TRANSITIONS.get(
+                        str(data["status"]), frozenset({str(data["status"])})
+                    )
+                    if status not in allowed:
+                        conn.execute("ROLLBACK")
+                        return False
+                    data["status"] = status
+                if clear_worker:
+                    data["worker_pid"] = None
+                    data["worker_pgid"] = None
+                    data["worker_identity"] = None
+                else:
+                    if worker_pid is not None:
+                        data["worker_pid"] = worker_pid
+                    if worker_pgid is not None:
+                        data["worker_pgid"] = worker_pgid
+                    if worker_identity is not None:
+                        data["worker_identity"] = worker_identity
+                if cancel_requested_at is not None:
+                    data["cancel_requested_at"] = cancel_requested_at
+                data["updated_at"] = time.time()
+                conn.execute(
+                    "UPDATE build_tasks SET status=?, worker_pid=?, worker_pgid=?, "
+                    "worker_identity=?, cancel_requested_at=?, updated_at=? "
+                    "WHERE instance_id=? AND build_token=?",
+                    (
+                        data["status"],
+                        data["worker_pid"],
+                        data["worker_pgid"],
+                        data["worker_identity"],
+                        data["cancel_requested_at"],
+                        data["updated_at"],
+                        instance_id,
+                        build_token,
+                    ),
+                )
+                conn.execute("COMMIT")
+                return True
+            except Exception:
+                if conn.in_transaction:
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.execute("ROLLBACK")
+                raise
 
     def get_build_task(self, instance_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -570,6 +601,32 @@ class CrossProcessBuildGate:
         return row["status"] in ("cancelling", "cancelled") or (
             row.get("cancel_requested_at") is not None
         )
+
+    def _try_retain_local(self) -> bool:
+        """M29：未关闭的 gate 才可持有；退役 gate 在最后一个持有者释放后关闭。"""
+        with self._lock:
+            if self._closed or self._retired:
+                return False
+            self._local_users += 1
+            return True
+
+    def _release_local(self) -> None:
+        should_close = False
+        with self._lock:
+            if self._local_users > 0:
+                self._local_users -= 1
+            if self._retired and self._local_users == 0 and not self._closed:
+                should_close = True
+        if should_close:
+            self.close()
+
+    def _retire(self) -> None:
+        with self._lock:
+            self._retired = True
+            local_users = self._local_users
+            closed = self._closed
+        if local_users == 0 and not closed:
+            self.close()
 
     def close(self) -> None:
         with self._lock:
@@ -630,6 +687,7 @@ class BuildQueue:
         self.wait_timeout = wait_timeout
         self._gate = _shared_gate(registry, self.concurrency)
         self._tasks: dict[str, BuildTask] = {}
+        self._active_instances: dict[str, str] = {}
         self._guard = threading.Lock()
         self._finish_events: dict[str, threading.Event] = {}
 
@@ -643,39 +701,86 @@ class BuildQueue:
         wait_timeout: float | None = None,
     ) -> Any:
         """排队执行一次构建；支持排队取消与进行中取消（IMP-039）。"""
-        task = self._register_task(instance_id)
+        # 并发度调整可能已退役旧 gate；新任务改用当前共享 gate，且持有期间不得关闭。
+        while True:
+            gate = self._gate
+            if gate._try_retain_local():  # noqa: SLF001
+                break
+            fresh = _shared_gate(self.registry, self.concurrency)
+            with self._guard:
+                if self._gate is gate:
+                    self._gate = fresh
+        retained = True
         timeout = wait_timeout if wait_timeout is not None else self.wait_timeout
         finish_ev = threading.Event()
-        with self._guard:
-            self._finish_events[instance_id] = finish_ev
-
-        if self._persist_task(task, status="queued", replace_generation=True):
-            self._clear_terminal_sidecar(instance_id)
+        # M29：内存登记与 initial_persist 必须在同一把 _guard 内完成，否则
+        # cancel() 可能在两步之间看到内存 queued 任务并写 cancelled，随后
+        # initial_persist 又用 queued 覆盖持久化行，造成取消误判/丢失。
+        try:
+            with self._guard:
+                task = self._register_task_locked(instance_id)
+                self._finish_events[instance_id] = finish_ev
+                initial_persist = self._persist_task(
+                    task,
+                    status="queued",
+                    replace_generation=True,
+                    reject_active_other=True,
+                    gate=gate,
+                )
+                if initial_persist is not True:
+                    if self._active_instances.get(instance_id) == task.build_token:
+                        self._active_instances.pop(instance_id, None)
+                    if self._tasks.get(instance_id) is task:
+                        self._tasks.pop(instance_id, None)
+                    if self._finish_events.get(instance_id) is finish_ev:
+                        self._finish_events.pop(instance_id, None)
+        except Exception:
+            # 同实例并发被拒时不得遗留 gate 持有计数，否则旧 gate 永不关闭。
+            if retained:
+                gate._release_local()  # noqa: SLF001
+            raise
+        if initial_persist is not True:
+            finish_ev.set()
+            if retained:
+                gate._release_local()  # noqa: SLF001
+                retained = False
+            if initial_persist is False:
+                raise LifecycleError(
+                    f"实例 {instance_id} 已有进行中的构建任务，拒绝覆盖当前代次",
+                    code="build_in_progress",
+                    instance_id=instance_id,
+                )
+            raise LifecycleError(
+                f"实例 {instance_id} 构建任务登记失败，未执行构建",
+                code="build_queue_unavailable",
+                instance_id=instance_id,
+            )
+        self._clear_terminal_sidecar(instance_id)
 
         slot: int | None = None
         try:
-            slot = self._gate.acquire(instance_id, 0.0)
+            slot = gate.acquire(instance_id, 0.0)
             if slot is None:
                 with self._guard:
-                    if self._cancel_pending(task, instance_id):
-                        self._finish_task_local(task, "cancelled")
+                    if self._cancel_pending(task, instance_id, gate=gate):
+                        self._finish_task_local(task, "cancelled", gate=gate)
                         finish_ev.set()
                         raise LifecycleError(
                             f"实例 {instance_id} 构建已取消",
                             instance_id=instance_id,
                         )
-                self._mark_queued(instance_id, task)
-                slot = self._gate.acquire(instance_id, timeout, build_token=task.build_token)
+                self._mark_queued(instance_id, task, gate=gate)
+                slot = gate.acquire(instance_id, timeout, build_token=task.build_token)
                 if slot is None:
                     with self._guard:
-                        if self._cancel_pending(task, instance_id):
-                            self._finish_task_local(task, "cancelled")
+                        if self._cancel_pending(task, instance_id, gate=gate):
+                            self._finish_task_local(task, "cancelled", gate=gate)
                             finish_ev.set()
                             raise LifecycleError(
                                 f"实例 {instance_id} 构建已取消",
                                 instance_id=instance_id,
                             )
-                    self._mark_timeout(instance_id, task, timeout)
+                    self._mark_timeout(instance_id, task, timeout, gate=gate)
                     finish_ev.set()
                     raise LifecycleError(
                         f"实例 {instance_id} 构建排队超时（{timeout}s）",
@@ -684,20 +789,20 @@ class BuildQueue:
 
             with self._guard:
                 # BUG-278：跨进程 cancel 只改持久化行，须合并 DB 与内存状态
-                if self._cancel_pending(task, instance_id):
+                if self._cancel_pending(task, instance_id, gate=gate):
                     self.registry.add_event(instance_id, "build_cancel", "排队任务已取消，跳过构建")
                     log.info("实例 %s 构建已取消，跳过 builder", instance_id)
-                    self._finish_task_local(task, "cancelled")
+                    self._finish_task_local(task, "cancelled", gate=gate)
                     raise LifecycleError(
                         f"实例 {instance_id} 构建已取消",
                         instance_id=instance_id,
                     )
                 task.status = "building"
             task.started_at = time.time()
-            if self._persist_task(task, status="building") is not True:  # 评审-组3：持久化异常返回 None 也不得放行
+            if self._persist_task(task, status="building", gate=gate) is not True:  # 评审-组3：持久化异常返回 None 也不得放行
                 with self._guard:
-                    self._cancel_pending(task, instance_id)
-                    self._finish_task_local(task, "cancelled")
+                    self._cancel_pending(task, instance_id, gate=gate)
+                    self._finish_task_local(task, "cancelled", gate=gate)
                 raise LifecycleError(
                     f"实例 {instance_id} 构建已取消",
                     instance_id=instance_id,
@@ -710,12 +815,12 @@ class BuildQueue:
             finally:
                 exit_build_context(instance_id)
             with self._guard:
-                if self._cancel_pending(task, instance_id) or task.status in (
+                if self._cancel_pending(task, instance_id, gate=gate) or task.status in (
                     "cancelling",
                     "cancelled",
                 ):
                     # 竞态：取消已发起但 builder 仍跑完 → 保留 cancelled，不改 success
-                    self._finish_task_local(task, "cancelled")
+                    self._finish_task_local(task, "cancelled", gate=gate)
                     raise LifecycleError(
                         f"实例 {instance_id} 构建已取消",
                         instance_id=instance_id,
@@ -724,10 +829,10 @@ class BuildQueue:
             # 内存 task.status 与操作记录；在此之前本地 cancel 看到的仍是 building，
             # 绝不提前返回 already_done/success。同时 run 全程持有 build_slots，
             # status.py 在槽位释放前绝不抢占回收（兼顾 BUG-1686）。
-            if self._persist_terminal_with_retry(task, "success") is not True:  # 评审-组3：持久化异常返回 None 也不得放行
+            if self._persist_terminal_with_retry(task, "success", gate=gate) is not True:  # 评审-组3：持久化异常返回 None 也不得放行
                 with self._guard:
-                    self._cancel_pending(task, instance_id)
-                    self._finish_task_local(task, "cancelled")
+                    self._cancel_pending(task, instance_id, gate=gate)
+                    self._finish_task_local(task, "cancelled", gate=gate)
                 raise LifecycleError(
                     f"实例 {instance_id} 构建已取消",
                     instance_id=instance_id,
@@ -735,15 +840,15 @@ class BuildQueue:
             with self._guard:
                 task.status = "success"
                 task.finished_at = time.time()
-            self._settle_operation_record(task, "succeeded")
+            self._settle_operation_record(task, "succeeded", gate=gate)
             return result
         except BuildCancelled as exc:
             with self._guard:
                 task.status = "cancelled"
                 task.error = str(exc)
                 task.finished_at = time.time()
-            self._update_instance_cancelled(instance_id, str(exc), build_token=task.build_token)
-            self._persist_terminal_with_retry(task, "cancelled")
+            self._update_instance_cancelled(instance_id, str(exc), build_token=task.build_token, gate=gate)
+            self._persist_terminal_with_retry(task, "cancelled", gate=gate)
             raise LifecycleError(
                 f"实例 {instance_id} 构建已取消",
                 instance_id=instance_id,
@@ -757,7 +862,7 @@ class BuildQueue:
                     self._update_instance_cancelled(
                         instance_id, str(exc), build_token=task.build_token
                     )
-                    self._persist_terminal_with_retry(task, "cancelled")
+                    self._persist_terminal_with_retry(task, "cancelled", gate=gate)
                     raise LifecycleError(
                         f"实例 {instance_id} 构建已取消",
                         instance_id=instance_id,
@@ -765,17 +870,19 @@ class BuildQueue:
                 task.status = "failed"
                 task.error = str(exc)
                 task.finished_at = time.time()
-            self._settle_operation_record(task, "failed", error=str(exc))
-            self._persist_failed_terminal(task)
+            self._settle_operation_record(task, "failed", error=str(exc), gate=gate)
+            self._persist_failed_terminal(task, gate=gate)
             raise
         finally:
-            self._gate.release(slot)
-            # 取消路径可能已提前 release；再清一次本实例残留
-            if task.status in ("cancelled", "cancel_failed"):
-                self._gate.release_instance_slots(instance_id)
+            gate.release(slot)
             finish_ev.set()
             with self._guard:
-                self._finish_events.pop(instance_id, None)
+                if self._active_instances.get(instance_id) == task.build_token:
+                    self._active_instances.pop(instance_id, None)
+                if self._finish_events.get(instance_id) is finish_ev:
+                    self._finish_events.pop(instance_id, None)
+            if retained:
+                gate._release_local()  # noqa: SLF001
 
     def cancel(
         self,
@@ -1083,7 +1190,13 @@ class BuildQueue:
 
     # ---- 内部 ---------------------------------------------------------------
 
-    def _cancel_pending(self, task: BuildTask, instance_id: str) -> bool:
+    def _cancel_pending(
+        self,
+        task: BuildTask,
+        instance_id: str,
+        *,
+        gate: CrossProcessBuildGate | None = None,
+    ) -> bool:
         """内存或跨进程持久化是否已请求/完成取消（BUG-278）。
 
         调用方须已持有 ``self._guard``（或可接受短暂读竞态）；会把 DB 取消态
@@ -1091,9 +1204,10 @@ class BuildQueue:
         """
         if task.status in ("cancelled", "cancelling"):
             return True
-        if not self._gate.is_cancel_requested(instance_id, build_token=task.build_token):
+        g = gate or self._gate
+        if not g.is_cancel_requested(instance_id, build_token=task.build_token):
             return False
-        row = self._gate.get_build_task(instance_id)
+        row = g.get_build_task(instance_id)
         status = (row or {}).get("status")
         if status == "cancelling":
             task.status = "cancelling"
@@ -1104,11 +1218,25 @@ class BuildQueue:
             task.finished_at = task.finished_at or time.time()
         return True
 
-    def _register_task(self, instance_id: str) -> BuildTask:
+    def _register_task_locked(self, instance_id: str) -> BuildTask:
+        """已持有 ``_guard`` 时登记新代次；同实例仍有活动任务时拒绝覆盖。"""
         task = BuildTask(instance_id=instance_id, queued_at=time.time())
-        with self._guard:
-            self._tasks[instance_id] = task
+        active_token = self._active_instances.get(instance_id)
+        if active_token:
+            raise LifecycleError(
+                f"实例 {instance_id} 已有进行中的构建任务（{active_token[:8]}），"
+                "拒绝并发覆盖当前代次",
+                code="build_in_progress",
+                instance_id=instance_id,
+            )
+        self._tasks[instance_id] = task
+        self._active_instances[instance_id] = task.build_token
         return task
+
+    def _register_task(self, instance_id: str) -> BuildTask:
+        """按实例原子登记新代次；同实例仍有活动/未释放任务时拒绝覆盖。"""
+        with self._guard:
+            return self._register_task_locked(instance_id)
 
     def _persist_task(
         self,
@@ -1117,9 +1245,11 @@ class BuildQueue:
         status: str,
         cancel_requested_at: float | None = None,
         replace_generation: bool = False,
+        reject_active_other: bool = False,
+        gate: CrossProcessBuildGate | None = None,
     ) -> bool | None:
         try:
-            return self._gate.upsert_build_task(
+            return (gate or self._gate).upsert_build_task(
                 instance_id=task.instance_id,
                 build_token=task.build_token,
                 status=status,
@@ -1129,23 +1259,35 @@ class BuildQueue:
                 if cancel_requested_at is not None
                 else task.cancel_requested_at,
                 replace_generation=replace_generation,
+                reject_active_other=reject_active_other,
             )
         except Exception:  # noqa: BLE001
             log.exception("持久化 build_task 失败")
             return None
 
-    def _finish_task_local(self, task: BuildTask, status: str) -> None:
+    def _finish_task_local(
+        self,
+        task: BuildTask,
+        status: str,
+        *,
+        gate: CrossProcessBuildGate | None = None,
+    ) -> None:
         task.status = status
         task.finished_at = time.time()
-        self._persist_task(task, status=status)
+        self._persist_task(task, status=status, gate=gate)
 
     def _update_instance_cancelled(
-        self, instance_id: str, message: str, *, build_token: str
+        self,
+        instance_id: str,
+        message: str,
+        *,
+        build_token: str,
+        gate: CrossProcessBuildGate | None = None,
     ) -> None:
         """取消和失败共用同代 CAS 与重试，内层托管自行收尾其数字 buildId。"""
         self._settle_operation_record(
             BuildTask(instance_id=instance_id, build_token=build_token),
-            "cancelled", error=message,
+            "cancelled", error=message, gate=gate,
         )
 
     def _signal_persisted_worker(self, row: dict[str, Any]) -> bool:
@@ -1404,11 +1546,17 @@ class BuildQueue:
         )
 
     def _persist_terminal_with_retry(
-        self, task: BuildTask, target_status: str, *, max_attempts: int = 5
+        self,
+        task: BuildTask,
+        target_status: str,
+        *,
+        max_attempts: int = 5,
+        gate: CrossProcessBuildGate | None = None,
     ) -> bool:
         """统一终态持久化有界重试（failed / cancelled / success，BUG-1691/1698/1709/1719）。"""
+        g = gate or self._gate
         for attempt in range(max_attempts):
-            persisted = self._persist_task(task, status=target_status)
+            persisted = self._persist_task(task, status=target_status, gate=g)
             if persisted is True:
                 self._clear_terminal_sidecar(
                     task.instance_id, build_token=task.build_token
@@ -1426,7 +1574,7 @@ class BuildQueue:
             )
             read_failed = False
             try:
-                row = self._gate.get_build_task(task.instance_id)
+                row = g.get_build_task(task.instance_id)
             except Exception:  # noqa: BLE001
                 log.exception("实例 %s 复核构建任务行失败", task.instance_id)
                 row = None
@@ -1474,17 +1622,21 @@ class BuildQueue:
             self._write_terminal_sidecar(task, target_status)
         return False
 
-    def _persist_failed_terminal(self, task: BuildTask) -> bool:
+    def _persist_failed_terminal(
+        self, task: BuildTask, *, gate: CrossProcessBuildGate | None = None
+    ) -> bool:
         """落盘失败终态；与跨进程取消竞态或瞬态写失败时按原 token 复核协调。"""
-        return self._persist_terminal_with_retry(task, "failed")
+        return self._persist_terminal_with_retry(task, "failed", gate=gate)
 
-    def _mark_queued(self, instance_id: str, task: BuildTask) -> None:
+    def _mark_queued(
+        self, instance_id: str, task: BuildTask, *, gate: CrossProcessBuildGate | None = None
+    ) -> None:
         with self._guard:
             if task.status == "cancelled":
                 return
             task.status = "queued"
             # 本地取消与写入排队记录串行，避免 cancelled 被晚到的 queued 覆盖。
-            if self._persist_task(task, status="queued") is False:
+            if self._persist_task(task, status="queued", gate=gate) is False:
                 return
             try:
                 self.registry.update_last_operation(
@@ -1566,7 +1718,12 @@ class BuildQueue:
             log.exception("同步构建 building 操作记录失败")
 
     def _settle_operation_record(
-        self, task: BuildTask, status: str, *, error: str | None = None
+        self,
+        task: BuildTask,
+        status: str,
+        *,
+        error: str | None = None,
+        gate: CrossProcessBuildGate | None = None,
     ) -> None:
         """构建出队后异常/成功收尾时同步收口本队列写入的在途操作记录（BUG-1718 有界重试）。"""
         max_attempts = 5
@@ -1575,7 +1732,7 @@ class BuildQueue:
         for attempt in range(max_attempts):
             try:
                 if status == "cancelled":
-                    task_row = self._gate.get_build_task(task.instance_id)
+                    task_row = (gate or self._gate).get_build_task(task.instance_id)
                     if not task_row or task_row["build_token"] != task.build_token:
                         return
                 row = self.registry.get_instance(task.instance_id)
@@ -1623,14 +1780,21 @@ class BuildQueue:
             if attempt + 1 < max_attempts:
                 time.sleep(min(0.05 * (attempt + 1), 0.2))
 
-    def _mark_timeout(self, instance_id: str, task: BuildTask, timeout: float | None) -> None:
+    def _mark_timeout(
+        self,
+        instance_id: str,
+        task: BuildTask,
+        timeout: float | None,
+        *,
+        gate: CrossProcessBuildGate | None = None,
+    ) -> None:
         task.status = "failed"
         task.error = f"构建排队超时（{timeout}s）"
         task.finished_at = time.time()
-        self._persist_task(task, status="failed")
+        self._persist_task(task, status="failed", gate=gate)
         try:
             # 任务行写入后可能已有新一代接管，只收尾本任务的 queued 记录。
-            self._settle_operation_record(task, "failed", error=task.error)
+            self._settle_operation_record(task, "failed", error=task.error, gate=gate)
             self.registry.add_event(instance_id, "build_queue", task.error)
         except Exception:  # noqa: BLE001
             log.exception("记录排队超时事件失败")
@@ -1649,7 +1813,8 @@ def _shared_gate(registry: Registry, concurrency: int) -> CrossProcessBuildGate:
             old = _gates.pop(sk, None)
             if old is not None:
                 try:
-                    old.close()
+                    # M29：仍有在途使用者时仅标记退役，等其释放后再关闭连接。
+                    old._retire()  # noqa: SLF001
                 except Exception:  # noqa: BLE001
                     pass
         gate = _gates.get(key)

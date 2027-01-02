@@ -2836,7 +2836,9 @@ def _recreate_migrated_container(workspace: Any, instance_id: str, expected_port
         manifest.runtime != Runtime.DOCKER_COMPOSE
         or container is None
         or manifest.desiredState != DesiredState.RUNNING
-        or manifest.status != Status.RUNNING
+        # M20：运行/降级/验证中的容器按运行意图均可能持有旧端口映射，需要重建；
+        # 已停/待处理现场不调用 Docker。
+        or manifest.status not in (Status.RUNNING, Status.DEGRADED, Status.VERIFYING)
     ):
         return
     project = str(container.projectName or instance_id)
@@ -3058,8 +3060,17 @@ def _apply_dedicated_changes(workspace: Any, journal: dict[str, Any], config: Co
 
 
 
-def _mark_temp_dedicated_released(workspace: Any, entry: dict[str, Any]) -> None:
-    """释放本迁移临时创建的专口保留（本地 + 主机账本），不触碰旧保留。"""
+def _mark_temp_dedicated_released(
+    workspace: Any,
+    entry: dict[str, Any],
+    *,
+    workspace_id: str | None = None,
+) -> dict[str, Any]:
+    """释放本迁移临时创建的专口保留（本地 + 主机账本），分库回读确认。
+
+    M20：归属核对以 registry.get_workspace_id 为准确认；任一分库写失败或
+    回读不一致都返回待处理问题，调用方不得把 ``entry['released']`` 置真。
+    """
     from local_webpage_access.logging import now_iso
     from local_webpage_access.visibility_store import host_ledger_path
 
@@ -3068,13 +3079,24 @@ def _mark_temp_dedicated_released(workspace: Any, entry: dict[str, Any]) -> None
     host = str(entry.get("listen_host") or "")
     iid = str(entry.get("instance_id") or "")
     identity = str(entry.get("instance_identity") or "")
+    result: dict[str, Any] = {
+        "ok": False,
+        "local": "pending",
+        "host": "pending",
+        "issues": [],
+    }
     if not port:
-        return
+        result.update({"ok": True, "local": "skipped", "host": "skipped"})
+        return result
     root = Path(getattr(workspace, "root", workspace))
     db_path = Path(getattr(workspace, "db_path", root / "registry" / "local-web.db"))
     reason = f"port migration temporary reservation release ({entry.get('itemId')})"
     now = now_iso()
+    issues: list[dict[str, Any]] = result["issues"]
+
+    local_state = "no_db"
     if db_path.is_file():
+        local_state = "unconfirmed"
         try:
             conn = sqlite3.connect(str(db_path), timeout=3.0)
             try:
@@ -3084,23 +3106,84 @@ def _mark_temp_dedicated_released(workspace: Any, entry: dict[str, Any]) -> None
                         "SELECT name FROM sqlite_master WHERE type='table'"
                     ).fetchall()
                 }
-                if "visibility_reservations" in tables:
-                    conn.execute(
-                        "UPDATE visibility_reservations SET state = 'released', released_at = ?, "
-                        "release_confirmed_by = 'port-migration', release_reason = ? "
-                        "WHERE port = ? AND address_family = ? AND listen_host = ? AND alias = '' "
-                        "AND instance_id = ? AND state = 'reserved'",
-                        (now, reason, port, family, host, iid),
-                    )
-                    conn.commit()
+                if "visibility_reservations" not in tables:
+                    local_state = "no_table"
+                else:
+                    row = conn.execute(
+                        "SELECT instance_id, instance_identity, state, reserved_at "
+                        "FROM visibility_reservations WHERE port = ? AND address_family = ? "
+                        "AND listen_host = ? AND alias = ''",
+                        (port, family, host),
+                    ).fetchone()
+                    if row is None:
+                        local_state = "absent"
+                    elif str(row[0]) != iid:
+                        local_state = "other_owner"
+                        issues.append(
+                            {
+                                "port": port,
+                                "reason": "本地保留记录归属其他实例，未释放",
+                                "occupancyKept": True,
+                            }
+                        )
+                    elif str(row[2]) == "released":
+                        local_state = "released"
+                    else:
+                        reserved_at = str(row[3])
+                        sql = (
+                            "UPDATE visibility_reservations SET state = 'released', "
+                            "released_at = ?, release_confirmed_by = 'port-migration', "
+                            "release_reason = ? WHERE port = ? AND address_family = ? "
+                            "AND listen_host = ? AND alias = '' AND instance_id = ? "
+                            "AND state = 'reserved' AND reserved_at = ?"
+                        )
+                        params: list[Any] = [now, reason, port, family, host, iid, reserved_at]
+                        if identity:
+                            sql = sql.replace(
+                                "AND reserved_at = ?",
+                                "AND instance_identity = ? AND reserved_at = ?",
+                            )
+                            params.insert(len(params) - 1, identity)
+                        conn.execute(sql, params)
+                        conn.commit()
+                        check = conn.execute(
+                            "SELECT instance_id, state FROM visibility_reservations "
+                            "WHERE port = ? AND address_family = ? AND listen_host = ? "
+                            "AND alias = ''",
+                            (port, family, host),
+                        ).fetchone()
+                        if check is not None and str(check[0]) == iid and str(check[1]) == "released":
+                            local_state = "released"
+                        else:
+                            issues.append(
+                                {
+                                    "port": port,
+                                    "scope": "local",
+                                    "reason": "本地保留释放回读未确认",
+                                    "occupancyKept": True,
+                                }
+                            )
             finally:
                 conn.close()
-        except sqlite3.Error:
-            pass
+        except sqlite3.Error as exc:
+            local_state = "error"
+            issues.append(
+                {
+                    "port": port,
+                    "scope": "local",
+                    "reason": f"本地保留释放失败：{exc}",
+                    "occupancyKept": True,
+                }
+            )
+    result["local"] = local_state
+
+    host_state = "no_ledger"
     host_path = host_ledger_path()
     if host_path.is_file():
+        host_state = "unconfirmed"
         try:
             conn = sqlite3.connect(str(host_path), timeout=3.0)
+            conn.row_factory = sqlite3.Row
             try:
                 tables = {
                     str(r[0])
@@ -3108,72 +3191,222 @@ def _mark_temp_dedicated_released(workspace: Any, entry: dict[str, Any]) -> None
                         "SELECT name FROM sqlite_master WHERE type='table'"
                     ).fetchall()
                 }
-                if "host_visibility_reservations" in tables:
-                    params: list[Any] = [now, reason, port, family, host, iid]
-                    sql = (
-                        "UPDATE host_visibility_reservations SET state = 'released', "
-                        "released_at = ?, release_confirmed_by = 'port-migration', "
-                        "release_reason = ? WHERE port = ? AND address_family = ? "
-                        "AND listen_host = ? AND instance_id = ? AND state = 'reserved'"
-                    )
-                    if identity:
-                        sql += " AND instance_identity = ?"
-                        params.append(identity)
-                    conn.execute(sql, params)
-                    conn.commit()
+                if "host_visibility_reservations" not in tables:
+                    host_state = "no_table"
+                else:
+                    row = conn.execute(
+                        "SELECT workspace_id, instance_id, instance_identity, state, reserved_at "
+                        "FROM host_visibility_reservations WHERE port = ? AND address_family = ? "
+                        "AND listen_host = ? AND alias = ''",
+                        (port, family, host),
+                    ).fetchone()
+                    if row is None:
+                        host_state = "absent"
+                    elif not workspace_id or str(row["workspace_id"]) != str(workspace_id):
+                        host_state = "other_workspace"
+                        issues.append(
+                            {
+                                "port": port,
+                                "scope": "host",
+                                "reason": "主机保留记录归属其他工作区，未释放",
+                                "occupancyKept": True,
+                            }
+                        )
+                    elif str(row["instance_id"]) != iid:
+                        host_state = "other_owner"
+                        issues.append(
+                            {
+                                "port": port,
+                                "scope": "host",
+                                "reason": "主机保留记录归属其他实例，未释放",
+                                "occupancyKept": True,
+                            }
+                        )
+                    elif str(row["state"]) == "released":
+                        host_state = "released"
+                    else:
+                        sql = (
+                            "UPDATE host_visibility_reservations SET state = 'released', "
+                            "released_at = ?, release_confirmed_by = 'port-migration', "
+                            "release_reason = ? WHERE port = ? AND address_family = ? "
+                            "AND listen_host = ? AND alias = '' AND workspace_id = ? "
+                            "AND instance_id = ? AND state = 'reserved' AND reserved_at = ?"
+                        )
+                        params = [
+                            now,
+                            reason,
+                            port,
+                            family,
+                            host,
+                            str(workspace_id),
+                            iid,
+                            str(row["reserved_at"]),
+                        ]
+                        if identity:
+                            sql = sql.replace(
+                                "AND reserved_at = ?",
+                                "AND instance_identity = ? AND reserved_at = ?",
+                            )
+                            params.insert(len(params) - 1, identity)
+                        conn.execute(sql, params)
+                        conn.commit()
+                        check = conn.execute(
+                            "SELECT workspace_id, instance_id, state "
+                            "FROM host_visibility_reservations WHERE port = ? "
+                            "AND address_family = ? AND listen_host = ? AND alias = ''",
+                            (port, family, host),
+                        ).fetchone()
+                        if (
+                            check is not None
+                            and str(check["workspace_id"]) == str(workspace_id)
+                            and str(check["instance_id"]) == iid
+                            and str(check["state"]) == "released"
+                        ):
+                            host_state = "released"
+                        else:
+                            issues.append(
+                                {
+                                    "port": port,
+                                    "scope": "host",
+                                    "reason": "主机保留释放回读未确认",
+                                    "occupancyKept": True,
+                                }
+                            )
             finally:
                 conn.close()
-        except sqlite3.Error:
-            pass
+        except sqlite3.Error as exc:
+            host_state = "error"
+            issues.append(
+                {
+                    "port": port,
+                    "scope": "host",
+                    "reason": f"主机保留释放失败：{exc}",
+                    "occupancyKept": True,
+                }
+            )
+    result["host"] = host_state
+    local_ok = local_state in ("released", "absent", "no_db", "no_table")
+    host_ok = host_state in ("released", "absent", "no_ledger", "no_table")
+    result["ok"] = local_ok and host_ok and not issues
+    return result
 
 
-def _release_tracked_reservations(workspace: Any, journal: dict[str, Any]) -> list[dict[str, Any]]:
+def _release_tracked_reservations(
+    workspace: Any, journal: dict[str, Any]
+) -> list[dict[str, Any]]:
     """清理尚未提交的临时目标保留；失败项保留为风险而非静默吞掉。"""
+    from local_webpage_access.registry import Registry
+
     issues: list[dict[str, Any]] = []
+    root = Path(getattr(workspace, "root", workspace))
+    db_path = Path(getattr(workspace, "db_path", root / "registry" / "local-web.db"))
+    planned_ws = str((journal.get("plan") or {}).get("workspaceId") or "")
+    if not planned_ws:
+        issues.append(
+            {
+                "reason": "迁移记录缺少工作区 ID，停止释放资源",
+                "expectedWorkspaceId": "",
+                "actualWorkspaceId": None,
+                "workspaceIdentity": True,
+                "occupancyKept": True,
+            }
+        )
+        return issues
+    actual_ws: str | None = None
+    if db_path.is_file():
+        try:
+            reg_meta = Registry(db_path)
+            reg_meta.open()
+            try:
+                actual_ws = reg_meta.get_workspace_id()
+            finally:
+                reg_meta.close()
+        except Exception as exc:  # noqa: BLE001
+            issues.append(
+                {
+                    "reason": f"无法核对工作区身份，停止释放资源：{exc}",
+                    "workspaceIdentity": True,
+                    "occupancyKept": True,
+                }
+            )
+            return issues
+    if not actual_ws or planned_ws != actual_ws:
+        issues.append(
+            {
+                "reason": "工作区 ID 与迁移记录不符，停止释放资源",
+                "expectedWorkspaceId": planned_ws,
+                "actualWorkspaceId": actual_ws,
+                "workspaceIdentity": True,
+                "occupancyKept": True,
+            }
+        )
+        return issues
     for entry in reversed(journal.get("reserved") or []):
         if not isinstance(entry, dict) or not (
             entry.get("newly_created") or entry.get("ports_newly_created")
         ):
             continue
         port = int(entry.get("port") or 0)
-        if entry.get("kind") == "backend":
-            root = Path(getattr(workspace, "root", workspace))
-            db_path = Path(getattr(workspace, "db_path", root / "registry" / "local-web.db"))
-            if db_path.is_file():
-                try:
-                    from local_webpage_access.registry import Registry
+        iid = str(entry.get("instance_id") or "")
+        entry_issues: list[dict[str, Any]] = []
 
-                    reg = Registry(db_path)
-                    reg.open()
-                    try:
-                        if reg.port_owner(port) == str(entry.get("instance_id") or ""):
-                            reg.release_port(port)
-                    finally:
-                        reg.close()
-                except Exception as exc:  # noqa: BLE001
-                    issues.append({"port": port, "reason": str(exc)})
+        def _release_backend_port() -> None:
+            if not db_path.is_file():
+                return
+            try:
+                reg = Registry(db_path)
+                reg.open()
+                try:
+                    owner = reg.port_owner(port)
+                    if owner is None or owner != iid:
+                        # 已释放或已被其他归属接管：不删除他人登记，视为本项清理完成。
+                        return
+                    with reg.txn() as tx:
+                        tx.execute(
+                            "DELETE FROM ports WHERE port = ? AND instance_id = ?",
+                            (port, iid),
+                        )
+                    after = reg.port_owner(port)
+                    if after is not None:
+                        entry_issues.append(
+                            {
+                                "port": port,
+                                "reason": "端口登记释放回读未确认",
+                                "occupancyKept": True,
+                            }
+                        )
+                finally:
+                    reg.close()
+            except Exception as exc:  # noqa: BLE001
+                entry_issues.append(
+                    {
+                        "port": port,
+                        "reason": f"端口登记释放失败：{exc}",
+                        "occupancyKept": True,
+                    }
+                )
+
+        if entry.get("kind") == "backend":
+            _release_backend_port()
         elif entry.get("kind") == "private_dedicated":
             if entry.get("newly_created"):
-                _mark_temp_dedicated_released(workspace, entry)
-            if entry.get("ports_newly_created"):
-                root = Path(getattr(workspace, "root", workspace))
-                db_path = Path(
-                    getattr(workspace, "db_path", root / "registry" / "local-web.db")
+                res = _mark_temp_dedicated_released(
+                    workspace, entry, workspace_id=actual_ws
                 )
-                if db_path.is_file():
-                    try:
-                        from local_webpage_access.registry import Registry
-
-                        reg = Registry(db_path)
-                        reg.open()
-                        try:
-                            if reg.port_owner(port) == str(entry.get("instance_id") or ""):
-                                reg.release_port(port)
-                        finally:
-                            reg.close()
-                    except Exception as exc:  # noqa: BLE001
-                        issues.append({"port": port, "reason": str(exc)})
-        entry["released"] = True
+                entry["releaseResults"] = {
+                    "local": res.get("local"),
+                    "host": res.get("host"),
+                }
+                entry_issues.extend(res.get("issues") or [])
+            if entry.get("ports_newly_created"):
+                _release_backend_port()
+        if entry_issues:
+            entry["released"] = False
+            entry["releaseErrors"] = entry_issues
+            issues.extend(entry_issues)
+        else:
+            entry["released"] = True
+            entry.pop("releaseErrors", None)
     return issues
 
 
@@ -3640,6 +3873,19 @@ def _cleanup_old_resources(workspace: Any, journal: dict[str, Any]) -> dict[str,
     reg = Registry(db_path)
     reg.open()
     try:
+        planned_ws = str(plan.get("workspaceId") or "")
+        actual_ws = reg.get_workspace_id()
+        if not planned_ws or str(actual_ws or "") != planned_ws:
+            cleanup["risks"].append(
+                {
+                    "reason": "工作区 ID 与迁移记录不符或缺失，停止释放旧资源",
+                    "expectedWorkspaceId": planned_ws,
+                    "actualWorkspaceId": actual_ws,
+                    "workspaceIdentity": True,
+                    "occupancyKept": True,
+                }
+            )
+            return cleanup
         for item in plan.get("items") or []:
             if item.get("classification") != RENUMBER or not isinstance(item.get("targetPort"), int):
                 continue
@@ -3650,15 +3896,31 @@ def _cleanup_old_resources(workspace: Any, journal: dict[str, Any]) -> dict[str,
             iid = str(item.get("instance_id") or "")
             if item.get("kind") == "backend":
                 try:
+                    released_here = False
                     with reg.txn() as tx:
                         row = tx.execute(
                             "SELECT instance_id FROM ports WHERE port = ?", (old,)
                         ).fetchone()
                         if row is not None and str(row["instance_id"]) == iid:
-                            tx.execute("DELETE FROM ports WHERE port = ?", (old,))
-                            cleanup["releasedOldBackendPorts"].append(
-                                {"instance_id": iid, "port": old}
+                            tx.execute(
+                                "DELETE FROM ports WHERE port = ? AND instance_id = ?",
+                                (old, iid),
                             )
+                            released_here = True
+                    # M20：提交后回读确认才计为已释放。
+                    if released_here and reg.port_owner(old) is None:
+                        cleanup["releasedOldBackendPorts"].append(
+                            {"instance_id": iid, "port": old}
+                        )
+                    elif released_here:
+                        cleanup["risks"].append(
+                            {
+                                "port": old,
+                                "instance_id": iid,
+                                "reason": "旧后端端口登记释放回读未确认",
+                                "occupancyKept": True,
+                            }
+                        )
                 except Exception as exc:  # noqa: BLE001
                     cleanup["risks"].append(
                         {
@@ -3675,11 +3937,11 @@ def _cleanup_old_resources(workspace: Any, journal: dict[str, Any]) -> dict[str,
                     row = reg._fetchone(
                         "SELECT * FROM visibility_reservations WHERE port = ? "
                         "AND address_family = ? AND listen_host = ? AND alias = '' "
-                        "AND state = 'reserved'",
-                        (old, family, listen_host),
+                        "AND state = 'reserved' AND instance_id = ?",
+                        (old, family, listen_host, iid),
                     )
                     if row is not None:
-                        release_reservation(
+                        released_row = release_reservation(
                             reg,
                             port=old,
                             address_family=family,
@@ -3693,6 +3955,8 @@ def _cleanup_old_resources(workspace: Any, journal: dict[str, Any]) -> dict[str,
                                 "external_mapping": "confirmed_removed",
                             },
                         )
+                        if str(released_row.get("state") or "") != "released":
+                            raise RuntimeError("保留记录回读未确认 released")
                         cleanup["releasedOldDedicatedReservations"].append(
                             {
                                 "instance_id": iid,
@@ -3706,6 +3970,15 @@ def _cleanup_old_resources(workspace: Any, journal: dict[str, Any]) -> dict[str,
                             tx.execute(
                                 "DELETE FROM ports WHERE port = ? AND instance_id = ?",
                                 (old, iid),
+                            )
+                        if reg.port_owner(old) is not None:
+                            cleanup["risks"].append(
+                                {
+                                    "port": old,
+                                    "instance_id": iid,
+                                    "reason": "旧专口端口登记释放回读未确认",
+                                    "occupancyKept": True,
+                                }
                             )
                 except Exception as exc:  # noqa: BLE001 — 未核实清理保留占用与风险
                     cleanup["risks"].append(
@@ -4416,7 +4689,13 @@ def _rollback_runtime_and_files(
         temp_issues = list((results.get("reservations_released") or {}).get("temp_issues") or [])
     else:
         temp_issues = _release_tracked_reservations(workspace, journal)
-        _step("reservations_released", {"temp_issues": temp_issues})
+        if temp_issues:
+            # M20：仍有未释放风险时该步骤不得标记 completed，保留待重试。
+            _record_rollback_attempt(
+                workspace, journal, "reservations_released", {"temp_issues": temp_issues}
+            )
+        else:
+            _step("reservations_released", {"temp_issues": []})
     # 2) 捕获现场授权撤销与实例停止意图，恢复快照后保留撤销与停止优先
     if "files_restored" in completed:
         revocations = list((results.get("files_restored") or {}).get("revocations") or [])
@@ -4653,10 +4932,23 @@ def _restore_host_reservations_for_workspace(
     plan = journal.get("plan") or {}
     workspace_id = str(plan.get("workspaceId") or "")
     if not workspace_id:
+        issues.append(
+            {
+                "port": 0,
+                "host": "",
+                "scope": "private",
+                "reason": "迁移记录缺少工作区 ID，停止恢复主机保留",
+                "expectedWorkspaceId": "",
+                "actualWorkspaceId": None,
+                "workspaceIdentity": True,
+                "occupancyKept": True,
+            }
+        )
         return issues
     host_path = host_ledger_path()
     if not host_path.is_file():
         return issues
+    attempted_workspace_check = False
     try:
         from local_webpage_access.registry import Registry
 
@@ -4666,11 +4958,38 @@ def _restore_host_reservations_for_workspace(
         )
         reg.open()
         try:
-            workspace_id = str(reg.get_meta("workspace_id") or workspace_id)
+            actual_workspace_id = reg.get_workspace_id()
+            attempted_workspace_check = True
+            if not actual_workspace_id or str(actual_workspace_id) != workspace_id:
+                issues.append(
+                    {
+                        "port": 0,
+                        "host": "",
+                        "scope": "private",
+                        "reason": "工作区 ID 与迁移记录不符，停止恢复主机保留",
+                        "expectedWorkspaceId": workspace_id,
+                        "actualWorkspaceId": actual_workspace_id,
+                        "workspaceIdentity": True,
+                        "occupancyKept": True,
+                    }
+                )
+                return issues
+            workspace_id = str(actual_workspace_id)
         finally:
             reg.close()
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        if not attempted_workspace_check:
+            issues.append(
+                {
+                    "port": 0,
+                    "host": "",
+                    "scope": "private",
+                    "reason": f"无法核对工作区身份，停止恢复主机保留：{exc}",
+                    "workspaceIdentity": True,
+                    "occupancyKept": True,
+                }
+            )
+            return issues
     snap_conn = sqlite3.connect(str(snapshot), timeout=3.0)
     snap_conn.row_factory = sqlite3.Row
     cur_conn = sqlite3.connect(str(host_path), timeout=3.0)
@@ -4688,7 +5007,16 @@ def _restore_host_reservations_for_workspace(
                     "PRAGMA table_info(host_visibility_reservations)"
                 ).fetchall()
             ]
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            issues.append(
+                {
+                    "port": 0,
+                    "host": "",
+                    "scope": "private",
+                    "reason": f"读取主机保留快照失败，无法核实恢复：{exc}",
+                    "occupancyKept": True,
+                }
+            )
             return issues
         for row in snap_rows:
             data = dict(row)

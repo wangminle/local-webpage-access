@@ -86,7 +86,7 @@ from local_webpage_access.visibility_store import set_instance_policy
 from local_webpage_access.visibility_store import source_identity_for
 import sqlite3
 import yaml
-from local_webpage_access.registry.connection import get_schema_version
+from local_webpage_access.registry.connection import CURRENT_SCHEMA_VERSION, get_schema_version
 from local_webpage_access.visibility_policy import PublicGrant
 from local_webpage_access.visibility_policy import VisibilityConflictError
 from local_webpage_access.visibility_store import list_grants
@@ -150,6 +150,8 @@ def _entry(entry_id: str, **overrides) -> dict:
         aliases=("one",),
     )
     base.update(overrides)
+    if base.get("scope") == "private" and "allowed_sources" not in overrides:
+        base["allowed_sources"] = ("192.168.1.0/24",)
     return base
 
 
@@ -351,7 +353,11 @@ def test_workspace_plan_compiles_private_and_public_entries() -> None:
                 "host_port": 21001,
                 "alias": "alpha",
                 "private": ["lan"],
-                "private_bind": {"listenHost": "127.0.0.1", "listenPort": 8080},
+                "private_bind": {
+                    "listenHost": "127.0.0.1",
+                    "listenPort": 8080,
+                    "allowed_sources": ("192.168.1.0/24",),
+                },
                 "public": {
                     "mode": "loopback",
                     "protocol": "http",
@@ -1431,6 +1437,7 @@ def test_bug08_and_bug09_static_file_service_included_and_stale_manifest_ignored
                     "instance_id": "demo",
                     "instance_identity": "x",
                     "aliases": ("stale",),
+                    "allowed_sources": ("192.168.1.0/24",),
                 }
             ],
         )
@@ -1612,6 +1619,7 @@ def _private_entry(entry_id: str, alias: str, upstream: int = 21001, **kw: Any) 
         "instance_id": entry_id,
         "instance_identity": f"id-{entry_id}",
         "aliases": (alias,),
+        "allowed_sources": ("192.168.1.0/24",),
         **kw,
     }
 
@@ -1718,7 +1726,16 @@ def test_bug11_structured_runtime_verification_rejects_extra_listener_and_report
                         "listen": ["127.0.0.1:8080", "127.0.0.1:22123"],
                         "routes": [
                             {
-                                "match": [{"path": ["/alpha/*"]}, {"path": ["/alpha"]}],
+                                "match": [
+                                    {
+                                        "path": ["/alpha/*"],
+                                        "remote_ip": {"ranges": ["192.168.1.0/24"]},
+                                    },
+                                    {
+                                        "path": ["/alpha"],
+                                        "remote_ip": {"ranges": ["192.168.1.0/24"]},
+                                    },
+                                ],
                                 "handle": [
                                     {
                                         "handler": "vars",
@@ -3186,7 +3203,7 @@ def test_w01_missing_or_corrupt_config_never_auto_upgrades_existing_workspace(
     standalone = Registry(standalone_path)
     standalone.open()
     try:
-        assert get_schema_version(standalone.conn) == 9
+        assert get_schema_version(standalone.conn) == CURRENT_SCHEMA_VERSION
     finally:
         standalone.close()
 
@@ -3536,6 +3553,7 @@ def test_w04_route_validation_hosts_listeners_and_runtime_bind_identity(tmp_path
         "listen_host": "127.0.0.1",
         "listen_port": 18080,
         "upstream_port": 21001,
+        "allowed_sources": ("192.168.1.0/24",),
     }
     for bad_host in ("evil.example\n", "a b", "a{b}", "a/b"):
         with pytest.raises(RouteConflictError):
@@ -4361,6 +4379,10 @@ def test_round3_bug09_outlet_disabled_compiler_suppresses_and_retry_revokes(
         with pytest.raises(VisibilityBlockedError):
             apply_outlet_change(ws, reg, True, preview_digest=reopen["confirmationDigest"],
                                 confirmed=True, gateway=gateway)
+        # B06：先完成人工受保护恢复，再重试停用清理残留授权。
+        recovered = apply_mod.read_apply_state_strict(ws) or {}
+        recovered.update({"status": "verified", "stage": "verified", "block_reuse": False, "error": None})
+        apply_mod._write_state(ws, recovered)
         # 重试停用必须发现并清理残留授权，而不是因 current==target 提前 no-op。
         retry_preview = preview_outlet_change(
             ws, reg, False, config=load_config(ws), gateway=gateway
@@ -4610,6 +4632,7 @@ def _route_entry(entry_id: str, alias: str, port: int, upstream: int) -> dict[st
         "instance_id": entry_id,
         "instance_identity": f"id-{entry_id}",
         "aliases": (alias,),
+        "allowed_sources": ("192.168.1.0/24",),
     }
 
 
@@ -5321,6 +5344,7 @@ def _route(
         "instance_id": entry_id,
         "instance_identity": f"id-{entry_id}",
         "aliases": (alias,),
+        "allowed_sources": ("192.168.1.0/24",),
         **overrides,
     }
 
@@ -6026,7 +6050,7 @@ def test_registry_only_legacy_workspace_not_migrated_or_initialized(tmp_path: Pa
     other = Registry(standalone)
     other.open()
     try:
-        assert get_schema_version(other.conn) == 9
+        assert get_schema_version(other.conn) == CURRENT_SCHEMA_VERSION
     finally:
         other.close()
 

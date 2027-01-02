@@ -236,6 +236,8 @@ class AgentOperationService:
                 code=AgentErrorCode.permission_denied.value,
                 planId=plan.planId,
             )
+        self._service.assert_plan_target_identity(plan)
+        self._service.assert_plan_source_authorized(plan)
         # CHK-349/350（设计 §6.2 apply 再次验证 / §6.4）：所需能力以**当前**
         # 缓存复核——计划期已记录的缺口、或计划后失效的能力，都不得受理进入
         # 执行路径；返回 capability_unavailable，不自动安装基础设施。
@@ -639,7 +641,10 @@ class AgentWorker:
         heartbeat.set_phase(OperationPhase.validate.value)
         self._abort_if_cancelling(op_id)
         try:
-            self._service().assert_plan_fresh(plan)
+            service = self._service(record)
+            service.assert_plan_fresh(plan)
+            service.assert_plan_target_identity(plan)
+            service.assert_plan_source_authorized(plan)
         except AgentServiceError as exc:
             self._finish(
                 op_id,
@@ -736,6 +741,10 @@ class AgentWorker:
                 planId=plan.planId,
             )
 
+        # 授权根在计划/执行之间可能被撤回（M6/D1）：再次重验，阻止旧快照部署。
+        self._service(record).assert_plan_target_identity(plan)
+        self._service(record).assert_plan_source_authorized(plan)
+
         # 相位 import：快照视为不可变制品打包 zip 复用 import_zip/update_zip
         # （import_from_dir 会拒绝工作区内部目录——那是防用户误导运行根的护栏，
         # 快照是 plan 期固化的只读副本，走 zip 通道语义正确）。
@@ -747,6 +756,8 @@ class AgentWorker:
         # W10：临时 zip 只是传输载体；可见范围来源身份必须取计划中的真实源身份，
         # 否则公开实例换源守卫会用临时路径身份误判为换源/无身份。
         agent_source_identity = self._source_identity_for_plan(plan)
+        created_revision: int | None = None
+        created_desired_state: str | None = None
         fd, tmp_zip_path = tempfile.mkstemp(suffix=".zip", prefix="lwa-agent-deploy-")
         os.close(fd)
         tmp_zip = Path(tmp_zip_path)
@@ -759,6 +770,14 @@ class AgentWorker:
                     source_identity=agent_source_identity,
                 )
                 instance_id = imported.instance_id
+                created_revision = imported.revision
+                created_desired_state = str(
+                    getattr(
+                        imported.manifest.desiredState,
+                        "value",
+                        imported.manifest.desiredState,
+                    )
+                )
                 # 导入创建时持久关联 operationId ↔ instanceId（崩溃恢复依据）
                 self.registry.update_agent_operation(
                     op_id, updated_at=_iso(self._now()), target_instance_id=instance_id
@@ -766,6 +785,7 @@ class AgentWorker:
                 needs_rebuild = False
                 needs_restart = False
                 was_running = False
+                updated = None
             else:
                 assert target is not None
                 # BUG-704：计划锁定的 expectedRevision 必须传入 update_zip——
@@ -778,6 +798,7 @@ class AgentWorker:
                     yes=True,
                     expected_revision=plan.expectedRevision,
                     source_identity=agent_source_identity,
+                    expected_identity=getattr(plan, "targetInstanceCreatedAt", None),
                 )
                 instance_id = target
                 needs_rebuild = updated.needs_rebuild
@@ -799,26 +820,91 @@ class AgentWorker:
             with contextlib.suppress(OSError):
                 tmp_zip.unlink(missing_ok=True)
 
+        # M6：本次更新/导入产生的 revision 绑定后续写回与构建动作。
+        if plan.intent == "update":
+            if updated is not None and updated.skipped:
+                bound_revision = int(plan.expectedRevision)
+            else:
+                bound_revision = int(plan.expectedRevision) + 1
+            current_revision = self.registry.get_revision(instance_id)
+            if current_revision is None or int(current_revision) != bound_revision:
+                raise AgentServiceError(
+                    "实例在导入后 revision 已变化，旧操作停止后续写回与重启/重建",
+                    code=AgentErrorCode.revision_conflict.value,
+                    instanceId=instance_id,
+                    expected=bound_revision,
+                    actual=current_revision,
+                )
+        else:
+            bound_revision = (
+                created_revision
+                if created_revision is not None
+                else self.registry.get_revision(instance_id)
+            )
+            if bound_revision is None:
+                raise AgentServiceError(
+                    "导入结果缺少实例 revision，停止后续启动",
+                    code=AgentErrorCode.revision_conflict.value,
+                    instanceId=instance_id,
+                )
+            current_revision = self.registry.get_revision(instance_id)
+            if current_revision is None or int(current_revision) != int(bound_revision):
+                raise AgentServiceError(
+                    "实例在导入后 revision 已变化，旧操作停止后续写回与重启/重建",
+                    code=AgentErrorCode.revision_conflict.value,
+                    instanceId=instance_id,
+                    expected=int(bound_revision),
+                    actual=current_revision,
+                )
+
         # BUG-690：内容经 zip 通道部署后，把源身份按计划写回 manifest——
         # git/folder 源实例不再静默变成 zip 身份，CLI/管理页按原源更新才能对上。
-        identity_warnings = self._writeback_source_identity(plan, instance_id, snapshot)
+        # M6：写回必须在同一实例锁内核实实例身份、revision 与最新 manifest，
+        # 不得覆盖并发更新或删除重建后的新状态。
+        identity_warnings = self._writeback_source_identity(
+            plan,
+            instance_id,
+            snapshot,
+            expected_revision=bound_revision,
+            expected_identity=getattr(plan, "targetInstanceCreatedAt", None),
+        )
 
-        # 相位 build/start：容器实例重建或重启
+        # 相位 build/start：容器实例重建或重启；全部绑定本次操作产生的 revision。
         self._abort_if_cancelling(op_id)
         try:
             if plan.intent == "create":
                 self._advance(op_id, OperationPhase.build.value)
-                start_instance(self.workspace, self.config, self.registry, instance_id)
+                start_instance(
+                    self.workspace,
+                    self.config,
+                    self.registry,
+                    instance_id,
+                    expected_revision=int(bound_revision),
+                    expected_desired_state=created_desired_state,
+                )
             elif needs_rebuild:
                 self._advance(op_id, OperationPhase.build.value)
                 self._abort_if_cancelling(op_id)
                 rebuild_instance(
-                    self.workspace, self.config, self.registry, instance_id, host_build=True
+                    self.workspace,
+                    self.config,
+                    self.registry,
+                    instance_id,
+                    host_build=True,
+                    expected_revision=int(bound_revision),
+                    expected_desired_state="running",
                 )
             elif needs_restart and was_running:
                 self._advance(op_id, OperationPhase.start.value)
                 self._abort_if_cancelling(op_id)
-                restart_instance(self.workspace, self.config, self.registry, instance_id)
+                restart_instance(
+                    self.workspace,
+                    self.config,
+                    self.registry,
+                    instance_id,
+                    expected_revision=int(bound_revision),
+                    expected_desired_state="running",
+                )
         except FallbackConfirmationRequired as exc:
             self._finish(
                 op_id,
@@ -1200,7 +1286,13 @@ class AgentWorker:
         return None
 
     def _writeback_source_identity(
-        self, plan: PlanRecord, instance_id: str, snapshot: Path
+        self,
+        plan: PlanRecord,
+        instance_id: str,
+        snapshot: Path,
+        *,
+        expected_revision: int | None = None,
+        expected_identity: str | None = None,
     ) -> list[str]:
         """BUG-690：apply 后把源身份写回 manifest（zip 内容通道 + 源身份一致）。
 
@@ -1210,12 +1302,16 @@ class AgentWorker:
         - ``git`` → §17.2.1 git 身份（url/ref/refKind/commit/subdir 来自计划
           快照期解析，见 ``AgentService._snapshot_git``）。
 
+        M6：写回与生命周期动作共享同一实例锁，并在锁内复核实例创建身份、
+        revision 与最新 manifest；并发更新/替换实例时拒绝覆盖新状态。
+
         目录源在 apply 期越出 ``allowedSourceRoots`` 或已消失时**保留 zip 身份
         并返回警告**（内容部署本身成功，不回滚——与 git 导入路径的半成品补偿
-        删除不同：这里不是导入中断，只是身份降级为 zip）。
+        删除不同：这里不是导入中断，只是身份降级为 zip）。该降级留审计事件。
         """
         from local_webpage_access.agent.auth import AgentAuthError, validate_source_root
         from local_webpage_access.agent.contracts import GitSource, ServerDirectorySource
+        from local_webpage_access.lifecycle import instance_lock
         from local_webpage_access.models import InstanceManifest
 
         if not isinstance(plan.source, (ServerDirectorySource, GitSource)):
@@ -1223,58 +1319,98 @@ class AgentWorker:
         manifest_path = self.workspace.app_manifest_path(instance_id)
         if not manifest_path.is_file():
             return []
-        manifest = InstanceManifest.load(manifest_path)
-        if isinstance(plan.source, ServerDirectorySource):
-            try:
-                real = validate_source_root(
-                    plan.source.path, self.config.agent.allowedSourceRoots
+        with instance_lock(self.workspace, instance_id):
+            if expected_revision is not None:
+                current_revision = self.registry.get_revision(instance_id)
+                if current_revision is None or int(current_revision) != int(expected_revision):
+                    raise AgentServiceError(
+                        "实例 revision 在源身份写回前已变化，拒绝覆盖新状态",
+                        code=AgentErrorCode.revision_conflict.value,
+                        instanceId=instance_id,
+                        expected=int(expected_revision),
+                        actual=current_revision,
+                    )
+            manifest = InstanceManifest.load(manifest_path)
+            if str(manifest.id) != str(instance_id):
+                raise AgentServiceError(
+                    "实例身份不一致，拒绝写回源身份",
+                    code=AgentErrorCode.revision_conflict.value,
+                    instanceId=instance_id,
                 )
-            except AgentAuthError as exc:
-                return [f"源目录在 apply 期不可用，保留 zip 源身份：{exc.message}"]
-            from local_webpage_access.folder_source import compute_source_hash
-
-            sync_hash = compute_source_hash(snapshot)
-            manifest.sourceKind = "folder"
-            manifest.sourceDirPath = str(real)
-            manifest.sourceSyncHash = sync_hash
-            # 切源场景清 git 身份残留（与 update_from_dir 的清理对齐）
-            manifest.sourceGitUrl = None
-            manifest.sourceGitRef = None
-            manifest.sourceGitRefKind = None
-            manifest.sourceGitCommit = None
-            manifest.sourceGitSubdir = None
-            note = f"Agent 部署写回文件夹源身份：{real}（指纹 {sync_hash[:12]}）"
-        else:
-            commit = plan.source.commit or (plan.sourceDigest.partition(":")[0] or None)
-            manifest.sourceKind = "git"
-            manifest.sourceDirPath = None
-            manifest.sourceSyncHash = None
-            manifest.sourceGitUrl = plan.source.url
-            manifest.sourceGitRef = plan.source.ref
-            manifest.sourceGitRefKind = plan.source.refKind or "branch"
-            manifest.sourceGitCommit = commit
-            manifest.sourceGitSubdir = plan.source.subdir
-            note = (
-                f"Agent 部署写回 git 源身份：{plan.source.url}"
-                f"（{manifest.sourceGitRefKind} {plan.source.ref or '默认'}）"
+            expected_identity_text = (
+                str(expected_identity).strip() if expected_identity is not None else ""
             )
-        manifest.touch()
-        manifest.save(manifest_path)
-        self.registry.add_event(instance_id, "update", note)
-        try:
-            from local_webpage_access.visibility_service import record_update_source_identity
-            from local_webpage_access.visibility_store import source_identity_for
-
-            if isinstance(plan.source, ServerDirectorySource):
-                visibility_identity = source_identity_for("folder", path=str(real))
-            else:
-                visibility_identity = source_identity_for(
-                    "git", repo=plan.source.url, subdir=plan.source.subdir
+            if plan.intent == "update" and not expected_identity_text:
+                raise AgentServiceError(
+                    "更新计划缺少目标实例创建身份，拒绝写回旧计划源身份",
+                    code=AgentErrorCode.revision_conflict.value,
+                    instanceId=instance_id,
                 )
-            record_update_source_identity(self.registry, instance_id, visibility_identity)
-        except Exception:  # noqa: BLE001 — 旧工作区/无身份记录时不影响部署结果
-            pass
-        return []
+            if expected_identity_text and str(manifest.createdAt) != expected_identity_text:
+                raise AgentServiceError(
+                    "目标实例已被替换（创建身份变化），拒绝写回旧计划源身份",
+                    code=AgentErrorCode.revision_conflict.value,
+                    instanceId=instance_id,
+                )
+            real: Path | None = None
+            if isinstance(plan.source, ServerDirectorySource):
+                try:
+                    real = validate_source_root(
+                        plan.source.path, self.config.agent.allowedSourceRoots
+                    )
+                except AgentAuthError as exc:
+                    with contextlib.suppress(Exception):
+                        self.registry.add_event(
+                            instance_id,
+                            "security",
+                            f"计划 {plan.planId} 源目录授权根已撤回/不可用，"
+                            f"保留 zip 源身份并记录审计：{exc.message}",
+                        )
+                    return [f"源目录在 apply 期不可用，保留 zip 源身份：{exc.message}"]
+                from local_webpage_access.folder_source import compute_source_hash
+
+                sync_hash = compute_source_hash(snapshot)
+                manifest.sourceKind = "folder"
+                manifest.sourceDirPath = str(real)
+                manifest.sourceSyncHash = sync_hash
+                # 切源场景清 git 身份残留（与 update_from_dir 的清理对齐）
+                manifest.sourceGitUrl = None
+                manifest.sourceGitRef = None
+                manifest.sourceGitRefKind = None
+                manifest.sourceGitCommit = None
+                manifest.sourceGitSubdir = None
+                note = f"Agent 部署写回文件夹源身份：{real}（指纹 {sync_hash[:12]}）"
+            else:
+                commit = plan.source.commit or (plan.sourceDigest.partition(":")[0] or None)
+                manifest.sourceKind = "git"
+                manifest.sourceDirPath = None
+                manifest.sourceSyncHash = None
+                manifest.sourceGitUrl = plan.source.url
+                manifest.sourceGitRef = plan.source.ref
+                manifest.sourceGitRefKind = plan.source.refKind or "branch"
+                manifest.sourceGitCommit = commit
+                manifest.sourceGitSubdir = plan.source.subdir
+                note = (
+                    f"Agent 部署写回 git 源身份：{plan.source.url}"
+                    f"（{manifest.sourceGitRefKind} {plan.source.ref or '默认'}）"
+                )
+            manifest.touch()
+            manifest.save(manifest_path)
+            self.registry.add_event(instance_id, "update", note)
+            try:
+                from local_webpage_access.visibility_service import record_update_source_identity
+                from local_webpage_access.visibility_store import source_identity_for
+
+                if real is not None:
+                    visibility_identity = source_identity_for("folder", path=str(real))
+                else:
+                    visibility_identity = source_identity_for(
+                        "git", repo=plan.source.url, subdir=plan.source.subdir
+                    )
+                record_update_source_identity(self.registry, instance_id, visibility_identity)
+            except Exception:  # noqa: BLE001 — 旧工作区/无身份记录时不影响部署结果
+                pass
+            return []
 
     @staticmethod
     def _default_instance_name(plan: PlanRecord) -> str | None:

@@ -2421,7 +2421,7 @@ def test_schema_v8_adds_event_source_column(workspace_root: Path) -> None:
     reg = Registry(Workspace(workspace_root).db_path)
     reg.open()
     try:
-        assert get_schema_version(reg.conn) == CURRENT_SCHEMA_VERSION == 9
+        assert get_schema_version(reg.conn) == CURRENT_SCHEMA_VERSION >= 9
         columns = {row["name"] for row in reg.conn.execute("PRAGMA table_info(events)")}
         assert "source" in columns
     finally:

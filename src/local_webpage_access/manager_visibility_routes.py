@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from local_webpage_access.errors import LwaError, PathError
+from local_webpage_access.logging import get_logger
 from local_webpage_access.visibility_policy import (
     InstanceVisibilityPolicy,
     VisibilityBlockedError,
@@ -19,6 +20,8 @@ from local_webpage_access.visibility_policy import (
     parse_instance_visibility,
     workspace_visibility_revision,
 )
+
+log = get_logger("manager.visibility")
 
 
 def _invalid_request_error(exc: Exception) -> bool:
@@ -128,6 +131,17 @@ def visibility_error_code(exc: Exception) -> str:
     return "visibility_error"
 
 
+def _joined_header(headers: Any, name: str) -> str | None:
+    """同名头全部值逗号合并；避免重复转发头只读首值造成来源误判。"""
+    getlist = getattr(headers, "getlist", None)
+    if callable(getlist):
+        values = [str(item) for item in (getlist(name) or [])]
+    else:
+        raw = headers.get(name)
+        values = [] if raw is None else [str(raw)]
+    return ",".join(values) if values else None
+
+
 def request_session(request: Request) -> tuple[str, str]:
     """由服务端核验上下文推导当前管理会话的 (来源 IP, 类别)。
 
@@ -150,11 +164,11 @@ def request_session(request: Request) -> tuple[str, str]:
 
     ctx = ManagerRequestContext(
         client_host=request.client.host if request.client is not None else "",
-        forwarded_for=request.headers.get("x-forwarded-for"),
-        forwarded_proto=request.headers.get("x-forwarded-proto"),
-        forwarded_host=request.headers.get("x-forwarded-host"),
-        forwarded=request.headers.get("forwarded"),
-        real_ip=request.headers.get("x-real-ip"),
+        forwarded_for=_joined_header(request.headers, "x-forwarded-for"),
+        forwarded_proto=_joined_header(request.headers, "x-forwarded-proto"),
+        forwarded_host=_joined_header(request.headers, "x-forwarded-host"),
+        forwarded=_joined_header(request.headers, "forwarded"),
+        real_ip=_joined_header(request.headers, "x-real-ip"),
     )
     source, via_gateway, local_peer = _effective_source(ctx)
     if local_peer and not via_gateway:
@@ -180,31 +194,104 @@ def _api_gateway(workspace: Any, config: Any) -> Any:
     return StaticVisibilityGateway(workspace, config)
 
 
+_PUBLIC_INTERNAL_MESSAGE = "服务器内部错误；请凭错误响应中的 traceId 关联服务端日志"
+
+
 def _error_response(exc: Exception) -> JSONResponse:
-    from local_webpage_access.visibility_status import _redact_text
+    from local_webpage_access.redaction import redact_text
+    from local_webpage_access.request_context import (
+        current_trace_id,
+        current_workspace_root,
+        new_trace_id,
+    )
 
     code = visibility_error_code(exc)
     http_status = visibility_error_status(exc)
-    message = _redact_text(str(exc))
+    trace = current_trace_id() or new_trace_id()
+    root = current_workspace_root()
+    if http_status >= 500:
+        log.error(
+            "visibility error traceId=%s type=%s detail=%s",
+            trace,
+            type(exc).__name__,
+            redact_text(str(exc), root),
+        )
+        message: Any = _PUBLIC_INTERNAL_MESSAGE
+    else:
+        message = redact_text(str(exc), root)
     return JSONResponse(
         status_code=http_status,
         content={
             "error": {
                 "code": code,
                 "message": message if isinstance(message, str) else str(exc),
+                "traceId": trace,
             },
             "ok": False,
         },
+        headers={"X-LWA-Trace-ID": trace},
     )
 
 
 def _forbidden_public_response(message: str) -> JSONResponse:
+    from local_webpage_access.redaction import redact_text
+    from local_webpage_access.request_context import (
+        current_trace_id,
+        current_workspace_root,
+        new_trace_id,
+    )
+
+    trace = current_trace_id() or new_trace_id()
     return JSONResponse(
         status_code=status.HTTP_403_FORBIDDEN,
         content={
-            "error": {"code": "public_forbidden", "message": message},
+            "error": {
+                "code": "public_forbidden",
+                "message": redact_text(message, current_workspace_root()),
+                "traceId": trace,
+            },
             "ok": False,
         },
+        headers={"X-LWA-Trace-ID": trace},
+    )
+
+
+def _direct_error_response(
+    status_code: int,
+    code: str,
+    message: str,
+    *,
+    extra: dict[str, Any] | None = None,
+) -> JSONResponse:
+    """M8：直出错误 JSONResponse 统一带 traceId/脱敏，保留原有附加字段结构。"""
+    from local_webpage_access.redaction import redact_payload, redact_text
+    from local_webpage_access.request_context import (
+        current_trace_id,
+        current_workspace_root,
+        new_trace_id,
+    )
+
+    trace = current_trace_id() or new_trace_id()
+    root = current_workspace_root()
+    safe_message: Any = message if status_code < 500 else _PUBLIC_INTERNAL_MESSAGE
+    content: dict[str, Any] = {
+        "ok": False,
+        "error": {
+            "code": code,
+            "message": redact_text(safe_message, root)
+            if isinstance(safe_message, str)
+            else safe_message,
+            "traceId": trace,
+        },
+    }
+    if extra:
+        cleaned = redact_payload(extra, root)
+        if isinstance(cleaned, dict):
+            content.update(cleaned)
+    return JSONResponse(
+        status_code=status_code,
+        content=content,
+        headers={"X-LWA-Trace-ID": trace},
     )
 
 
@@ -979,10 +1066,11 @@ def register_visibility_routes(app: Any, api: Any) -> None:
 
             if (visibility_error_code(exc) == "gateway_apply_error" and exc.__cause__
                     and transient_runtime_error(exc.__cause__)):
-                return JSONResponse(status_code=503, content={
-                    "ok": False, "error": {"code": "gateway_read_unavailable",
-                                           "message": "网关运行证据读取暂时中断"},
-                })
+                return _direct_error_response(
+                    503,
+                    "gateway_read_unavailable",
+                    "网关运行证据读取暂时中断",
+                )
             return _error_response(exc)
 
     @app.get("/api/visibility/doctor", dependencies=[api], tags=["visibility"])
@@ -1360,13 +1448,11 @@ def register_visibility_routes(app: Any, api: Any) -> None:
             failed = result.get("failed") if isinstance(result, dict) else None
             if failed or (isinstance(result, dict) and result.get("possiblyPublic")):
                 message = "停用公网出口未能完全清理部分入口；相关授权保持待处理状态，请重试或人工核实"
-                return JSONResponse(
-                    status_code=status.HTTP_409_CONFLICT,
-                    content={
-                        "ok": False,
-                        "error": {"code": "outlet_partial_failure", "message": message},
-                        **result,
-                    },
+                return _direct_error_response(
+                    status.HTTP_409_CONFLICT,
+                    "outlet_partial_failure",
+                    message,
+                    extra=dict(result) if isinstance(result, dict) else None,
                 )
             return {"ok": True, **result}
         except (

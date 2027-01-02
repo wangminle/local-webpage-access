@@ -38,6 +38,7 @@ import hmac
 import ipaddress
 import os
 import secrets
+import threading
 import time
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
@@ -125,12 +126,54 @@ def token_path(workspace: Workspace) -> Path:
     return workspace.run / TOKEN_FILENAME
 
 
-def ensure_token(workspace: Workspace) -> str:
-    """读取或生成管理页 API token（幂等）。
+_CREDENTIAL_LOCKS_GUARD = threading.Lock()
+_CREDENTIAL_THREAD_LOCKS: dict[tuple[str, str], threading.RLock] = {}
 
-    token 以明文存于 ``run/manager-token.json``，仅工作区所有者可读。
-    首次调用生成一个 URL-safe 随机串；后续调用返回已存在的 token。
-    """
+
+def _credential_thread_lock(workspace: Workspace, kind: str) -> threading.RLock:
+    key = (str(Path(workspace.root).resolve()), kind)
+    with _CREDENTIAL_LOCKS_GUARD:
+        lock = _CREDENTIAL_THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _CREDENTIAL_THREAD_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def _credential_lock(workspace: Workspace, kind: str):
+    """按凭据类型（manager/agent）串行化读、生成与替换，进程内 + 跨进程。"""
+    from local_webpage_access.file_lock import (
+        ensure_lockable,
+        release_exclusive,
+        try_acquire_exclusive,
+    )
+
+    thread_lock = _credential_thread_lock(workspace, kind)
+    with thread_lock:
+        lock_name = f"{kind}-credential.lock"
+        path = workspace.run / lock_name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            ensure_lockable(fd)
+            deadline = time.monotonic() + 10.0
+            while True:
+                try:
+                    try_acquire_exclusive(fd)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("等待凭据锁超时") from None
+                    time.sleep(0.02)
+            yield
+        finally:
+            release_exclusive(fd)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _ensure_token_locked(workspace: Workspace) -> str:
     import json
 
     path = token_path(workspace)
@@ -140,11 +183,35 @@ def ensure_token(workspace: Workspace) -> str:
             data = json.loads(path.read_text(encoding="utf-8"))
             token = str(data.get("token", "")).strip()
             if token:
-                ensure_agent_token(workspace)
                 return token
         except (OSError, ValueError):
             pass  # 损坏则重新生成
-    token = _write_token(workspace, secrets.token_urlsafe(24))
+    return _write_token(workspace, secrets.token_urlsafe(24))
+
+
+def _rotate_token_locked(workspace: Workspace) -> str:
+    return _write_token(workspace, secrets.token_urlsafe(24))
+
+
+def _ensure_agent_token_locked(workspace: Workspace) -> str:
+    existing = read_agent_token(workspace)
+    management = read_token(workspace)
+    if existing and existing != management:
+        return existing
+    new_token = secrets.token_urlsafe(24)
+    while new_token == management:
+        new_token = secrets.token_urlsafe(24)
+    return _write_agent_token(workspace, new_token)
+
+
+def ensure_token(workspace: Workspace) -> str:
+    """读取或生成管理页 API token（幂等，按凭据类型串行化）。
+
+    token 以明文存于 ``run/manager-token.json``，仅工作区所有者可读。
+    首次调用生成一个 URL-safe 随机串；后续调用返回已存在的 token。
+    """
+    with _credential_lock(workspace, "manager"):
+        token = _ensure_token_locked(workspace)
     ensure_agent_token(workspace)
     return token
 
@@ -152,10 +219,11 @@ def ensure_token(workspace: Workspace) -> str:
 def rotate_token(workspace: Workspace) -> str:
     """轮换管理页 API token（BUG-118 / IMP-046）。
 
-    覆盖写入新 token 并收紧权限。``_verify_token`` 每次请求读盘，故轮换后
-    新 token 立即生效、旧 token 立即失效，无需重启管理页。
+    锁内生成并原子替换；手动轮换总是成为当前有效代次。``_verify_token``
+    每次请求读盘，故轮换后新 token 立即生效、旧 token 立即失效。
     """
-    return _write_token(workspace, secrets.token_urlsafe(24))
+    with _credential_lock(workspace, "manager"):
+        return _rotate_token_locked(workspace)
 
 
 # IMP-046：7×24h 自动轮换常量
@@ -285,15 +353,9 @@ def read_agent_token(workspace: Workspace) -> str | None:
 
 
 def ensure_agent_token(workspace: Workspace) -> str:
-    """读取或生成 Agent/MCP 专用凭据（与管理 token 不同）。"""
-    existing = read_agent_token(workspace)
-    management = read_token(workspace)
-    if existing and existing != management:
-        return existing
-    new_token = secrets.token_urlsafe(24)
-    while new_token == management:
-        new_token = secrets.token_urlsafe(24)
-    return _write_agent_token(workspace, new_token)
+    """读取或生成 Agent/MCP 专用凭据（与管理 token 不同，独立串行化）。"""
+    with _credential_lock(workspace, "agent"):
+        return _ensure_agent_token_locked(workspace)
 
 
 def read_token_metadata(workspace: Workspace) -> dict[str, str | None]:
@@ -347,31 +409,9 @@ def should_rotate_token(
 
 @contextmanager
 def _token_rotation_lock(workspace: Workspace):
-    from local_webpage_access.file_lock import (
-        ensure_lockable,
-        release_exclusive,
-        try_acquire_exclusive,
-    )
-
-    path = workspace.run / "manager-token.rotate.lock"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        ensure_lockable(fd)
-        deadline = time.monotonic() + 5.0
-        while True:
-            try:
-                try_acquire_exclusive(fd)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("等待管理页 token 轮换锁超时") from None
-                time.sleep(0.05)
+    """兼容旧调用点：与手动/首次凭据读写共用同一 manager 凭据锁。"""
+    with _credential_lock(workspace, "manager"):
         yield
-    finally:
-        release_exclusive(fd)
-        with contextlib.suppress(OSError):
-            os.close(fd)
 
 
 def maybe_rotate_token(
@@ -394,9 +434,10 @@ def maybe_rotate_token(
         created_at = meta["createdAt"]
         now_str = now or _now_iso()
 
-        # token 不存在 -> 颁发
+        # token 不存在 -> 在已持锁路径调用内部函数（避免重复加锁）
         if not current_token:
-            new_token = ensure_token(workspace)
+            new_token = _ensure_token_locked(workspace)
+            ensure_agent_token(workspace)
             return {"rotated": True, "token": new_token, "createdAt": _now_iso()}
 
         # createdAt 缺失 -> 补写但不换 token（避免旧文件触发无谓轮换）
@@ -406,7 +447,7 @@ def maybe_rotate_token(
 
         # 到期检查
         if should_rotate_token(created_at, now=now_str, hours=hours):
-            new_token = rotate_token(workspace)
+            new_token = _rotate_token_locked(workspace)
             log.info("管理页 token 已自动轮换（上次颁发：%s）", created_at)
             return {"rotated": True, "token": new_token, "createdAt": _now_iso()}
 
@@ -488,24 +529,55 @@ _ERROR_STATUS: dict[str, int] = {
 }
 
 
+_PUBLIC_INTERNAL_MESSAGE = "服务器内部错误；请凭错误响应中的 traceId 关联服务端日志"
+
+
 def error_response(
-    code: str, message: str, *, status_code: int | None = None, detail: Any = None
+    code: str,
+    message: str,
+    *,
+    status_code: int | None = None,
+    detail: Any = None,
+    trace_id: str | None = None,
+    workspace_root: str | None = None,
 ) -> JSONResponse:
-    """构造统一错误 JSON 响应（WBS-22.11）。"""
+    """构造统一公开错误响应（WBS-22.11 / M8）。
+
+    对外只保留错误码、可公开说明与追踪 ID；说明与 detail 经统一 M7 脱敏，
+    5xx 不再透出内部异常原文。响应头同样携带 X-LWA-Trace-ID 供日志关联。
+    """
+    from local_webpage_access.redaction import redact_payload, redact_text
+    from local_webpage_access.request_context import (
+        current_trace_id,
+        current_workspace_root,
+        new_trace_id,
+    )
+
     http_status = (
         status_code
         if status_code is not None
         else _ERROR_STATUS.get(code, status.HTTP_500_INTERNAL_SERVER_ERROR)
     )
-    from local_webpage_access.visibility_status import _redact_payload, _redact_text
-
-    safe_message = _redact_text(message)
+    trace = trace_id or current_trace_id() or new_trace_id()
+    root = workspace_root or current_workspace_root()
+    if http_status >= 500:
+        safe_message: Any = _PUBLIC_INTERNAL_MESSAGE
+    else:
+        safe_message = redact_text(message, root)
     body: dict[str, Any] = {
-        "error": {"code": code, "message": safe_message if isinstance(safe_message, str) else message}
+        "error": {
+            "code": code,
+            "message": safe_message if isinstance(safe_message, str) else message,
+            "traceId": trace,
+        }
     }
     if detail is not None:
-        body["error"]["detail"] = _redact_payload(detail)
-    return JSONResponse(status_code=http_status, content=body)
+        body["error"]["detail"] = redact_payload(detail, root)
+    return JSONResponse(
+        status_code=http_status,
+        content=body,
+        headers={"X-LWA-Trace-ID": trace},
+    )
 
 
 # ---- app 上下文 -------------------------------------------------------------
@@ -742,48 +814,126 @@ def _is_localhost_client(request: Request) -> bool:
     return False
 
 
-def _request_from_trusted_proxy_chain(request: Request) -> bool:
-    """W09：TLS 模式下 peer 回环的请求，其 XFF 链是否全回环（或无 XFF）。
+def _parse_forwarded_hop(token: str) -> str | None:
+    """解析单个代理跳地址（IPv4/域名/可选端口、``[IPv6]``、裸 IPv6）。"""
+    raw = token.strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] == '"':
+        raw = raw[1:-1].strip()
+    if not raw:
+        return None
+    if raw.lower() == "unknown" or raw.startswith("_"):
+        return None
+    if raw.startswith("["):
+        close = raw.find("]")
+        if close == -1:
+            return None
+        return raw[1:close].strip()
+    if raw.count(":") == 1:
+        host, maybe_port = raw.rsplit(":", 1)
+        if maybe_port.isdigit():
+            return host.strip()
+    return raw
 
-    非反代路径（M1 stdio 严格回环 HTTP、CLI）不带 X-Forwarded-For——
-    视为直连本机。XFF 链中任一地址非回环 → 远程客户端经反代，不享受
-    本机免鉴权。仅 gatewayTls=internal 时启用该判定（app.state.gateway_tls）。
+
+def _proxy_source_hops(values: list[tuple[str, str]]) -> tuple[bool, bool, bool]:
+    """返回 ``(valid, saw_source_header, all_loopback)``。"""
+    saw = False
+    for kind, raw in values:
+        if kind in {"xff", "real_ip"}:
+            saw = True
+            if raw is None or not raw.strip():
+                return False, saw, False
+            hops = raw.split(",")
+            for hop in hops:
+                parsed = _parse_forwarded_hop(hop)
+                if parsed is None or not _is_loopback_host(parsed):
+                    return False, saw, False
+        elif kind == "forwarded":
+            saw = True
+            if raw is None or not raw.strip():
+                return False, saw, False
+            for element in raw.split(","):
+                if not element.strip():
+                    return False, saw, False
+                found_for = False
+                for part in element.split(";"):
+                    key, sep, value = part.partition("=")
+                    if not sep or key.strip().lower() != "for":
+                        continue
+                    found_for = True
+                    parsed = _parse_forwarded_hop(value)
+                    if parsed is None or not _is_loopback_host(parsed):
+                        return False, saw, False
+                # Forwarded 元素缺少 for= 时无法证明客户端来源，按证据不全处理。
+                if not found_for:
+                    return False, saw, False
+    return True, saw, True
+
+
+def _header_values(headers: Any, name: str) -> list[str]:
+    """返回同名头全部值（ASGI/Starlette Headers 支持 getlist）。"""
+    getlist = getattr(headers, "getlist", None)
+    if callable(getlist):
+        return [str(item) for item in (getlist(name) or [])]
+    raw = headers.get(name)
+    return [] if raw is None else [str(raw)]
+
+
+def _joined_header(headers: Any, name: str) -> str | None:
+    values = _header_values(headers, name)
+    return ",".join(values) if values else None
+
+
+def _request_from_trusted_proxy_chain(request: Request) -> bool:
+    """判断经受信反代/直连到达 manager 的请求是否具备完整本机来源证据。
+
+    部署模式 ``gateway_tls`` 打开时 manager 位于 Caddy 反代之后：
+    - 完全没有任何转发头：明确的直连本机路径，允许后续回环判定；
+    - 出现任一转发头：必须同时具备完整来源证据，且所有来源跳均为回环；
+      只有 Proto/Host 缺少 For、空值、未知/混淆值、多跳中任一非回环或
+      ``Forwarded`` 元素缺少 ``for=`` 都视为证据不全，取消本机豁免。
+    ``gateway_tls`` 关闭时无受信反代部署，XFF 不参与本机判定（保持旧语义）。
     """
     if not getattr(request.app.state, "gateway_tls", False):
         return True  # 非反代部署：维持既有「peer 即客户端」语义
-    forwarded = request.headers.get("x-forwarded-for")
-    real_ip = request.headers.get("x-real-ip")
-    forwarded_header = request.headers.get("forwarded")
-    forwarded_host = request.headers.get("x-forwarded-host")
-    forwarded_proto = request.headers.get("x-forwarded-proto")
-    if not (forwarded or real_ip or forwarded_header or forwarded_host or forwarded_proto):
-        return True  # 直连本机（无反代头）
-    if forwarded:
-        for hop in forwarded.split(","):
-            hop = hop.strip()
-            if not hop:
-                continue
-            if not _is_loopback_host(hop.strip('"').split(":")[0] if hop.count(":") == 1 else hop):
-                # 回退交给标准规范化（IPv6 带括号等）
-                if not _is_loopback_host(hop.strip('"').strip("[]")):
-                    return False
-    if real_ip:
-        for hop in real_ip.split(","):
-            hop = hop.strip()
-            if hop and not _is_loopback_host(hop.strip('"').strip("[]")):
-                return False
-    if forwarded_header:
-        for element in forwarded_header.split(","):
-            for part in element.split(";"):
-                key, sep, raw = part.partition("=")
-                if not sep or key.strip().lower() != "for":
-                    continue
-                token = raw.strip().strip('"').strip("[]")
-                if token.lower() == "unknown" or token.startswith("_"):
-                    return False
-                if not _is_loopback_host(token):
-                    return False
-    return True
+    headers = request.headers
+    names = (
+        "x-forwarded-for",
+        "x-real-ip",
+        "forwarded",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+    )
+    present: list[tuple[str, str]] = []
+    for name in names:
+        values = _header_values(headers, name)
+        if not values:
+            continue
+        # B04：重复单值转发头（尤其 XFF/Forwarded 首条回环、次条公网）必须逐条
+        # 校验；仅取首值会被伪造请求绕过 fail-closed。单值头出现冲突值同样拒绝。
+        if name in ("x-real-ip", "x-forwarded-host", "x-forwarded-proto") and len(
+            {item.strip() for item in values}
+        ) > 1:
+            return False
+        for raw in values:
+            present.append((name, raw))
+    if not present:
+        return True  # 明确直连本机（无反代头）
+    source_values: list[tuple[str, str]] = []
+    for name, raw in present:
+        if name == "x-forwarded-for":
+            source_values.append(("xff", raw))
+        elif name == "x-real-ip":
+            source_values.append(("real_ip", raw))
+        elif name == "forwarded":
+            source_values.append(("forwarded", raw))
+        elif not raw.strip():
+            # 转发 Host/Proto 为空同样属于不完整代理证据。
+            return False
+    if not source_values:
+        return False  # 仅有 Proto/Host，无法证明客户端地址
+    valid, saw_source, all_loopback = _proxy_source_hops(source_values)
+    return bool(valid and saw_source and all_loopback)
 
 
 def require_token(request: Request) -> None:
@@ -1006,7 +1156,10 @@ def create_app(
             frag["action"] = (
                 "capability_probe_failed；请查 manager.log 或 GET /api/capability?refresh=true"
             )
-            frag["probeError"] = str(exc)[:200]
+            from local_webpage_access.redaction import redact_text
+
+            sanitized_probe_error = redact_text(str(exc), str(workspace.root))
+            frag["probeError"] = str(sanitized_probe_error)[:200]
             caps = dict(frag.get("capabilities") or {})
             # 保留上次字段供排障对照，但 overall 已 unknown，避免假绿。
             frag["capabilities"] = caps
@@ -1138,11 +1291,50 @@ def create_app(
     }
     app.state.refresh_capability_cache = _refresh_capability_cache
 
-    # ---- 异常处理器：LwaError → 统一错误格式 ----
+    # ---- 异常处理器：统一公开错误结构 + 追踪 ID + M7 脱敏（M8）----
+    from local_webpage_access.redaction import redact_payload, redact_text
+    from local_webpage_access.request_context import current_trace_id
+
+    def _request_root(request: Request) -> str | None:
+        try:
+            return str(request.app.state.workspace.root)
+        except Exception:  # noqa: BLE001
+            return None
+
+    from local_webpage_access.request_context import normalize_trace_id as _normalize_trace_id
+
+    def _request_trace(request: Request) -> str:
+        # TraceIdMiddleware 可能在异常传播时已 finally 清理 contextvar；scope
+        # 中保存的同一 ID 让外层错误处理器仍能关联原始请求追踪。
+        trace = current_trace_id()
+        if trace:
+            return trace
+        scope = getattr(request, "scope", None) or {}
+        saved = scope.get("lwa_trace_id")
+        if saved:
+            return str(saved)
+        raw = request.headers.get("x-lwa-trace-id")
+        return _normalize_trace_id(raw) if raw else _normalize_trace_id(None)
+
     @app.exception_handler(LwaError)
-    async def _handle_lwa_error(request: Request, exc: LwaError):  # noqa: ARG001
+    async def _handle_lwa_error(request: Request, exc: LwaError):
         code = _lwa_error_code(exc)
-        return error_response(code, exc.message or str(exc), detail=exc.context or None)
+        root = _request_root(request)
+        trace = _request_trace(request)
+        if code in {"internal"} or _ERROR_STATUS.get(code, 500) >= 500:
+            log.error(
+                "management error traceId=%s type=%s detail=%s",
+                trace,
+                type(exc).__name__,
+                redact_text(str(exc), root),
+            )
+        return error_response(
+            code,
+            exc.message or str(exc),
+            detail=exc.context or None,
+            trace_id=trace,
+            workspace_root=root,
+        )
 
     from local_webpage_access.visibility_policy import VisibilityPolicyError as _VisPolicyError
     from local_webpage_access.manager_visibility_routes import (
@@ -1151,26 +1343,89 @@ def create_app(
     )
 
     @app.exception_handler(_VisPolicyError)
-    async def _handle_visibility_policy_error(request: Request, exc: _VisPolicyError):  # noqa: ARG001
+    async def _handle_visibility_policy_error(request: Request, exc: _VisPolicyError):
         return error_response(
             _vis_error_code(exc),
             str(exc),
             status_code=_vis_error_status(exc),
+            trace_id=_request_trace(request),
+            workspace_root=_request_root(request),
         )
 
-    @app.exception_handler(HTTPException)
-    async def _handle_http_exception(request: Request, exc: HTTPException):  # noqa: ARG001
-        if isinstance(exc.detail, dict) and "error" in exc.detail:
-            from local_webpage_access.visibility_status import _redact_payload
+    from fastapi.exceptions import RequestValidationError as _RequestValidationError
+    from starlette.exceptions import HTTPException as _StarletteHTTPException
 
+    @app.exception_handler(_StarletteHTTPException)
+    async def _handle_http_exception(request: Request, exc: _StarletteHTTPException):
+        root = _request_root(request)
+        trace = _request_trace(request)
+        if isinstance(exc.detail, dict) and "error" in exc.detail:
+            cleaned = redact_payload(exc.detail, root)
+            if isinstance(cleaned, dict) and isinstance(cleaned.get("error"), dict):
+                cleaned["error"].setdefault("traceId", trace)
+            headers = {"X-LWA-Trace-ID": trace} if trace else None
             return JSONResponse(
                 status_code=exc.status_code,
-                content=_redact_payload(exc.detail),
+                content=cleaned,
+                headers=headers,
             )
+        if exc.status_code == status.HTTP_404_NOT_FOUND:
+            code = "not_found"
+        elif exc.status_code == status.HTTP_405_METHOD_NOT_ALLOWED:
+            code = "method_not_allowed"
+        elif exc.status_code < 500:
+            code = "bad_request"
+        else:
+            code = "internal"
         return error_response(
-            "bad_request" if exc.status_code < 500 else "internal",
+            code,
             str(exc.detail),
             status_code=exc.status_code,
+            trace_id=trace,
+            workspace_root=root,
+        )
+
+    @app.exception_handler(_RequestValidationError)
+    async def _handle_request_validation_error(
+        request: Request, exc: _RequestValidationError
+    ):
+        """M8：422 统一错误信封，不回显 input/ctx 原始请求内容。"""
+        root = _request_root(request)
+        trace = _request_trace(request)
+        issues: list[dict[str, Any]] = []
+        for item in exc.errors():
+            issue: dict[str, Any] = {
+                "loc": [str(part) for part in (item.get("loc") or ())],
+                "msg": str(item.get("msg") or ""),
+                "type": str(item.get("type") or ""),
+            }
+            issues.append(issue)
+        return error_response(
+            "bad_request",
+            "请求参数不符合接口规范",
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"issues": issues},
+            trace_id=trace,
+            workspace_root=root,
+        )
+
+    @app.exception_handler(Exception)
+    async def _handle_unexpected_error(request: Request, exc: Exception):
+        """兜底异常：内部必要上下文经 M7 脱敏记录，响应只给公开说明与 traceId。"""
+        root = _request_root(request)
+        trace = _request_trace(request)
+        log.error(
+            "management unexpected error traceId=%s type=%s detail=%s",
+            trace,
+            type(exc).__name__,
+            redact_text(str(exc), root),
+        )
+        return error_response(
+            "internal",
+            _PUBLIC_INTERNAL_MESSAGE,
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            trace_id=trace,
+            workspace_root=root,
         )
 
     # W05：新可见范围模型下，管理 HTML、静态资源、API 与健康端点都服从同一入口
@@ -1266,11 +1521,11 @@ def create_app(
             origin=request.headers.get("origin"),
             scheme=request.url.scheme,
             path=request.url.path,
-            forwarded_for=request.headers.get("x-forwarded-for"),
-            forwarded_proto=request.headers.get("x-forwarded-proto"),
-            forwarded_host=request.headers.get("x-forwarded-host"),
-            forwarded=request.headers.get("forwarded"),
-            real_ip=request.headers.get("x-real-ip"),
+            forwarded_for=_joined_header(request.headers, "x-forwarded-for"),
+            forwarded_proto=_joined_header(request.headers, "x-forwarded-proto"),
+            forwarded_host=_joined_header(request.headers, "x-forwarded-host"),
+            forwarded=_joined_header(request.headers, "forwarded"),
+            real_ip=_joined_header(request.headers, "x-real-ip"),
             fetch_site=request.headers.get("sec-fetch-site"),
             token_valid=_verify_token(workspace, _extract_token(request)),
             wsl_boundary=not getattr(app.state, "loopback_identity_trusted", True),
@@ -1315,9 +1570,19 @@ def create_app(
                 else ("local" if decision.local_session else "lan"),
             )
         except Exception as exc:  # noqa: BLE001 — 策略异常时 fail-closed
-            return _with_api_version(JSONResponse(
+            from local_webpage_access.redaction import redact_text
+            from local_webpage_access.request_context import current_trace_id
+
+            log.error(
+                "visibility scope guard failed traceId=%s detail=%s",
+                current_trace_id() or "-",
+                redact_text(str(exc), str(workspace.root)),
+            )
+            return _with_api_version(error_response(
+                "visibility_scope_error",
+                "管理入口范围策略校验失败；请凭 traceId 关联服务端日志",
                 status_code=503,
-                content={"error": {"code": "visibility_scope_error", "message": str(exc)}},
+                workspace_root=str(workspace.root),
             ))
         if (
             not decision.allowed
@@ -1331,9 +1596,11 @@ def create_app(
             return _with_api_version(await call_next(request))
         if not decision.allowed:
             status = 401 if decision.code == "unauthorized" else 403
-            return _with_api_version(JSONResponse(
+            return _with_api_version(error_response(
+                decision.code,
+                decision.reason,
                 status_code=status,
-                content={"error": {"code": decision.code, "message": decision.reason}},
+                workspace_root=str(workspace.root),
             ))
         return _with_api_version(await call_next(request))
 
@@ -1354,19 +1621,50 @@ def create_app(
 
     register_agent_api(app)
 
+    # 请求体预算（M9）：在 FastAPI 解析 JSON/表单前按实际接收字节限制峰值。
+    from local_webpage_access.request_context import TraceIdMiddleware
+    from local_webpage_access.request_limits import RequestBodyLimitMiddleware
+
+    app.add_middleware(RequestBodyLimitMiddleware)
+    # 追踪 ID（M8）须位于最外层，覆盖请求体超限等早退响应。
+    app.add_middleware(TraceIdMiddleware, workspace_root=str(workspace.root))
+
     # 静态资源（管理页前端，WBS-22.02 / WBS-23）
     _mount_static(app)
     return app
 
 
 def _api_bool(payload: dict[str, Any], *keys: str, default: bool = False) -> bool:
+    """统一严格布尔解析：缺省取默认值；显式 null/字符串等类型错误一律 400。
+
+    M3：存在多个别名时逐一校验全部别名（不命中首个即短路），任何别名非法
+    类型或别名之间值冲突均返回 400，避免畸形别名绕过校验或静默覆盖。
+    """
+    resolved: bool | None = None
+    resolved_key: str | None = None
     for key in keys:
-        if key in payload and payload[key] is not None:
-            value = payload[key]
-            if type(value) is not bool:
-                raise LwaError(f"{key} 必须是布尔值", code="bad_request")
-            return value
-    return default
+        if key not in payload:
+            continue
+        value = _body_bool(payload, key, default)
+        if resolved is None:
+            resolved = value
+            resolved_key = key
+        elif value != resolved:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "error": {
+                        "code": "bad_request",
+                        "message": (
+                            f"布尔字段别名冲突：{resolved_key}={resolved} 与 "
+                            f"{key}={value} 不一致"
+                        ),
+                    }
+                },
+            )
+    if resolved is None:
+        return default
+    return resolved
 
 
 def _api_import_visibility(raw: Any) -> Any:
@@ -1491,12 +1789,20 @@ def _register_routes(app: FastAPI) -> None:
                     frag = refresh_fn()
                     app.state.capability_fragment = frag
                 except Exception as exc:  # noqa: BLE001
+                    from local_webpage_access.redaction import redact_text
+                    from local_webpage_access.request_context import current_trace_id
+
+                    log.error(
+                        "capability refresh failed traceId=%s detail=%s",
+                        current_trace_id() or "-",
+                        redact_text(str(exc), str(ws.root)),
+                    )
                     raise HTTPException(
                         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                         detail={
                             "error": {
                                 "code": "capability_probe_failed",
-                                "message": f"能力探测失败：{exc}",
+                                "message": "能力探测失败；请凭 traceId 关联服务端日志",
                             }
                         },
                     ) from exc
@@ -1877,6 +2183,144 @@ def _register_routes(app: FastAPI) -> None:
         except Exception:  # noqa: BLE001 — 探测失败时 fail-closed
             return "无法确认 Docker 能力，拒绝容器操作"
         return None
+
+    def _require_local_directory_permission(request: Request, action: str) -> None:
+        """远程选取/切换宿主机目录是独立的本地管理员权限。
+
+        权限矩阵：
+        - 本机回环管理员（有效管理 token）：可选取新目录、换源与刷新关联源；
+        - 远程管理员（有效管理 token）：仅可刷新既有关联目录源（同目录/省略 sourceDir）；
+        - Agent 通道（独立凭据）：仅本机 owner 且落在 allowedSourceRoots 的受控源。
+        拒绝发生在任何目录扫描/打包之前。
+        """
+        if _is_localhost_client(request):
+            return
+        from local_webpage_access.redaction import redact_text
+
+        log.warning(
+            "audit source-dir denied action=%s reason=remote_host_directory_forbidden",
+            action,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": {
+                    "code": "host_directory_forbidden",
+                    "message": redact_text(
+                        f"拒绝{action}：远程管理仅可刷新既有关联目录源，选取新目录或换源需在本机管理页操作"
+                    ),
+                }
+            },
+        )
+
+    def _directory_source_plan(
+        ctx: _Ctx, instance_id: str, raw_source_dir: Any
+    ) -> tuple[bool, str | None, str | None]:
+        """返回 ``(需换源, 规范化候选目录, 已关联目录)``，仅读 manifest 不扫描目录。"""
+        from local_webpage_access.models import InstanceManifest
+
+        path = ctx.workspace.app_manifest_path(instance_id)
+        if not path.is_file():
+            return False, None, None
+        manifest = InstanceManifest.load(path)
+        source_kind = getattr(manifest, "sourceKind", "zip")
+        recorded = getattr(manifest, "sourceDirPath", None)
+        recorded_resolved: str | None = None
+        if recorded:
+            try:
+                recorded_resolved = str(Path(str(recorded)).resolve())
+            except OSError:
+                recorded_resolved = str(recorded)
+        if raw_source_dir is None:
+            return False, None, recorded_resolved
+        raw_text = str(raw_source_dir).strip()
+        if not raw_text:
+            return False, None, recorded_resolved
+        try:
+            candidate = str(Path(raw_text).resolve())
+        except OSError:
+            candidate = raw_text
+        if source_kind != "folder" or not recorded_resolved:
+            return True, candidate, recorded_resolved
+        return candidate != recorded_resolved, candidate, recorded_resolved
+
+    def _update_docker_preflight(
+        ctx: _Ctx, instance_id: str, *, restart: bool, action: str
+    ) -> bool:
+        """在更新写入源码前预判是否会触发容器 rebuild；必要时复用统一门禁。"""
+        if not restart:
+            return False
+        from local_webpage_access.models import DesiredState, InstanceManifest, Runtime
+
+        path = ctx.workspace.app_manifest_path(instance_id)
+        is_container = False
+        wants_running = False
+        if path.is_file():
+            manifest = InstanceManifest.load(path)
+            is_container = manifest.runtime == Runtime.DOCKER_COMPOSE
+            wants_running = manifest.desiredState == DesiredState.RUNNING
+        else:
+            row = ctx.registry.get_instance(instance_id) or {}
+            runtime = str(row.get("runtime") or "")
+            serving = str(row.get("serving_mode") or row.get("servingMode") or "")
+            is_container = runtime in ("docker-compose", "container") or serving == "container"
+            wants_running = str(row.get("desired_state") or "") == "running"
+        if not (is_container and wants_running):
+            return False
+        blocked = _docker_ops_blocked_reason(ctx, instance_id)
+        if blocked is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "error": {
+                        "code": "capability_denied",
+                        "message": f"拒绝 {action}：{blocked}",
+                        "detail": {"stage": "preflight", "sourceUpdated": False},
+                    }
+                },
+            )
+        return True
+
+    def _update_docker_recheck(
+        ctx: _Ctx, instance_id: str, result: Any, *, action: str
+    ) -> None:
+        """源码已同步、执行 rebuild/restart 前复查统一 Docker 门禁。"""
+        if not (getattr(result, "needs_rebuild", False) or getattr(result, "needs_restart", False)):
+            return
+        blocked = _docker_ops_blocked_reason(ctx, instance_id)
+        if blocked is not None:
+            log.warning(
+                "audit update-runtime blocked action=%s instance=%s sourceUpdated=true",
+                action,
+                instance_id,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "error": {
+                        "code": "capability_denied",
+                        "message": f"拒绝 {action} 的运行时操作：{blocked}",
+                        "detail": {"stage": "pre_execute", "sourceUpdated": True},
+                    }
+                },
+            )
+
+    def _update_runtime_semantics(
+        result: Any, *, restarted: bool, rebuilt_runtime: bool
+    ) -> dict[str, Any]:
+        if rebuilt_runtime:
+            action = "rebuild"
+        elif restarted:
+            action = "restart"
+        elif getattr(result, "skipped", False):
+            action = "none"
+        else:
+            action = "source_only"
+        return {
+            "runtimeAction": action,
+            "sourceOnly": action == "source_only",
+            "runtimeUpdated": action in {"rebuild", "restart"},
+        }
 
     def _lifecycle_op(
         instance_id: str,
@@ -2317,6 +2761,13 @@ def _register_routes(app: FastAPI) -> None:
         force_kind_change = _body_bool(payload, "forceKindChange", False)
         # S2-09 / BUG-751：可选乐观并发 revision（zip 更新在 importer 锁内复核）
         expected_revision = _body_optional_int(payload, "expectedRevision")
+        allow_source_change = _api_bool(
+            payload, "allowSourceChange", "allow_source_change"
+        )
+        confirm_continue_public = _api_bool(
+            payload, "confirmContinuePublic", "confirm_continue_public"
+        )
+        _update_docker_preflight(ctx, instance_id, restart=restart, action="update")
 
         importer = Importer(ctx.workspace, ctx.config, ctx.registry)
         result = importer.update_zip(
@@ -2328,13 +2779,10 @@ def _register_routes(app: FastAPI) -> None:
             dry_run=False,
             force_kind_change=force_kind_change,
             expected_revision=expected_revision,
-            allow_source_change=_api_bool(
-                payload, "allowSourceChange", "allow_source_change"
-            ),
-            confirm_continue_public=_api_bool(
-                payload, "confirmContinuePublic", "confirm_continue_public"
-            ),
+            allow_source_change=allow_source_change,
+            confirm_continue_public=confirm_continue_public,
         )
+        _update_docker_recheck(ctx, instance_id, result, action="update")
 
         restarted = False
         rebuilt_runtime = False
@@ -2371,6 +2819,9 @@ def _register_routes(app: FastAPI) -> None:
             "needsRebuild": result.needs_rebuild,
             "prevHash": result.prev_hash,
             "zipHash": result.zip_hash,
+            **_update_runtime_semantics(
+                result, restarted=restarted, rebuilt_runtime=rebuilt_runtime
+            ),
             "instance": snap.to_dict(),
         }
 
@@ -2380,7 +2831,7 @@ def _register_routes(app: FastAPI) -> None:
         tags=["instances"],
     )
     def update_from_dir_op(
-        instance_id: str, payload: dict[str, Any] = Body(default={})
+        instance_id: str, request: Request, payload: dict[str, Any] = Body(default={})
     ) -> dict[str, Any]:
         """IMP-047：从关联文件夹源更新实例。
 
@@ -2407,11 +2858,38 @@ def _register_routes(app: FastAPI) -> None:
         restart = _body_bool(payload, "restart", True)
         keep_data = _body_bool(payload, "keepData", True)
         force_kind_change = _body_bool(payload, "forceKindChange", False)
+        allow_source_change = _api_bool(
+            payload, "allowSourceChange", "allow_source_change", "allowSourceDirChange"
+        )
+        confirm_continue_public = _api_bool(
+            payload, "confirmContinuePublic", "confirm_continue_public"
+        )
         # S2-09 / BUG-751：可选乐观并发 revision（importer 锁内复核）
         expected_revision = _body_optional_int(payload, "expectedRevision")
+        source_dir = payload.get("sourceDir") or payload.get("source_dir") or None
+        changing_source, _candidate, _recorded = _directory_source_plan(
+            ctx, instance_id, source_dir
+        )
+        if changing_source:
+            # 换源属于独立的主机目录权限，必须在 validate/pack 之前判定。
+            _require_local_directory_permission(request, "目录源换源")
+            if not allow_source_change:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "error": {
+                            "code": "source_change_confirm",
+                            "message": (
+                                f"传入目录与实例 {instance_id} 已关联源目录不一致；"
+                                "换源需显式允许（allowSourceChange=true）"
+                            ),
+                        }
+                    },
+                )
+
+        _update_docker_preflight(ctx, instance_id, restart=restart, action="update-from-dir")
 
         importer = Importer(ctx.workspace, ctx.config, ctx.registry)
-        source_dir = payload.get("sourceDir") or payload.get("source_dir") or None
         result = importer.update_from_dir(
             instance_id,
             source_dir=source_dir,
@@ -2421,13 +2899,24 @@ def _register_routes(app: FastAPI) -> None:
             dry_run=False,
             force_kind_change=force_kind_change,
             expected_revision=expected_revision,
-            allow_source_dir_change=_api_bool(
-                payload, "allowSourceChange", "allow_source_change", "allowSourceDirChange"
-            ),
-            confirm_continue_public=_api_bool(
-                payload, "confirmContinuePublic", "confirm_continue_public"
-            ),
+            allow_source_dir_change=allow_source_change,
+            confirm_continue_public=confirm_continue_public,
         )
+        _update_docker_recheck(ctx, instance_id, result, action="update-from-dir")
+        permission_kind = "local_loopback" if _is_localhost_client(request) else "remote_admin"
+        if result.source_dir_changed or changing_source:
+            ctx.registry.add_event(
+                instance_id,
+                "security",
+                f"目录源换源已授权（权限={permission_kind}；"
+                f"sourceDir={result.new_source_dir or _candidate or source_dir}）",
+            )
+        elif not result.skipped:
+            ctx.registry.add_event(
+                instance_id,
+                "update",
+                f"关联目录源刷新已授权（权限={permission_kind}）",
+            )
 
         restarted = False
         rebuilt_runtime = False
@@ -2464,6 +2953,9 @@ def _register_routes(app: FastAPI) -> None:
             "needsRebuild": result.needs_rebuild,
             "prevHash": result.prev_hash,
             "zipHash": result.zip_hash,
+            **_update_runtime_semantics(
+                result, restarted=restarted, rebuilt_runtime=rebuilt_runtime
+            ),
             "instance": snap.to_dict(),
         }
 
@@ -2473,6 +2965,7 @@ def _register_routes(app: FastAPI) -> None:
         tags=["instances"],
     )
     def import_from_dir_op(
+        request: Request,
         payload: dict[str, Any] = Body(default={}),
     ) -> dict[str, Any]:
         """IMP-047：从本机文件夹源导入新实例。
@@ -2483,6 +2976,8 @@ def _register_routes(app: FastAPI) -> None:
         from local_webpage_access.importer import Importer
 
         ctx = _Ctx(app)
+        # 远程选取新宿主机目录属于独立权限：必须在扫描/打包前终止。
+        _require_local_directory_permission(request, "导入主机目录")
 
         source_dir = str(payload.get("sourceDir") or "").strip()
         if not source_dir:
@@ -2519,6 +3014,11 @@ def _register_routes(app: FastAPI) -> None:
                 detail={"error": {"code": code, "message": exc.message or str(exc)}},
             ) from exc
 
+        ctx.registry.add_event(
+            result.instance_id,
+            "security",
+            f"主机目录导入已授权（权限=local_loopback；sourceDir={source_dir}）",
+        )
         # 对齐 daemon process_zip：识别成功且档位轻量则自动部署
         from local_webpage_access.daemon import try_auto_start_after_import
 
@@ -2651,6 +3151,13 @@ def _register_routes(app: FastAPI) -> None:
         force_kind_change = _body_bool(payload, "forceKindChange", False)
         # S2-09 / BUG-751：可选乐观并发 revision（importer 锁内复核）
         expected_revision = _body_optional_int(payload, "expectedRevision")
+        allow_source_change = _api_bool(
+            payload, "allowSourceChange", "allow_source_change"
+        )
+        confirm_continue_public = _api_bool(
+            payload, "confirmContinuePublic", "confirm_continue_public"
+        )
+        _update_docker_preflight(ctx, instance_id, restart=restart, action="update-from-git")
 
         importer = Importer(ctx.workspace, ctx.config, ctx.registry)
         ref = (str(payload.get("ref") or "").strip() or None) if payload.get("ref") else None
@@ -2664,15 +3171,12 @@ def _register_routes(app: FastAPI) -> None:
             dry_run=False,
             force_kind_change=force_kind_change,
             expected_revision=expected_revision,
-            allow_source_change=_api_bool(
-                payload, "allowSourceChange", "allow_source_change"
-            ),
-            confirm_continue_public=_api_bool(
-                payload, "confirmContinuePublic", "confirm_continue_public"
-            ),
+            allow_source_change=allow_source_change,
+            confirm_continue_public=confirm_continue_public,
             ref=ref,
             subdir=subdir,
         )
+        _update_docker_recheck(ctx, instance_id, result, action="update-from-git")
 
         restarted = False
         rebuilt_runtime = False
@@ -2709,6 +3213,9 @@ def _register_routes(app: FastAPI) -> None:
             "needsRebuild": result.needs_rebuild,
             "prevHash": result.prev_hash,
             "zipHash": result.zip_hash,
+            **_update_runtime_semantics(
+                result, restarted=restarted, rebuilt_runtime=rebuilt_runtime
+            ),
             "instance": snap.to_dict(),
         }
 
@@ -2805,7 +3312,7 @@ def _register_routes(app: FastAPI) -> None:
         if alias == "":
             alias = None
 
-        skip_compat = bool(payload.get("skipCompatCheck"))
+        skip_compat = _body_bool(payload, "skipCompatCheck", False)
 
         result = set_instance_path_alias(
             ctx.workspace,
@@ -2858,31 +3365,37 @@ def _register_routes(app: FastAPI) -> None:
 
         ctx = _Ctx(app)
         _require_instance(ctx, instance_id)
+        # 严格布尔校验必须发生在读改写盘之前；错误类型不得清空覆盖项或跳过检查。
+        reset_overrides = _body_bool(payload, "reset", False)
+        disable_auto_probes: bool | None = None
+        if "disableAutoProbes" in payload:
+            disable_auto_probes = _body_bool(payload, "disableAutoProbes", False)
+        raw_probes = payload.get("probes")
+        if "probes" in payload:
+            if raw_probes is not None and not isinstance(raw_probes, list):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "error": {
+                            "code": "bad_request",
+                            "message": "probes 必须为数组",
+                        }
+                    },
+                )
         mpath = ctx.workspace.app_manifest_path(instance_id)
         # BUG-167 纪律：manifest 读-改-写持实例锁，防止与 CLI（import/
         # probe）及状态同步并发时互相覆盖写入。
         with instance_lock(ctx.workspace, instance_id):
             manifest = InstanceManifest.load(mpath)
 
-            if payload.get("reset"):
+            if reset_overrides:
                 set_verification_overrides(manifest, None)
                 ctx.registry.add_event(instance_id, "probe", "管理页清除 verificationOverrides")
             else:
                 overrides = get_verification_overrides(manifest)
-                if "disableAutoProbes" in payload:
-                    overrides["disableAutoProbes"] = bool(payload.get("disableAutoProbes"))
+                if disable_auto_probes is not None:
+                    overrides["disableAutoProbes"] = disable_auto_probes
                 if "probes" in payload:
-                    raw_probes = payload.get("probes")
-                    if raw_probes is not None and not isinstance(raw_probes, list):
-                        raise HTTPException(
-                            status_code=status.HTTP_400_BAD_REQUEST,
-                            detail={
-                                "error": {
-                                    "code": "bad_request",
-                                    "message": "probes 必须为数组",
-                                }
-                            },
-                        )
                     overrides["probes"] = raw_probes or []
                 # BUG-588：写入前做完整结构校验，失败返回 400 且不写盘
                 try:
@@ -3081,6 +3594,9 @@ def _port_pool_summary(ctx: _Ctx, *, probe_host: bool = False) -> dict[str, Any]
         cap_dict = capacity.to_dict()
         ledger_error = capacity.reserved_ledger_error
     except Exception as exc:  # noqa: BLE001 — 容量读取失败不伪装为空闲
+        from local_webpage_access.redaction import redact_text
+
+        ledger_message = redact_text(str(exc), str(ctx.workspace.root)) or type(exc).__name__
         cap_dict = {
             "poolStart": pool.start,
             "poolEnd": pool.end,
@@ -3093,7 +3609,7 @@ def _port_pool_summary(ctx: _Ctx, *, probe_host: bool = False) -> dict[str, Any]
             "systemUnknown": [],
             "bindable": 0,
             "probeEnabled": False,
-            "reservedLedgerError": str(exc) or type(exc).__name__,
+            "reservedLedgerError": ledger_message,
         }
         ledger_error = cap_dict["reservedLedgerError"]
     system_in_use = set(cap_dict.get("systemInUse") or [])
@@ -3162,8 +3678,14 @@ def _load_manifest_dict(workspace: Workspace, instance_id: str) -> dict[str, Any
         manifest = InstanceManifest.load(path)
         return manifest.to_dict()
     except Exception as exc:  # noqa: BLE001 — 详情不应因 manifest 损坏而 500
-        log.warning("读取 manifest 失败（%s）：%s", instance_id, exc)
-        return {"_error": str(exc)}
+        from local_webpage_access.redaction import redact_text
+
+        log.warning(
+            "读取 manifest 失败（%s）：%s",
+            instance_id,
+            redact_text(str(exc), str(workspace.root)),
+        )
+        return {"_error": redact_text(str(exc), str(workspace.root))}
 
 
 def _camelize_keys(row: dict[str, Any] | None) -> dict[str, Any]:

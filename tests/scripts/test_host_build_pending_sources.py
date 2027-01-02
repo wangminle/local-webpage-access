@@ -241,7 +241,13 @@ def test_agent_update_runs_host_build_after_import(
     view = ops.get_operation(accepted.operationId)
     assert view.status.value == "succeeded", view.error
     assert builds == ["new"]
-    assert rebuild_options == [{"host_build": True}]
+    # W08 M6：后续重建动作绑定本次导入产生的 revision 与操作意图。
+    assert len(rebuild_options) == 1
+    assert rebuild_options[0]["host_build"] is True
+    # 导入后 revision=2；重建自身成功后升到 3，传入的必须是重建前绑定值。
+    assert rebuild_options[0]["expected_revision"] == 2
+    assert registry.get_revision(iid) == 3
+    assert rebuild_options[0]["expected_desired_state"] == "running"
     assert InstanceManifest.load(workspace.app_manifest_path(iid)).hostBuildPending is False
 
 
@@ -275,4 +281,8 @@ def test_agent_create_retains_start_without_host_build_authorization(
     _run_worker_once(AgentWorker(workspace, config, registry))
     view = ops.get_operation(accepted.operationId)
     assert view.status.value == "succeeded", view.error
-    assert starts == [{}]
+    # W08 M6：首次导入后的启动动作绑定创建完成时的 revision。
+    assert len(starts) == 1
+    assert starts[0].keys() == {"expected_revision", "expected_desired_state"}
+    assert starts[0]["expected_revision"] == registry.get_revision("agent-create")
+    assert starts[0]["expected_desired_state"] == "stopped"

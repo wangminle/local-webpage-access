@@ -22,7 +22,7 @@ import os
 import sqlite3
 from pathlib import Path
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from local_webpage_access.config import Config
@@ -41,20 +41,193 @@ _STALE_BUILDING_SECONDS = 3600.0
 # 无 builds 行的 building（host_static 等）不会真的跑长构建；关机打断后
 # 若仍等 3600s 才回收，UI 会长时间假绿「构建中」。缩短兜底窗口（BUG-166）。
 _STALE_BUILDING_NO_BUILD_SECONDS = 120.0
+_BUILD_TIMEOUT_GRACE_SECONDS = 300.0
+_BUILD_TASK_TERMINAL_STATUSES = frozenset(
+    {"success", "failed", "cancelled", "cancel_failed"}
+)
+# M21：读库失败与「找不到任务」明确区分（模块级哨兵便于测试/内部控制流）。
+_BUILD_TASK_READ_ERROR = object()
 
 
-def has_active_build(registry: Registry, instance_id: str) -> bool:
-    """是否存在未超时的 ``running`` 构建行（正在进行的真实构建）。"""
+def _effective_build_seconds(config: Config | None) -> float:
+    """在经典阈值与配置的合法最长构建期限（含少量收尾宽限）之间取大值。"""
+    threshold = float(_STALE_BUILDING_SECONDS)
+    if config is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            timeout = float(getattr(config, "buildTimeout", 0) or 0)
+            if timeout > 0:
+                threshold = max(threshold, timeout + _BUILD_TIMEOUT_GRACE_SECONDS)
+    return threshold
+
+
+def _pid_alive_with_identity(pid: Any, expected_identity: Any = None) -> bool:
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0:
+        return False
+    from local_webpage_access.build_queue import _pid_alive
+
+    try:
+        if not _pid_alive(pid_int):
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    expected = str(expected_identity or "").strip()
+    if expected:
+        with contextlib.suppress(Exception):
+            from local_webpage_access.build_process import _proc_identity
+
+            actual = str(_proc_identity(pid_int) or "").strip()
+            if actual and actual != expected and not actual.startswith(expected):
+                return False
+    return True
+
+
+def _iso_epoch(value: Any) -> float | None:
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc).timestamp()
+    return dt.timestamp()
+
+
+def _operation_blocks_build_evidence(
+    registry: Registry,
+    instance_id: str,
+    task_row: dict[str, Any] | None = None,
+) -> bool:
+    """M21：只有能确认属于当前候选代次的终态 lastOperation 才否定构建证据。
+
+    历史终态（例如上一代 build_queue 已完成、或旧 restart 失败记录）不得短路
+    新任务/槽位/实例锁证据；读库失败时不据此否定（交由调用方保守视为活跃）。
+    """
+    try:
+        row = registry.get_instance(instance_id) or {}
+    except Exception:  # noqa: BLE001 — 读库失败不得误判为非活跃
+        return False
+    op = _parse_last_operation(row.get("last_operation_json"))
+    if not (op and op.get("finishedAt")):
+        return False
+    if task_row is None:
+        task_row = _read_build_task_readonly(registry, instance_id)
+    if task_row is _BUILD_TASK_READ_ERROR:
+        return False
+    if not isinstance(task_row, dict) or not task_row:
+        # 无持久化任务行时，旧终态操作不能否定仍存活的槽位/实例锁证据。
+        return False
+    row_token = str(task_row.get("build_token") or "")
+    row_status = str(task_row.get("status") or "")
+    source = str(op.get("source") or "")
+    build_id = str(op.get("buildId") or "")
+    if build_id and row_token and build_id != row_token:
+        # lastOperation 属于其它构建代次（历史成功/失败记录），不得否定新任务。
+        return False
+    if source == "build_queue" and build_id and row_token and build_id == row_token:
+        # 同一 build_token 已由 lastOperation 收口为终态，残留任务行属于旧代次。
+        return row_status not in _BUILD_TASK_TERMINAL_STATUSES or bool(
+            op.get("finishedAt")
+        )
+    # 无 buildId 的主机内层操作接管（如 host_static takeover）仅在它晚于当前
+    # 任务行更新时间时才可判定任务行滞留；更早的终态历史记录不得短路新构建。
+    finished_epoch = _iso_epoch(op.get("finishedAt"))
+    updated_at = task_row.get("updated_at")
+    if finished_epoch is not None:
+        try:
+            updated_epoch = float(updated_at)
+        except (TypeError, ValueError):
+            updated_epoch = None
+        if updated_epoch is not None and finished_epoch + 0.5 < updated_epoch:
+            return False
+        if updated_epoch is not None:
+            return True
+    return False
+
+
+def _build_evidence_active(
+    workspace: Workspace | None,
+    registry: Registry,
+    instance_id: str,
+    *,
+    task_row: dict[str, Any] | None = None,
+) -> bool:
+    """是否存在仍存活且代次匹配的构建证据；读库失败时保守视为活跃。"""
+    if task_row is None:
+        task_row = _read_build_task_readonly(registry, instance_id)
+    if task_row is _BUILD_TASK_READ_ERROR:
+        return True
+    try:
+        if _operation_blocks_build_evidence(registry, instance_id, task_row=task_row):
+            return False
+    except Exception:  # noqa: BLE001 — 读库失败保守视为活跃
+        return True
+    if isinstance(task_row, dict) and task_row:
+        row_status = str(task_row.get("status") or "")
+        if row_status in ("queued", "building", "cancelling"):
+            row_op = _parse_last_operation(
+                (registry.get_instance(instance_id) or {}).get("last_operation_json")
+            )
+            token = str(task_row.get("build_token") or "")
+            generation_mismatch = bool(
+                row_op
+                and row_op.get("source") == "build_queue"
+                and row_op.get("buildId")
+                and str(row_op.get("buildId")) != token
+            )
+            if not generation_mismatch and (
+                _pid_alive_with_identity(
+                    task_row.get("worker_pid"), task_row.get("worker_identity")
+                )
+                or _pid_alive_with_identity(
+                    task_row.get("owner_pid"), task_row.get("owner_identity")
+                )
+            ):
+                return True
+    slot_state = _has_active_build_slot_readonly(registry, instance_id)
+    if slot_state is True or slot_state is None:
+        return True
+    if workspace is not None and _is_instance_lock_held(workspace, instance_id):
+        return True
+    return False
+
+
+def has_active_build(
+    registry: Registry,
+    instance_id: str,
+    *,
+    workspace: Workspace | None = None,
+    config: Config | None = None,
+) -> bool:
+    """是否存在未超时的活跃构建（builds 行 + 队列任务/槽位/实例锁证据）。"""
+    threshold = _effective_build_seconds(config)
+    task_row = _read_build_task_readonly(registry, instance_id)
+    active_evidence = _build_evidence_active(
+        workspace, registry, instance_id, task_row=task_row
+    )
     builds = registry.list_builds(instance_id, limit=1)
     if not builds:
+        if active_evidence:
+            row = registry.get_instance(instance_id) or {}
+            stamp = row.get("updated_at")
+            if not stamp or _age_seconds(str(stamp)) <= threshold:
+                return True
         return False
     latest = builds[0]
     if latest.get("status") != "running":
-        return False
+        return bool(active_evidence)
     started_at = latest.get("started_at")
     if not started_at:
         return True
-    return _age_seconds(started_at) <= _STALE_BUILDING_SECONDS
+    age = _age_seconds(str(started_at))
+    if age <= float(_STALE_BUILDING_SECONDS):
+        return True
+    # 超过经典阈值时，只有在合法期限（含宽限）内且有存活任务/槽位/锁证据才视为活跃。
+    return bool(active_evidence and age <= threshold)
 
 
 @dataclass
@@ -108,6 +281,7 @@ class InstanceStatus:
     # IMP-033：观测态（与 status 兼容并存）
     observed_state: str | None = None
     observation_error: str | None = None
+    observation_message: str | None = None
     last_trusted_state: str | None = None
     last_observed_at: str | None = None
     runtime_access: str | None = None
@@ -216,6 +390,7 @@ class InstanceStatus:
             "updatedAt": self.updated_at,
             "observedState": self.observed_state,
             "observationError": self.observation_error,
+            "observationMessage": self.observation_message,
             "lastTrustedState": self.last_trusted_state,
             "lastObservedAt": self.last_observed_at,
             "runtimeAccess": self.runtime_access,
@@ -406,6 +581,7 @@ def instance_status(
         updated_at=row.get("updated_at"),
         observed_state=row.get("observed_state"),
         observation_error=row.get("observation_error"),
+        observation_message=row.get("observation_message"),
         last_trusted_state=row.get("last_trusted_state"),
         last_observed_at=row.get("last_observed_at"),
         runtime_access=row.get("runtime_access"),
@@ -525,7 +701,7 @@ def sync_status(
             Status.PENDING.value,
             Status.QUEUED.value,
         }:
-            _recover_stale_last_operation(workspace, registry, iid)
+            _recover_stale_last_operation(workspace, registry, iid, config=config)
             continue
         if before == Status.BUILDING.value:
             # 孤儿 building 回收（BUG-048）：构建进程崩溃后实例可能永久卡在 building。
@@ -533,16 +709,22 @@ def sync_status(
             # building（观测无法判定仍在进行的构建，交给构建流程自己收尾）。
             # 须在 BUG-119 孤儿行清理之前执行，否则最新 running 行被先收尾后
             # 本函数看不到 running，实例会继续卡在 building。
-            if _recover_stale_building(registry, iid):
+            if _recover_stale_building(registry, iid, workspace=workspace, config=config):
                 changed[iid] = Status.FAILED.value
-                _recover_orphan_running_builds(registry, iid)
-                _recover_stale_last_operation(workspace, registry, iid)
+                _recover_orphan_running_builds(
+                    registry, iid, workspace=workspace, config=config
+                )
+                _recover_stale_last_operation(workspace, registry, iid, config=config)
                 continue
-            _recover_orphan_running_builds(registry, iid)
-            _recover_stale_last_operation(workspace, registry, iid)
+            _recover_orphan_running_builds(
+                registry, iid, workspace=workspace, config=config
+            )
+            _recover_stale_last_operation(workspace, registry, iid, config=config)
             # BUG-166：无活跃构建时允许 observe——关机打断的 host_static 可能
             # 站点已可探活，或应回写 gateway_down/stopped 以便 reconcile 自愈。
-            if not has_active_build(registry, iid):
+            if not has_active_build(
+                registry, iid, workspace=workspace, config=config
+            ):
                 try:
                     observed = observe_status(workspace, config, registry, iid)
                 except Exception:  # noqa: BLE001 — 单实例观测失败不影响其它
@@ -551,9 +733,11 @@ def sync_status(
                     changed[iid] = observed.value
             continue
         # BUG-119：非 building 实例也要回收被后续成功记录遮蔽的超时 running 行。
-        _recover_orphan_running_builds(registry, iid)
+        _recover_orphan_running_builds(
+            registry, iid, workspace=workspace, config=config
+        )
         # BUG-1669：回收已中断进程的在途 lastOperation（如被杀掉的 restart），避免持久卡死。
-        _recover_stale_last_operation(workspace, registry, iid)
+        _recover_stale_last_operation(workspace, registry, iid, config=config)
         try:
             observed = observe_status(workspace, config, registry, iid)
         except Exception:  # noqa: BLE001 — 单实例观测失败不影响其它
@@ -563,26 +747,49 @@ def sync_status(
     return changed
 
 
-def _recover_orphan_running_builds(registry: Registry, instance_id: str) -> list[int]:
-    """回收超时仍为 running 的构建行（BUG-119）。
+def _recover_orphan_running_builds(
+    registry: Registry,
+    instance_id: str,
+    *,
+    workspace: Workspace | None = None,
+    config: Config | None = None,
+) -> list[int]:
+    """回收超时仍为 running 的构建行（BUG-119 / M21）。
 
     与 BUG-048 不同：不要求实例仍处于 building，也不要求最新 builds 行
     为 running——可清理被后续 success 遮蔽的历史孤儿行。不改实例 status。
+    存活的任务/槽位/实例锁 + 合法期限内的长构建不得误回收；条件收口一次。
     """
+    classic_threshold = float(_STALE_BUILDING_SECONDS)
+    effective_threshold = _effective_build_seconds(config)
+    task_row = _read_build_task_readonly(registry, instance_id)
+    active_evidence = _build_evidence_active(
+        workspace, registry, instance_id, task_row=task_row
+    )
+    if active_evidence:
+        return []
     recovered: list[int] = []
     for build in registry.list_builds(instance_id, limit=200):
         if build.get("status") != "running":
             continue
         started_at = build.get("started_at")
-        if not started_at or _age_seconds(started_at) <= _STALE_BUILDING_SECONDS:
+        if not started_at:
+            continue
+        age = _age_seconds(str(started_at))
+        # 活跃证据已在函数入口整体保护；无活跃证据时超过经典阈值即可回收
+        # （effective_threshold 仅作为存在活跃证据时的封顶宽限上限）。
+        if age <= classic_threshold or (
+            active_evidence and age <= effective_threshold
+        ):
             continue
         try:
-            registry.finish_build(
+            claimed = registry.finish_build_if_running(
                 build["id"],
                 status="failed",
                 error_summary="孤儿 running 构建回收（被后续构建遮蔽或进程已结束）",
             )
-            recovered.append(int(build["id"]))
+            if claimed:
+                recovered.append(int(build["id"]))
         except Exception:  # noqa: BLE001
             pass
     if recovered:
@@ -594,7 +801,13 @@ def _recover_orphan_running_builds(registry: Registry, instance_id: str) -> list
     return recovered
 
 
-def _recover_stale_building(registry: Registry, instance_id: str) -> bool:
+def _recover_stale_building(
+    registry: Registry,
+    instance_id: str,
+    *,
+    workspace: Workspace | None = None,
+    config: Config | None = None,
+) -> bool:
     """检测并回收孤儿 building 状态（BUG-048 / BUG-129）。
 
     判据（任一满足即视为孤儿）：
@@ -609,33 +822,40 @@ def _recover_stale_building(registry: Registry, instance_id: str) -> bool:
     把孤儿 running builds 行标记为 failed。返回是否执行了回收。
     """
     builds = registry.list_builds(instance_id, limit=1)
+    classic_threshold = float(_STALE_BUILDING_SECONDS)
+    effective_threshold = _effective_build_seconds(config)
+    task_row = _read_build_task_readonly(registry, instance_id)
+    active_evidence = _build_evidence_active(
+        workspace, registry, instance_id, task_row=task_row
+    )
     is_stale = False
     detail = ""
+    latest_build_id: int | None = None
     if builds:
         latest = builds[0]
         if latest.get("status") == "running":
             started_at = latest.get("started_at")
-            if started_at and _age_seconds(started_at) > _STALE_BUILDING_SECONDS:
-                is_stale = True
-                detail = f"构建已运行 {_age_seconds(started_at):.0f}s 未结束"
-                # 收尾孤儿 builds 行
-                try:
-                    registry.finish_build(
-                        latest["id"],
-                        status="failed",
-                        error_summary="构建进程疑似崩溃（stale building 回收）",
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
+            if started_at:
+                age = _age_seconds(str(started_at))
+                if age > classic_threshold and not (
+                    active_evidence and age <= effective_threshold
+                ):
+                    is_stale = True
+                    latest_build_id = int(latest["id"])
+                    detail = f"构建已运行 {age:.0f}s 未结束"
         elif latest.get("status") in {"success", "failed"}:
             # BUG-129：构建记录已经结束，但实例可能因进程在两次写入之间崩溃
             # 而永久留在 building。结束记录超过阈值即可确认不是正常过渡窗口。
             finished_at = latest.get("finished_at") or latest.get("started_at")
-            if finished_at and _age_seconds(finished_at) > _STALE_BUILDING_SECONDS:
-                is_stale = True
+            if finished_at:
+                finished_age = _age_seconds(str(finished_at))
+                if finished_age > classic_threshold and not (
+                    active_evidence and finished_age <= effective_threshold
+                ):
+                    is_stale = True
                 detail = (
                     f"最新构建已为 {latest.get('status')}，"
-                    f"但 building 状态仍停留 {_age_seconds(finished_at):.0f}s"
+                    f"但 building 状态仍停留 {_age_seconds(str(finished_at)):.0f}s"
                 )
     else:
         # 无 builds 行：用 instances.updated_at 兜底（host_static 路径）。
@@ -643,15 +863,34 @@ def _recover_stale_building(registry: Registry, instance_id: str) -> bool:
         row = registry.get_instance(instance_id)
         if row:
             updated_at = row.get("updated_at")
-            if updated_at and _age_seconds(updated_at) > _STALE_BUILDING_NO_BUILD_SECONDS:
-                is_stale = True
-                detail = f"building 状态已停留 {_age_seconds(updated_at):.0f}s（无 builds 行）"
+            if updated_at:
+                age = _age_seconds(str(updated_at))
+                if age > float(_STALE_BUILDING_NO_BUILD_SECONDS) and not (
+                    active_evidence and age <= effective_threshold
+                ):
+                    is_stale = True
+                    detail = f"building 状态已停留 {age:.0f}s（无 builds 行）"
 
     if not is_stale:
         return False
 
     error_msg = f"构建进程疑似崩溃，已自动回收 stale building（{detail}）"
-    registry.update_status(instance_id, Status.FAILED.value, last_error=error_msg)
+    # 原子条件收口：并发/重复 sync 只有第一个能把 building 迁移为 failed。
+    claimed = registry.cas_update_status(
+        instance_id,
+        expected_status=Status.BUILDING.value,
+        status=Status.FAILED.value,
+        last_error=error_msg,
+    )
+    if not claimed:
+        return False
+    if latest_build_id is not None:
+        with contextlib.suppress(Exception):
+            registry.finish_build_if_running(
+                latest_build_id,
+                status="failed",
+                error_summary="构建进程疑似崩溃（stale building 回收）",
+            )
     with contextlib.suppress(Exception):
         registry.add_event(instance_id, "build_recover", error_msg)
     log.warning("实例 %s %s", instance_id, error_msg)
@@ -1201,6 +1440,7 @@ def _detect_interrupted_operation_reason(
     op: dict[str, Any],
     *,
     task_snapshot: dict[str, Any] | None = None,
+    config: Config | None = None,
 ) -> str | None:
     """判断一条无 finishedAt 的在途 lastOperation 是否已因进程中断变成孤儿（BUG-1669）。"""
     if op.get("finishedAt") or op.get("status") not in ("running", "building", "queued"):
@@ -1242,7 +1482,9 @@ def _detect_interrupted_operation_reason(
         started_at = op.get("startedAt")
         if (
             started_at
-            and not has_active_build(registry, instance_id)
+            and not has_active_build(
+                registry, instance_id, workspace=workspace, config=config
+            )
             and _age_seconds(str(started_at)) > _STALE_BUILDING_NO_BUILD_SECONDS
         ):
             return "容器构建进程疑似中断，状态已自动释放"
@@ -1251,13 +1493,18 @@ def _detect_interrupted_operation_reason(
         # 不得抢先判为孤儿并覆盖真实错误、succeeded 或 last_error（BUG-1675/1686/1708）。
         if _is_instance_lock_held(workspace, instance_id):
             return None
-        if _has_active_build_slot_readonly(registry, instance_id):
+        slot_state = _has_active_build_slot_readonly(registry, instance_id)
+        if slot_state is True or slot_state is None:
             return None
         build_token = op.get("buildId")
         if isinstance(build_token, str) and build_token:
             task_row = task_snapshot
+            if task_row is _BUILD_TASK_READ_ERROR:
+                return None
             if task_row is None:
                 task_row = _read_build_task_readonly(registry, instance_id)
+            if task_row is _BUILD_TASK_READ_ERROR:
+                return None
             if task_row is not None:
                 row_token = str(task_row.get("build_token") or "")
                 row_status = str(task_row.get("status") or "")
@@ -1277,53 +1524,77 @@ def _detect_interrupted_operation_reason(
     return None
 
 
-def _has_active_build_slot_readonly(registry: Registry, instance_id: str) -> bool:
-    """只读查询 build_slots 判断该实例是否仍持有活跃构建槽；绝不新建文件或写库。"""
+def _gate_db_readonly_uri(gate_db: Path) -> str:
+    """M21：用 Path.as_uri() 正确转义空格/非 ASCII/特殊字符目录。"""
+    return f"{gate_db.resolve().as_uri()}?mode=ro"
+
+
+def _has_active_build_slot_readonly(
+    registry: Registry, instance_id: str
+) -> bool | None:
+    """只读查询 build_slots 判断该实例是否仍持有活跃构建槽；绝不新建文件或写库。
+
+    返回 ``True`` 活跃、``False`` 无活跃槽、``None`` 读库失败（调用方保守处理）。
+    """
     from local_webpage_access.build_queue import _gate_db_path
 
     try:
         gate_db = _gate_db_path(registry)
     except Exception:  # noqa: BLE001
-        return False
+        return None
     if not gate_db.is_file():
         return False
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(f"file:{gate_db}?mode=ro", uri=True, timeout=0.5)
+        conn = sqlite3.connect(_gate_db_readonly_uri(gate_db), uri=True, timeout=0.5)
         row = conn.execute(
-            "SELECT 1 FROM build_slots WHERE instance_id = ? LIMIT 1",
+            "SELECT pid FROM build_slots WHERE instance_id = ? LIMIT 1",
             (instance_id,),
         ).fetchone()
-        return row is not None
-    except Exception:  # noqa: BLE001
-        return False
+        if row is None:
+            return False
+        return _pid_alive_with_identity(row[0])
+    except Exception as exc:  # noqa: BLE001
+        if "no such table" in str(exc).lower():
+            return False
+        return None
     finally:
         if conn is not None:
             with contextlib.suppress(Exception):
                 conn.close()
 
 
-def _read_build_task_readonly(registry: Registry, instance_id: str) -> dict[str, Any] | None:
-    """只读查询 build_queue 持久化任务表；绝不新建文件或产生写副作用。"""
+def _read_build_task_readonly(
+    registry: Registry, instance_id: str
+) -> dict[str, Any] | None | object:
+    """只读查询 build_queue 持久化任务表；绝不新建文件或产生写副作用。
+
+    返回任务 dict；明确无任务/无表返回 ``None``；读库异常返回
+    :data:`_BUILD_TASK_READ_ERROR`（与「找不到任务」区分，调用方保守处理）。
+    """
     from local_webpage_access.build_queue import _gate_db_path
 
     try:
         gate_db = _gate_db_path(registry)
     except Exception:  # noqa: BLE001
-        return None
+        return _BUILD_TASK_READ_ERROR
     if not gate_db.is_file():
         return None
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(f"file:{gate_db}?mode=ro", uri=True, timeout=0.5)
+        conn = sqlite3.connect(_gate_db_readonly_uri(gate_db), uri=True, timeout=0.5)
         conn.row_factory = sqlite3.Row
         row = conn.execute(
-            "SELECT build_token, status FROM build_tasks WHERE instance_id = ?",
+            "SELECT build_token, status, owner_pid, owner_identity, "
+            "worker_pid, worker_identity, updated_at "
+            "FROM build_tasks WHERE instance_id = ?",
             (instance_id,),
         ).fetchone()
         return dict(row) if row is not None else None
-    except Exception:  # noqa: BLE001
-        return None
+    except Exception as exc:  # noqa: BLE001
+        if "no such table" in str(exc).lower():
+            return None
+        return _BUILD_TASK_READ_ERROR
     finally:
         if conn is not None:
             with contextlib.suppress(Exception):
@@ -1335,6 +1606,8 @@ def _detect_interrupted_operation_recovery(
     registry: Registry,
     instance_id: str,
     op: dict[str, Any],
+    *,
+    config: Config | None = None,
 ) -> tuple[str, str | None] | None:
     """判断一条无 finishedAt 的在途 lastOperation 是否应回收及其目标终态。
 
@@ -1349,9 +1622,18 @@ def _detect_interrupted_operation_recovery(
     # 判定中断和恢复终态使用同一快照，避免两次读取之间换代或瞬时读失败。
     snapshot = None
     if op.get("source") == "build_queue":
-        snapshot = _read_build_task_readonly(registry, instance_id) or {}
+        raw_snapshot = _read_build_task_readonly(registry, instance_id)
+        if raw_snapshot is _BUILD_TASK_READ_ERROR:
+            # 读库失败无法确认代次/终态，保守不回收，等待下次成功读取。
+            return None
+        snapshot = raw_snapshot or {}
     reason = _detect_interrupted_operation_reason(
-        workspace, registry, instance_id, op, task_snapshot=snapshot
+        workspace,
+        registry,
+        instance_id,
+        op,
+        task_snapshot=snapshot,
+        config=config,
     )
     if reason is None:
         return None
@@ -1368,11 +1650,15 @@ def _reconcile_in_flight_operation(
     registry: Registry,
     instance_id: str,
     op: dict[str, Any] | None,
+    *,
+    config: Config | None = None,
 ) -> dict[str, Any] | None:
     """只读归一孤儿在途操作，避免崩溃后的无 finishedAt 记录永久禁用管理页按钮（BUG-1669/1718）。"""
     if not op:
         return op
-    recovery = _detect_interrupted_operation_recovery(workspace, registry, instance_id, op)
+    recovery = _detect_interrupted_operation_recovery(
+        workspace, registry, instance_id, op, config=config
+    )
     if recovery is None:
         return op
     target_status, reason = recovery
@@ -1388,7 +1674,11 @@ def _reconcile_in_flight_operation(
 
 
 def _recover_stale_last_operation(
-    workspace: Workspace, registry: Registry, instance_id: str
+    workspace: Workspace,
+    registry: Registry,
+    instance_id: str,
+    *,
+    config: Config | None = None,
 ) -> bool:
     """在 sync_status 写路径持久化清理孤儿在途 lastOperation（BUG-1669/1718）。"""
     row = registry.get_instance(instance_id)
@@ -1398,7 +1688,9 @@ def _recover_stale_last_operation(
     op = _parse_last_operation(raw)
     if not op:
         return False
-    recovery = _detect_interrupted_operation_recovery(workspace, registry, instance_id, op)
+    recovery = _detect_interrupted_operation_recovery(
+        workspace, registry, instance_id, op, config=config
+    )
     if recovery is None:
         return False
     target_status, reason = recovery

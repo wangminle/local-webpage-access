@@ -695,7 +695,8 @@
         ["routeUrl", "路径入口"], ["lastError", "最近错误"],
         ["reconcileCircuit", "构建熔断"],
         ["observedState", "观测状态"], ["runtimeAccess", "运行时访问"],
-        ["observationError", "观测错误"], ["lastTrustedState", "最后可信状态"],
+        ["observationError", "观测错误"], ["observationMessage", "观测说明"],
+        ["lastTrustedState", "最后可信状态"],
         ["lastHealthCheckAt", "最近健康检查"], ["updatedAt", "更新时间"],
       ];
       if (structured) {
@@ -1088,6 +1089,7 @@
               submitting: false,
               lost: false,
               recoveryNotice: "",
+              certificates: [],
             },
             defaults: { "private": [], preview: null, error: "", submitting: false },
             outletPreview: null,
@@ -3083,6 +3085,7 @@
           invalidateRead(this.visibility, "management");
           this.visibility.management.preview = null;
           this.visibility.management.error = "";
+          this.visibility.management.certificates = [];
         },
         visibilityCancelManagement: function () {
           invalidateRead(this.visibility, "management");
@@ -3205,6 +3208,12 @@
             if (data && typeof data.localRecoveryAvailable === "boolean") {
               self.visibility.localRecoveryAvailable = data.localRecoveryAvailable;
             }
+            var gatewayResult = data && data.gateway;
+            var certificates = gatewayResult && Array.isArray(gatewayResult.certificates)
+              ? gatewayResult.certificates : [];
+            section.certificates = certificates.filter(function (item) {
+              return isPlainObject(item);
+            });
             self.visibilityInvalidateAllPreviews();
             if (lost) {
               markManagementLost(self, "当前远程会话可能已失联；请在本机访问 " + recovery);
@@ -3244,6 +3253,29 @@
             }
             self.visibilityFocusError("management", '[data-section="management"] select');
           });
+        },
+        visibilityCertificates: function () {
+          var section = this.visibility && this.visibility.management;
+          var list = section && section.certificates;
+          return Array.isArray(list) ? list.filter(function (item) {
+            return isPlainObject(item);
+          }) : [];
+        },
+        visibilityCertificateText: function () {
+          return this.visibilityCertificates().map(function (item) {
+            var label = String(item.host || "") + ":" + String(item.port || "");
+            var ok = item.ok === true;
+            var trust = isPlainObject(item.trust) ? item.trust : {};
+            var cert = isPlainObject(item.certificate) ? item.certificate : {};
+            var bits = [label + " " + (ok ? "证书已核实" : "证书未核实")];
+            if (trust.checked && trust.ok === false) {
+              bits.push("信任校验失败" + (trust.reason ? "：" + trust.reason : ""));
+            }
+            if (cert.sha256) bits.push("SHA256 " + String(cert.sha256).slice(0, 16));
+            if (cert.notAfter) bits.push("到期 " + String(cert.notAfter));
+            if (!ok && item.reason) bits.push(String(item.reason));
+            return bits.join("，");
+          }).join("；");
         },
         visibilityDefaultsChanged: function () {
           invalidateRead(this.visibility, "defaults");
@@ -6265,6 +6297,12 @@
     '      <p v-if="visibility.management.preview.removedEntries && visibility.management.preview.removedEntries.length">移除入口：{{ visibilityEntryList(visibility.management.preview.removedEntries) }}</p>',
     '      <p v-if="visibility.management.preview.losesSessionAccess" class="visibility-public-risk" role="alert">应用后当前远程会话可能失联；本机回环恢复通道仍不受影响。</p>',
     '      <p>本机恢复通道：<code>{{ visibilityRecoveryUrl() }}</code>（{{ visibilityRecoveryAvailable() ? "可用" : "不可用" }}）；{{ visibilityRecoveryHint() }}</p>',
+    '    </div>',
+    '    <p class="detail-hint" v-if="visibilityCertificates().length" data-management-certificates>{{ visibilityCertificateText() }}</p>',
+    '    <div class="visibility-preview" v-if="visibilityCertificates().length" data-management-certificate-list>',
+    '      <p v-for="(cert, idx) in visibilityCertificates()" :key="(cert.host || \'\') + \':\' + (cert.port || idx) + \':\' + idx" :data-certificate-ok="cert.ok === true ? \'true\' : \'false\'">',
+    '        管理入口证书 {{ cert.host }}:{{ cert.port }}：{{ cert.ok === true ? "已核实" : "未核实" }}；信任：{{ cert.trust && cert.trust.checked ? (cert.trust.ok === true ? "通过" : "失败") : "未检查" }}；有效期：{{ cert.validity && cert.validity.valid ? "有效" : "无效/未知" }}；到期：{{ (cert.certificate && cert.certificate.notAfter) || "-" }}',
+    '      </p>',
     '    </div>',
     '    <p class="visibility-public-risk" v-if="visibility.management.lost && visibility.management.recoveryNotice" role="alert">{{ visibility.management.recoveryNotice }}</p>',
     '    <p class="path-alias-error" role="alert" aria-live="polite" tabindex="-1" id="vis-management-error" data-vis-error="management" v-if="visibility.management.error">{{ visibility.management.error }}</p>',

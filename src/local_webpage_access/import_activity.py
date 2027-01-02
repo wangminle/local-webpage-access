@@ -12,6 +12,7 @@ import os
 import threading
 import time
 from collections.abc import Iterator
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from local_webpage_access.errors import LwaError
@@ -32,7 +33,8 @@ LOCK_FILENAME = "import.lock"
 DEFAULT_ACQUIRE_TIMEOUT = 600.0
 DEFAULT_IDLE_WAIT = 180.0
 
-_thread_lock = threading.RLock()
+_workspace_locks_guard = threading.Lock()
+_workspace_locks: dict[str, threading.RLock] = {}
 _local = threading.local()
 
 
@@ -40,60 +42,113 @@ def _lock_path(workspace: Workspace):
     return workspace.run / LOCK_FILENAME
 
 
+def _workspace_key(workspace: Workspace) -> str:
+    """按规范化工作区根区分线程锁与重入记录（符号链接/相对路径归一）。"""
+    root = Path(workspace.root)
+    try:
+        normalized = str(root.resolve())
+    except OSError:
+        normalized = str(root.absolute())
+    return normalized
+
+
+def _thread_lock_for(key: str) -> threading.RLock:
+    with _workspace_locks_guard:
+        lock = _workspace_locks.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _workspace_locks[key] = lock
+        return lock
+
+
+def _held_map() -> dict[str, dict[str, object]]:
+    held = getattr(_local, "held", None)
+    if held is None:
+        held = {}
+        _local.held = held
+    return held
+
+
 @contextlib.contextmanager
 def import_activity_lock(
     workspace: Workspace, *, timeout: float = DEFAULT_ACQUIRE_TIMEOUT
 ) -> Iterator[None]:
-    """持有导入活动锁（同线程可重入）。"""
-    with _thread_lock:
-        depth = int(getattr(_local, "depth", 0) or 0)
-        fd: int | None = None
-        file_acquired = False
-        if depth == 0:
-            lock_path = _lock_path(workspace)
-            lock_path.parent.mkdir(parents=True, exist_ok=True)
-            deadline = time.monotonic() + timeout
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-            try:
-                ensure_lockable(fd)
-                while True:
-                    try:
-                        try_acquire_exclusive(fd)
-                        write_lock_payload(fd, f"{os.getpid()}\n{time.time():.3f}\n".encode())
-                        file_acquired = True
-                        break
-                    except BlockingIOError:
-                        if time.monotonic() >= deadline:
-                            raise LwaError(
-                                f"导入活动锁被占用，等待超时（{timeout:g}s）",
-                                code="IMPORT_BUSY",
-                            )
-                        time.sleep(0.05)
-                _local.fd = fd
-                _local.file_acquired = file_acquired
-            except Exception:
-                if file_acquired:
-                    release_exclusive(fd)
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-                _local.fd = None
-                _local.file_acquired = False
-                raise
-        _local.depth = depth + 1
+    """持有导入活动锁（同一工作区同线程可重入，跨工作区各自加锁）。
+
+    超时从进入函数起统一核算：线程锁等待 + 文件锁等待共享同一截止时间。
+    不同工作区使用独立线程锁与 ``run/import.lock``，可并行；同线程嵌套
+    不同工作区会各自取得对应文件锁，互不覆盖重入计数。
+    """
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    key = _workspace_key(workspace)
+    held = _held_map()
+    existing = held.get(key)
+    if existing is not None:
+        existing["depth"] = int(existing.get("depth", 1)) + 1
         try:
             yield
         finally:
-            _local.depth = int(getattr(_local, "depth", 1)) - 1
-            if _local.depth <= 0:
-                held_fd = getattr(_local, "fd", None)
-                if getattr(_local, "file_acquired", False) and held_fd is not None:
-                    release_exclusive(held_fd)
-                if held_fd is not None:
-                    with contextlib.suppress(OSError):
-                        os.close(held_fd)
-                _local.fd = None
-                _local.file_acquired = False
-                _local.depth = 0
+            current = held.get(key)
+            if current is not None:
+                current["depth"] = int(current.get("depth", 1)) - 1
+        return
+
+    thread_lock = _thread_lock_for(key)
+    remaining = max(0.0, deadline - time.monotonic())
+    if timeout <= 0:
+        acquired = thread_lock.acquire(blocking=False)
+    else:
+        acquired = thread_lock.acquire(timeout=remaining)
+    if not acquired:
+        raise LwaError(
+            f"导入活动锁被占用，等待超时（{timeout:g}s）",
+            code="IMPORT_BUSY",
+        )
+    fd: int | None = None
+    file_acquired = False
+    try:
+        lock_path = _lock_path(workspace)
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        ensure_lockable(fd)
+        while True:
+            try:
+                try_acquire_exclusive(fd)
+                write_lock_payload(fd, f"{os.getpid()}\n{time.time():.3f}\n".encode())
+                file_acquired = True
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise LwaError(
+                        f"导入活动锁被占用，等待超时（{timeout:g}s）",
+                        code="IMPORT_BUSY",
+                    )
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+        held[key] = {"depth": 1, "fd": fd, "file_acquired": True}
+    except BaseException:
+        if file_acquired and fd is not None:
+            with contextlib.suppress(OSError):
+                release_exclusive(fd)
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with contextlib.suppress(Exception):
+            thread_lock.release()
+        raise
+    try:
+        yield
+    finally:
+        record = held.pop(key, None)
+        held_fd = record.get("fd") if isinstance(record, dict) else fd
+        acquired_flag = bool(record.get("file_acquired")) if isinstance(record, dict) else file_acquired
+        if acquired_flag and held_fd is not None:
+            with contextlib.suppress(OSError):
+                release_exclusive(int(held_fd))
+        if held_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(int(held_fd))
+        with contextlib.suppress(Exception):
+            thread_lock.release()
 
 
 def wait_until_import_idle(

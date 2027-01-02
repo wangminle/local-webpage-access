@@ -245,7 +245,8 @@ def _normalize_sources(sources: Iterable[str]) -> tuple[str, ...]:
     for item in sources:
         raw = str(item or "").strip()
         if not raw:
-            continue
+            # B05：空白来源不得被静默丢弃而渲染成无 remote_ip 限制的入口。
+            raise RouteConflictError("来源许可不得包含空白项")
         try:
             network = ipaddress.ip_network(raw, strict=False)
         except ValueError as exc:
@@ -273,6 +274,16 @@ def _is_host_or_ip(value: str) -> bool:
         if ".." in candidate or candidate.startswith(".") or candidate.endswith("."):
             return False
         return re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*", candidate) is not None
+
+
+def _validate_upstream(host: Any, port: Any, *, entry_id: str = "") -> None:
+    """严格校验反代上游地址与端口，防止绕过上层编译传入不完整/注入片段。"""
+    if not isinstance(host, str) or not host or host != host.strip():
+        raise RouteConflictError(f"路由 {entry_id or '<unknown>'} 上游地址非法：{host!r}")
+    if not _is_host_or_ip(host):
+        raise RouteConflictError(f"路由 {entry_id or '<unknown>'} 上游地址非法：{host!r}")
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise RouteConflictError(f"路由 {entry_id or '<unknown>'} 上游端口非法：{port!r}")
 
 
 def _validate_entry(entry: RouteEntry) -> None:
@@ -305,10 +316,15 @@ def _validate_entry(entry: RouteEntry) -> None:
         raise RouteConflictError(f"监听端口越界：{entry.listen_port}")
     if entry.scope == "public" and not entry.listen_host:
         raise RouteConflictError("公网路由缺少监听地址")
-    if entry.upstream_port is not None and not 1 <= int(entry.upstream_port) <= 65535:
-        raise RouteConflictError(f"上游端口越界：{entry.upstream_port}")
-    if entry.serve == "proxy" and entry.upstream_port is None:
-        raise RouteConflictError(f"反向代理路由 {entry.entry_id} 缺少上游端口")
+    if isinstance(entry.upstream_port, bool) or (
+        entry.upstream_port is not None
+        and (not isinstance(entry.upstream_port, int) or not 1 <= entry.upstream_port <= 65535)
+    ):
+        raise RouteConflictError(f"上游端口非法：{entry.upstream_port!r}")
+    if entry.serve == "proxy":
+        if entry.upstream_port is None:
+            raise RouteConflictError(f"反向代理路由 {entry.entry_id} 缺少上游端口")
+        _validate_upstream(entry.upstream_host, entry.upstream_port, entry_id=entry.entry_id)
     if entry.serve == "static":
         if entry.scope != "local":
             raise RouteConflictError("静态文件服务只能属于本机回环 local 作用域")
@@ -340,9 +356,12 @@ def _validate_entry(entry: RouteEntry) -> None:
         raise RouteConflictError("公网路由缺少实例身份，拒绝未授权入口")
     if entry.scope == "public" and not entry.instance_id:
         raise RouteConflictError("公网路由缺少实例 ID")
-    if entry.allowed_sources:
-        _normalize_sources(entry.allowed_sources)
-    if entry.scope == "management" and entry.access_mode != "local" and not entry.allowed_sources:
+    if entry.scope == "private" and not entry.allowed_sources:
+        raise RouteConflictError(f"私网路由 {entry.entry_id} 缺少授权来源网段")
+    normalized_sources = _normalize_sources(entry.allowed_sources) if entry.allowed_sources else ()
+    if entry.scope == "private" and not normalized_sources:
+        raise RouteConflictError(f"私网路由 {entry.entry_id} 缺少授权来源网段")
+    if entry.scope == "management" and entry.access_mode != "local" and not normalized_sources:
         raise RouteConflictError("远程管理路由缺少来源许可网段")
 
 
@@ -778,6 +797,7 @@ def render_alias_rules(
 ) -> str:
     """复用前缀语义渲染单别名的 Caddy 规则（不引入全局 assets/SPA 兜底）。"""
     validate_path_alias(alias)
+    _validate_upstream(upstream_host, upstream_port, entry_id=alias)
     identity_lines = _render_identity_directives(
         instance_id=instance_id, instance_identity=instance_identity
     )
@@ -1085,6 +1105,17 @@ def _render_group(
             raise RouteConflictError(f"HTTPS 路由 {first.entry_id} 缺少证书/信任链配置")
     if access_log is not None:
         lines.extend(render_access_log_block(_quote(str(access_log))).splitlines())
+    if first.scope == "management":
+        # M9：管理路由同步声明请求体上限，与 manager 应用层 JSON 预算一致。
+        from local_webpage_access.request_limits import MANAGEMENT_CADDY_REQUEST_BODY_LIMIT
+
+        lines.extend(
+            [
+                "\trequest_body {",
+                f"\t\tmax_size {MANAGEMENT_CADDY_REQUEST_BODY_LIMIT}",
+                "\t}",
+            ]
+        )
 
     static_entries = [entry for entry in entries if entry.serve == "static"]
     if static_entries:
@@ -1117,7 +1148,12 @@ def _render_group(
     # 统一来源许可：同一监听的私网/管理入口必须只在已授权来源网段内可达。
     allowed_sources: list[str] = []
     for entry in entries:
-        for network in entry.allowed_sources:
+        entry_sources = _normalize_sources(entry.allowed_sources) if entry.allowed_sources else ()
+        if entry.scope == "private" and not entry_sources:
+            raise RouteConflictError(f"私网路由 {entry.entry_id} 缺少授权来源网段")
+        if entry.scope == "management" and entry.access_mode != "local" and not entry_sources:
+            raise RouteConflictError(f"远程管理路由 {entry.entry_id} 缺少来源许可网段")
+        for network in entry_sources:
             if network not in allowed_sources:
                 allowed_sources.append(network)
     distinct_source_sets = {tuple(entry.allowed_sources) for entry in entries}
@@ -1129,6 +1165,7 @@ def _render_group(
         upstream_port = first.upstream_port
         if upstream_port is None:
             raise RouteConflictError(f"管理路由 {first.entry_id} 缺少上游端口")
+        _validate_upstream("127.0.0.1", upstream_port, entry_id=first.entry_id)
         inner.append(
             [
                 "handle {",
@@ -1507,6 +1544,13 @@ def _lan_route_addresses(
     else:
         candidates = list(lan_evidence)
     info = visibility_sources.source_interfaces_for_networks(networks, candidates)
+    availability = str(info.get("availability") or "unavailable")
+    if availability == "partial":
+        uncovered = list(info.get("uncoveredAuthorizedNetworks") or [])
+        raise RouteConflictError(
+            "LAN 授权网段仅部分取得本机接口证据，未覆盖："
+            + ", ".join(uncovered)
+        )
     addresses: list[str] = []
     for item in sorted(
         info.get("matchingInterfaces") or [],

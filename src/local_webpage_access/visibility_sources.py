@@ -31,6 +31,9 @@ SUPPORTED_TAILSCALE_PLATFORMS = frozenset({"darwin", PLATFORM_MACOS})
 VERIFIED_TAILSCALE_LINUX_TARGETS: dict[str, tuple[str, ...]] = {"ubuntu": ("24.04",)}
 SUPPORTED_TAILSCALE_LINUX_PLATFORMS = frozenset({PLATFORM_LINUX})
 UNSUPPORTED_TAILSCALE_PATH_KINDS = frozenset({"wsl", "user_space", "container", "unknown"})
+# M14：本机接口候选不得覆盖整个 RFC1918 私有段（如 10.0.0.0/8、172.16.0.0/12），
+# 避免过宽网段通过 overlaps() 误选中窄授权网段；/16 及以上仍可作为合法接口。
+MIN_TRUSTED_LAN_CANDIDATE_PREFIX = 16
 
 
 def _read_os_release() -> dict[str, str]:
@@ -148,7 +151,12 @@ def lan_candidate_evidence(candidates: Iterable[Any] | None = None) -> list[dict
 
 
 def candidate_network(candidate: Any) -> str | None:
-    """只返回可信候选网络；缺少掩码时返回 None。"""
+    """只返回可信候选网络；缺少掩码/掩码非法/网段越界时返回 None。
+
+    M14：候选证据与策略授权分别走同一私有 LAN CIDR 校验，拒绝全网/公网
+    等过宽候选；同时校验候选 ``network`` 与 ``address``/``prefixlen`` 的
+    自洽性，防止伪造网段把授权来源选中到不一致的接口。
+    """
     evidence = candidate.evidence() if hasattr(candidate, "evidence") else dict(candidate)
     if not evidence.get("trusted"):
         return None
@@ -157,22 +165,51 @@ def candidate_network(candidate: Any) -> str | None:
         evidence.get("interface"), evidence.get("kind")
     ):
         return None
+    prefix = evidence.get("prefixlen")
+    if prefix is not None and (
+        isinstance(prefix, bool)
+        or not isinstance(prefix, int)
+        or not MIN_TRUSTED_LAN_CANDIDATE_PREFIX <= prefix <= 32
+    ):
+        return None
+    raw_address = evidence.get("address")
+    address: ipaddress.IPv4Address | None = None
+    if raw_address not in (None, ""):
+        try:
+            parsed_address = ipaddress.ip_address(str(raw_address).strip().strip("[]"))
+        except ValueError:
+            return None
+        if not isinstance(parsed_address, ipaddress.IPv4Address):
+            return None
+        address = parsed_address
+    computed: ipaddress.IPv4Network | None = None
+    if address is not None and prefix is not None:
+        computed = ipaddress.IPv4Network(f"{address}/{prefix}", strict=False)
     network = evidence.get("network")
+    chosen: ipaddress.IPv4Network | None = None
     if network:
         try:
             parsed = ipaddress.ip_network(str(network), strict=False)
         except ValueError:
             return None
-        if isinstance(parsed, ipaddress.IPv4Network):
-            return str(parsed)
-    prefix = evidence.get("prefixlen")
-    address = evidence.get("address")
-    if isinstance(prefix, int) and not isinstance(prefix, bool) and prefix > 0 and isinstance(address, str):
-        try:
-            return str(ipaddress.IPv4Network(f"{address}/{prefix}", strict=False))
-        except ValueError:
+        if not isinstance(parsed, ipaddress.IPv4Network):
             return None
-    return None
+        if computed is not None and parsed != computed:
+            return None
+        if address is not None and address not in parsed:
+            return None
+        chosen = parsed
+    elif computed is not None:
+        chosen = computed
+    if chosen is None:
+        return None
+    try:
+        validated = validate_lan_cidr(str(chosen))
+    except ValueError:
+        return None
+    if ipaddress.IPv4Network(validated).prefixlen < MIN_TRUSTED_LAN_CANDIDATE_PREFIX:
+        return None
+    return validated
 
 
 def source_interfaces_for_networks(
@@ -183,8 +220,12 @@ def source_interfaces_for_networks(
     evidence = lan_candidate_evidence(candidates)
     matches: list[dict[str, Any]] = []
     trusted_networks: list[str] = []
+    covered_authorized: list[str] = []
+    authorized_interfaces: dict[str, list[str]] = {auth: [] for auth in authorized}
+    address_checks: list[dict[str, Any]] = []
     for item in evidence:
         network = candidate_network(item)
+        matched_authorized: list[str] = []
         if network:
             trusted_networks.append(network)
             candidate_net = ipaddress.IPv4Network(network)
@@ -192,17 +233,72 @@ def source_interfaces_for_networks(
             # 授权客户端可能是单个 /32，而本机接口是同一 LAN 的 /24；
             # 只要两者网段重叠就说明该接口可承载授权来源，allowed_sources
             # 仍只保留策略显式授权的 CIDR（例如 /32），绝不放宽来源。
-            if any(
-                candidate_net.overlaps(ipaddress.IPv4Network(auth))
+            matched_authorized = [
+                auth
                 for auth in authorized
-            ):
+                if candidate_net.overlaps(ipaddress.IPv4Network(auth))
+            ]
+            if matched_authorized:
                 matches.append(item)
+                for auth in matched_authorized:
+                    if auth not in covered_authorized:
+                        covered_authorized.append(auth)
+                    iface = str(item.get("interface") or "")
+                    if iface and iface not in authorized_interfaces.setdefault(auth, []):
+                        authorized_interfaces[auth].append(iface)
+        address_checks.append(
+            {
+                "interface": item.get("interface"),
+                "address": item.get("address"),
+                "network": network,
+                "verified": bool(network),
+                "matchedAuthorizedNetworks": matched_authorized,
+                "reason": (
+                    ""
+                    if matched_authorized
+                    else (
+                        "candidate_network_invalid"
+                        if not network
+                        else "authorized_network_no_overlap"
+                    )
+                ),
+            }
+        )
+    uncovered = [auth for auth in authorized if auth not in covered_authorized]
+    availability = (
+        "available"
+        if matches and not uncovered
+        else ("partial" if matches else "unavailable")
+    )
+    network_checks = [
+        {
+            "network": auth,
+            "availability": "available" if auth in covered_authorized else "uncovered",
+            "available": auth in covered_authorized,
+            "interfaces": sorted(authorized_interfaces.get(auth) or []),
+            "reason": (
+                ""
+                if auth in covered_authorized
+                else "authorized_network_no_trusted_interface_match"
+            ),
+        }
+        for auth in authorized
+    ]
     return {
         "authorizedNetworks": authorized,
+        "coveredAuthorizedNetworks": covered_authorized,
+        "uncoveredAuthorizedNetworks": uncovered,
+        "networkChecks": network_checks,
+        "availability": availability,
+        "partiallyAvailable": availability == "partial",
+        "allAuthorizedNetworksMatched": bool(matches) and not uncovered,
         "trustedNetworks": sorted(set(trusted_networks)),
         "trustedInterfaces": trusted_networks,
         "matchingInterfaces": matches,
-        "hasTrustedPath": bool(matches),
+        "addressChecks": address_checks,
+        # B07：只有全部授权网段均有可信接口证据时才视为可用；partial 由下游
+        # 明确按未覆盖网段阻断，不得借 hasTrustedPath=True 放行。
+        "hasTrustedPath": availability == "available",
         "evidence": evidence,
         "unavailableReasons": [
             {
@@ -210,7 +306,7 @@ def source_interfaces_for_networks(
                 "reason": item.get("unavailableReason") or "缺少可信前缀",
             }
             for item in evidence
-            if not item.get("trusted")
+            if not item.get("trusted") or candidate_network(item) is None
         ],
     }
 
@@ -302,14 +398,35 @@ def lan_source_decision(
         )
     if require_interface_evidence:
         info = source_interfaces_for_networks(authorized, candidates)
-        if not info["hasTrustedPath"]:
+        client_networks = [
+            net for net in authorized if address in ipaddress.IPv4Network(net)
+        ]
+        covered = set(info.get("coveredAuthorizedNetworks") or [])
+        availability = str(info.get("availability") or "unavailable")
+        uncovered = list(info.get("uncoveredAuthorizedNetworks") or [])
+        if (
+            availability != "available"
+            or info.get("hasTrustedPath") is not True
+            or not any(net in covered for net in client_networks)
+        ):
+            if availability == "partial":
+                reason_text = (
+                    "本机接口仅部分覆盖授权 LAN 网段，未覆盖："
+                    + ", ".join(uncovered)
+                )
+                invalid_reason = "authorized_network_partially_uncovered"
+                code = "lan_interface_partial"
+            else:
+                reason_text = "本机接口证据不足以确认授权网段路由（缺少掩码或接口不匹配）"
+                invalid_reason = "no_trusted_interface_in_authorized_network"
+                code = "lan_interface_unverified"
             return SourceDecision(
                 allowed=False,
                 scope="lan",
-                reason="本机接口证据不足以确认授权网段路由（缺少掩码或接口不匹配）",
-                code="lan_interface_unverified",
+                reason=reason_text,
+                code=code,
                 evidence_source="interface",
-                invalid_reason="no_trusted_interface_in_authorized_network",
+                invalid_reason=invalid_reason,
                 diagnostics=info,
             )
         return SourceDecision(
@@ -580,52 +697,54 @@ def _tailscale_interface_ownership(
     支持 probe 生成的结构化字段（interfaceVerified/allAddressesOwned/
     verifiedAddresses/interfaceChecks/interfaceAddresses），也接受测试中
     显式给出的 interfaceVerified=False 以 fail-closed。
+
+    M14：所有分支统一输出同一结构，并保留逐地址核实结果；汇总字段为否时
+    顶层 owned 为空（fail-closed），但 addressChecks/verifiedAddresses 仍保留
+    逐地址诊断，不再因早退丢失。
     """
     checks: dict[str, Any] = {}
-    owned: list[str] = []
-    interface_names: list[str] = []
-    reason = ""
     raw_checks = snapshot.get("interfaceChecks")
     if isinstance(raw_checks, dict):
         for family in ("ipv4", "ipv6"):
             item = raw_checks.get(family)
             if isinstance(item, dict):
                 checks[family] = dict(item)
-    if snapshot.get("interfaceVerified") is False and not owned:
-        # 显式否定必须拒绝，即便其他字段缺失。
-        if not checks or not any(bool(v.get("owned")) for v in checks.values() if isinstance(v, dict)):
-            return {"owned": [], "checks": checks, "reason": str(snapshot.get("interfaceReason") or "interface_unverified")}
-    if checks:
+
+    def _addresses_from_checks() -> tuple[list[str], list[str]]:
+        owned: list[str] = []
+        names: list[str] = []
         for addr in addresses:
             for family in ("ipv4", "ipv6"):
                 item = checks.get(family)
                 if not isinstance(item, dict):
                     continue
-                if str(item.get("address") or "").strip("[]") == addr and item.get("owned") is True:
+                if (
+                    str(item.get("address") or "").strip("[]") == addr
+                    and item.get("owned") is True
+                ):
                     if addr not in owned:
                         owned.append(addr)
                     name = str(item.get("interface") or snapshot.get("interfaceName") or "")
-                    if name and name not in interface_names:
-                        interface_names.append(name)
-        if not owned or len(owned) != len(addresses):
-            reason = str(snapshot.get("interfaceReason") or "interface_address_not_owned")
-            return {"owned": [], "checks": checks, "interfaceName": None, "interfaceNames": [], "reason": reason}
-        return {"owned": owned, "checks": checks, "interfaceName": interface_names[0] if interface_names else snapshot.get("interfaceName"), "interfaceNames": interface_names, "reason": reason}
-    verified = snapshot.get("verifiedAddresses")
-    if isinstance(verified, list):
+                    if name and name not in names:
+                        names.append(name)
+        return owned, names
+
+    def _addresses_from_verified_list() -> tuple[list[str], list[str]]:
+        verified = snapshot.get("verifiedAddresses")
+        if not isinstance(verified, list):
+            return [], []
         verified_set = {str(item).strip("[]") for item in verified if str(item).strip()}
         owned = [addr for addr in addresses if addr in verified_set]
-        if not owned or len(owned) != len(addresses):
-            return {"owned": [], "checks": {}, "reason": str(snapshot.get("interfaceReason") or "interface_address_not_owned")}
-        return {
-            "owned": owned,
-            "checks": {},
-            "interfaceName": snapshot.get("interfaceName"),
-            "interfaceNames": [snapshot["interfaceName"]] if snapshot.get("interfaceName") else [],
-            "reason": "",
-        }
-    mapping = snapshot.get("interfaceAddresses")
-    if isinstance(mapping, dict) and mapping:
+        name = snapshot.get("interfaceName")
+        names = [str(name)] if name else []
+        return owned, names
+
+    def _addresses_from_interface_addresses() -> tuple[list[str], list[str]]:
+        owned: list[str] = []
+        names: list[str] = []
+        mapping = snapshot.get("interfaceAddresses")
+        if not isinstance(mapping, dict) or not mapping:
+            return [], []
         for iface, values in mapping.items():
             if not isinstance(values, list):
                 continue
@@ -635,20 +754,101 @@ def _tailscale_interface_ownership(
                 raw = str(value).strip().strip("[]")
                 if raw in addresses and raw not in owned:
                     owned.append(raw)
-                    if str(iface) not in interface_names:
-                        interface_names.append(str(iface))
-        if not owned or len(owned) != len(addresses):
-            return {"owned": [], "checks": {}, "reason": "interface_address_not_owned"}
-        return {"owned": owned, "checks": {}, "interfaceName": interface_names[0] if interface_names else None, "interfaceNames": interface_names, "reason": ""}
-    if snapshot.get("interfaceVerified") is True:
+                    if str(iface) not in names:
+                        names.append(str(iface))
+        return owned, names
+
+    def _payload(
+        *,
+        owned: list[str],
+        verified: list[str],
+        names: list[str],
+        reason: str,
+        accepted: bool,
+    ) -> dict[str, Any]:
+        verified_unique = list(dict.fromkeys(verified))
+        owned_unique = list(dict.fromkeys(owned)) if accepted else []
+        interface_names = list(dict.fromkeys(names)) if (accepted or verified_unique) else []
+        address_checks: dict[str, Any] = {}
+        for addr in addresses:
+            is_verified = addr in verified_unique
+            address_checks[addr] = {
+                "owned": is_verified,
+                "accepted": bool(accepted and addr in owned_unique),
+                "reason": "" if is_verified else (reason or "interface_address_not_owned"),
+            }
         return {
-            "owned": list(addresses),
-            "checks": {},
-            "interfaceName": snapshot.get("interfaceName"),
-            "interfaceNames": [snapshot["interfaceName"]] if snapshot.get("interfaceName") else [],
-            "reason": "",
+            "owned": owned_unique,
+            "verifiedAddresses": verified_unique,
+            "unverifiedAddresses": [a for a in addresses if a not in verified_unique],
+            "partialAvailable": bool(verified_unique) and len(verified_unique) < len(addresses),
+            "addressChecks": address_checks,
+            "checks": checks,
+            "interfaceName": interface_names[0] if interface_names else None,
+            "interfaceNames": interface_names,
+            "reason": reason,
         }
-    return {"owned": [], "checks": {}, "reason": "interface_evidence_missing"}
+
+    # 1) 先按逐地址证据算出候选归属，供汇总否定时保留诊断。
+    if checks:
+        candidate_owned, candidate_names = _addresses_from_checks()
+    else:
+        candidate_owned, candidate_names = _addresses_from_verified_list()
+        if not candidate_owned:
+            candidate_owned, candidate_names = _addresses_from_interface_addresses()
+        if not candidate_owned and snapshot.get("interfaceVerified") is True:
+            candidate_owned = list(addresses)
+            name = snapshot.get("interfaceName")
+            candidate_names = [str(name)] if name else []
+
+    # 2) 汇总字段显式为否时 fail-closed，但保留逐地址结果。
+    if snapshot.get("interfaceVerified") is False:
+        reason = str(snapshot.get("interfaceReason") or "interface_unverified")
+        return _payload(
+            owned=[],
+            verified=candidate_owned,
+            names=candidate_names,
+            reason=reason,
+            accepted=False,
+        )
+    if snapshot.get("allAddressesOwned") is False:
+        reason = str(snapshot.get("interfaceReason") or "interface_address_not_owned")
+        return _payload(
+            owned=[],
+            verified=candidate_owned,
+            names=candidate_names,
+            reason=reason,
+            accepted=False,
+        )
+    if candidate_owned and len(candidate_owned) == len(addresses):
+        return _payload(
+            owned=candidate_owned,
+            verified=candidate_owned,
+            names=candidate_names,
+            reason="",
+            accepted=True,
+        )
+    if not candidate_owned:
+        reason = str(snapshot.get("interfaceReason") or "interface_evidence_missing")
+        if checks:
+            reason = str(snapshot.get("interfaceReason") or "interface_address_not_owned")
+        elif snapshot.get("verifiedAddresses") is not None or snapshot.get("interfaceAddresses"):
+            reason = str(snapshot.get("interfaceReason") or "interface_address_not_owned")
+        return _payload(
+            owned=[],
+            verified=[],
+            names=[],
+            reason=reason,
+            accepted=False,
+        )
+    reason = str(snapshot.get("interfaceReason") or "interface_address_not_owned")
+    return _payload(
+        owned=[],
+        verified=candidate_owned,
+        names=candidate_names,
+        reason=reason,
+        accepted=False,
+    )
 
 
 def _tailscale_interface_name(name: str, platform: str) -> bool:
@@ -820,11 +1020,16 @@ def reconcile_private_routes(
     for scope in scopes:
         if scope == "lan":
             info = source_interfaces_for_networks(networks, lan_candidates)
-            if info["hasTrustedPath"]:
+            availability = str(info.get("availability") or "unavailable")
+            if availability == "available" and info.get("hasTrustedPath") is True:
                 active.append("lan")
             else:
                 revoked.append("lan")
-                reasons["lan"] = "lan_interface_unverified"
+                reasons["lan"] = (
+                    "lan_interface_partial"
+                    if availability == "partial"
+                    else "lan_interface_unverified"
+                )
         elif scope == "tailscale":
             ev = tailscale_path_evidence(
                 tailscale_snapshot,

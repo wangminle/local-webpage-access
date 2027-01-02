@@ -3667,11 +3667,18 @@ def test_import_from_dir_auto_starts_static(manager_env: EnvBundle, tmp_path: Pa
 
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr("local_webpage_access.lifecycle.start_instance", fake_start)
-        resp = manager_env.client.post(
-            "/api/import-from-dir",
-            headers=manager_env.auth_headers(),
-            json={"sourceDir": str(src), "name": "folder-site"},
+        # W09.1：选取新主机目录是本地回环管理员权限（远程管理默认拒绝）。
+        local_client = TestClient(
+            manager_env.app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1"
         )
+        try:
+            resp = local_client.post(
+                "/api/import-from-dir",
+                headers=manager_env.auth_headers(),
+                json={"sourceDir": str(src), "name": "folder-site"},
+            )
+        finally:
+            local_client.close()
     assert resp.status_code == 200, resp.text
     body = resp.json()
     iid = body["instanceId"]
@@ -3699,11 +3706,17 @@ def test_import_from_dir_skips_autostart_when_unrecognized(
 
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr("local_webpage_access.lifecycle.start_instance", fake_start)
-        resp = manager_env.client.post(
-            "/api/import-from-dir",
-            headers=manager_env.auth_headers(),
-            json={"sourceDir": str(src), "name": "mystery-dir"},
+        local_client = TestClient(
+            manager_env.app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1"
         )
+        try:
+            resp = local_client.post(
+                "/api/import-from-dir",
+                headers=manager_env.auth_headers(),
+                json={"sourceDir": str(src), "name": "mystery-dir"},
+            )
+        finally:
+            local_client.close()
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert started == []

@@ -234,6 +234,45 @@ def _image_rm(ref: str) -> None:
 # ---- GC ------------------------------------------------------------------------
 
 
+def _derive_snapshot_delete_path(
+    workspace: Workspace, instance_id: str, build_id: int
+) -> tuple[Path, bool, str]:
+    """M27：只允许删除由工作区、实例和构建 ID 推导出的真实快照目录。"""
+    if build_id <= 0:
+        return Path(), False, "构建 ID 非法"
+    try:
+        expected = build_snapshot_dir(workspace, instance_id, build_id)
+    except Exception as exc:  # noqa: BLE001
+        return Path(), False, f"快照路径无法推导：{exc}"
+    root = workspace.root.resolve()
+    # 逐级核对推导路径中不存在符号链接，且解析后仍位于当前工作区根内。
+    probe = workspace.root
+    rel_parts = (
+        ("apps",)
+        + (instance_id,)
+        + ("docker",)
+        + ("builds",)
+        + (str(build_id),)
+    )
+    for part in rel_parts:
+        probe = probe / part
+        try:
+            if probe.is_symlink():
+                return expected, False, f"快照路径包含符号链接：{probe.name}"
+        except OSError as exc:
+            return expected, False, f"快照路径无法核实：{exc}"
+    try:
+        resolved = expected.resolve()
+    except OSError as exc:
+        return expected, False, f"快照路径解析失败：{exc}"
+    if resolved != root and root not in resolved.parents:
+        return expected, False, "快照路径越界，不在当前工作区根内"
+    if expected.exists():
+        if expected.is_symlink() or not expected.is_dir():
+            return expected, False, "快照目标不是普通目录"
+    return expected, True, ""
+
+
 def gc_build_artifacts(
     workspace: Workspace,
     config: Any,
@@ -286,6 +325,9 @@ def gc_build_artifacts(
 
     kept: list[int] = []
     removed: list[int] = []
+    cleaned: list[int] = []
+    pending: list[int] = []
+    rejected: list[int] = []
     kept_count = 0
     for row in rows:  # list_builds 按 id 降序：新的在前
         build_id = int(row["id"])
@@ -301,25 +343,60 @@ def gc_build_artifacts(
             log.warning("实例 %s 构建 #%s GC 删除镜像 %s 失败",
                         instance_id, row["id"], ref)
         status = image_inspect_status(ref)
-        snap_paths = {build_snapshot_dir(workspace, instance_id, build_id)}
-        stored = row.get("config_snapshot")
-        if stored:
-            snap_paths.add(Path(stored))
-        for snap in snap_paths:
-            shutil.rmtree(snap, ignore_errors=True)
         if status == "unavailable":
+            # M27：镜像归属尚未核实，先保留快照与产物登记，下轮 GC 重试。
+            pending.append(build_id)
             log.warning(
-                "实例 %s 构建 #%s：Docker 查询失败，保留产物登记以便下轮 GC 重试",
+                "实例 %s 构建 #%s：Docker 查询失败，保留快照与产物登记以便下轮 GC 重试",
                 instance_id, build_id,
             )
             continue
-        # 仅在确认该版本标签已不存在后才置空产物列；daemon 故障不得当缺失。
-        if status == "missing":
-            with contextlib.suppress(Exception):
-                registry.clear_build_artifacts(build_id)
+        if status == "present":
+            # 镜像标签仍在（rm 失败或共享引用未解除），不能提前删除快照。
+            pending.append(build_id)
+            log.warning(
+                "实例 %s 构建 #%s：镜像标签仍存在，保留快照与产物登记以便重试",
+                instance_id, build_id,
+            )
+            continue
+        snapshot_dir, safe, reason = _derive_snapshot_delete_path(
+            workspace, instance_id, build_id
+        )
+        if not safe:
+            rejected.append(build_id)
+            log.warning(
+                "实例 %s 构建 #%s：拒绝删除快照目录（%s）",
+                instance_id, build_id, reason,
+            )
+            continue
+        try:
+            if snapshot_dir.exists():
+                shutil.rmtree(snapshot_dir)
+                if snapshot_dir.exists():
+                    raise OSError("快照目录删除后仍存在")
+        except OSError as exc:  # noqa: BLE001 — 保留登记供下轮重试
+            pending.append(build_id)
+            log.warning(
+                "实例 %s 构建 #%s：快照目录清理失败，保留产物登记重试：%s",
+                instance_id, build_id, exc,
+            )
+            continue
+        cleaned.append(build_id)
+        # 仅在确认该版本标签已不存在且快照已清理后才置空产物列。
+        with contextlib.suppress(Exception):
+            registry.clear_build_artifacts(build_id)
     if removed:
-        log.info("实例 %s GC：保留 %d 个版本，清理 %d 个", instance_id, len(kept), len(removed))
-    return {"kept": kept, "removed": removed}
+        log.info(
+            "实例 %s GC：保留 %d 个版本，选中清理 %d 个（已清理 %d，待重试 %d，拒绝 %d）",
+            instance_id, len(kept), len(removed), len(cleaned), len(pending), len(rejected),
+        )
+    return {
+        "kept": kept,
+        "removed": removed,
+        "cleaned": cleaned,
+        "pending": pending,
+        "rejected": rejected,
+    }
 
 
 # ---- 列表 / 占用 ----------------------------------------------------------------

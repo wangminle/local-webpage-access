@@ -12,6 +12,7 @@ import hashlib
 import ipaddress
 import re
 import secrets
+import ssl
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -1103,7 +1104,9 @@ def inspect_certificate(cert_path: Path) -> dict[str, Any]:
         "exists": cert_path.is_file(),
         "status": "unknown",
         "sans": [],
+        "notBefore": None,
         "notAfter": None,
+        "validity": None,
         "sha256": None,
         "issuer": None,
         "reason": None,
@@ -1129,14 +1132,52 @@ def inspect_certificate(cert_path: Path) -> dict[str, Any]:
             elif item.startswith("IP Address:"):
                 sans.append(item[len("IP Address:") :].strip())
     fingerprint = re.search(r"SHA256 Fingerprint=([0-9A-Fa-f:]+)", text, re.IGNORECASE)
+    not_before = re.search(r"notBefore=(.+)", text)
     not_after = re.search(r"notAfter=(.+)", text)
     issuer = re.search(r"issuer=(.+)", text)
+    not_before_text = not_before.group(1).strip() if not_before else None
+    not_after_text = not_after.group(1).strip() if not_after else None
+    validity: dict[str, Any] = {
+        "valid": False,
+        "expired": False,
+        "notYetValid": False,
+        "notBefore": not_before_text,
+        "notAfter": not_after_text,
+        "reason": None,
+    }
+    if not_before_text and not_after_text:
+        try:
+            import time as _time
+
+            now = _time.time()
+            start = ssl.cert_time_to_seconds(not_before_text)
+            end = ssl.cert_time_to_seconds(not_after_text)
+            expired = now > end
+            not_yet = now < start
+            validity.update(
+                {
+                    "valid": not expired and not not_yet,
+                    "expired": expired,
+                    "notYetValid": not_yet,
+                    "reason": (
+                        "证书已过期"
+                        if expired
+                        else ("证书尚未生效" if not_yet else None)
+                    ),
+                }
+            )
+        except (ValueError, OverflowError):
+            validity["reason"] = "证书有效期无法解析"
+    else:
+        validity["reason"] = "证书有效期缺失"
     result.update(
         {
             "status": "ok",
             "sans": sans,
             "sha256": fingerprint.group(1).replace(":", "").lower() if fingerprint else None,
-            "notAfter": not_after.group(1).strip() if not_after else None,
+            "notBefore": not_before_text,
+            "notAfter": not_after_text,
+            "validity": validity,
             "issuer": issuer.group(1).strip() if issuer else None,
         }
     )
@@ -1160,10 +1201,13 @@ def validate_management_certificate(
         missing = [host for host in hosts if str(host).lower() not in sans]
         if missing:
             reasons.append(f"证书名称未覆盖：{', '.join(missing)}")
-        # 有效期解析：用 x509 -checkend 0 判断当前是否有效
-        check = _run_openssl(["x509", "-in", str(cert_path), "-noout", "-checkend", "0"])
-        if check is None:
-            reasons.append("证书已过期或无法检查有效期")
+        validity = info.get("validity") if isinstance(info.get("validity"), dict) else {}
+        if validity.get("expired"):
+            reasons.append("证书已过期")
+        elif validity.get("notYetValid"):
+            reasons.append("证书尚未生效")
+        elif not validity.get("valid"):
+            reasons.append("证书有效期无法解析或缺失")
     if not key_path.is_file():
         reasons.append("证书私钥不存在")
     else:

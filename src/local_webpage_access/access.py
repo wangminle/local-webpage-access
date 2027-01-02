@@ -916,13 +916,28 @@ def sync_visibility_model_routes(
                         tailscale_snapshot=snapshot,
                         defer_ambiguous_lan=True,
                     )
-                if revoked_scopes:
+                active_scopes = {
+                    route.access_mode
+                    for route in compiled.routes
+                    if route.scope == "private"
+                }
+                partial_scopes = {
+                    scope
+                    for scope in revoked_scopes
+                    if str((reconciliation.get("invalidReasons") or {}).get(scope) or "").endswith(
+                        "_partial"
+                    )
+                }
+                # 部分证据时保留编译器已逐实例确认的有效覆盖；完全未核实的
+                # 范围仍按原语义撤回，不能借其他实例的合法路由整组放行。
+                effective_revoked_scopes = revoked_scopes - (active_scopes & partial_scopes)
+                if effective_revoked_scopes:
                     kept = [
                         route
                         for route in compiled.routes
                         if not (
                             route.scope == "private"
-                            and route.access_mode in revoked_scopes
+                            and route.access_mode in effective_revoked_scopes
                         )
                     ]
                     if len(kept) != len(compiled.routes):
@@ -939,7 +954,7 @@ def sync_visibility_model_routes(
                             warnings=compiled.warnings
                             + tuple(
                                 f"已按网络证据自动撤回失效私网入口：{scope}"
-                                for scope in sorted(revoked_scopes)
+                                for scope in sorted(effective_revoked_scopes)
                             ),
                         )
                         validate_route_plan(compiled)

@@ -1,8 +1,9 @@
 """实例健康检查（WBS-18.05 / 18.06 / 18.07）。
 
 对运行中的实例做 HTTP 探测，结果写回 registry：
-* 成功 → ``last_health_check_at``（WBS-18.06）；
-* 失败 → ``last_error`` + ``error`` 事件（WBS-18.07）。
+* 成功 → ``last_health_check_at``（WBS-18.06），不清空操作 ``last_error``；
+* 失败 → ``observation_error``/``observation_message`` + ``health_check`` 事件
+  （WBS-18.07 / M22），不覆盖操作 ``last_error``。
 
 容器实例与静态实例都通过暴露的 ``hostPort`` 探测。容器实例可叠加
 ``docker compose ps`` 的进程级状态（:func:`check_health` 会先判端口、
@@ -11,6 +12,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import urllib.error
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -296,10 +298,11 @@ def check_health(
     """对实例执行 HTTP 健康检查并写回 registry（WBS-18.05/06/07）。
 
     * 无可用端口 → 返回失败，不写 last_error（实例未部署）；
-    * 探测成功 → 写 ``last_health_check_at``，清 ``last_error``；
-    * 探测失败 → 写 ``last_error`` 与 ``error`` 事件，但不直接改 status
-      （status 由 :func:`lifecycle.observe_status` 基于进程态判定，避免健康
-      抖动误报 failed）。
+    * 探测成功 → 写 ``last_health_check_at``；仅清除健康检查自身留下的观测
+      错误，绝不清空最近一次操作/部署的 ``last_error``；
+    * 探测失败 → 写观测错误/说明与 ``health_check`` 事件，不覆盖操作
+      ``last_error``，也不直接改 status（status 由 :func:`lifecycle.observe_status`
+      基于进程态判定，避免健康抖动误报 failed）。
     """
     from local_webpage_access.hosting import _load_manifest
 
@@ -313,14 +316,26 @@ def check_health(
     ok, code = http_ok(host_port, timeout=timeout)
     if ok:
         registry.record_health_check(instance_id)
-        registry.set_last_error(instance_id, None)
+        row = registry.get_instance(instance_id) or {}
+        if row.get("observation_error") == "health_check_failed":
+            with contextlib.suppress(Exception):
+                registry.update_observation_fields(
+                    instance_id,
+                    clear_observation_error=True,
+                    clear_observation_message=True,
+                )
         registry.add_event(
             instance_id, "health_check", f"健康检查通过（port={host_port}, code={code}）"
         )
         log.info("实例 %s 健康检查通过（port=%s）", instance_id, host_port)
     else:
         reason = f"健康检查失败（port={host_port}, code={code}）"
-        registry.set_last_error(instance_id, reason)
+        with contextlib.suppress(Exception):
+            registry.update_observation_fields(
+                instance_id,
+                observation_error="health_check_failed",
+                observation_message=reason[:500],
+            )
         registry.add_event(instance_id, "health_check", reason)
         log.warning("实例 %s %s", instance_id, reason)
     return HealthResult(ok=ok, host_port=host_port, status_code=code, reason=None if ok else reason)

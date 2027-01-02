@@ -1163,7 +1163,7 @@ def reconcile(
         if registry_status == "building":
             from local_webpage_access.status import has_active_build
 
-            if has_active_build(registry, iid):
+            if has_active_build(registry, iid, workspace=workspace, config=config):
                 continue
         # BUG-079：registry 标 running 可能陈旧（宿主机重启/进程异常退出后未刷新），
         # observe 验证真实状态——若实际已掉线则按偏离处理；其余非 running 态

@@ -384,9 +384,10 @@ class StaticVisibilityGateway:
         except OSError:
             return False
 
-    def _run_target_probe(self, probe: dict[str, Any]) -> bool:
-        import json
+    def _run_target_probe_detail(self, probe: dict[str, Any]) -> dict[str, Any]:
+        """M15：分开记录路由匹配、后端可用与目标响应；返回结构化核实结果。"""
         import http.client
+        import json
         import urllib.parse
 
         from local_webpage_access.visibility_apply import _default_probe
@@ -395,12 +396,37 @@ class StaticVisibilityGateway:
         is_https = url.lower().startswith("https://")
         expect_json_ok = bool(probe.get("expect_json_ok"))
         allow_stopped = bool(probe.get("allow_stopped_backend"))
+        backend_port = probe.get("backend_upstream_port")
+        backend_host = str(probe.get("backend_upstream_host") or "127.0.0.1")
+        detail: dict[str, Any] = {
+            "url": url,
+            "ok": False,
+            "statusCode": None,
+            "statusOk": False,
+            "routeMatched": False,
+            "routeVerified": False,
+            "backendConfigured": bool(backend_port),
+            "backendAvailable": None,
+            "backendVerified": None,
+            "certificateValidity": None,
+            "certificateTrust": None,
+            "reason": "",
+        }
         if not is_https and not expect_json_ok and not probe.get("upstream_url") and not allow_stopped:
-            return _default_probe(probe)
+            ok = bool(_default_probe(probe))
+            detail["ok"] = ok
+            detail["routeMatched"] = ok
+            detail["routeVerified"] = ok
+            if backend_port:
+                detail["backendAvailable"] = ok
+                detail["backendVerified"] = ok
+            detail["reason"] = "" if ok else "default_probe_failed"
+            return detail
         # 直接核实指定入口，不能经环境代理或沿重定向跳到另一个健康服务。
         parsed = urllib.parse.urlsplit(url)
         if not parsed.hostname or parsed.scheme not in {"http", "https"}:
-            return False
+            detail["reason"] = "invalid_target_url"
+            return detail
         try:
             if is_https:
                 from local_webpage_access.static_gateway import caddy_root_cert_path
@@ -422,76 +448,166 @@ class StaticVisibilityGateway:
                 with conn.getresponse() as response:
                     from local_webpage_access.visibility_apply import _probe_status_ok
 
-                    if not is_https and 300 <= int(response.status) < 400:
+                    status_code = int(response.status)
+                    detail["statusCode"] = status_code
+                    if not is_https and 300 <= status_code < 400:
                         location = str(response.getheader("Location") or "").strip().lower()
                         if location.startswith("https://"):
-                            return False
-                    status_ok = _probe_status_ok(probe, int(response.status))
-                    if not status_ok:
-                        # 网关恢复同步时：若上游实例后端本就未运行，Caddy 命中反代
-                        # 路由后会返回 502/503/504，证明网关监听与路由本身已生效，
-                        # 不应把单个停机后端当成网关路由故障锁死整座工作区。
-                        if (
-                            allow_stopped
-                            # 应 403 的请求走到反代说明来源限制未生效，不能豁免。
-                            and int(probe.get("expected_status") or 200) != 403
-                            and int(response.status) in (502, 503, 504)
-                            and probe.get("backend_upstream_port")
-                            and not self._backend_upstream_listening(
-                                str(probe.get("backend_upstream_host") or "127.0.0.1"),
-                                int(probe["backend_upstream_port"]),
-                            )
-                        ):
-                            return True
-                        return False
+                            detail["reason"] = "insecure_redirect_to_https"
+                            return detail
+                    status_ok = _probe_status_ok(probe, status_code)
+                    detail["statusOk"] = status_ok
                     expected_headers = {
                         str(k).lower(): str(v)
                         for k, v in dict(probe.get("expected_headers") or {}).items()
                     }
-                    for header_name, expected_value in expected_headers.items():
-                        actual_value = response.getheader(header_name)
+
+                    def _route_headers_match() -> bool:
+                        get_all = getattr(response, "get_all", None)
+                        if not callable(get_all):
+                            get_all = getattr(getattr(response, "headers", None), "get_all", None)
+                        for header_name, expected_value in expected_headers.items():
+                            # M15：必须按同名头全部取值校验，重复/冲突头不得被首个值掩盖。
+                            values = get_all(header_name) if callable(get_all) else None
+                            if not isinstance(values, (list, tuple)):
+                                single = response.getheader(header_name)
+                                values = [single] if single is not None else []
+                            if len(values) != 1 or str(values[0]).strip() != expected_value.strip():
+                                return False
+                        return True
+
+                    route_headers_ok = bool(_route_headers_match())
+                    detail["routeMatched"] = route_headers_ok
+                    if not status_ok:
+                        # 网关恢复同步时：若上游实例后端本就未运行，Caddy 命中反代
+                        # 路由后会返回 502/503/504。M15：停机只豁免后端可用，
+                        # 仍必须先核实独立路由证据（稳定路由标记匹配），缺失/错配
+                        # 一律报告未核实，不能把无关网关的 502 当作路由成功。
                         if (
-                            actual_value is None
-                            or str(actual_value).strip() != expected_value.strip()
+                            allow_stopped
+                            # 应 403 的请求走到反代说明来源限制未生效，不能豁免。
+                            and int(probe.get("expected_status") or 200) != 403
+                            and status_code in (502, 503, 504)
+                            and expected_headers
+                            and route_headers_ok
+                            and backend_port
                         ):
-                            return False
+                            backend_up = (
+                                self._backend_upstream_listening(
+                                    backend_host, int(backend_port)
+                                )
+                                if backend_port
+                                else False
+                            )
+                            detail["routeVerified"] = True
+                            detail["backendAvailable"] = bool(backend_up)
+                            detail["backendVerified"] = bool(backend_up)
+                            if not backend_up:
+                                detail["ok"] = True
+                                detail["reason"] = "backend_stopped_exempted"
+                                return detail
+                            detail["reason"] = "backend_unavailable"
+                            return detail
+                        detail["routeVerified"] = route_headers_ok and status_ok
+                        if backend_port and allow_stopped and route_headers_ok:
+                            backend_up = self._backend_upstream_listening(
+                                backend_host, int(backend_port)
+                            )
+                            detail["backendAvailable"] = bool(backend_up)
+                            detail["backendVerified"] = bool(backend_up)
+                        detail["reason"] = (
+                            "route_marker_mismatch"
+                            if not route_headers_ok and expected_headers
+                            else "status_not_ok"
+                        )
+                        return detail
+                    if not route_headers_ok:
+                        detail["routeVerified"] = False
+                        detail["reason"] = "route_marker_mismatch"
+                        if backend_port:
+                            detail["backendAvailable"] = False
+                            detail["backendVerified"] = False
+                        return detail
+                    detail["routeVerified"] = True
+                    if backend_port:
+                        # 目标返回成功状态即证明路由与后端均已响应。
+                        detail["backendAvailable"] = True
+                        detail["backendVerified"] = True
                     limit = 65536 if expect_json_ok else 4096
                     data = response.read(limit + 1)
-                    if expect_json_ok and response.length:
-                        return False
+                    if (
+                        expect_json_ok
+                        and response.length is not None
+                        and int(response.length) > limit
+                    ):
+                        detail["reason"] = "json_length_mismatch"
+                        return detail
             if expect_json_ok:
                 if len(data) > limit:
-                    return False
+                    detail["reason"] = "response_too_large"
+                    return detail
                 payload = json.loads(data.decode("utf-8"))
                 if not isinstance(payload, dict) or payload.get("ok") is not True:
-                    return False
+                    detail["reason"] = "json_not_ok"
+                    return detail
             if probe.get("upstream_url"):
-                if (
-                    allow_stopped
-                    and probe.get("backend_upstream_port")
-                    and not self._backend_upstream_listening(
-                        str(probe.get("backend_upstream_host") or "127.0.0.1"),
-                        int(probe["backend_upstream_port"]),
+                if allow_stopped and backend_port:
+                    backend_up = self._backend_upstream_listening(
+                        backend_host, int(backend_port)
                     )
-                ):
-                    return True
-                return _default_probe(
-                    {"url": probe["upstream_url"], "accept_any_status": True}
+                    if not backend_up:
+                        detail["backendAvailable"] = False
+                        detail["backendVerified"] = False
+                        detail["ok"] = True
+                        detail["reason"] = "backend_stopped_exempted"
+                        return detail
+                backend_ok = bool(
+                    _default_probe({"url": probe["upstream_url"], "accept_any_status": True})
                 )
+                detail["backendAvailable"] = backend_ok
+                detail["backendVerified"] = backend_ok
+                if not backend_ok:
+                    detail["reason"] = "backend_probe_failed"
+                    return detail
             text = data.decode("utf-8", "replace")
             marker = probe.get("marker")
             if marker and str(marker) not in text:
-                return False
+                detail["reason"] = "marker_missing"
+                return detail
             forbidden = probe.get("forbidden_marker")
             if forbidden and str(forbidden) in text:
-                return False
-            return True
+                detail["reason"] = "forbidden_marker_present"
+                return detail
+            detail["ok"] = True
+            return detail
         except (TimeoutError, socket.timeout):
             # 超时不得判为核实通过；Tailscale IPv6 自连失败由 apply_route_plan
             # 隔离移除该路由，其余入口按核实失败处理。
-            return False
-        except (OSError, ValueError, http.client.HTTPException):
-            return False
+            detail["reason"] = "timeout"
+            return detail
+        except ssl.SSLCertVerificationError as exc:
+            detail["certificateTrust"] = {"checked": True, "ok": False, "reason": str(exc)}
+            detail["reason"] = "tls_trust_failed"
+            return detail
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            detail["reason"] = f"probe_error: {exc}"
+            return detail
+
+    def _run_target_probe(self, probe: dict[str, Any]) -> bool:
+        detail = self._run_target_probe_detail(probe)
+        # 分开记录，便于诊断区分「路由未核实 / 后端不可用 / 证书不可信」。
+        probe["probeResult"] = detail
+        probe["routeMatched"] = detail.get("routeMatched")
+        probe["routeVerified"] = detail.get("routeVerified")
+        probe["backendAvailable"] = detail.get("backendAvailable")
+        probe["backendVerified"] = detail.get("backendVerified")
+        probe["statusCode"] = detail.get("statusCode")
+        results = getattr(self, "_last_target_probe_results", None)
+        if not isinstance(results, dict):
+            results = {}
+            self._last_target_probe_results = results
+        results[str(probe.get("url") or "")] = detail
+        return bool(detail.get("ok"))
 
     def _apply_with_probes(
         self,
@@ -872,20 +988,100 @@ class StaticVisibilityGateway:
         ]
 
     @staticmethod
-    def _probe_tls_certificate(host: str, port: int, timeout: float = 3.0) -> dict[str, Any]:
+    def _probe_tls_certificate(
+        host: str,
+        port: int,
+        timeout: float = 3.0,
+        *,
+        root_cert_path: Path | None = None,
+        workspace: Any | None = None,
+    ) -> dict[str, Any]:
         from local_webpage_access.visibility_manager import inspect_certificate
 
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
+        base: dict[str, Any] = {
+            "ok": False,
+            "reachable": False,
+            "sans": [],
+            "hostnameMatch": False,
+            "sanMatch": False,
+            "validity": {
+                "valid": False,
+                "expired": False,
+                "notYetValid": False,
+                "reason": None,
+            },
+            "trust": {
+                "checked": False,
+                "ok": None,
+                "reason": None,
+            },
+            "certificate": None,
+            "reason": "",
+        }
+        # B08：显式传入 workspace 时不得吞掉根证书路径解析异常；无法取得
+        # 根证书即判 trust.ok=False / ok=False，绝不跳过信任校验伪装成功。
+        if root_cert_path is None and workspace is not None:
+            try:
+                from local_webpage_access.static_gateway import caddy_root_cert_path
+
+                root_cert_path = caddy_root_cert_path(workspace)
+            except Exception as exc:  # noqa: BLE001
+                reason = f"无法获取本地根证书路径：{exc}"
+                base["trust"] = {"checked": True, "ok": False, "reason": reason}
+                base["reason"] = reason
+                return base
+        root_path: Path | None = None
+        verifying = root_cert_path is not None
+        if root_cert_path is not None:
+            root_path = Path(root_cert_path)
+            if not root_path.is_file():
+                reason = "本地根证书不存在"
+                base["trust"] = {"checked": True, "ok": False, "reason": reason}
+                base["reason"] = reason
+                return base
+            # 单次握手同时完成本地根信任链校验与证书取证，避免先 CERT_NONE
+            # 再建第二次连接验链带来的双连接 TOCTOU。
+            try:
+                ctx = ssl.create_default_context(cafile=str(root_path))
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_REQUIRED
+            except (OSError, ssl.SSLError, ValueError) as exc:
+                reason = f"本地根证书无法加载：{exc}"
+                base["trust"] = {"checked": True, "ok": False, "reason": reason}
+                base["reason"] = reason
+                return base
+        else:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
         try:
             with socket.create_connection((host, int(port)), timeout=timeout) as raw:
                 with ctx.wrap_socket(raw, server_hostname=host) as tls:
                     der = tls.getpeercert(binary_form=True)
+        except ssl.SSLCertVerificationError as exc:
+            reason = f"证书不受本地根信任：{exc}"
+            base["reachable"] = True
+            if verifying:
+                base["trust"] = {"checked": True, "ok": False, "reason": reason}
+            base["reason"] = reason
+            return base
         except OSError as exc:
-            return {"ok": False, "reason": f"TLS 连接失败：{exc}", "sans": []}
+            base["reason"] = f"TLS 连接失败：{exc}"
+            if verifying:
+                base["trust"] = {
+                    "checked": True,
+                    "ok": False,
+                    "reason": f"本地信任核实连接失败：{exc}",
+                }
+            return base
         if not der:
-            return {"ok": False, "reason": "未取得服务器证书", "sans": []}
+            base["reason"] = "未取得服务器证书"
+            if verifying:
+                base["trust"] = {"checked": True, "ok": False, "reason": "未取得服务器证书"}
+            return base
+        base["reachable"] = True
+        if verifying:
+            base["trust"] = {"checked": True, "ok": True, "reason": None}
         pem = ssl.DER_cert_to_PEM_cert(der)
         tmp_path: Path | None = None
         try:
@@ -898,17 +1094,30 @@ class StaticVisibilityGateway:
                 with contextlib.suppress(OSError):
                     tmp_path.unlink()
         if info.get("status") != "ok":
-            return {"ok": False, "reason": info.get("reason") or "证书不可解析", "sans": info.get("sans") or []}
+            base["certificate"] = info
+            base["reason"] = info.get("reason") or "证书不可解析"
+            return base
+        base["certificate"] = info
         sans = [str(item) for item in info.get("sans") or []]
+        base["sans"] = sans
         normalized = {item.strip().strip("[]").lower() for item in sans}
-        if host.strip().strip("[]").lower() not in normalized:
-            return {
-                "ok": False,
-                "reason": f"证书 SAN 未覆盖管理监听地址 {host}",
-                "sans": sans,
-                "certificate": info,
-            }
-        return {"ok": True, "sans": sans, "certificate": info}
+        host_text = host.strip().strip("[]").lower()
+        san_match = host_text in normalized
+        base["sanMatch"] = san_match
+        base["hostnameMatch"] = san_match
+        validity = info.get("validity") if isinstance(info.get("validity"), dict) else {}
+        base["validity"] = dict(validity)
+        if not validity.get("valid"):
+            base["reason"] = str(validity.get("reason") or "证书有效期无法确认")
+            return base
+        if not san_match:
+            base["reason"] = f"证书 SAN 未覆盖管理监听地址 {host}"
+            return base
+        if base["trust"].get("checked") and base["trust"].get("ok") is not True:
+            base["reason"] = str(base["trust"].get("reason") or "证书不受本地根信任")
+            return base
+        base["ok"] = True
+        return base
 
     _listener_closed = staticmethod(listener_closed)
 
@@ -1067,9 +1276,17 @@ class StaticVisibilityGateway:
             if item.get("protocol") == "https":
                 cert: dict[str, Any] = {}
                 for attempt in range(8):
-                    cert = self._probe_tls_certificate(
-                        item["listenHost"], int(item["listenPort"])
-                    )
+                    try:
+                        cert = self._probe_tls_certificate(
+                            item["listenHost"],
+                            int(item["listenPort"]),
+                            workspace=self.ws,
+                        )
+                    except TypeError:
+                        # 兼容测试/外部替换为仅接收 (host, port) 的探针函数。
+                        cert = self._probe_tls_certificate(
+                            item["listenHost"], int(item["listenPort"])
+                        )
                     if cert.get("ok"):
                         break
                     time.sleep(0.15 * (attempt + 1))

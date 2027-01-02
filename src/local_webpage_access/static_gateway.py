@@ -2126,6 +2126,17 @@ class StaticGateway:
         if bind_all:
             lines.append(f"\t{bind_directive}")
         lines.append(f"\t{tls_directive}")
+        from local_webpage_access.request_limits import (
+            MANAGEMENT_CADDY_REQUEST_BODY_LIMIT,
+        )
+
+        lines.extend(
+            [
+                "\trequest_body {",
+                f"\t\tmax_size {MANAGEMENT_CADDY_REQUEST_BODY_LIMIT}",
+                "\t}",
+            ]
+        )
         lines.append(f"\treverse_proxy 127.0.0.1:{manager_port}")
         lines.append("}")
         # 明文入口按需保留（默认关闭；保留时非安全边界，见 docs/https.md）

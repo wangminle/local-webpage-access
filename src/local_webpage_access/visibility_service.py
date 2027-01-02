@@ -893,7 +893,13 @@ def _private_scope_precheck_reasons(
             info = visibility_sources.source_interfaces_for_networks(
                 effective_networks, candidate_list
             )
-            if not info["hasTrustedPath"]:
+            if info.get("availability") == "partial":
+                uncovered = info.get("uncoveredAuthorizedNetworks") or []
+                reasons.append(
+                    "LAN 私有入口仅部分授权网段取得本机接口证据，未覆盖网段："
+                    f"{', '.join(uncovered)}；请补充对应本机接口/网段证据后重试"
+                )
+            elif not info["hasTrustedPath"]:
                 trusted = info.get("trustedNetworks") or []
                 if trusted:
                     reasons.append(
@@ -1226,6 +1232,52 @@ def _instance_effective_route_mismatch(
     return bool(reasons), reasons
 
 
+def _private_retraction_release_reasons(
+    registry: Any,
+    state: dict[str, Any],
+    target_private: list[str],
+    workspace: Any,
+) -> list[str]:
+    """B06：存在未核实的私网撤回/block_reuse 时禁止重新放行私网授权。"""
+    target = {str(scope) for scope in target_private if str(scope) in {"lan", "tailscale"}}
+    if not target:
+        return []
+    reasons: list[str] = []
+    identity = str(state.get("identity") or "")
+    revoking: set[str] = set()
+    if identity and registry is not None:
+        try:
+            from local_webpage_access.visibility_store import list_grants
+
+            for grant in list_grants(registry, instance_identity=identity):
+                if (
+                    str(grant.get("scope") or "") in {"lan", "tailscale"}
+                    and str(grant.get("status") or "") == "revoking"
+                ):
+                    revoking.add(str(grant.get("scope")))
+        except Exception:  # noqa: BLE001 — 读取失败按存在未核实撤回处理（fail-closed）
+            revoking = set(target)
+    if revoking & target:
+        reasons.append(
+            "私网授权存在尚未核实的撤回（revoking/retracting），"
+            "禁止重新放行；请先完成核实/恢复流程"
+        )
+    if workspace is not None:
+        try:
+            from local_webpage_access.visibility_apply import read_apply_state_strict
+
+            apply_state = read_apply_state_strict(workspace)
+        except Exception as exc:  # noqa: BLE001 — 状态不可读时 fail-closed
+            reasons.append(f"路由网关应用状态不可读，禁止重新放行私网授权：{exc}")
+        else:
+            if isinstance(apply_state, dict) and apply_state.get("block_reuse"):
+                reasons.append(
+                    "最近应用处于 block_reuse 阻塞状态，禁止重新放行私网授权；"
+                    "请先完成受保护恢复"
+                )
+    return reasons
+
+
 def preview_instance_policy(
     registry: Any,
     instance_id: str,
@@ -1329,6 +1381,9 @@ def preview_instance_policy(
         blocked_reasons.append(guard_reason)
 
     target_private = list(policy.private)
+    blocked_reasons.extend(
+        _private_retraction_release_reasons(registry, state, target_private, workspace)
+    )
     added: list[dict[str, Any]] = []
     removed: list[dict[str, Any]] = []
     for scope in target_private:
@@ -1836,10 +1891,8 @@ def apply_policy_change(
         from local_webpage_access.config_edit import load_visibility_config_snapshot
 
         disk_config, _raw_cfg_digest = load_visibility_config_snapshot(ws_obj)
-        if fresh_config is None:
-            fresh_config = disk_config
-        else:
-            fresh_management = visibility_authorization_snapshot(fresh_config).get(
+        if config is not None:
+            fresh_management = visibility_authorization_snapshot(config).get(
                 "management"
             )
             disk_management = visibility_authorization_snapshot(disk_config).get(
@@ -1850,14 +1903,15 @@ def apply_policy_change(
                 and disk_management is not None
                 and fresh_management != disk_management
             ):
-                # BUG-1693：CLI 等调用方可能在排队/执行前已读取旧的 LAN 管理范围，
-                # 期间管理范围被收紧为 local；旧请求必须重新预览，不能沿用旧配置。
+                # BUG-1693：保留针对管理范围的明确错误，便于 CLI 提示重新预览。
                 raise _error(
                     "工作区管理可见范围配置已变更，请重新预览",
                     code=VisibilityServiceCode.STALE_PREVIEW,
                 )
-        # 锁内网关复核以磁盘授权配置为准；旧预览摘要已包含预览时的磁盘
-        # 配置快照，因此配置在此期间变化会在下方摘要校验直接报 STALE_PREVIEW。
+        # M11：发生任何授权配置漂移（网段/出口/TLS/端口等）时，锁内一律以
+        # 磁盘完整快照重算摘要与计划，调用方旧内存快照不得沿用。旧确认摘要与
+        # 当前完整摘要不一致时在下方直接拒绝，且尚未产生任何操作记录/写入。
+        fresh_config = disk_config
         expected_config_digest = visibility_authorization_digest(disk_config)
     if expected_config_digest is None:
         expected_config_digest = visibility_authorization_digest(fresh_config)
@@ -1996,10 +2050,7 @@ def apply_policy_change(
         removed_private = [
             scope for scope in current_private_scopes if scope not in list(policy.private)
         ]
-        if removed_private:
-            begin_private_retraction(
-                registry, instance_id, removed_private, operation_stage="retracting"
-            )
+        previous_operation_stage = state.get("operation_stage") or "stable"
 
         def _verify_result(candidate: dict[str, Any], result: Any) -> bool:
             if not callable(verify_fn):
@@ -2023,8 +2074,18 @@ def apply_policy_change(
         def _capture_rollback(reason: str) -> bool:
             rollback_ok = _rollback_verified(gateway, plan)
             if rollback_ok and removed_private:
-                with contextlib.suppress(Exception):
-                    restore_private_grants(registry, instance_id, removed_private)
+                # M12：只有网关回滚已核实后才恢复旧私网授权；恢复失败按回滚
+                # 未知处理，保留 revoking/retracting 供核对，禁止静默放行。
+                try:
+                    restore_private_grants(
+                        registry,
+                        instance_id,
+                        removed_private,
+                        operation_stage=previous_operation_stage,
+                    )
+                except Exception:  # noqa: BLE001
+                    log.exception("回滚后恢复私网授权失败，保留待核实状态")
+                    rollback_ok = False
             if rollback_ok and public_changed and new_binding is not None:
                 _release_failed_new_reservation(
                     registry, new_binding, op_id=op_id, reason=reason
@@ -2157,6 +2218,7 @@ def apply_policy_change(
                 operation_stage=(
                     "review_required" if preserve_review_required else "verified"
                 ),
+                workspace=workspace_ctx,
             )
             add, removed = fresh["added"], fresh["removed"]
             result = {
@@ -2219,6 +2281,10 @@ def apply_policy_change(
         try:
             update_operation(registry, op_id, stage="applying", status="running")
         except Exception as exc:  # noqa: BLE001
+            if public_changed and new_binding is not None:
+                _release_failed_new_reservation(
+                    registry, new_binding, op_id=op_id, reason="apply state persist failed"
+                )
             _force_update_operation(
                 registry,
                 op_id,
@@ -2228,14 +2294,74 @@ def apply_policy_change(
             )
             raise VisibilityBlockedError(f"操作状态写入失败：{exc}") from exc
 
+        # M12：仅在真正即将调用主网关应用前暂存私网撤回；此前任何能力检查、
+        # 撤旧、端口预留或状态写入失败都不应把私网授权卡在 revoking。
+        if removed_private:
+            try:
+                begin_private_retraction(
+                    registry, instance_id, removed_private, operation_stage="retracting"
+                )
+            except Exception as exc:  # noqa: BLE001
+                if public_changed and new_binding is not None:
+                    _release_failed_new_reservation(
+                        registry,
+                        new_binding,
+                        op_id=op_id,
+                        reason="private retraction persist failed",
+                    )
+                _force_update_operation(
+                    registry,
+                    op_id,
+                    stage="private_retract_persist_failed",
+                    status="failed",
+                    error={
+                        "code": "persistence_error",
+                        "message": f"私网撤回状态写入失败：{exc}",
+                        "possiblyPublic": False,
+                    },
+                )
+                raise VisibilityBlockedError(f"私网撤回状态写入失败：{exc}") from exc
+
         from local_webpage_access.visibility_routes import ShareCandidateChanged
 
         try:
             gateway_result = apply_fn(plan)
         except ShareCandidateChanged as exc:
-            # 仅编译阶段抛出，未重载网关，不应把旧路由标成未知或回放已撤销的公网。
+            # 仅编译阶段抛出，未重载网关；撤销本次暂存并恢复原阶段。
+            restore_failed = False
             if removed_private:
-                restore_private_grants(registry, instance_id, removed_private)
+                try:
+                    restore_private_grants(
+                        registry,
+                        instance_id,
+                        removed_private,
+                        operation_stage=previous_operation_stage,
+                    )
+                except Exception:  # noqa: BLE001
+                    restore_failed = True
+                    log.exception("分享候选变化后恢复私网授权失败")
+            if restore_failed:
+                _force_update_operation(
+                    registry,
+                    op_id,
+                    stage="private_retract_restore_failed",
+                    status="failed",
+                    error={
+                        "code": "persistence_error",
+                        "message": "网关未应用，但恢复私网授权失败，保留撤回待核实状态",
+                        "possiblyPublic": False,
+                    },
+                )
+                raise VisibilityBlockedError(
+                    "网关未应用，但恢复私网授权失败，保留撤回待核实状态"
+                ) from exc
+            _force_update_operation(
+                registry,
+                op_id,
+                stage="stale_preview",
+                status="rejected",
+                error={"code": VisibilityServiceCode.STALE_PREVIEW, "message": str(exc)},
+            )
             if public_changed and new_binding is not None:
                 _release_failed_new_reservation(
                     registry, new_binding, op_id=op_id, reason="share candidate changed"
@@ -2335,6 +2461,7 @@ def apply_policy_change(
                     if preserve_review_required
                     else ("verified" if verified else "applied_unverified")
                 ),
+                workspace=workspace_ctx,
             )
         except Exception as exc:  # noqa: BLE001 — 任何持久化失败都必须补偿回滚网关路由
             reason = "revision conflict" if isinstance(exc, VisibilityConflictError) else "persistence failure"
@@ -2481,6 +2608,16 @@ def revoke_public_visibility(
     state = get_instance_state(registry, instance_id)
     if not state:
         raise VisibilityBlockedError(f"实例 {instance_id} 缺少可见范围身份")
+    # M11：包装器预览与提交必须使用同一份锁内/磁盘最新授权快照，避免调用方
+    # 传入的旧缓存导致预览与 apply 锁内复核各自读到不同配置。
+    workspace = _workspace_from_context(gateway=gateway, registry=registry)
+    cfg = config
+    if workspace is not None and getattr(workspace, "config_path", None) is not None:
+        cfg_path = Path(workspace.config_path)
+        if cfg_path.is_file():
+            from local_webpage_access.config_edit import load_visibility_config_snapshot
+
+            cfg, _raw_digest = load_visibility_config_snapshot(workspace)
     target = InstanceVisibilityPolicy(
         private=list(state.get("private_scope") or []),
         httpShareScopes=list(state.get("http_share_scopes") or []),
@@ -2490,7 +2627,7 @@ def revoke_public_visibility(
         registry,
         instance_id,
         target,
-        config=config,
+        config=cfg,
         existing_instance_ports=existing_instance_ports,
         gateway=gateway,
     )
@@ -2502,7 +2639,7 @@ def revoke_public_visibility(
         preview_digest=preview["confirmation_digest"],
         expected_revision=expected_revision,
         confirmed=confirmed,
-        config=config,
+        config=cfg,
         existing_instance_ports=existing_instance_ports,
         operation_id=operation_id,
     )
@@ -2887,44 +3024,26 @@ def complete_visibility_callback(
     result: dict[str, Any] | None = None,
     error: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """异步回调：仅当实例修订/路由版本仍匹配时才可收口，旧回调不能覆盖新撤回。"""
-    op = get_operation(registry, operation_id)
-    if op is None:
-        raise VisibilityBlockedError(f"操作不存在：{operation_id}")
-    instance_id = op.get("instance_id")
-    state = get_instance_state(registry, instance_id) if instance_id else None
-    if (
-        state is None
-        or int(state["policy_revision"]) != int(expected_revision)
-        or int(state["route_version"]) != int(expected_route_version)
-    ):
-        with contextlib.suppress(Exception):
-            update_operation(
-                registry,
-                operation_id,
-                stage="stale_callback",
-                status="rejected",
-                error={
-                    "code": "stale_callback",
-                    "message": "操作版本已变化，旧回调被拒绝",
-                },
-            )
-        raise VisibilityConflictError("操作版本已变化，旧回调不能覆盖新状态")
-    if not verified:
-        return update_operation(
-            registry,
-            operation_id,
-            stage="verify_failed",
-            status="failed",
-            error=error or {"code": "verify_failed", "message": "回调核实失败"},
-        )
-    return update_operation(
+    """异步回调：按操作 ID、实例身份、版本和在途状态条件收口。
+
+    - 已完成/已拒绝等终态操作的重复回调只读返回原结果，不修改任何记录；
+    - 实例删除重建（身份变化）、版本变化、乱序回调拒绝覆盖，且条件更新不能
+      改动新实例记录。
+    """
+    from local_webpage_access.visibility_store import complete_operation_callback
+
+    op, conflict = complete_operation_callback(
         registry,
         operation_id,
-        stage="verified",
-        status="succeeded",
-        result=result or {"verified": True},
+        expected_revision=expected_revision,
+        expected_route_version=expected_route_version,
+        verified=verified,
+        result=result,
+        error=error,
     )
+    if conflict is not None:
+        raise VisibilityConflictError(conflict)
+    return op
 
 
 def os_open_lock(lock_path: Path) -> int:

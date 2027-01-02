@@ -99,7 +99,7 @@ _NON_PAGE_PATHS: frozenset[str] = frozenset({"/api", "/graphql", "/health", "/he
 # pageviews.db schema 版本。旧库 user_version=0；升级时单事务重建派生表（IMP-025.e）。
 # v3（BUG-303）：时间戳统一存 UTC、按系统本地日期分桶；旧混合时区派生数据需重摄入。
 # v4（BUG-383）：文件游标改为路径无关稳定 key；仅改写 ingest_cursor，保留统计数据。
-_PAGEVIEW_SCHEMA_VERSION = 4
+_PAGEVIEW_SCHEMA_VERSION = 5
 _CURSOR_KEY_CADDY_SHARED = "caddy-shared:static-access"
 _DROP_ON_UPGRADE_BEFORE = 3  # <3 仍 drop 重建；3→4 只迁移游标
 
@@ -151,6 +151,7 @@ _DDL_STATEMENTS: tuple[str, ...] = (
         source_key TEXT PRIMARY KEY,
         offset_bytes INTEGER NOT NULL DEFAULT 0,
         last_ts TEXT,
+        file_identity TEXT,
         updated_at TEXT
     )
     """,
@@ -544,6 +545,12 @@ class PageviewStore:
             if version == 3:
                 # BUG-383：保留统计，仅把绝对路径游标改写为稳定 key。
                 _migrate_ingest_cursor_keys_to_stable(conn)
+            cols = {
+                str(row[1])
+                for row in conn.execute("PRAGMA table_info(ingest_cursor)").fetchall()
+            }
+            if "file_identity" not in cols:
+                conn.execute("ALTER TABLE ingest_cursor ADD COLUMN file_identity TEXT")
             conn.execute(f"PRAGMA user_version = {_PAGEVIEW_SCHEMA_VERSION}")
             conn.execute("COMMIT")
         except Exception:
@@ -575,6 +582,21 @@ class PageviewStore:
         if not row:
             return (0, None, None)
         return (int(row[0]), row[1], row[2])
+
+    def get_cursor_state(
+        self, source_key: str
+    ) -> tuple[int, str | None, str | None, str | None]:
+        """返回 ``(offset, last_ts, updated_at, file_identity)`` 供原子批提交复核。"""
+        conn = self._conn_or_open()
+        with self._lock:
+            row = conn.execute(
+                "SELECT offset_bytes, last_ts, updated_at, file_identity "
+                "FROM ingest_cursor WHERE source_key=?",
+                (source_key,),
+            ).fetchone()
+        if not row:
+            return (0, None, None, None)
+        return (int(row[0]), row[1], row[2], row[3])
 
     def set_cursor(self, source_key: str, offset: int, last_ts: str | None) -> None:
         conn = self._conn_or_open()
@@ -698,31 +720,98 @@ class PageviewStore:
         cursor_key: str,
         next_offset: int,
         last_ts: str | None = None,
+        *,
+        expected_offset: int | None = None,
+        expected_meta: str | None = None,
+        expected_file_identity: str | None = None,
+        expected_size: int | None = None,
+        file_path: Path | str | None = None,
+        commit_result: dict[str, bool] | None = None,
     ) -> int:
-        """原子写入文件日志整批命中并推进游标（BUG-133）。
+        """原子校验旧游标、写入整批命中并推进游标（BUG-133 / H9）。
 
-        Caddy 共享日志可能同时归属多个实例；任一实例写入失败时，已写实例与
-        文件游标一并回滚，下一次可安全重试整批，不会漏计或重复累计。
-
-        ``last_ts`` 对文件源用于持久化已消费的轮转归档指纹（``rotarch:…``），
-        防止同一归档被反复补读。
+        游标校验、计数累加与游标推进在同一 ``BEGIN IMMEDIATE`` 事务中完成：
+        另一进程已推进同一游标（或文件身份已变化）时丢弃旧批次，不写入任何
+        命中也不推进游标，调用方可重新读取后再提交。``file_path`` 用于复核
+        读取与提交之间文件是否被截断/轮转；``commit_result`` 供内部调用方
+        判断是否因冲突丢弃并重试。
         """
         conn = self._conn_or_open()
         total = 0
         with self._lock:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                row = conn.execute(
+                    "SELECT offset_bytes, last_ts FROM ingest_cursor "
+                    "WHERE source_key=?",
+                    (cursor_key,),
+                ).fetchone()
+                current_offset = int(row[0]) if row is not None else 0
+                current_meta = row[1] if row is not None else None
+                conflict = False
+                if expected_offset is not None:
+                    if current_offset != int(expected_offset):
+                        conflict = True
+                    elif expected_meta != current_meta:
+                        conflict = True
+                # 兼容旧调用（未提供 expected_offset）：游标已位于本批终点且
+                # 非零时说明另一进程已提交过同一批，绝不再累加一次。
+                if expected_offset is None and current_offset != 0 and next_offset == current_offset:
+                    conflict = True
+                if not conflict and file_path is not None and (
+                    expected_file_identity is not None or expected_size is not None
+                ):
+                    path_obj = Path(file_path)
+                    if (
+                        expected_file_identity is not None
+                        and _file_identity(path_obj) != expected_file_identity
+                    ):
+                        conflict = True
+                    elif expected_size is not None:
+                        try:
+                            current_size = path_obj.stat().st_size
+                        except OSError:
+                            current_size = -1
+                        if current_size != int(expected_size):
+                            conflict = True
+                if conflict:
+                    conn.execute("ROLLBACK")
+                    if commit_result is not None:
+                        commit_result["committed"] = False
+                    return 0
                 for instance_id, hits in per_instance.items():
                     total += self.record_hits(instance_id, source, hits)
+                stored_identity = expected_file_identity
+                has_expected_state = (
+                    expected_offset is not None
+                    or expected_meta is not None
+                    or expected_file_identity is not None
+                    or expected_size is not None
+                )
+                if (
+                    stored_identity is None
+                    and file_path is not None
+                    and not has_expected_state
+                ):
+                    stored_identity = _file_identity(Path(file_path))
                 conn.execute(
-                    "INSERT INTO ingest_cursor(source_key, offset_bytes, last_ts, updated_at) "
-                    "VALUES(?,?,?,?) "
+                    "INSERT INTO ingest_cursor(source_key, offset_bytes, last_ts, "
+                    "file_identity, updated_at) VALUES(?,?,?,?,?) "
                     "ON CONFLICT(source_key) DO UPDATE SET "
                     "offset_bytes=excluded.offset_bytes, last_ts=excluded.last_ts, "
+                    "file_identity=excluded.file_identity, "
                     "updated_at=excluded.updated_at",
-                    (cursor_key, next_offset, last_ts, now_iso()),
+                    (
+                        cursor_key,
+                        next_offset,
+                        last_ts,
+                        stored_identity,
+                        now_iso(),
+                    ),
                 )
                 conn.execute("COMMIT")
+                if commit_result is not None:
+                    commit_result["committed"] = True
             except Exception:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK")
@@ -939,12 +1028,30 @@ class _InstanceSource:
     host_port: int | None = None
 
 
+def _file_identity(path: Path) -> str | None:
+    """读取当前文件身份（设备+inode）用于识别轮转/原子替换。
+
+    大小与 mtime 不进入身份：活跃站点持续追加日志时它们必然变化，纳入会
+    把正常追加误判为冲突并丢批；截断另由读取时大小 ``expected_size`` 判断。
+    """
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return f"{st.st_dev}:{st.st_ino}"
+
+
 @dataclass
 class _TailBatch:
     lines: list[str]
     next_offset: int
     # 已消费的轮转归档指纹（写入 ingest_cursor.last_ts），避免同一归档被反复补读。
     cursor_meta: str | None = None
+    # H9：读取时的旧游标快照与文件身份，提交时在同一事务内复核。
+    expected_offset: int = 0
+    expected_meta: str | None = None
+    file_identity: str | None = None
+    expected_size: int | None = None
 
 
 _ROTARCH_PREFIX = "rotarch:"
@@ -1044,7 +1151,7 @@ def _decode_archive_chunk(raw: bytes) -> list[str]:
 def _read_new_lines(path: Path, cursor_key: str, store: PageviewStore) -> _TailBatch:
     """从游标处读取完整新增行，但不推进游标。
 
-    文件不存在或被截断（体积小于游标）则重置游标。
+    文件不存在时保留游标并记录缺失代际；被截断（体积小于游标）则重置游标。
 
     半行保护：写入方可能正写到最后一条行、尚未落 ``\\n``。若把游标推进到
     EOF，下次只会读到这条行的"续写"片段而丢失整行；故末尾无换行时回退到最后
@@ -1058,9 +1165,15 @@ def _read_new_lines(path: Path, cursor_key: str, store: PageviewStore) -> _TailB
     （不摄入、不推进游标、不误标短归档），下轮重试（CHK-158）；归档若永久
     损坏，该日志源会暂停计入而非漏计，需人工处理损坏文件。
     """
+    offset, meta, updated_at, _stored_identity = store.get_cursor_state(cursor_key)
+    initial_offset, initial_meta = offset, meta
     if not path.is_file():
-        return _TailBatch([], 0)
-    offset, meta, updated_at = store.get_cursor_with_updated_at(cursor_key)
+        return _TailBatch(
+            [], initial_offset, initial_meta,
+            expected_offset=initial_offset, expected_meta=initial_meta,
+            file_identity=None, expected_size=None,
+        )
+    identity = _file_identity(path)
     size = path.stat().st_size
     archived_lines: list[str] = []
     consumed = _parse_consumed_archives(meta)
@@ -1139,7 +1252,7 @@ def _read_new_lines(path: Path, cursor_key: str, store: PageviewStore) -> _TailB
                 continue
             migrated.add(_archive_fingerprint(arch))
         if any_unreadable:
-            return _TailBatch([], offset, meta)
+            return _TailBatch([], offset, meta, expected_offset=initial_offset, expected_meta=initial_meta, file_identity=identity, expected_size=size)
         if migrated:
             new_meta = _format_consumed_archives(consumed | migrated)
 
@@ -1184,7 +1297,7 @@ def _read_new_lines(path: Path, cursor_key: str, store: PageviewStore) -> _TailB
             offset = 0
             new_meta = _format_consumed_archives(consumed | processed)
         else:
-            return _TailBatch([], offset, meta)
+            return _TailBatch([], offset, meta, expected_offset=initial_offset, expected_meta=initial_meta, file_identity=identity, expected_size=size)
     elif size < offset:
         # 评审-组8：文件被无归档方式原地截断（logrotate copytruncate 等）——
         # 游标越过 EOF 后旧实现恒读空批且 offset 不动，截断后新内容永久漏计；
@@ -1197,17 +1310,21 @@ def _read_new_lines(path: Path, cursor_key: str, store: PageviewStore) -> _TailB
         fh.seek(offset)
         new_bytes = fh.read()
     if not new_bytes:
-        return _TailBatch(archived_lines, offset, new_meta)
+        return _TailBatch(archived_lines, offset, new_meta, expected_offset=initial_offset, expected_meta=initial_meta, file_identity=identity, expected_size=size)
     if not new_bytes.endswith(b"\n"):
         last_nl = new_bytes.rfind(b"\n")
         if last_nl == -1:
             # 尚无任何完整行：不推进游标，等写入方补完换行
-            return _TailBatch(archived_lines, offset, new_meta)
+            return _TailBatch(archived_lines, offset, new_meta, expected_offset=initial_offset, expected_meta=initial_meta, file_identity=identity, expected_size=size)
         new_bytes = new_bytes[: last_nl + 1]
     return _TailBatch(
         archived_lines + new_bytes.decode("utf-8", "replace").splitlines(),
         offset + len(new_bytes),
         new_meta,
+        expected_offset=initial_offset,
+        expected_meta=initial_meta,
+        file_identity=identity,
+        expected_size=size,
     )
 
 
@@ -1363,15 +1480,27 @@ def ingest_all(
 def _ingest_builtin(workspace: Workspace, src: _InstanceSource, store: PageviewStore) -> None:
     log_path = workspace.app_logs(src.instance_id) / "gateway.log"
     cursor_key = builtin_cursor_key(src.instance_id)
-    batch = _read_new_lines(log_path, cursor_key, store)
-    hits = [h for h in (parse_clf_line(ln) for ln in batch.lines) if h]
-    store.record_file_batch(
-        {src.instance_id: hits},
-        "builtin",
-        cursor_key,
-        batch.next_offset,
-        last_ts=batch.cursor_meta,
-    )
+    for _attempt in range(5):
+        batch = _read_new_lines(log_path, cursor_key, store)
+        hits = [h for h in (parse_clf_line(ln) for ln in batch.lines) if h]
+        commit: dict[str, bool] = {}
+        store.record_file_batch(
+            {src.instance_id: hits},
+            "builtin",
+            cursor_key,
+            batch.next_offset,
+            last_ts=batch.cursor_meta,
+            expected_offset=batch.expected_offset,
+            expected_meta=batch.expected_meta,
+            expected_file_identity=batch.file_identity,
+            expected_size=batch.expected_size,
+            file_path=log_path,
+            commit_result=commit,
+        )
+        if commit.get("committed", True):
+            return
+        log.debug("builtin 游标 %s 已被并发推进，丢弃旧批次并重读", cursor_key)
+    log.warning("builtin 游标 %s 连续提交冲突，重试耗尽，本批留待下轮重读", cursor_key)
 
 
 def _port_from_host(host: str) -> int | None:
@@ -1398,51 +1527,53 @@ def _ingest_caddy_shared(
     无别名的静态站点（直连端口伺服）按 ``request.host`` 端口归属（IMP-028）。
     """
     cursor_key = caddy_shared_cursor_key()
-    batch = _read_new_lines(log_path, cursor_key, store)
-    if not batch.lines:
+    prefixes = sorted(alias_to_id.keys(), key=len, reverse=True)
+    for _attempt in range(5):
+        batch = _read_new_lines(log_path, cursor_key, store)
+        per_instance: dict[str, list[AccessHit]] = defaultdict(list)
+        for ln in batch.lines:
+            hit = parse_caddy_json_line(ln)
+            if hit is None:
+                continue
+            matched_id: str | None = None
+            stripped = hit.path
+            # 评审-组8：`/demo?x=1`（根路径带 query）此前不等于 /demo 也不以 /demo/
+            # 开头而丢弃；归属判定用剥 query 的路径，前缀剥除仍用原 path。
+            path_no_query = hit.path.split("?", 1)[0]
+            for pfx in prefixes:
+                if path_no_query == pfx or path_no_query.startswith(pfx + "/"):
+                    # IMP-027：剥掉 /<alias> 前缀（query 保留），分类器看到 app 相对路径；
+                    # 否则 /alias/api/data 不命中裸 /api/ 规则、又无扩展名 → 误算为 page。
+                    stripped = hit.path[len(pfx) :] or "/"
+                    matched_id = alias_to_id[pfx]
+                    break
+            if matched_id is None and port_to_id:
+                # IMP-028：无别名的直连端口站点，按 request.host 端口归属
+                port = _port_from_host(hit.host)
+                if port is not None and port in port_to_id:
+                    matched_id = port_to_id[port]
+            if matched_id is not None:
+                per_instance[matched_id].append(
+                    AccessHit(hit.ts, hit.method, stripped, hit.status, hit.remote)
+                )
+        commit: dict[str, bool] = {}
         store.record_file_batch(
-            {},
+            per_instance,
             "caddy",
             cursor_key,
             batch.next_offset,
             last_ts=batch.cursor_meta,
+            expected_offset=batch.expected_offset,
+            expected_meta=batch.expected_meta,
+            expected_file_identity=batch.file_identity,
+            expected_size=batch.expected_size,
+            file_path=log_path,
+            commit_result=commit,
         )
-        return
-    # 按前缀长度降序，避免短别名被长别名前缀误吞（如 /api 与 /api-v2）
-    prefixes = sorted(alias_to_id.keys(), key=len, reverse=True)
-    per_instance: dict[str, list[AccessHit]] = defaultdict(list)
-    for ln in batch.lines:
-        hit = parse_caddy_json_line(ln)
-        if hit is None:
-            continue
-        matched_id: str | None = None
-        stripped = hit.path
-        # 评审-组8：`/demo?x=1`（根路径带 query）此前不等于 /demo 也不以 /demo/
-        # 开头而丢弃；归属判定用剥 query 的路径，前缀剥除仍用原 path。
-        path_no_query = hit.path.split("?", 1)[0]
-        for pfx in prefixes:
-            if path_no_query == pfx or path_no_query.startswith(pfx + "/"):
-                # IMP-027：剥掉 /<alias> 前缀（query 保留），分类器看到 app 相对路径；
-                # 否则 /alias/api/data 不命中裸 /api/ 规则、又无扩展名 → 误算为 page。
-                stripped = hit.path[len(pfx) :] or "/"
-                matched_id = alias_to_id[pfx]
-                break
-        if matched_id is None and port_to_id:
-            # IMP-028：无别名的直连端口站点，按 request.host 端口归属
-            port = _port_from_host(hit.host)
-            if port is not None and port in port_to_id:
-                matched_id = port_to_id[port]
-        if matched_id is not None:
-            per_instance[matched_id].append(
-                AccessHit(hit.ts, hit.method, stripped, hit.status, hit.remote)
-            )
-    store.record_file_batch(
-        per_instance,
-        "caddy",
-        cursor_key,
-        batch.next_offset,
-        last_ts=batch.cursor_meta,
-    )
+        if commit.get("committed", True):
+            return
+        log.debug("caddy 共享游标 %s 已被并发推进，丢弃旧批次并重读", cursor_key)
+    log.warning("caddy 共享游标 %s 连续提交冲突，重试耗尽，本批留待下轮重读", cursor_key)
 
 
 def _ingest_container(

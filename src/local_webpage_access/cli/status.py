@@ -212,6 +212,12 @@ def status(
             _echo_access_lines(s)
             if s.last_error:
                 typer.secho(f"  ↳ lastError: {s.last_error}", fg=typer.colors.RED)
+            # M22：观测说明（健康检查/权限降级等）独立展示，不与操作错误混用
+            if getattr(s, "observation_message", None):
+                typer.secho(
+                    f"  ↳ 观测说明：{s.observation_message}",
+                    fg=typer.colors.YELLOW,
+                )
             # S2-02 / D4：实例 status 为观测态，操作失败另以操作态一行展示
             note = operation_note(s)
             if note:

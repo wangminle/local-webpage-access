@@ -67,43 +67,54 @@ class InvalidAgentRequest(Exception):
         self.detail = detail
 
 
+def _agent_trace_id() -> str:
+    from local_webpage_access.request_context import current_trace_id, new_trace_id
+
+    return current_trace_id() or new_trace_id()
+
+
 def agent_error_payload(code: AgentErrorCode, message: str, **extra: Any) -> dict[str, Any]:
-    from local_webpage_access.visibility_status import _redact_payload, _redact_text
+    from local_webpage_access.redaction import redact_payload, redact_text
 
     spec = ERROR_SPECS.get(code)
-    safe_message = _redact_text(message)
+    safe_message = redact_text(message)
+    trace = extra.pop("traceId", None) or _agent_trace_id()
     body: dict[str, Any] = {
         "code": code.value,
         "message": safe_message if isinstance(safe_message, str) else message,
         "retryable": spec.retryable if spec else False,
+        "traceId": trace,
     }
     detail = extra.pop("detail", None)
     if detail:
-        body["detail"] = _redact_payload(detail)
+        body["detail"] = redact_payload(detail)
     for key, value in list(extra.items()):
-        extra[key] = _redact_payload(value)
+        extra[key] = redact_payload(value)
     body.update(extra)
     return {"error": body}
 
 
 def agent_error_response(exc: AgentServiceError | AgentAuthError) -> JSONResponse:
     """契约错误映射：ERROR_SPECS 查状态码；可见范围资源缺失统一 404。"""
+    trace = _agent_trace_id()
     if str(exc.code) == "not_found":
-        from local_webpage_access.visibility_status import _redact_payload, _redact_text
+        from local_webpage_access.redaction import redact_payload, redact_text
 
-        message = _redact_text(agent_exc_message(exc))
+        message = redact_text(agent_exc_message(exc))
         return JSONResponse(
             status_code=404,
-            content=_redact_payload(
+            content=redact_payload(
                 {
                     "error": {
                         "code": "not_found",
                         "message": message,
                         "retryable": False,
                         "detail": dict(exc.context) if exc.context else None,
+                        "traceId": trace,
                     }
                 }
             ),
+            headers={"X-LWA-Trace-ID": trace},
         )
     try:
         code = AgentErrorCode(str(exc.code))
@@ -122,17 +133,24 @@ def agent_error_response(exc: AgentServiceError | AgentAuthError) -> JSONRespons
             code,
             agent_exc_message(exc),
             detail=dict(exc.context) if exc.context else None,
+            traceId=trace,
             **extra,
         ),
+        headers={"X-LWA-Trace-ID": trace},
     )
 
 
 def invalid_request_response(exc: InvalidAgentRequest) -> JSONResponse:
+    trace = _agent_trace_id()
     return JSONResponse(
         status_code=422,
         content=agent_error_payload(
-            AgentErrorCode.needs_input, str(exc), detail=exc.detail
+            AgentErrorCode.needs_input,
+            str(exc),
+            detail=exc.detail,
+            traceId=trace,
         ),
+        headers={"X-LWA-Trace-ID": trace},
     )
 
 
@@ -170,6 +188,25 @@ def register_agent_api(app: FastAPI) -> None:
     @app.exception_handler(InvalidAgentRequest)
     async def _handle_invalid(request: Request, exc: InvalidAgentRequest):  # noqa: ARG001
         return invalid_request_response(exc)
+
+    from fastapi.exceptions import RequestValidationError as _AgentRequestValidationError
+
+    @app.exception_handler(_AgentRequestValidationError)
+    async def _handle_agent_validation_error(
+        request: Request, exc: _AgentRequestValidationError
+    ):  # noqa: ARG001
+        """M8：Agent 路由 422 保持契约信封且不回显原始 input。"""
+        issues = [
+            {
+                "loc": [str(part) for part in (item.get("loc") or ())],
+                "msg": str(item.get("msg") or ""),
+                "type": str(item.get("type") or ""),
+            }
+            for item in exc.errors()
+        ]
+        return invalid_request_response(
+            InvalidAgentRequest("请求参数不符合契约", detail={"issues": issues})
+        )
 
     # ---- 公共助手 ----------------------------------------------------------------
 

@@ -150,7 +150,7 @@ def test_bug1609_orphan_share_metadata_does_not_authorize_route(tmp_path):
         entry_id="legacy", workspace_id="ws-1", scope="private", access_mode="lan",
         address_family="ipv4", listen_host="192.168.1.10", listen_port=8080,
         protocol="http", instance_id="demo", instance_identity=identity, aliases=("demo",),
-        upstream_port=19000,
+        upstream_port=19000, allowed_sources=("192.168.1.0/24",),
     )
     write_route_manifest(ws, RoutePlan(workspace_id="ws-1", routes=(route,), policy_revision=1))
     preview = pm.preview_port_migration(ws, listeners=[], host_reservations=[])

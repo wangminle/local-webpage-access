@@ -7,9 +7,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
+import sqlite3
 import threading
 import time
+import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from local_webpage_access.visibility_policy import VisibilityPolicyError
@@ -28,9 +33,16 @@ class ConfirmationContext:
 
 #: Agent 预览确认摘要一次性登记（TTL + 成功应用后消费），防止相同摘要无限重放。
 _PREVIEW_TTL_SECONDS = 600
+#: 并发领取租约：进程领取后崩溃超过该时长可由后续请求重新领取（超时恢复）。
+_PREVIEW_CLAIM_TTL_SECONDS = 60.0
 _PREVIEW_LOCK = threading.Lock()
+# 兼容旧单元测试/无工作区调用的内存登记；真实 preview/apply 使用工作区共享 SQLite。
 _PREVIEW_GRANTS: dict[str, tuple[float, str]] = {}
 _CONSUMED_PREVIEWS: set[str] = set()
+# digest -> {"until": float, "owner": str, "operation_id": str}
+_PREVIEW_CLAIMS: dict[str, dict[str, Any]] = {}
+_PREVIEW_META: dict[str, dict[str, str]] = {}
+_PREVIEW_APPLY_THREAD_LOCK = threading.Lock()
 
 
 def _preview_scope(workspace: Any, workspace_root: str | None = None) -> str:
@@ -39,18 +51,199 @@ def _preview_scope(workspace: Any, workspace_root: str | None = None) -> str:
     return str(getattr(workspace, "root", "") or "")
 
 
-def _register_preview_grant(scope: str, digest: str | None) -> float | None:
+def _preview_store_path(workspace: Any) -> Path | None:
+    root = getattr(workspace, "root", None) if workspace is not None else None
+    if root is None:
+        return None
+    return Path(root) / "run" / "agent-preview-grants.sqlite"
+
+
+def _preview_db(workspace: Any) -> sqlite3.Connection:
+    path = _preview_store_path(workspace)
+    assert path is not None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=8.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 8000")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS preview_grants (
+            digest          TEXT PRIMARY KEY,
+            workspace       TEXT NOT NULL,
+            action          TEXT NOT NULL DEFAULT '',
+            target          TEXT NOT NULL DEFAULT '',
+            request_digest  TEXT NOT NULL DEFAULT '',
+            expires_at      REAL NOT NULL,
+            status          TEXT NOT NULL DEFAULT 'issued'
+                            CHECK (status IN ('issued','claimed','consumed','expired')),
+            claim_owner     TEXT,
+            claimed_at      REAL,
+            consumed_at     REAL,
+            created_at      REAL NOT NULL,
+            operation_id    TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    # 兼容旧库：补充绑定 operation_id 列。
+    cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(preview_grants)").fetchall()}
+    if "operation_id" not in cols:
+        conn.execute(
+            "ALTER TABLE preview_grants ADD COLUMN operation_id TEXT NOT NULL DEFAULT ''"
+        )
+    return conn
+
+
+def _request_digest_for_preview(
+    *,
+    action: str,
+    instance_id: str | None,
+    private: list[str] | None,
+    mode: str | None,
+    listen_host: str | None,
+    listen_port: int | None,
+    address_family: str | None,
+    enabled: bool | None,
+    lan_networks: list[str] | None,
+    http_share_scopes: list[str] | None,
+    alias: str | None,
+    expected_revision: int | None,
+    session_source: str | None,
+    session_kind: str | None,
+    entry_host: str | None,
+) -> str:
+    """绑定预览与确认的动作、目标及请求参数摘要（同源参数归一化）。"""
+    from local_webpage_access.visibility_policy import digest_payload
+
+    payload = {
+        "action": str(action),
+        "instance_id": instance_id,
+        "private": list(private) if private is not None else None,
+        "mode": mode,
+        "listen_host": listen_host,
+        "listen_port": listen_port,
+        "address_family": address_family,
+        "enabled": enabled,
+        "lan_networks": list(lan_networks) if lan_networks is not None else None,
+        "http_share_scopes": (
+            list(http_share_scopes) if http_share_scopes is not None else None
+        ),
+        "alias": alias,
+        "expected_revision": expected_revision,
+        "session_source": session_source,
+        "session_kind": session_kind,
+        "entry_host": entry_host,
+    }
+    return digest_payload(payload)
+
+
+def _preview_target_for(action: str, instance_id: str | None) -> str:
+    target_actions = {"set-private", "set", "private", "publish", "switch", "revoke"}
+    return str(instance_id) if action in target_actions and instance_id else ""
+
+
+def _register_preview_grant(
+    scope: str,
+    digest: str | None,
+    *,
+    workspace: Any = None,
+    action: str | None = None,
+    target: str | None = None,
+    request_digest: str | None = None,
+) -> float | None:
     if not digest:
         return None
-    expires = time.time() + _PREVIEW_TTL_SECONDS
+    now = time.time()
+    expires = now + _PREVIEW_TTL_SECONDS
+    if workspace is not None and _preview_store_path(workspace) is not None:
+        request_text = str(request_digest or "").strip()
+        if not request_text:
+            raise AgentVisibilityConfirmationError(
+                "预览确认摘要缺少请求参数摘要，拒绝签发",
+                code="stale_preview",
+            )
+        # 共享存储（跨进程）：预览只登记一次，apply 原子领取后才消费。
+        conn = _preview_db(workspace)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "DELETE FROM preview_grants WHERE expires_at < ? AND status IN ('issued','expired')",
+                (now - 86400,),
+            )
+            existing = conn.execute(
+                "SELECT status, expires_at FROM preview_grants WHERE digest = ?",
+                (digest,),
+            ).fetchone()
+            if existing is not None and str(existing["status"]) in ("claimed", "consumed"):
+                # 禁止覆盖 claimed/consumed（防止 INSERT OR REPLACE 复活已消费摘要）。
+                conn.execute("COMMIT")
+                return float(existing["expires_at"])
+            if existing is not None:
+                conn.execute(
+                    "UPDATE preview_grants SET workspace = ?, action = ?, target = ?, "
+                    "request_digest = ?, expires_at = ?, status = 'issued', claim_owner = NULL, "
+                    "claimed_at = NULL, consumed_at = NULL, operation_id = '', created_at = ? "
+                    "WHERE digest = ? AND status IN ('issued','expired')",
+                    (
+                        scope,
+                        str(action or ""),
+                        str(target or ""),
+                        request_text,
+                        expires,
+                        now,
+                        digest,
+                    ),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO preview_grants("
+                    "digest, workspace, action, target, request_digest, expires_at, status, "
+                    "claim_owner, claimed_at, consumed_at, created_at, operation_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 'issued', NULL, NULL, NULL, ?, '')",
+                    (
+                        digest,
+                        scope,
+                        str(action or ""),
+                        str(target or ""),
+                        request_text,
+                        expires,
+                        now,
+                    ),
+                )
+            conn.execute("COMMIT")
+        except sqlite3.Error:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+        return expires
     with _PREVIEW_LOCK:
-        _CONSUMED_PREVIEWS.discard(digest)
+        if digest in _CONSUMED_PREVIEWS:
+            # 已消费摘要不得复活。
+            return None
+        if digest in _PREVIEW_CLAIMS:
+            existing_grant = _PREVIEW_GRANTS.get(digest)
+            return existing_grant[0] if existing_grant is not None else None
+        existing_grant = _PREVIEW_GRANTS.get(digest)
+        if existing_grant is not None and existing_grant[1] != scope:
+            return existing_grant[0]
         _PREVIEW_GRANTS[digest] = (expires, scope)
+        meta = {
+            key: value
+            for key, value in (
+                ("action", str(action or "")),
+                ("target", str(target or "")),
+                ("request_digest", str(request_digest or "")),
+            )
+            if value
+        }
+        if meta:
+            _PREVIEW_META[digest] = meta
         if len(_PREVIEW_GRANTS) > 2048:
-            now = time.time()
             for key, (exp, _scope) in list(_PREVIEW_GRANTS.items()):
                 if exp <= now:
                     _PREVIEW_GRANTS.pop(key, None)
+                    _PREVIEW_META.pop(key, None)
     return expires
 
 
@@ -86,9 +279,369 @@ def _consume_preview_grant(digest: str) -> None:
         return
     with _PREVIEW_LOCK:
         _PREVIEW_GRANTS.pop(digest, None)
+        _PREVIEW_CLAIMS.pop(digest, None)
+        _PREVIEW_META.pop(digest, None)
         _CONSUMED_PREVIEWS.add(digest)
         if len(_CONSUMED_PREVIEWS) > 4096:
             _CONSUMED_PREVIEWS.clear()
+
+
+def _claim_preview_grant(
+    scope: str,
+    digest: str | None,
+    *,
+    workspace: Any = None,
+    action: str = "",
+    target: str = "",
+    request_digest: str = "",
+    operation_id: str = "",
+) -> dict[str, Any]:
+    """原子领取一次性预览摘要（内存兼容路径或工作区共享 SQLite）。"""
+    if not digest:
+        raise AgentVisibilityConfirmationError(
+            "缺少预览确认摘要（preview_digest）；请先调用可见范围预览",
+            code="missing_confirmation",
+        )
+    claim_request_digest = str(request_digest or "").strip()
+    if not claim_request_digest:
+        raise AgentVisibilityConfirmationError(
+            "预览确认缺少请求参数摘要，拒绝领取",
+            code="stale_preview",
+        )
+    now = time.time()
+    # 旧单元测试直接注入/覆盖 _PREVIEW_GRANTS 时优先遵循其内存状态。
+    with _PREVIEW_LOCK:
+        memory_grant = _PREVIEW_GRANTS.get(digest)
+        memory_consumed = digest in _CONSUMED_PREVIEWS
+        if memory_consumed:
+            raise AgentVisibilityConfirmationError(
+                "该预览确认摘要已使用，不能重放；请重新预览后再确认",
+                code="stale_preview",
+            )
+        if memory_grant is not None:
+            if memory_grant[1] != scope:
+                raise AgentVisibilityConfirmationError(
+                    "预览确认摘要不是由本工作区 Agent 预览签发，或已失效；请先调用预览",
+                    code="stale_preview",
+                )
+            if memory_grant[0] <= now:
+                raise AgentVisibilityConfirmationError(
+                    "预览确认摘要已过期；请重新预览后再确认",
+                    code="stale_preview",
+                )
+            meta = _PREVIEW_META.get(digest)
+            if meta:
+                meta_request = str(meta.get("request_digest") or "").strip()
+                if (
+                    str(meta.get("action") or "") != str(action or "")
+                    or str(meta.get("target") or "") != str(target or "")
+                    or not meta_request
+                    or meta_request != claim_request_digest
+                ):
+                    raise AgentVisibilityConfirmationError(
+                        "预览确认摘要与当前动作、目标或请求参数不匹配；请重新预览",
+                        code="stale_preview",
+                    )
+            existing_claim = _PREVIEW_CLAIMS.get(digest)
+            if existing_claim is not None:
+                raise AgentVisibilityConfirmationError(
+                    "该预览确认摘要正由另一请求领取处理，不能并发重放；请稍后查询结果或重新预览",
+                    code="stale_preview",
+                )
+            owner = f"memory-{uuid.uuid4().hex}"
+            _PREVIEW_CLAIMS[digest] = {
+                "until": now + _PREVIEW_CLAIM_TTL_SECONDS,
+                "owner": owner,
+                "operation_id": str(operation_id or ""),
+            }
+            return {
+                "kind": "memory",
+                "digest": digest,
+                "owner": owner,
+                "operation_id": str(operation_id or ""),
+            }
+    if workspace is None or _preview_store_path(workspace) is None:
+        raise AgentVisibilityConfirmationError(
+            "预览确认摘要不是由本工作区 Agent 预览签发，或已失效；请先调用预览",
+            code="stale_preview",
+        )
+    conn = _preview_db(workspace)
+    owner = f"claim-{uuid.uuid4().hex}"
+    op_binding = str(operation_id or "").strip()
+    conflict_reason: str | None = None
+    claimed = False
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM preview_grants WHERE digest = ?", (digest,)
+        ).fetchone()
+        if row is None:
+            conflict_reason = "预览确认摘要不是由本工作区 Agent 预览签发，或已失效；请先调用预览"
+        else:
+            data = dict(row)
+            stored_request_digest = str(data.get("request_digest") or "").strip()
+            if (
+                str(data.get("workspace") or "") != scope
+                or str(data.get("action") or "") != str(action or "")
+                or str(data.get("target") or "") != str(target or "")
+                or not stored_request_digest
+                or stored_request_digest != claim_request_digest
+            ):
+                conflict_reason = "预览确认摘要与当前动作、目标或请求参数不匹配；请重新预览"
+            elif str(data.get("status")) == "consumed":
+                conflict_reason = "该预览确认摘要已使用，不能重放；请重新预览后再确认"
+            elif float(data.get("expires_at") or 0.0) <= now:
+                cur = conn.execute(
+                    "UPDATE preview_grants SET status = 'expired', claim_owner = NULL, "
+                    "claimed_at = NULL, operation_id = '' WHERE digest = ? "
+                    "AND status IN ('issued','claimed')",
+                    (digest,),
+                )
+                if cur.rowcount != 1:
+                    conflict_reason = "预览确认摘要状态已变化；请重新预览后再确认"
+                else:
+                    conflict_reason = "预览确认摘要已过期；请重新预览后再确认"
+            elif str(data.get("status")) == "claimed":
+                claimed_at = float(data.get("claimed_at") or 0.0)
+                if claimed_at + _PREVIEW_CLAIM_TTL_SECONDS > now:
+                    conflict_reason = (
+                        "该预览确认摘要正由另一请求领取处理，不能并发重放；"
+                        "请稍后查询结果或重新预览"
+                    )
+                else:
+                    # 租约过期且调用方未完成消费：标记 expired 而不覆盖 claim_owner，
+                    # 防止旧进程恢复后与新领取并发双写；需重新预览取得新授权。
+                    cur = conn.execute(
+                        "UPDATE preview_grants SET status = 'expired', claim_owner = NULL, "
+                        "claimed_at = NULL, operation_id = '' WHERE digest = ? "
+                        "AND status = 'claimed' AND claim_owner = ? AND claimed_at = ?",
+                        (digest, str(data.get("claim_owner") or ""), data.get("claimed_at")),
+                    )
+                    if cur.rowcount != 1:
+                        conflict_reason = "预览确认摘要状态已变化；请重新预览后再确认"
+                    else:
+                        conflict_reason = (
+                            "该预览确认摘要的领取租约已过期，不能覆盖在途领取；"
+                            "请重新预览后再确认"
+                        )
+            elif str(data.get("status")) != "issued":
+                conflict_reason = "预览确认摘要已失效；请重新预览"
+            else:
+                cur = conn.execute(
+                    "UPDATE preview_grants SET status = 'claimed', claim_owner = ?, "
+                    "claimed_at = ?, operation_id = ? WHERE digest = ? AND status = 'issued'",
+                    (owner, now, op_binding, digest),
+                )
+                if cur.rowcount != 1:
+                    conflict_reason = "预览确认摘要正由另一请求领取处理，不能并发重放；请重新预览"
+                else:
+                    claimed = True
+        if conflict_reason is None:
+            conn.execute("COMMIT")
+        else:
+            conn.execute("ROLLBACK")
+    except sqlite3.Error:
+        with contextlib.suppress(sqlite3.Error):
+            conn.execute("ROLLBACK")
+        raise AgentVisibilityConfirmationError(
+            "预览确认共享存储暂不可用，请稍后重试或重新预览",
+            code="stale_preview",
+        ) from None
+    finally:
+        conn.close()
+    if conflict_reason is not None or not claimed:
+        raise AgentVisibilityConfirmationError(
+            conflict_reason or "预览确认摘要领取失败；请重新预览",
+            code="stale_preview",
+        )
+    return {
+        "kind": "db",
+        "digest": digest,
+        "owner": owner,
+        "operation_id": op_binding,
+        "workspace": workspace,
+    }
+
+
+def _renew_preview_claim(claim: dict[str, Any]) -> bool:
+    """续租当前预览领取；返回是否仍由本领取者持有。"""
+    digest = str(claim.get("digest") or "")
+    owner = str(claim.get("owner") or "")
+    operation_id = str(claim.get("operation_id") or "")
+    if not digest or not owner:
+        return False
+    now = time.time()
+    if claim.get("kind") == "memory":
+        with _PREVIEW_LOCK:
+            existing = _PREVIEW_CLAIMS.get(digest)
+            if not isinstance(existing, dict):
+                return False
+            if existing.get("owner") != owner or existing.get("operation_id") != operation_id:
+                return False
+            existing["until"] = now + _PREVIEW_CLAIM_TTL_SECONDS
+            return True
+    workspace = claim.get("workspace")
+    try:
+        conn = _preview_db(workspace)
+    except sqlite3.Error:
+        return False
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.execute(
+            "UPDATE preview_grants SET claimed_at = ? WHERE digest = ? AND status = 'claimed' "
+            "AND claim_owner = ? AND operation_id = ?",
+            (now, digest, owner, operation_id),
+        )
+        conn.execute("COMMIT")
+        return cur.rowcount == 1
+    except sqlite3.Error:
+        with contextlib.suppress(sqlite3.Error):
+            conn.execute("ROLLBACK")
+        return False
+    finally:
+        conn.close()
+
+
+class _PreviewLeaseHeartbeat:
+    """写入期间续租预览领取，避免长耗时写入期间租约过期。"""
+
+    def __init__(self, claim: dict[str, Any]) -> None:
+        self._claim = claim
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def __enter__(self) -> "_PreviewLeaseHeartbeat":
+        interval = max(0.05, _PREVIEW_CLAIM_TTL_SECONDS / 3.0)
+
+        def _loop() -> None:
+            while not self._stop.wait(interval):
+                if not _renew_preview_claim(self._claim):
+                    return
+
+        self._thread = threading.Thread(
+            target=_loop, name="lwa-preview-claim-heartbeat", daemon=True
+        )
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+
+
+def _consume_claimed_preview(claim: dict[str, Any]) -> None:
+    operation_id = str(claim.get("operation_id") or "")
+    if claim.get("kind") == "memory":
+        with _PREVIEW_LOCK:
+            existing = _PREVIEW_CLAIMS.get(str(claim.get("digest") or ""))
+            if isinstance(existing, dict):
+                if (
+                    existing.get("owner") != claim.get("owner")
+                    or existing.get("operation_id") != operation_id
+                ):
+                    raise AgentVisibilityConfirmationError(
+                        "预览确认摘要领取已失效，无法完成一次性消费",
+                        code="stale_preview",
+                    )
+        _consume_preview_grant(str(claim.get("digest") or ""))
+        return
+    workspace = claim.get("workspace")
+    conn = _preview_db(workspace)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.execute(
+            "UPDATE preview_grants SET status = 'consumed', consumed_at = ?, claim_owner = NULL "
+            "WHERE digest = ? AND status = 'claimed' AND claim_owner = ? AND operation_id = ?",
+            (time.time(), claim["digest"], claim["owner"], operation_id),
+        )
+        if cur.rowcount != 1:
+            conn.execute("ROLLBACK")
+            raise AgentVisibilityConfirmationError(
+                "预览确认摘要领取已失效，无法完成一次性消费",
+                code="stale_preview",
+            )
+        conn.execute("COMMIT")
+    except sqlite3.Error:
+        with contextlib.suppress(sqlite3.Error):
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
+def _release_preview_claim(claim: dict[str, Any]) -> None:
+    """释放尚未写入的领取（仅保留给内部/测试直接调用；写入异常不得退回 issued）。"""
+    operation_id = str(claim.get("operation_id") or "")
+    if claim.get("kind") == "memory":
+        with _PREVIEW_LOCK:
+            existing = _PREVIEW_CLAIMS.get(str(claim.get("digest") or ""))
+            if (
+                isinstance(existing, dict)
+                and existing.get("owner") == claim.get("owner")
+                and existing.get("operation_id") == operation_id
+            ):
+                _PREVIEW_CLAIMS.pop(str(claim.get("digest") or ""), None)
+        return
+    workspace = claim.get("workspace")
+    try:
+        conn = _preview_db(workspace)
+    except sqlite3.Error:
+        return
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "UPDATE preview_grants SET status = 'issued', claim_owner = NULL, claimed_at = NULL, "
+            "operation_id = '' WHERE digest = ? AND status = 'claimed' AND claim_owner = ? "
+            "AND operation_id = ?",
+            (claim["digest"], claim["owner"], operation_id),
+        )
+        conn.execute("COMMIT")
+    except sqlite3.Error:
+        with contextlib.suppress(sqlite3.Error):
+            conn.execute("ROLLBACK")
+    finally:
+        conn.close()
+
+
+@contextlib.contextmanager
+def _preview_apply_lock(workspace: Any, ws_root: str | None) -> Any:
+    """跨线程/跨进程互斥整个预览领取+写入窗口，防止领取租约竞争并发双写。"""
+    if not _PREVIEW_APPLY_THREAD_LOCK.acquire(blocking=False):
+        raise AgentVisibilityConfirmationError(
+            "另一请求正在应用预览确认，不能并发重放；请稍后查询结果或重新预览",
+            code="stale_preview",
+        )
+    fd: int | None = None
+    file_acquired = False
+    try:
+        root = ws_root or (str(getattr(workspace, "root", "") or "") if workspace is not None else "")
+        if root:
+            from local_webpage_access import file_lock
+
+            lock_path = Path(root) / "run" / "agent-preview-apply.lock"
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            file_lock.ensure_lockable(fd)
+            try:
+                file_lock.try_acquire_exclusive(fd)
+            except BlockingIOError:
+                raise AgentVisibilityConfirmationError(
+                    "另一请求正在应用预览确认，不能并发重放；请稍后查询结果或重新预览",
+                    code="stale_preview",
+                ) from None
+            file_acquired = True
+        yield
+    finally:
+        if fd is not None:
+            if file_acquired:
+                from local_webpage_access import file_lock
+
+                file_lock.release_exclusive(fd)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        _PREVIEW_APPLY_THREAD_LOCK.release()
+
 
 
 class AgentVisibilityConfirmationError(VisibilityPolicyError):
@@ -475,7 +1028,31 @@ def agent_visibility_preview(
     else:
         raise ValueError(f"未知可见范围预览动作：{action}")
     digest = preview.get("confirmation_digest") or preview.get("confirmationDigest")
-    expires = _register_preview_grant(_preview_scope(workspace, ws_root), digest)
+    request_digest = _request_digest_for_preview(
+        action=action,
+        instance_id=instance_id,
+        private=private,
+        mode=mode,
+        listen_host=listen_host,
+        listen_port=listen_port,
+        address_family=address_family,
+        enabled=enabled,
+        lan_networks=lan_networks,
+        http_share_scopes=http_share_scopes,
+        alias=alias,
+        expected_revision=expected_revision,
+        session_source=session_source,
+        session_kind=session_kind,
+        entry_host=entry_host,
+    )
+    expires = _register_preview_grant(
+        _preview_scope(workspace, ws_root),
+        digest,
+        workspace=workspace,
+        action=action,
+        target=_preview_target_for(action, selected_instance),
+        request_digest=request_digest,
+    )
     return {
         "ok": True,
         "action": action,
@@ -526,7 +1103,97 @@ def agent_visibility_apply(
         )
     ws_root = _workspace_root(workspace, workspace_root)
     scope = _preview_scope(workspace, ws_root)
-    _assert_preview_grant(scope, preview_digest)
+    claim_request_digest = _request_digest_for_preview(
+        action=action,
+        instance_id=instance_id,
+        private=private,
+        mode=mode,
+        listen_host=listen_host,
+        listen_port=listen_port,
+        address_family=address_family,
+        enabled=enabled,
+        lan_networks=lan_networks,
+        http_share_scopes=http_share_scopes,
+        alias=alias,
+        expected_revision=expected_revision,
+        session_source=session_source,
+        session_kind=session_kind,
+        entry_host=entry_host,
+    )
+    effective_operation_id = str(operation_id or "").strip() or (
+        f"agent-vis-{uuid.uuid4().hex[:12]}"
+    )
+    with _preview_apply_lock(workspace, ws_root):
+        claim = _claim_preview_grant(
+            scope,
+            preview_digest,
+            workspace=workspace,
+            action=action,
+            target=_preview_target_for(action, instance_id),
+            request_digest=claim_request_digest,
+            operation_id=effective_operation_id,
+        )
+        with _PreviewLeaseHeartbeat(claim):
+            try:
+                return _agent_visibility_apply_claimed(
+                    workspace,
+                    config,
+                    registry,
+                    action=action,
+                    instance_id=instance_id,
+                    private=private,
+                    mode=mode,
+                    listen_host=listen_host,
+                    listen_port=listen_port,
+                    address_family=address_family,
+                    enabled=enabled,
+                    lan_networks=lan_networks,
+                    http_share_scopes=http_share_scopes,
+                    alias=alias,
+                    expected_revision=expected_revision,
+                    session_source=session_source,
+                    session_kind=session_kind,
+                    entry_host=entry_host,
+                    preview_digest=preview_digest,
+                    operation_id=effective_operation_id,
+                    gateway=gateway,
+                    ws_root=ws_root,
+                    claim=claim,
+                )
+            except BaseException:
+                # B11：进入写入阶段后的异常不得退回 issued（可能已有副作用），
+                # 统一消费该摘要防止重放二次写入；消费失败保留 claimed 不放开。
+                with contextlib.suppress(Exception):
+                    _consume_claimed_preview(claim)
+                raise
+
+
+def _agent_visibility_apply_claimed(
+    workspace: Any,
+    config: Any,
+    registry: Any,
+    *,
+    action: str,
+    instance_id: str | None,
+    private: list[str] | None,
+    mode: str | None,
+    listen_host: str | None,
+    listen_port: int | None,
+    address_family: str | None,
+    enabled: bool | None,
+    lan_networks: list[str] | None,
+    http_share_scopes: list[str] | None,
+    alias: str | None,
+    expected_revision: int | None,
+    session_source: str | None,
+    session_kind: str | None,
+    entry_host: str | None,
+    preview_digest: str | None,
+    operation_id: str | None,
+    gateway: Any,
+    ws_root: str | None,
+    claim: dict[str, Any],
+) -> dict[str, Any]:
     from local_webpage_access.visibility_manager import (
         apply_application_default_change,
         apply_management_change,
@@ -669,8 +1336,9 @@ def agent_visibility_apply(
         )
     else:
         raise ValueError(f"未知可见范围写入动作：{action}")
-    _consume_preview_grant(str(preview_digest))
+    _consume_claimed_preview(claim)
     return redact_visibility_payload(result, workspace_root=ws_root)
+
 
 
 __all__ = [

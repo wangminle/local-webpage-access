@@ -400,6 +400,8 @@ def _entry(entry_id: str, **overrides) -> dict:
         aliases=("alpha",),
     )
     base.update(overrides)
+    if base.get("scope") == "private" and "allowed_sources" not in overrides:
+        base["allowed_sources"] = ("192.168.1.0/24",)
     return base
 
 
@@ -609,6 +611,7 @@ def test_g1_real_isolated_caddy_compares_plan_runtime_and_positive_negative_acce
                     "app-a:alpha",
                     listen_port=gateway_port,
                     upstream_port=upstream_port,
+                    allowed_sources=("127.0.0.0/8",),
                 ),
             ],
         )
@@ -1815,12 +1818,13 @@ def test_preview_blocks_unmatched_lan_cidr_and_unverified_tailscale_on_real_gate
     try:
         _seed(reg, ws, "demo", private=[])
         cfg = _cfg()
+        cfg.save(ws.config_path)
         gw = StaticVisibilityGateway(ws, cfg)
 
         # 模拟宿主机只有 10.22.16.11/23 物理网卡
         monkeypatch.setattr(
             "local_webpage_access.lan_network.lan_candidates",
-            lambda: [_candidate("10.22.16.11", "enp1s0f1", "10.22.16.0/23")],
+            lambda: [{**_candidate("10.22.16.11", "enp1s0f1", "10.22.16.0/23"), "prefixlen": 23}],
         )
         # 1) 仅传与本机网卡无重叠的远端路由子网 -> preview 前置阻断，不再等到 apply 回滚报通用错
         prev_bad = visibility_service.preview_instance_policy(
@@ -1847,7 +1851,7 @@ def test_preview_blocks_unmatched_lan_cidr_and_unverified_tailscale_on_real_gate
         assert exc_info.value.code == "blocked"
         assert "无重叠" in str(exc_info.value)
 
-        # 2) 包含本机 /32 + 远端路由子网 -> 物理网卡重叠匹配，preview 不阻断
+        # 2) 本机 /32 有证据但远端路由子网未覆盖 -> 按 M14 部分证据阻断，不放行残缺入口
         prev_ok = visibility_service.preview_instance_policy(
             reg,
             "demo",
@@ -1859,7 +1863,8 @@ def test_preview_blocks_unmatched_lan_cidr_and_unverified_tailscale_on_real_gate
             config=cfg,
             gateway=gw,
         )
-        assert prev_ok["blocked"] is False
+        assert prev_ok["blocked"] is True
+        assert any("未覆盖" in r for r in prev_ok["blocked_reasons"])
 
         # 3) 未验证平台 Tailscale -> preview 前置阻断并带出平台原因
         monkeypatch.setattr(

@@ -396,6 +396,7 @@ def start_instance(
     from_reconcile: bool = False,
     expected_revision: int | None = None,
     ignore_alias_guard: bool = False,
+    expected_desired_state: str | None = None,
 ) -> InstanceManifest:
     """启动实例（WBS-17.01）。
 
@@ -439,6 +440,26 @@ def start_instance(
     with instance_lock(workspace, instance_id):
         _ensure_revision_locked(registry, instance_id, expected_revision)
         manifest = _load(workspace, instance_id)
+        if str(manifest.id) != str(instance_id):
+            raise LifecycleError(
+                f"实例身份不一致（请求 {instance_id}，manifest.id={manifest.id}），已拒绝启动",
+                code="instance_identity_mismatch",
+                instance_id=instance_id,
+            )
+        if expected_desired_state is not None:
+            expected_desired = str(expected_desired_state).strip().lower()
+            actual_desired = str(
+                getattr(manifest.desiredState, "value", manifest.desiredState)
+            ).strip().lower()
+            if actual_desired != expected_desired:
+                raise LifecycleError(
+                    f"实例 {instance_id} 运行状态已变化（期望 desiredState={expected_desired}，"
+                    f"当前 {actual_desired}），操作被拒绝；请刷新后重试",
+                    code="state_conflict",
+                    instance_id=instance_id,
+                    expected=expected_desired,
+                    actual=actual_desired,
+                )
         _refuse_pending_start(manifest)
         pending_host_build = _has_pending_host_build(manifest)
         if pending_host_build and from_reconcile:
@@ -2293,6 +2314,7 @@ def restart_instance(
     instance_id: str,
     *,
     expected_revision: int | None = None,
+    expected_desired_state: str | None = None,
     ignore_alias_guard: bool = False,
 ) -> InstanceManifest:
     """重启实例（WBS-17.03）。
@@ -2315,7 +2337,22 @@ def restart_instance(
 
     with instance_lock(workspace, instance_id):
         _ensure_revision_locked(registry, instance_id, expected_revision)
-        prior_operation = _load(workspace, instance_id).lastOperation
+        locked_manifest = _load(workspace, instance_id)
+        if expected_desired_state is not None:
+            expected_desired = str(expected_desired_state).strip().lower()
+            actual_desired = str(
+                getattr(locked_manifest.desiredState, "value", locked_manifest.desiredState)
+            ).strip().lower()
+            if actual_desired != expected_desired:
+                raise LifecycleError(
+                    f"实例 {instance_id} 运行状态已变化（期望 desiredState={expected_desired}，"
+                    f"当前 {actual_desired}），操作被拒绝；请刷新后重试",
+                    code="state_conflict",
+                    instance_id=instance_id,
+                    expected=expected_desired,
+                    actual=actual_desired,
+                )
+        prior_operation = locked_manifest.lastOperation
         operation = {
             "kind": "restart", "status": "running", "startedAt": now_iso(), "source": "restart"
         }
@@ -2335,17 +2372,34 @@ def restart_instance(
                 if previous != prior_operation and previous.get("status") in ("failed", "cancelled"):
                     failed = {**previous, "requestedAction": "restart"}
                 current.lastOperation = failed
+                if failed.get("error"):
+                    current.lastError = str(failed.get("error"))[:500]
                 current.save(workspace.app_manifest_path(instance_id))
             registry.update_last_operation(instance_id, failed)
+            # M22：操作失败原因持久化到操作错误列与 manifest.lastError
+            # （观测错误另存，观测不得抹掉它）。
+            with contextlib.suppress(Exception):
+                registry.update_last_error(
+                    instance_id, str(failed.get("error") or "")[:500]
+                )
             raise
         result.lastOperation = _restart_final_operation(result, operation)
+        if result.lastOperation.get("status") == "failed":
+            error_text = str(result.lastOperation.get("error") or "")[:500]
+            result.lastError = error_text or result.lastError
+        else:
+            # M22：重启真正成功时同时清除 manifest.lastError 与操作错误列；
+            # 观测错误/观测说明保留（由观测成功路径单独清理）。
+            result.lastError = None
         result.save(workspace.app_manifest_path(instance_id))
         registry.update_last_operation(instance_id, result.lastOperation)
-        if result.lastOperation.get("status") == "failed":
-            with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception):
+            if result.lastOperation.get("status") == "failed":
                 registry.update_last_error(
                     instance_id, str(result.lastOperation.get("error") or "")[:500]
                 )
+            else:
+                registry.update_last_error(instance_id, None)
         return result
 
 
@@ -2642,12 +2696,18 @@ def rebuild_instance(
 
         verify_workspace_host(registry, workspace=workspace, config=config)
 
-    # BUG-706 前的旧局部名 expected_revision 改为 observed：让位给
-    # 「调用方锁定的期望 revision」参数语义（收尾 CAS 基准同 BUG-704 importer）
-    observed_revision = registry.get_revision(instance_id)
     with instance_lock(workspace, instance_id):
+        # M18：版本基准必须在实例锁内读取；等待锁期间的并发更新不得被旧请求
+        # 用锁外快照覆盖。无预期版本时基于锁内最新状态执行，成功只递增一次。
         _ensure_revision_locked(registry, instance_id, expected_revision)
+        locked_revision = registry.get_revision(instance_id)
         manifest = _load(workspace, instance_id)
+        if str(manifest.id) != str(instance_id):
+            raise LifecycleError(
+                f"实例身份不一致（请求 {instance_id}，manifest.id={manifest.id}），已拒绝重建",
+                code="instance_identity_mismatch",
+                instance_id=instance_id,
+            )
         if expected_desired_state is not None:
             expected_desired = str(expected_desired_state).strip().lower()
             actual_desired = str(
@@ -2663,6 +2723,20 @@ def rebuild_instance(
                     actual=actual_desired,
                 )
         _refuse_pending_start(manifest)
+        # M18：CAS 必须先于任何破坏性副作用（manifest 落盘/构建/停机/切换）完成，
+        # 冲突时不得先把新配置或构建产物写入现场；pending 等前置拒绝也不得
+        # 提前递增 revision。
+        if locked_revision is not None:
+            try:
+                registry.cas_increment_revision(instance_id, locked_revision)
+            except RegistryError as exc:
+                if exc.code == "revision_conflict":
+                    raise LifecycleError(
+                        f"实例 {instance_id} 已被其他通道更新（revision 冲突）",
+                        code="revision_conflict",
+                        instance_id=instance_id,
+                    ) from exc
+                raise
         clear_circuit(manifest)
         with contextlib.suppress(Exception):
             manifest.save(workspace.app_manifest_path(instance_id))
@@ -2753,17 +2827,6 @@ def rebuild_instance(
         clear_circuit(manifest)
         with contextlib.suppress(Exception):
             manifest.save(workspace.app_manifest_path(instance_id))
-        if observed_revision is not None:
-            try:
-                registry.cas_increment_revision(instance_id, observed_revision)
-            except RegistryError as exc:
-                if exc.code == "revision_conflict":
-                    raise LifecycleError(
-                        f"实例 {instance_id} 已被其他通道更新（revision 冲突）",
-                        code="revision_conflict",
-                        instance_id=instance_id,
-                    ) from exc
-                raise
 
     from local_webpage_access.path_alias import maybe_restore_desired_alias_after_start
 
@@ -3644,6 +3707,42 @@ def observe_status(
         return _observe_status_locked(workspace, config, registry, instance_id)
 
 
+_OBSERVATION_TRANSITION_STATUSES = frozenset(
+    {"pending", "queued", "building", "cancelling", "verifying"}
+)
+
+
+def _observation_guard_snapshot(registry: Registry, instance_id: str) -> dict[str, Any] | None:
+    """M22：记录观测开始前的操作代次与 revision，写回前复核防过期覆盖。"""
+    row = registry.get_instance(instance_id)
+    if not row:
+        return None
+    return {
+        "last_operation_json": row.get("last_operation_json"),
+        "revision": row.get("revision"),
+    }
+
+
+def _observation_guard_current(
+    registry: Registry,
+    instance_id: str,
+    guard: dict[str, Any] | None,
+) -> bool:
+    """仅当操作代次/revision 未变且当前不处于过渡态时允许观测写回。"""
+    if guard is None:
+        return True
+    latest = registry.get_instance(instance_id)
+    if not latest:
+        return False
+    if latest.get("last_operation_json") != guard.get("last_operation_json"):
+        return False
+    if latest.get("revision") != guard.get("revision"):
+        return False
+    if str(latest.get("status") or "") in _OBSERVATION_TRANSITION_STATUSES:
+        return False
+    return True
+
+
 def _observe_status_locked(
     workspace: Workspace,
     config: Config,
@@ -3660,9 +3759,12 @@ def _observe_status_locked(
     # 容器路径 _observe_container_status 内部会先写 registry，观测后再取恒等于 observed。
     before_row = registry.get_instance(instance_id)
     current = before_row["status"] if before_row else None
+    guard = _observation_guard_snapshot(registry, instance_id)
 
     if runtime_value == "docker-compose":
-        observed = _observe_container_status(workspace, registry, instance_id)
+        observed = _observe_container_status(
+            workspace, registry, instance_id, observation_guard=guard
+        )
     elif runtime_value == "shared-static":
         observed = _observe_static_status(workspace, config, registry, instance_id)
     else:
@@ -3670,7 +3772,7 @@ def _observe_status_locked(
             manifest.status.value if isinstance(manifest.status, Status) else manifest.status
         )
 
-    if observed.value != current:
+    if observed.value != current and _observation_guard_current(registry, instance_id, guard):
         registry.update_status(instance_id, observed.value)
         # BUG-320：只更新 status 相关字段，避免全量 save 覆盖并发生命周期写入。
         path = workspace.app_manifest_path(instance_id)
@@ -3693,7 +3795,13 @@ def _observe_status_locked(
     return observed
 
 
-def _observe_container_status(workspace: Workspace, registry: Registry, instance_id: str) -> Status:
+def _observe_container_status(
+    workspace: Workspace,
+    registry: Registry,
+    instance_id: str,
+    *,
+    observation_guard: dict[str, Any] | None = None,
+) -> Status:
     """观测容器真实状态（WBS-17.07；IMP-033 正式观测模型）。
 
     * ``docker compose ps`` 成功且 running → ``RUNNING``；
@@ -3729,13 +3837,18 @@ def _observe_container_status(workspace: Workspace, registry: Registry, instance
             host_port = None
 
     def _record_ok(status: Status) -> Status:
+        if not _observation_guard_current(registry, instance_id, observation_guard):
+            return current
+        # M22：观测成功只清观测错误（observation_error/message），不得清空
+        # 最近一次操作/部署的 last_error；操作真正成功时才清操作错误。
         registry.update_status(
             instance_id,
             status.value,
-            last_error="",
             observed_state=status.value,
             observation_error=None,
+            observation_message=None,
             clear_observation_error=True,
+            clear_observation_message=True,
             last_trusted_state=status.value,
             last_observed_at=now_iso(),
             runtime_access="ready",
@@ -3749,6 +3862,12 @@ def _observe_container_status(workspace: Workspace, registry: Registry, instance
         keep: Status,
         via_http: bool = False,
     ) -> Status:
+        # M22：过期观测（操作代次/revision 已变或进入过渡态）直接丢弃。
+        if not _observation_guard_current(registry, instance_id, observation_guard):
+            latest_now = registry.get_instance(instance_id) or {}
+            with contextlib.suppress(ValueError):
+                return Status(latest_now.get("status") or keep.value)
+            return keep
         # BUG-369：写回前重读，避免入口快照覆盖并发更新的可信状态。
         latest = registry.get_instance(instance_id) or {}
         latest_trusted = latest.get("last_trusted_state") or latest.get("status") or trusted
@@ -3762,7 +3881,7 @@ def _observe_container_status(workspace: Workspace, registry: Registry, instance
         registry.update_status(
             instance_id,
             keep.value,  # 兼容字段：不把 unknown 写入旧 status
-            last_error=full_msg[:500],
+            observation_message=full_msg[:500],
             observed_state=observed_label,
             observation_error=error,
             last_trusted_state=latest_trusted,
@@ -3796,7 +3915,9 @@ def _observe_container_status(workspace: Workspace, registry: Registry, instance
             kind = "permission_denied"
             if host_port is not None:
                 ok, _code = http_ok(host_port)
-                if ok:
+                if ok and _observation_guard_current(
+                    registry, instance_id, observation_guard
+                ):
                     log.warning(
                         "实例 %s：Docker 权限不足，但 HTTP :%s 可达，按 running 处理",
                         instance_id,
@@ -3805,7 +3926,7 @@ def _observe_container_status(workspace: Workspace, registry: Registry, instance
                     registry.update_status(
                         instance_id,
                         Status.RUNNING.value,
-                        last_error=(
+                        observation_message=(
                             f"Docker 权限不足，无法用 compose ps 观测"
                             f"（观测已降级为 HTTP 探活）；{DOCKER_PERMISSION_HINT}"
                         )[:500],

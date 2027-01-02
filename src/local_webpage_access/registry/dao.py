@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
+import threading
 from collections.abc import Collection
 from contextlib import contextmanager
 from pathlib import Path
@@ -19,12 +21,15 @@ from local_webpage_access.models import InstanceManifest
 from local_webpage_access.registry.connection import (
     CURRENT_SCHEMA_VERSION,
     LEGACY_SCHEMA_VERSION,
+    VISIBILITY_SCHEMA_VERSION,
     init_db,
     locked_connection,
     release_connection_lock,
     transaction,
 )
 
+_SAVEPOINT_COUNTER = 0
+_SAVEPOINT_GUARD = threading.Lock()
 log = get_logger("registry.dao")
 
 
@@ -110,8 +115,9 @@ class Registry:
             return True
         if not isinstance(raw, dict) or raw.get("visibility") is None:
             return True
-        # W09-C11：配置已声明 visibility，但既有库仍停在旧 schema（1~8），
+        # W09-C11：配置已声明 visibility，但既有库仍停在旧模型 schema（1~8），
         # 属于未完成迁移/人工冲突态；open() 不得擅自升到 v9 或切换 WAL。
+        # 若库已是新模型（>= v9），则允许按最新 schema 正常迁移（如 v9→v10）。
         if not db_path.is_file():
             return False
         try:
@@ -141,7 +147,7 @@ class Registry:
         except (OSError, sqlite3.Error, TypeError, ValueError):
             # fail-closed：无法核实库版本时不得自动迁移/切换 WAL。
             return True
-        return 1 <= version < CURRENT_SCHEMA_VERSION
+        return 1 <= version < VISIBILITY_SCHEMA_VERSION
 
     def open(self, *, migrate_schema: bool | None = None) -> Registry:
         """打开并升级到最新 schema；旧模型工作区默认只打开不升级也不启 WAL。"""
@@ -213,13 +219,31 @@ class Registry:
 
     @contextmanager
     def txn(self) -> Iterator[sqlite3.Connection]:
+        """事务上下文；嵌套调用使用 SAVEPOINT，内层异常不会随外层提交。
+
+        最外层使用 ``BEGIN IMMEDIATE``（写事务串行化）。内层调用仅回滚到
+        自身保存点并释放，外层已写内容不受影响，内层写入也不会在异常被调用方
+        捕获后泄漏进外层提交（M23）。
+        """
+        global _SAVEPOINT_COUNTER
         try:
             conn = self.conn
             with locked_connection(conn):
                 if conn.in_transaction:
-                    # 允许同一连接上的嵌套事务共享外层事务（如删除实例与撤回
-                    # 记录必须原子提交）；只有最外层提交/回滚。
-                    yield conn
+                    with _SAVEPOINT_GUARD:
+                        _SAVEPOINT_COUNTER += 1
+                        savepoint = f"lwa_sp_{_SAVEPOINT_COUNTER}"
+                    conn.execute(f"SAVEPOINT {savepoint}")
+                    try:
+                        yield conn
+                    except BaseException:
+                        with contextlib.suppress(sqlite3.Error):
+                            conn.execute(f"ROLLBACK TO {savepoint}")
+                        with contextlib.suppress(sqlite3.Error):
+                            conn.execute(f"RELEASE {savepoint}")
+                        raise
+                    else:
+                        conn.execute(f"RELEASE {savepoint}")
                 else:
                     with transaction(conn) as tx:
                         yield tx
@@ -382,10 +406,12 @@ class Registry:
         desired_state: str | None = None,
         observed_state: str | None = None,
         observation_error: str | None = ...,  # type: ignore[assignment]
+        observation_message: str | None = ...,  # type: ignore[assignment]
         last_trusted_state: str | None = None,
         last_observed_at: str | None = None,
         runtime_access: str | None = None,
         clear_observation_error: bool = False,
+        clear_observation_message: bool = False,
         clear_last_error: bool = False,
     ) -> None:
         """更新实例状态（WBS-05.11；IMP-033 扩展观测字段）。
@@ -415,6 +441,15 @@ class Registry:
         elif clear_observation_error:
             sets.append("observation_error = ?")
             params.append(None)
+        obs_msg_param_index: int | None = None
+        if observation_message is not ...:
+            sets.append("observation_message = ?")
+            obs_msg_param_index = len(params)
+            params.append(observation_message)
+        elif clear_observation_message:
+            sets.append("observation_message = ?")
+            obs_msg_param_index = len(params)
+            params.append(None)
         if last_trusted_state is not None:
             sets.append("last_trusted_state = ?")
             params.append(last_trusted_state)
@@ -426,7 +461,45 @@ class Registry:
             params.append(runtime_access)
         params.append(instance_id)
         with self.txn() as tx:
+            if obs_msg_param_index is not None and not self._instance_has_column(
+                tx, "observation_message"
+            ):
+                # 旧模型工作区固定在 v8（或冲突态停在 v9）不自动升级，缺少
+                # v10 观测说明列；忽略该列写入，其余观测/操作字段照常更新。
+                sets.remove("observation_message = ?")
+                del params[obs_msg_param_index]
             tx.execute(f"UPDATE instances SET {', '.join(sets)} WHERE id = ?", tuple(params))
+
+    @staticmethod
+    def _instance_has_column(conn: sqlite3.Connection, column: str) -> bool:
+        """当前库 instances 表是否已有某列（兼容不自动升级的旧模型库）。"""
+        try:
+            rows = conn.execute("PRAGMA table_info(instances)").fetchall()
+        except sqlite3.Error:
+            return False
+        return any(str(row[1]) == column for row in rows)
+
+    def cas_update_status(
+        self,
+        instance_id: str,
+        *,
+        expected_status: str,
+        status: str,
+        last_error: str | None = None,
+    ) -> bool:
+        """按当前 status 条件迁移（M21/W11）：仅当仍为 expected_status 时写入。"""
+        sets = ["status = ?", "updated_at = ?"]
+        params: list[Any] = [status, now_iso()]
+        if last_error is not None:
+            sets.append("last_error = ?")
+            params.append(last_error)
+        params.extend([instance_id, expected_status])
+        with self.txn() as tx:
+            cur = tx.execute(
+                f"UPDATE instances SET {', '.join(sets)} WHERE id = ? AND status = ?",
+                tuple(params),
+            )
+            return cur.rowcount > 0
 
     def touch_instance(self, instance_id: str) -> None:
         """仅更新 updated_at。"""
@@ -496,6 +569,52 @@ class Registry:
             tx.execute(
                 "UPDATE instances SET last_error = ?, updated_at = ? WHERE id = ?",
                 (error, now_iso(), instance_id),
+            )
+
+    def update_observation_fields(
+        self,
+        instance_id: str,
+        *,
+        observation_error: str | None = ...,  # type: ignore[assignment]
+        observation_message: str | None = ...,  # type: ignore[assignment]
+        clear_observation_error: bool = False,
+        clear_observation_message: bool = False,
+    ) -> None:
+        """M22：仅更新/清空观测错误与观测说明，不改 status/last_error/updated_at。
+
+        健康检查等观测动作不得覆盖最近一次操作的 ``last_error``，也不得刷新
+        ``updated_at``（避免重置 stale-building 兜底计时器）。
+        """
+        sets: list[str] = []
+        params: list[Any] = []
+        if observation_error is not ...:
+            sets.append("observation_error = ?")
+            params.append(observation_error)
+        elif clear_observation_error:
+            sets.append("observation_error = ?")
+            params.append(None)
+        msg_index: int | None = None
+        if observation_message is not ...:
+            sets.append("observation_message = ?")
+            msg_index = len(params)
+            params.append(observation_message)
+        elif clear_observation_message:
+            sets.append("observation_message = ?")
+            msg_index = len(params)
+            params.append(None)
+        if not sets:
+            return
+        params.append(instance_id)
+        with self.txn() as tx:
+            if msg_index is not None and not self._instance_has_column(
+                tx, "observation_message"
+            ):
+                sets.remove("observation_message = ?")
+                del params[msg_index]
+                if not sets:
+                    return
+            tx.execute(
+                f"UPDATE instances SET {', '.join(sets)} WHERE id = ?", tuple(params)
             )
 
     def update_name(self, instance_id: str, name: str) -> None:
@@ -839,6 +958,22 @@ class Registry:
                 "UPDATE builds SET status = ?, finished_at = ?, error_summary = ? WHERE id = ?",
                 (status, now_iso(), error_summary, build_id),
             )
+
+    def finish_build_if_running(
+        self,
+        build_id: int,
+        *,
+        status: str,
+        error_summary: str | None = None,
+    ) -> bool:
+        """仅把仍为 running 的构建行收尾一次（M21：孤儿只收口一次）。"""
+        with self.txn() as tx:
+            cur = tx.execute(
+                "UPDATE builds SET status = ?, finished_at = ?, error_summary = ? "
+                "WHERE id = ? AND status = 'running'",
+                (status, now_iso(), error_summary, build_id),
+            )
+            return cur.rowcount > 0
 
     def record_build_artifacts(
         self,
@@ -1239,46 +1374,55 @@ class Registry:
             return cur.rowcount == 1
 
     def sweep_terminal_agent_operations(self, *, before: str, limit: int = 200) -> int:
-        """删除 ``updated_at`` 早于 ``before`` 的终态操作（未结束任务永不清理）。"""
+        """删除 ``updated_at`` 早于 ``before`` 的终态操作（资格筛选与删除同一写事务）。"""
         terminal = tuple(TERMINAL_OPERATION_STATUSES)
         marks = ", ".join("?" for _ in terminal)
-        rows = self._fetchall(
-            "SELECT operation_id FROM agent_operations"
-            f" WHERE status IN ({marks}) AND updated_at < ? LIMIT ?",
-            (*terminal, before, limit),
-        )
-        if not rows:
-            return 0
-        ids = [str(r["operation_id"]) for r in rows]
         with self.txn() as tx:
-            tx.execute(
+            rows = tx.execute(
+                "SELECT operation_id FROM agent_operations"
+                f" WHERE status IN ({marks}) AND updated_at < ? LIMIT ?",
+                (*terminal, before, limit),
+            ).fetchall()
+            ids = [str(r["operation_id"]) for r in rows]
+            if not ids:
+                return 0
+            placeholders = ", ".join("?" for _ in ids)
+            cur = tx.execute(
                 "DELETE FROM agent_operations"
-                f" WHERE operation_id IN ({', '.join('?' for _ in ids)})",
-                tuple(ids),
+                f" WHERE operation_id IN ({placeholders})"
+                f" AND status IN ({marks}) AND updated_at < ?",
+                (*ids, *terminal, before),
             )
-        return len(ids)
+            return int(cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else len(ids))
 
     def delete_expired_agent_plans(self, *, now: str, limit: int = 100) -> list[str]:
-        """删除已过期且未被非终态操作引用的计划，返回被删 plan_id（供快照清理）。"""
+        """过期且无活动引用的计划：同一写事务内重验后删除，只返回实际删除项。"""
         terminal = tuple(TERMINAL_OPERATION_STATUSES)
         marks = ", ".join("?" for _ in terminal)
-        rows = self._fetchall(
-            "SELECT plan_id FROM agent_plans WHERE expires_at < ?"
-            " AND plan_id NOT IN ("
-            "   SELECT plan_id FROM agent_operations"
-            f"  WHERE plan_id IS NOT NULL AND status NOT IN ({marks})"
-            " ) LIMIT ?",
-            (now, *terminal, limit),
-        )
-        ids = [str(r["plan_id"]) for r in rows]
-        if not ids:
-            return []
         with self.txn() as tx:
-            tx.execute(
-                f"DELETE FROM agent_plans WHERE plan_id IN ({', '.join('?' for _ in ids)})",
-                tuple(ids),
-            )
-        return ids
+            rows = tx.execute(
+                "SELECT plan_id FROM agent_plans WHERE expires_at < ?"
+                " AND plan_id NOT IN ("
+                "   SELECT plan_id FROM agent_operations"
+                f"  WHERE plan_id IS NOT NULL AND status NOT IN ({marks})"
+                " ) LIMIT ?",
+                (now, *terminal, limit),
+            ).fetchall()
+            candidates = [str(r["plan_id"]) for r in rows]
+            deleted: list[str] = []
+            for plan_id in candidates:
+                # 条件删除重新校验：期间新增活动引用或过期时间被续期则保留。
+                cur = tx.execute(
+                    "DELETE FROM agent_plans WHERE plan_id = ? AND expires_at < ?"
+                    " AND plan_id NOT IN ("
+                    "   SELECT plan_id FROM agent_operations"
+                    f"  WHERE plan_id IS NOT NULL AND status NOT IN ({marks})"
+                    " )",
+                    (plan_id, now, *terminal),
+                )
+                if cur.rowcount == 1:
+                    deleted.append(plan_id)
+            return deleted
 
 
 __all__ = ["Registry"]
