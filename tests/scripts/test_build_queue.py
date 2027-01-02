@@ -1077,23 +1077,33 @@ def test_reclaim_dead_owner_terminates_orphan_worker(registry, config, monkeypat
         worker_pid=5678,
         worker_pgid=5678,
         worker_identity="worker-identity",
+        worker_start_identity="worker-start-1",
     )
-    killed: list[tuple[int, int | None, str]] = []
+    killed: list[tuple[int, int | None, str, str]] = []
     monkeypatch.setattr(
         "local_webpage_access.build_queue._pid_alive",
-        lambda pid: pid != 1234,
+        lambda pid: pid == 5678,
     )
     monkeypatch.setattr(
-        "local_webpage_access.build_queue.kill_pid_tree_if_matches",
-        lambda pid, *, expected_pgid, expected_identity: (
-            killed.append((pid, expected_pgid, expected_identity)) or True
+        "local_webpage_access.build_queue.verify_pid_ownership",
+        lambda pid, **kw: __import__(
+            "local_webpage_access.build_process", fromlist=["ProcessKillVerdict"]
+        ).ProcessKillVerdict("match"),
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.build_queue.kill_pid_tree_verified",
+        lambda pid, *, expected_pgid, expected_identity, expected_start_identity="": (
+            killed.append((pid, expected_pgid, expected_identity, expected_start_identity))
+            or __import__(
+                "local_webpage_access.build_process", fromlist=["ProcessKillVerdict"]
+            ).ProcessKillVerdict("signaled", signaled=True)
         ),
     )
 
     slot = q._gate.acquire("next", 0.0)
 
     assert slot == 0
-    assert killed == [(5678, 5678, "worker-identity")]
+    assert killed == [(5678, 5678, "worker-identity", "worker-start-1")]
     row = q._gate.get_build_task("orphan")
     assert row is not None
     assert row["status"] == "cancelled"

@@ -238,100 +238,161 @@ def test_kill_process_tree_posix_and_windows_branches(monkeypatch: pytest.Monkey
     assert p_err.killed is True
 
 
-def test_kill_pid_tree_if_matches_all_paths(monkeypatch: pytest.MonkeyPatch) -> None:
-    """覆盖跨进程按 PID/PGID 终止的 POSIX、Windows、僵尸回收与错误路径。"""
+def test_kill_pid_tree_verified_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    """M32：只有身份/启动标识/进程组全部核实匹配才发信号，其余保留未核实。"""
     from local_webpage_access import build_process as bp
 
     monkeypatch.setattr(bp.time, "sleep", lambda _s: None)
-
-    # 非法或已死
-    assert bp.kill_pid_tree_if_matches(0, expected_pgid=None, expected_identity="") is False
-    monkeypatch.setattr(bp, "_pid_alive", lambda _pid: False)
-    assert bp.kill_pid_tree_if_matches(500, expected_pgid=None, expected_identity="") is False
-
-    # 身份不匹配
-    monkeypatch.setattr(bp, "_pid_alive", lambda _pid: True)
-    monkeypatch.setattr(bp, "_proc_identity", lambda _pid: "python other.py")
-    assert bp.kill_pid_tree_if_matches(500, expected_pgid=500, expected_identity="npm build") is False
-
-    # 身份匹配后 POSIX + expected_pgid 分支
-    monkeypatch.setattr(bp, "_proc_identity", lambda _pid: "npm build")
     monkeypatch.setattr(bp.sys, "platform", "darwin")
 
-    monkeypatch.setattr(bp.os, "getpgid", lambda _pid: (_ for _ in ()).throw(ProcessLookupError()))
-    assert bp.kill_pid_tree_if_matches(500, expected_pgid=500, expected_identity="npm") is False
+    # 非法/已死
+    assert bp.kill_pid_tree_if_matches(0, expected_pgid=0, expected_identity="x") is False
+    monkeypatch.setattr(bp, "_pid_alive", lambda _pid: False)
+    verdict = bp.kill_pid_tree_verified(500, expected_pgid=500, expected_identity="npm")
+    assert verdict.status == "already_gone" and verdict.safe_to_release
 
-    monkeypatch.setattr(bp.os, "getpgid", lambda _pid: (_ for _ in ()).throw(PermissionError()))
-    assert bp.kill_pid_tree_if_matches(500, expected_pgid=500, expected_identity="npm") is False
+    monkeypatch.setattr(bp, "_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(bp, "_proc_identity", lambda _pid: "npm run build")
+    monkeypatch.setattr(bp, "process_start_identity", lambda _pid: "start-1")
 
+    # 缺命令身份 / 缺启动标识 / 缺进程组 / 无法读取 → 均不核实，不发信号
+    killpg_calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(bp.os, "killpg", lambda g, sig: killpg_calls.append((g, sig)))
+    for kwargs in (
+        {"expected_pgid": 500, "expected_identity": "", "expected_start_identity": ""},
+        {"expected_pgid": 500, "expected_identity": "npm", "expected_start_identity": ""},
+        {"expected_pgid": None, "expected_identity": "npm", "expected_start_identity": "start-1"},
+    ):
+        v = bp.kill_pid_tree_verified(500, **kwargs)
+        assert v.status == "unverified", (kwargs, v)
+        assert not v.signaled and not v.safe_to_release
+    assert killpg_calls == []
+
+    monkeypatch.setattr(bp, "process_start_identity", lambda _pid: None)
+    v = bp.kill_pid_tree_verified(
+        500, expected_pgid=500, expected_identity="npm", expected_start_identity="start-1"
+    )
+    assert v.status == "unverified"
+    monkeypatch.setattr(bp, "process_start_identity", lambda _pid: "start-1")
+
+    # PID 复用：启动标识不同 → 身份不匹配，不发信号
+    v = bp.kill_pid_tree_verified(
+        500, expected_pgid=500, expected_identity="npm", expected_start_identity="old-start"
+    )
+    assert v.status == "identity_mismatch" and v.safe_to_release
+    assert killpg_calls == []
+
+    # 命令身份不匹配
+    v = bp.kill_pid_tree_verified(
+        500, expected_pgid=500, expected_identity="other", expected_start_identity="start-1"
+    )
+    assert v.status == "identity_mismatch" and not v.signaled
+
+    # getpgid 失败 / 权限不足 / 组不符 → 不发信号
+    monkeypatch.setattr(
+        bp.os, "getpgid", lambda _pid: (_ for _ in ()).throw(ProcessLookupError())
+    )
+    v = bp.kill_pid_tree_verified(
+        500, expected_pgid=500, expected_identity="npm", expected_start_identity="start-1"
+    )
+    assert v.status == "already_gone"
+    monkeypatch.setattr(
+        bp.os, "getpgid", lambda _pid: (_ for _ in ()).throw(PermissionError())
+    )
+    v = bp.kill_pid_tree_verified(
+        500, expected_pgid=500, expected_identity="npm", expected_start_identity="start-1"
+    )
+    assert v.status == "unverified"
     monkeypatch.setattr(bp.os, "getpgid", lambda _pid: 999)
-    assert bp.kill_pid_tree_if_matches(500, expected_pgid=500, expected_identity="npm") is False
+    v = bp.kill_pid_tree_verified(
+        500, expected_pgid=500, expected_identity="npm", expected_start_identity="start-1"
+    )
+    assert v.status == "pgid_mismatch" and v.safe_to_release and not v.signaled
+    assert killpg_calls == []
 
+    # 正常取消：核实匹配后 TERM，退出即成功
     monkeypatch.setattr(bp.os, "getpgid", lambda _pid: 500)
-    monkeypatch.setattr(bp.os, "killpg", lambda _g, _s: (_ for _ in ()).throw(ProcessLookupError()))
-    assert bp.kill_pid_tree_if_matches(500, expected_pgid=500, expected_identity="npm") is True
+    alive = iter([True, False])
+    monkeypatch.setattr(bp, "_pid_alive", lambda _pid: next(alive, False))
+    monkeypatch.setattr(bp.os, "killpg", lambda g, sig: killpg_calls.append((g, sig)))
+    monkeypatch.setattr(bp.os, "waitpid", lambda _p, _f: 0)
+    v = bp.kill_pid_tree_verified(
+        500,
+        expected_pgid=500,
+        expected_identity="npm",
+        expected_start_identity="start-1",
+        grace_seconds=0.5,
+    )
+    assert v.signaled and v.status == "signaled"
+    assert killpg_calls == [(500, bp.signal.SIGTERM)]
 
-    monkeypatch.setattr(bp.os, "killpg", lambda _g, _s: (_ for _ in ()).throw(PermissionError()))
-    assert bp.kill_pid_tree_if_matches(500, expected_pgid=500, expected_identity="npm") is False
+    # killpg 发现组已消失：未实际发信号但可安全释放
+    killpg_calls.clear()
+    monkeypatch.setattr(
+        bp, "_pid_alive", lambda _pid: True
+    )  # 初次 verify alive；第二次 getpgid
+    monkeypatch.setattr(bp.os, "getpgid", lambda _pid: 500)
+    calls = {"n": 0}
 
-    # waitpid + 轮询一次后退出
-    alive_seq = iter([True, True, False])
-    monkeypatch.setattr(bp, "_pid_alive", lambda _pid: next(alive_seq))
-    monkeypatch.setattr(bp.os, "killpg", lambda _g, _s: None)
-    monkeypatch.setattr(bp.os, "waitpid", lambda _p, _f: (_ for _ in ()).throw(ChildProcessError()))
-    assert bp.kill_pid_tree_if_matches(500, expected_pgid=500, expected_identity="npm", grace_seconds=0.5) is True
+    def killpg_lookup(_g, _s):
+        calls["n"] += 1
+        raise ProcessLookupError()
 
-    # 超时仍未退出 → 返回 False
-    ticks = iter([0.0, 1.0, 2.0, 10.0, 20.0])
+    monkeypatch.setattr(bp.os, "killpg", killpg_lookup)
+    v = bp.kill_pid_tree_verified(
+        500, expected_pgid=500, expected_identity="npm", expected_start_identity="start-1"
+    )
+    assert v.status == "already_gone" and v.safe_to_release and not v.signaled
+
+    # 权限不足 → kill_failed，不提前释放
+    def killpg_perm(_g, _s):
+        raise PermissionError()
+
+    monkeypatch.setattr(bp.os, "killpg", killpg_perm)
+    v = bp.kill_pid_tree_verified(
+        500, expected_pgid=500, expected_identity="npm", expected_start_identity="start-1"
+    )
+    assert v.status == "kill_failed" and not v.safe_to_release
+
+    # TERM 后超时 → SIGKILL；仍存活则 kill_failed
+    sigs: list[int] = []
+    ticks = iter([0.0, 0.01, 10.0, 20.0, 30.0, 40.0])
+    monkeypatch.setattr(bp.os, "killpg", lambda _g, sig: sigs.append(sig))
     monkeypatch.setattr(bp.time, "monotonic", lambda: next(ticks, 100.0))
     monkeypatch.setattr(bp, "_pid_alive", lambda _pid: True)
-    assert bp.kill_pid_tree_if_matches(500, expected_pgid=500, expected_identity="npm", grace_seconds=0.01) is False
+    v = bp.kill_pid_tree_verified(
+        500, expected_pgid=500, expected_identity="npm", expected_start_identity="start-1", grace_seconds=0.01
+    )
+    assert sigs == [bp.signal.SIGTERM, bp.signal.SIGKILL]
+    assert v.status == "kill_failed"
 
-    # Windows 分支
+    # Windows：身份/启动标识核实后 taskkill；成功/失败
     monkeypatch.setattr(bp.sys, "platform", "win32")
-    alive_win = iter([True, False])
-    monkeypatch.setattr(bp, "_pid_alive", lambda _pid: next(alive_win))
-    monkeypatch.setattr(bp.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0))
-    assert bp.kill_pid_tree_if_matches(500, expected_pgid=500, expected_identity="npm") is True
-
-    # POSIX 无 expected_pgid 分支
-    monkeypatch.setattr(bp.sys, "platform", "darwin")
+    monkeypatch.setattr(bp, "_proc_identity", lambda _pid: "npm run build")
+    monkeypatch.setattr(bp, "process_start_identity", lambda _pid: "start-win")
+    win_cmds: list[list[str]] = []
+    dead = iter([True, False])
+    monkeypatch.setattr(bp, "_pid_alive", lambda _pid: next(dead, False))
+    monkeypatch.setattr(
+        bp.subprocess,
+        "run",
+        lambda cmd, **kw: (win_cmds.append(cmd), subprocess.CompletedProcess(cmd, 0))[1],
+    )
+    v = bp.kill_pid_tree_verified(
+        500,
+        expected_pgid=None,
+        expected_identity="npm",
+        expected_start_identity="start-win",
+    )
+    assert v.signaled and win_cmds == [["taskkill", "/PID", "500", "/T", "/F"]]
     monkeypatch.setattr(bp, "_pid_alive", lambda _pid: True)
-    monkeypatch.setattr(bp.os, "kill", lambda _p, _s: (_ for _ in ()).throw(ProcessLookupError()))
-    assert bp.kill_pid_tree_if_matches(500, expected_pgid=None, expected_identity="npm") is True
-
-    # TERM 后优雅退出
-    ticks2 = iter([0.0, 0.01, 0.02])
-    monkeypatch.setattr(bp.time, "monotonic", lambda: next(ticks2, 10.0))
-    alive_grace = iter([True, True, False])
-    monkeypatch.setattr(bp, "_pid_alive", lambda _pid: next(alive_grace))
-    monkeypatch.setattr(bp.os, "kill", lambda _p, _s: None)
-    assert bp.kill_pid_tree_if_matches(500, expected_pgid=None, expected_identity="npm", grace_seconds=1.0) is True
-
-    # TERM 超时后 SIGKILL 报 ProcessLookupError
-    ticks3 = iter([0.0, 5.0])
-    monkeypatch.setattr(bp.time, "monotonic", lambda: next(ticks3, 10.0))
-    monkeypatch.setattr(bp, "_pid_alive", lambda _pid: True)
-    kill_calls = 0
-
-    def fake_kill(_pid: int, _sig: int) -> None:
-        nonlocal kill_calls
-        kill_calls += 1
-        if kill_calls == 2:
-            raise ProcessLookupError()
-
-    monkeypatch.setattr(bp.os, "kill", fake_kill)
-    assert bp.kill_pid_tree_if_matches(500, expected_pgid=None, expected_identity="npm", grace_seconds=0.01) is True
-
-    # TERM 超时后 SIGKILL 成功返回 not _pid_alive
-    ticks4 = iter([0.0, 5.0])
-    monkeypatch.setattr(bp.time, "monotonic", lambda: next(ticks4, 10.0))
-    alive_end = iter([True, False])
-    monkeypatch.setattr(bp, "_pid_alive", lambda _pid: next(alive_end))
-    monkeypatch.setattr(bp.os, "kill", lambda _p, _s: None)
-    assert bp.kill_pid_tree_if_matches(500, expected_pgid=None, expected_identity="npm", grace_seconds=0.01) is True
-
-
+    v = bp.kill_pid_tree_verified(
+        500,
+        expected_pgid=None,
+        expected_identity="npm",
+        expected_start_identity="start-win",
+    )
+    assert v.status == "kill_failed" and not v.signaled
 def test_wait_with_cancel_timeout_and_bytes_partial() -> None:
     """覆盖 wait_with_cancel 的剩余超时退出、空 stdout 与 bytes partial 解码分支。"""
 

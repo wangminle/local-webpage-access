@@ -138,9 +138,29 @@ def _pick_linux(run: Runner, *, timeout: float) -> str:
             "目录选择器可执行文件不可用，请手动粘贴绝对路径",
             code="unavailable",
         ) from exc
+    except OSError as exc:
+        raise DirectoryPickerError(
+            f"无法启动目录选择器：{type(exc).__name__}，请手动粘贴绝对路径",
+            code="unavailable",
+        ) from exc
 
     if result.returncode != 0:
-        # zenity/kdialog：取消通常为 1，空 stdout
+        # W17.2：仅在无错误输出/明确取消时判 cancelled；无显示环境（headless）
+        # 等启动失败是 unavailable，提示用户改用手动粘贴而不是误报「已取消」。
+        err = (result.stderr or "").strip()
+        lowered = err.lower()
+        cancelled = any(
+            token in lowered
+            for token in ("cancel", "cancelled", "canceled", "escape", "取消")
+        )
+        if err and not cancelled:
+            log.warning(
+                "目录选择器失败 rc=%s err=%s", result.returncode, err[:200]
+            )
+            raise DirectoryPickerError(
+                "无法打开目录选择器，请手动粘贴绝对路径",
+                code="unavailable",
+            )
         raise DirectoryPickerError("已取消选择", code="cancelled")
     return _normalize_path(result.stdout or "")
 

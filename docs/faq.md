@@ -217,10 +217,12 @@ V1 要求 Docker Compose 插件（`docker compose` 子命令）。安装 `docker
 ### `lwa update` 现在会自动 git pull 吗？（IMP-063 / V0.8.0）
 
 会。默认执行 `fetch → 固定候选 OID → git merge --ff-only → pip install -e . → 新解释器接力 Runtime 后半段`。
-只做快进：tracked 文件有本地修改、与远端分叉、detached HEAD、浅克隆历史不足都会**拒绝快进**
-（工作树零改动）并给出下一步指引；`--skip-pip` 与「检测到落后」组合会在快进前拒绝
-（`skip_pip_conflict`）。`--no-pull --skip-pip`、已是最新 + `--skip-pip`、断网 + `--skip-pip`
-保持旧语义。
+只做快进：tracked 文件有本地修改、与远端分叉、仓库状态未知（`git_status_unknown`，如 git
+status 超时/非零或 HEAD 读取异常）、detached HEAD、浅克隆历史不足都会**拒绝快进**（工作树
+零改动）并在 `pip install` / Runtime 重启之前直接失败，给出下一步指引；`--skip-pip` 与
+「检测到落后」组合会在快进前拒绝（`skip_pip_conflict`）。只有网络拉取失败才降级
+`sourceUpdate warning` 并继续本地刷新；显式 `--no-pull` 跳过源码阶段保留本地刷新能力。
+`--no-pull --skip-pip`、已是最新 + `--skip-pip`、断网 + `--skip-pip` 保持旧语义。
 
 * `lwa update --check [--repo ...] [--json]`：只探测远端版本（会 fetch，但不改工作树与
   Runtime；不要求已 init 工作区）。退出码：0 探测完成、1 本地仓库/参数不合法、2 远端不可达。
@@ -229,6 +231,7 @@ V1 要求 Docker Compose 插件（`docker compose` 子命令）。安装 `docker
 * 代理与凭据：沿用 git 自身机制（`https_proxy` 环境变量、credential helper、SSH remote），
   lwa 不内置代理配置、不存 token。
 * 断网/代理失效：`sourceUpdate warning`，仍以本地代码完成全部 Runtime 刷新（离线可用）。
+* 本地检查失败（工作树修改/分叉/状态未知）：`sourceUpdate failed`，不执行 pip/重启，报告给出 `errorKind` 与处理建议。
 * 非 git 克隆安装：`sourceUpdate skipped` 并提示迁移到 clone + `pip install -e .`。
 * 快进后 pip/接力失败：报告附人工恢复链（`git status` 复查 → 干净时
   `git reset --keep <oldHead>` → 重跑 `lwa update`）；不自动回滚。

@@ -30,11 +30,13 @@ from pathlib import Path
 from typing import Any, Callable
 
 from local_webpage_access.build_process import (
+    ProcessKillVerdict,
     enter_build_context,
     exit_build_context,
     get_build_process_hub,
-    kill_pid_tree_if_matches,
+    kill_pid_tree_verified,
     owner_process_identity,
+    verify_pid_ownership,
 )
 from local_webpage_access.config import Config
 from local_webpage_access.errors import BuildCancelled, LifecycleError
@@ -171,6 +173,20 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+@dataclass
+class _PendingWorkerKill:
+    """延迟到写事务外执行的 worker 核实终止与槽位回收（W13.3 / M32）。"""
+
+    instance_id: str
+    build_token: str
+    worker_pid: int
+    expected_pgid: int | None
+    expected_identity: str
+    expected_start_identity: str
+    slot: int | None = None
+    slot_pid: int | None = None
+
+
 class CrossProcessBuildGate:
     """基于 SQLite 的跨进程计数信号量 + 构建任务持久化（DEV-047 / IMP-039）。"""
 
@@ -185,7 +201,7 @@ class CrossProcessBuildGate:
         self.concurrency = max(1, concurrency)
         self.poll_interval = poll_interval
         self._lock = threading.RLock()
-        self._pending_kills: list[tuple[int, int | None, str]] = []  # 评审-组3
+        self._pending_kills: list[_PendingWorkerKill] = []  # 评审-组3 / M32
         self._conn: sqlite3.Connection | None = None
         self._closed = False
         self._retired = False
@@ -231,11 +247,20 @@ class CrossProcessBuildGate:
                 "worker_pid INTEGER, "
                 "worker_pgid INTEGER, "
                 "worker_identity TEXT, "
+                "worker_start_identity TEXT, "
                 "cancel_requested_at REAL, "
                 "updated_at REAL NOT NULL)"
             )
+            # 旧 build-locks.db 平滑补列（启动标识，防 PID 复用）
+            columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(build_tasks)").fetchall()
+            }
+            if "worker_start_identity" not in columns:
+                conn.execute(
+                    "ALTER TABLE build_tasks ADD COLUMN worker_start_identity TEXT"
+                )
 
-    def _try_acquire(self, instance_id: str) -> int | None:
+    def _try_acquire(self, instance_id: str, *, _allow_retry: bool = True) -> int | None:
         """尝试立即获取一个槽位；无空闲返回 ``None``。"""
         with self._lock:
             conn = self._conn_or_open()
@@ -245,6 +270,13 @@ class CrossProcessBuildGate:
                 taken = {row[0] for row in conn.execute("SELECT slot FROM build_slots")}
                 slot = next((s for s in range(self.concurrency) if s not in taken), None)
                 if slot is None:
+                    if self._pending_kills and _allow_retry:
+                        # 回收 worker 需在写事务外终止；提交回收结果后最多重试一次，
+                        # 成功才释放槽位，未核实（kill 失败）则保留占用不提前放行，
+                        # 也不再次回收重入，避免无界递归。
+                        conn.execute("COMMIT")
+                        self._drain_pending_kills()
+                        return self._try_acquire(instance_id, _allow_retry=False)
                     conn.execute("ROLLBACK")
                     return None
                 conn.execute(
@@ -271,62 +303,206 @@ class CrossProcessBuildGate:
                 self._drain_pending_kills()
                 raise
 
+    def _queue_pending_worker_kill(
+        self,
+        *,
+        instance_id: str,
+        build_token: str,
+        worker_pid: int,
+        worker_pgid: int | None,
+        worker_identity: str,
+        worker_start_identity: str,
+        slot: int | None = None,
+        slot_pid: int | None = None,
+    ) -> None:
+        for item in self._pending_kills:
+            if (
+                item.instance_id == instance_id
+                and item.build_token == build_token
+                and item.worker_pid == worker_pid
+            ):
+                if item.slot is None and slot is not None:
+                    item.slot = slot
+                    item.slot_pid = slot_pid
+                return
+        self._pending_kills.append(
+            _PendingWorkerKill(
+                instance_id=instance_id,
+                build_token=build_token,
+                worker_pid=int(worker_pid),
+                expected_pgid=int(worker_pgid) if worker_pgid is not None else None,
+                expected_identity=str(worker_identity or ""),
+                expected_start_identity=str(worker_start_identity or ""),
+                slot=slot,
+                slot_pid=slot_pid,
+            )
+        )
+
     def _reclaim_dead(self, conn: sqlite3.Connection) -> None:
-        """回收持有者进程已死的槽位（崩溃残留）。
+        """回收持有者进程已死的槽位/任务（崩溃残留）。
 
         评审-组3：进程终止（TERM 5s + KILL 5s）**移出** BEGIN IMMEDIATE 写事务
         ——此前在事务内 kill，build-locks.db 写锁可被长期持有，其它进程
         busy_timeout 30s 后抛 OperationalError 并把任务误标 failed。现改为：
         事务内只收集/改库，进程杀放到事务外（下次 acquire 前统一执行）。
+
+        M32：先核实 worker 身份/启动标识/进程组。未核实（信息缺失或读取失败）
+        时保留槽位与任务，不向归属不明的进程发信号；核实匹配时延迟到事务外
+        终止，确认成功后才释放槽位和收尾任务。
         """
-        rows = conn.execute("SELECT slot, pid FROM build_slots").fetchall()
-        for slot, pid in rows:
-            if not _pid_alive(int(pid)):
-                conn.execute("DELETE FROM build_slots WHERE slot=?", (int(slot),))
-        # 同步收尾 owner 已死且仍卡在 building/cancelling/queued 的任务行
-        task_rows = conn.execute(
-            "SELECT instance_id, owner_pid, status, worker_pid, worker_pgid, "
-            "worker_identity FROM build_tasks "
-            "WHERE status IN ('queued','building','cancelling')"
+        slot_rows = conn.execute(
+            "SELECT slot, instance_id, pid FROM build_slots"
         ).fetchall()
+        task_rows = conn.execute(
+            "SELECT instance_id, build_token, owner_pid, status, worker_pid, "
+            "worker_pgid, worker_identity, worker_start_identity FROM build_tasks "
+            "WHERE status IN ('queued','building','cancelling') "
+            "OR (status='cancel_failed' AND worker_pid IS NOT NULL)"
+        ).fetchall()
+        active_tasks: dict[str, sqlite3.Row] = {}
         now = time.time()
-        for (
-            iid,
-            owner_pid,
-            status,
-            worker_pid,
-            worker_pgid,
-            worker_identity,
-        ) in task_rows:
-            if not _pid_alive(int(owner_pid)):
-                if worker_pid is not None:
-                    # 事务外异步终止：身份三元组已从库行取出，杀错/杀漏由
-                    # expected_pgid/expected_identity 校验兜底
-                    self._pending_kills.append(
-                        (
-                            int(worker_pid),
-                            int(worker_pgid) if worker_pgid is not None else None,
-                            str(worker_identity or ""),
-                        )
+        for row in task_rows:
+            if not _pid_alive(int(row["owner_pid"])):
+                active_tasks[str(row["instance_id"])] = row
+
+        def _worker_verdict(row: sqlite3.Row) -> ProcessKillVerdict | None:
+            worker_pid = row["worker_pid"]
+            if worker_pid is None:
+                return None
+            return verify_pid_ownership(
+                int(worker_pid),
+                expected_pgid=int(row["worker_pgid"])
+                if row["worker_pgid"] is not None
+                else None,
+                expected_identity=str(row["worker_identity"] or ""),
+                expected_start_identity=str(row["worker_start_identity"] or ""),
+            )
+
+        # 1) 持有者已死的槽位：有归属未核实的 worker 时保留占用
+        for slot, iid, pid in slot_rows:
+            if _pid_alive(int(pid)):
+                continue
+            task = active_tasks.get(str(iid))
+            verdict = _worker_verdict(task) if task is not None else None
+            if verdict is not None:
+                if verdict.status == "unverified":
+                    log.warning(
+                        "回收槽位 %s 推迟：worker %s 归属未核实（%s），保留占用",
+                        slot,
+                        task["worker_pid"] if task is not None else "?",
+                        verdict.reason,
                     )
+                    continue
+                if verdict.status == "match":
+                    assert task is not None
+                    self._queue_pending_worker_kill(
+                        instance_id=str(task["instance_id"]),
+                        build_token=str(task["build_token"]),
+                        worker_pid=int(task["worker_pid"]),
+                        worker_pgid=task["worker_pgid"],
+                        worker_identity=str(task["worker_identity"] or ""),
+                        worker_start_identity=str(task["worker_start_identity"] or ""),
+                        slot=int(slot),
+                        slot_pid=int(pid),
+                    )
+                    continue
+            conn.execute(
+                "DELETE FROM build_slots WHERE slot=? AND pid=?", (int(slot), int(pid))
+            )
+
+        # 2) 持有者已死的任务行：核实/延迟终止 worker 后再收尾
+        for iid, row in active_tasks.items():
+            if any(
+                p.instance_id == iid and p.build_token == str(row["build_token"])
+                for p in self._pending_kills
+            ):
+                continue
+            verdict = _worker_verdict(row)
+            if verdict is not None:
+                if verdict.status == "unverified":
+                    log.warning(
+                        "任务 %s 回收推迟：worker %s 归属未核实（%s），保留槽位",
+                        iid,
+                        row["worker_pid"],
+                        verdict.reason,
+                    )
+                    continue
+                if verdict.status == "match":
+                    # 可能存在任务行但槽位已不可见（崩溃边界）；同样延迟终止
+                    self._queue_pending_worker_kill(
+                        instance_id=iid,
+                        build_token=str(row["build_token"]),
+                        worker_pid=int(row["worker_pid"]),
+                        worker_pgid=row["worker_pgid"],
+                        worker_identity=str(row["worker_identity"] or ""),
+                        worker_start_identity=str(row["worker_start_identity"] or ""),
+                    )
+                    continue
+            conn.execute(
+                "UPDATE build_tasks SET status=?, "
+                "cancel_requested_at=COALESCE(cancel_requested_at, ?), "
+                "worker_pid=NULL, worker_pgid=NULL, worker_identity=NULL, "
+                "worker_start_identity=NULL, updated_at=? "
+                "WHERE instance_id=? AND build_token=?",
+                ("cancelled", now, now, iid, str(row["build_token"])),
+            )
+
+    def _finish_pending_worker_kill(self, item: _PendingWorkerKill) -> None:
+        """终止已核实匹配的 worker 后，释放其槽位并收尾对应代次任务。"""
+        conn = self._conn_or_open()
+        now = time.time()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if item.slot is not None and item.slot_pid is not None:
                 conn.execute(
-                    "UPDATE build_tasks SET status=?, "
-                    "cancel_requested_at=COALESCE(cancel_requested_at, ?), "
-                    "worker_pid=NULL, worker_pgid=NULL, worker_identity=NULL, "
-                    "updated_at=? WHERE instance_id=?",
-                    ("cancelled", now, now, iid),
+                    "DELETE FROM build_slots WHERE slot=? AND pid=? AND instance_id=?",
+                    (item.slot, item.slot_pid, item.instance_id),
                 )
+            conn.execute(
+                "UPDATE build_tasks SET status=?, "
+                "cancel_requested_at=COALESCE(cancel_requested_at, ?), "
+                "worker_pid=NULL, worker_pgid=NULL, worker_identity=NULL, "
+                "worker_start_identity=NULL, updated_at=? "
+                "WHERE instance_id=? AND build_token=? AND status IN "
+                "('queued','building','cancelling','cancel_failed')",
+                ("cancelled", now, now, item.instance_id, item.build_token),
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+            raise
 
     def _drain_pending_kills(self) -> None:
-        """执行 _reclaim_dead 收集的进程终止（在写事务外调用）。"""
+        """执行 _reclaim_dead 收集的进程终止（在写事务外调用）。
+
+        仅当终止成功或已核实原 worker 不在（含 PID 被无关进程复用）时才
+        释放槽位；未核实/终止失败保留占用并记录，等待下次重试或人工处理。
+        """
         while self._pending_kills:
-            worker_pid, expected_pgid, expected_identity = self._pending_kills.pop(0)
-            with contextlib.suppress(Exception):  # noqa: BLE001 — best-effort
-                kill_pid_tree_if_matches(
-                    worker_pid,
-                    expected_pgid=expected_pgid,
-                    expected_identity=expected_identity,
+            item = self._pending_kills.pop(0)
+            try:
+                verdict = kill_pid_tree_verified(
+                    item.worker_pid,
+                    expected_pgid=item.expected_pgid,
+                    expected_identity=item.expected_identity,
+                    expected_start_identity=item.expected_start_identity,
                 )
+            except Exception as exc:  # noqa: BLE001 — best-effort
+                log.warning("worker %s 终止异常，保留槽位：%s", item.worker_pid, exc)
+                continue
+            if not verdict.safe_to_release:
+                log.warning(
+                    "worker %s 未核实或终止失败（%s：%s），保留槽位与任务 %s",
+                    item.worker_pid,
+                    verdict.status,
+                    verdict.reason,
+                    item.instance_id,
+                )
+                continue
+            with contextlib.suppress(Exception):  # noqa: BLE001 — best-effort
+                self._finish_pending_worker_kill(item)
 
     def acquire(
         self,
@@ -402,6 +578,7 @@ class CrossProcessBuildGate:
         worker_pid: int | None = None,
         worker_pgid: int | None = None,
         worker_identity: str | None = None,
+        worker_start_identity: str | None = None,
         cancel_requested_at: float | None = None,
         replace_generation: bool = False,
         reject_active_other: bool = False,
@@ -423,9 +600,9 @@ class CrossProcessBuildGate:
                     conn.execute(
                         "INSERT INTO build_tasks("
                         "instance_id, build_token, status, owner_pid, owner_identity, "
-                        "worker_pid, worker_pgid, worker_identity, "
+                        "worker_pid, worker_pgid, worker_identity, worker_start_identity, "
                         "cancel_requested_at, updated_at"
-                        ") VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        ") VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                         (
                             instance_id,
                             build_token,
@@ -435,6 +612,7 @@ class CrossProcessBuildGate:
                             worker_pid,
                             worker_pgid,
                             worker_identity,
+                            worker_start_identity,
                             cancel_requested_at,
                             now,
                         ),
@@ -459,7 +637,8 @@ class CrossProcessBuildGate:
                     conn.execute(
                         "UPDATE build_tasks SET build_token=?, status=?, owner_pid=?, "
                         "owner_identity=?, worker_pid=?, worker_pgid=?, "
-                        "worker_identity=?, cancel_requested_at=?, updated_at=? "
+                        "worker_identity=?, worker_start_identity=?, "
+                        "cancel_requested_at=?, updated_at=? "
                         "WHERE instance_id=?",
                         (
                             build_token,
@@ -469,6 +648,7 @@ class CrossProcessBuildGate:
                             worker_pid,
                             worker_pgid,
                             worker_identity,
+                            worker_start_identity,
                             cancel_requested_at,
                             now,
                             instance_id,
@@ -486,6 +666,7 @@ class CrossProcessBuildGate:
                         "owner_identity=?, worker_pid=COALESCE(?, worker_pid), "
                         "worker_pgid=COALESCE(?, worker_pgid), "
                         "worker_identity=COALESCE(?, worker_identity), "
+                        "worker_start_identity=COALESCE(?, worker_start_identity), "
                         "cancel_requested_at=COALESCE(?, cancel_requested_at), "
                         "updated_at=? WHERE instance_id=? AND build_token=?",
                         (
@@ -495,6 +676,7 @@ class CrossProcessBuildGate:
                             worker_pid,
                             worker_pgid,
                             worker_identity,
+                            worker_start_identity,
                             cancel_requested_at,
                             now,
                             instance_id,
@@ -520,6 +702,7 @@ class CrossProcessBuildGate:
         worker_pid: int | None = None,
         worker_pgid: int | None = None,
         worker_identity: str | None = None,
+        worker_start_identity: str | None = None,
         cancel_requested_at: float | None = None,
         clear_worker: bool = False,
     ) -> bool:
@@ -547,6 +730,7 @@ class CrossProcessBuildGate:
                     data["worker_pid"] = None
                     data["worker_pgid"] = None
                     data["worker_identity"] = None
+                    data["worker_start_identity"] = None
                 else:
                     if worker_pid is not None:
                         data["worker_pid"] = worker_pid
@@ -554,18 +738,22 @@ class CrossProcessBuildGate:
                         data["worker_pgid"] = worker_pgid
                     if worker_identity is not None:
                         data["worker_identity"] = worker_identity
+                    if worker_start_identity is not None:
+                        data["worker_start_identity"] = worker_start_identity
                 if cancel_requested_at is not None:
                     data["cancel_requested_at"] = cancel_requested_at
                 data["updated_at"] = time.time()
                 conn.execute(
                     "UPDATE build_tasks SET status=?, worker_pid=?, worker_pgid=?, "
-                    "worker_identity=?, cancel_requested_at=?, updated_at=? "
+                    "worker_identity=?, worker_start_identity=?, "
+                    "cancel_requested_at=?, updated_at=? "
                     "WHERE instance_id=? AND build_token=?",
                     (
                         data["status"],
                         data["worker_pid"],
                         data["worker_pgid"],
                         data["worker_identity"],
+                        data.get("worker_start_identity"),
                         data["cancel_requested_at"],
                         data["updated_at"],
                         instance_id,
@@ -1057,14 +1245,46 @@ class BuildQueue:
                 )
                 if result is not None:
                     return result
-            signaled = self._signal_persisted_worker(row)
-            if not signaled and not _pid_alive(int(row["owner_pid"])):
+            verdict = self._signal_persisted_worker(row)
+            worker_unverified = verdict is not None and not verdict.safe_to_release
+            if worker_unverified and not _pid_alive(int(row["owner_pid"])):
+                # M32：worker 身份/终止未核实，保留槽位与任务证据，不提前报成功。
+                updated_unverified = self._gate.update_build_task(
+                    instance_id,
+                    build_token=expected_token,
+                    status="cancel_failed",
+                )
+                if not updated_unverified:
+                    current_row = self._gate.get_build_task(instance_id)
+                    result = self._persisted_cancel_result(
+                        current_row,
+                        instance_id=instance_id,
+                        build_token=expected_token,
+                        previous_status=prev,
+                    )
+                    if result is not None:
+                        return result
+                self.registry.add_event(
+                    instance_id,
+                    "build_cancel",
+                    f"取消失败：worker 进程未核实或终止失败（{verdict.status if verdict else '?'}），保留槽位",
+                )
+                return CancelResult(
+                    instance_id=instance_id,
+                    outcome="cancel_failed",
+                    previous_status=prev,
+                    message=f"worker 进程未核实或终止失败（{verdict.reason if verdict else '未知'}），保留槽位",
+                )
+            if (verdict is None or verdict.safe_to_release) and not _pid_alive(
+                int(row["owner_pid"])
+            ):
                 # BUG-1707：必须检查同 token 条件更新是否真正生效，否则说明任务已被
                 # 新一代构建替换或已终态，绝不得覆写新一代的 lastOperation/last_error/builds。
                 updated_dead = self._gate.update_build_task(
                     instance_id,
                     build_token=expected_token,
                     status="cancelled",
+                    clear_worker=True,
                 )
                 if not updated_dead:
                     current_row = self._gate.get_build_task(instance_id)
@@ -1106,7 +1326,7 @@ class BuildQueue:
         # 本进程的进程树按实例登记，在发出取消请求前确认仍是原任务。
         with self._guard:
             if self._tasks.get(instance_id) is task and task.status == "cancelling":
-                hub.request_cancel(instance_id)
+                hub.request_cancel(instance_id, expected_token=task.build_token)
         if row is not None:
             self._signal_persisted_worker(row)
 
@@ -1290,16 +1510,26 @@ class BuildQueue:
             "cancelled", error=message, gate=gate,
         )
 
-    def _signal_persisted_worker(self, row: dict[str, Any]) -> bool:
+    def _signal_persisted_worker(self, row: dict[str, Any]) -> ProcessKillVerdict | None:
+        """向持久化登记的 worker 发信号；无 worker 返回 None。仅在身份/启动标识/组核实后发信号。"""
         worker_pid = row.get("worker_pid")
         if worker_pid is None:
-            return False
-        return kill_pid_tree_if_matches(
+            return None
+        instance_id = row.get("instance_id")
+        if instance_id:
+            current = self._gate.get_build_task(str(instance_id))
+            if current is not None and str(current.get("build_token") or "") != str(
+                row.get("build_token") or ""
+            ):
+                return ProcessKillVerdict("unverified", reason="任务代次已变更，拒绝终止")
+        return kill_pid_tree_verified(
             int(worker_pid),
-            expected_pgid=int(row["worker_pgid"]) if row.get("worker_pgid") is not None else None,
+            expected_pgid=int(row["worker_pgid"])
+            if row.get("worker_pgid") is not None
+            else None,
             expected_identity=str(row.get("worker_identity") or ""),
+            expected_start_identity=str(row.get("worker_start_identity") or ""),
         )
-
     @staticmethod
     def _persisted_cancel_result(
         row: dict[str, Any] | None,

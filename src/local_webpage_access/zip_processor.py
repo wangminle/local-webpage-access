@@ -13,10 +13,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import lzma
+import os
 import shutil
+import stat
 import tempfile
 import zipfile
+import zlib
 from dataclasses import replace
 from pathlib import Path
 
@@ -41,6 +46,10 @@ _MAX_UNCOMPRESSED_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
 _MAX_SINGLE_MEMBER_BYTES = 512 * 1024 * 1024  # 512 MiB
 _MAX_COMPRESSION_RATIO = 100.0
 _MIN_RATIO_CHECK_BYTES = 1024 * 1024  # 小文本高度重复很常见，不单凭压缩比拒绝
+# W14.2 / M34：解压流独立写入预算/块大小（不依赖 zip 头声明与 CPython 截断行为）
+_MAX_ACTUAL_WRITE_BYTES = _MAX_UNCOMPRESSED_BYTES
+_MAX_ACTUAL_MEMBER_BYTES = _MAX_SINGLE_MEMBER_BYTES
+_EXTRACT_CHUNK_BYTES = 64 * 1024
 
 
 def _assert_zip_bomb_safe(members: list[zipfile.ZipInfo], *, path: str | None = None) -> None:
@@ -124,6 +133,93 @@ def compute_zip_hash(zip_path: Path) -> str:
     return h.hexdigest()
 
 
+def _extract_member_bounded(
+    zf: zipfile.ZipFile,
+    member: zipfile.ZipInfo,
+    tmp_path: Path,
+    *,
+    total_written: list[int],
+    path: str | None = None,
+) -> int:
+    """流式解压单个成员并按实际写入字节独立计账（W14.2 / M34）。
+
+    与 ``ZipFile.extract`` 不同，不信任声明大小或解释器截断：每块读取都核对
+    单成员/总写入预算与声明大小；发现超限立即中止，由外层临时目录清理。
+    """
+    member_name = member.filename
+    member_target = (tmp_path / member_name).resolve()
+    try:
+        member_target.relative_to(tmp_path)
+    except ValueError:
+        raise ZipImportError(
+            f"检测到路径穿越（zip slip）：{member_name}",
+            member=member_name,
+        )
+    mode = (member.external_attr >> 16) & 0xFFFF if member.external_attr else 0
+    if stat.S_ISLNK(mode):
+        raise ZipImportError(
+            f"检测到符号链接（zip slip）：{member_name}",
+            member=member_name,
+        )
+    if member.is_dir() or member_name.endswith("/"):
+        member_target.mkdir(parents=True, exist_ok=True)
+        return 0
+    member_target.parent.mkdir(parents=True, exist_ok=True)
+    declared = int(member.file_size or 0)
+    written = 0
+    try:
+        with zf.open(member, "r") as src, member_target.open("wb") as dst:
+            while True:
+                chunk = src.read(_EXTRACT_CHUNK_BYTES)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > declared:
+                    raise ZipImportError(
+                        f"zip 成员实际解压字节超过声明大小（{member_name}："
+                        f"> {declared} 字节），疑似压缩炸弹",
+                        path=path,
+                        member=member_name,
+                    )
+                if written > _MAX_ACTUAL_MEMBER_BYTES:
+                    raise ZipImportError(
+                        f"zip 成员实际解压大小超限（{member_name}：>{_MAX_ACTUAL_MEMBER_BYTES} 字节）",
+                        path=path,
+                        member=member_name,
+                    )
+                if total_written[0] + len(chunk) > _MAX_ACTUAL_WRITE_BYTES:
+                    raise ZipImportError(
+                        f"zip 实际解压总大小超限（>{_MAX_ACTUAL_WRITE_BYTES} 字节），疑似压缩炸弹",
+                        path=path,
+                    )
+                dst.write(chunk)
+                total_written[0] += len(chunk)
+    except ZipImportError:
+        with contextlib.suppress(OSError):
+            member_target.unlink()
+        raise
+    except (zipfile.BadZipFile, OSError, RuntimeError, EOFError, zlib.error, lzma.LZMAError) as exc:
+        with contextlib.suppress(OSError):
+            member_target.unlink()
+        raise ZipImportError(
+            f"zip 成员解压失败（{member_name}）：{exc}",
+            path=path,
+            member=member_name,
+        ) from exc
+    if written != declared:
+        with contextlib.suppress(OSError):
+            member_target.unlink()
+        raise ZipImportError(
+            f"zip 成员解压字节与声明不一致（{member_name}：实际 {written}，声明 {declared}）",
+            path=path,
+            member=member_name,
+        )
+    if mode:
+        with contextlib.suppress(OSError):
+            os.chmod(member_target, mode & 0o0777)
+    return written
+
+
 def safe_extract(zip_path: Path, target: Path) -> ZipSanitizeResult:
     """带剥离 / zip slip / 符号链接防护与单层根目录拍平的解压（IMP-001 / BUG-049）。
 
@@ -197,9 +293,16 @@ def safe_extract(zip_path: Path, target: Path) -> ZipSanitizeResult:
                         f"检测到路径穿越（zip slip）：{member.filename}",
                         member=member.filename,
                     )
-            # 4. 仅解压保留成员（剥离成员不落盘）
+            # 4. 仅流式解压保留成员（剥离成员不落盘），独立实际写入计账
+            total_written = [0]
             for member in keep_members:
-                zf.extract(member, tmp_path)
+                _extract_member_bounded(
+                    zf,
+                    member,
+                    tmp_path,
+                    total_written=total_written,
+                    path=str(zip_path),
+                )
 
         # 解压后深度防御：扫描是否产生了 symlink（即使 external_attr
         # 未声明 S_IFLNK，也拒绝任何符号链接，杜绝 zip slip 变种）。

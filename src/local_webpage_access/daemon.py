@@ -1545,27 +1545,36 @@ def daemon_start_lock(workspace: Workspace, *, timeout: float = 5.0) -> Iterator
     with _START_LOCK_MUTEX:
         path = start_lock_path(workspace)
         path.parent.mkdir(parents=True, exist_ok=True)
+        from local_webpage_access.file_lock import (
+            ensure_lockable,
+            release_exclusive,
+            try_acquire_exclusive,
+        )
+
         fd: int | None = None
+        acquired = False
         deadline = time.monotonic() + timeout
-        while True:
-            try:
-                fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_RDWR)
-                os.write(fd, f"{os.getpid()}\n".encode())
-                break
-            except FileExistsError:
-                if _lock_is_stale(path):
-                    with contextlib.suppress(FileNotFoundError):
-                        path.unlink()
-                    continue
-                if time.monotonic() >= deadline:
-                    raise LifecycleError("daemon 启动锁被占用，稍后重试")
-                time.sleep(0.05)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
         try:
+            ensure_lockable(fd)
+            while True:
+                try:
+                    try_acquire_exclusive(fd)
+                    os.write(fd, f"{os.getpid()}\n".encode())
+                    acquired = True
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise LifecycleError("daemon 启动锁被占用，稍后重试")
+                    time.sleep(0.05)
             yield
         finally:
-            if fd is not None:
+            if acquired:
                 with contextlib.suppress(OSError):
-                    os.close(fd)
+                    release_exclusive(fd)
+            with contextlib.suppress(OSError):
+                os.close(fd)
             with contextlib.suppress(FileNotFoundError, PermissionError):
                 path.unlink()
 
@@ -1696,8 +1705,14 @@ def start_daemon(
 def stop_daemon(workspace: Workspace) -> bool:
     """``lwa daemon off``：持久化 disabled 并终止 watcher（WBS-21.02）。
 
-    返回是否成功终止（或本就未运行）。
+    W17.2：与 ``start_daemon`` 共用启动锁，避免启停并发交错。返回是否成功
+    终止（或本就未运行）。
     """
+    with daemon_start_lock(workspace):
+        return _stop_daemon_locked(workspace)
+
+
+def _stop_daemon_locked(workspace: Workspace) -> bool:
     state = read_state(workspace)
     if state is None:
         return True
@@ -1750,14 +1765,24 @@ def stop_daemon_internal(workspace: Workspace) -> bool:
 
     供 ``updater.restart_daemon`` 主序列使用。不得走「先写 enabled=False 赶
     watcher 自退」的用户级路径（那会污染意图）；写盘只清 ``pid``。watcher 的
-    优雅信号处理会等当前轮收尾后退出。
+    优雅信号处理会等当前轮收尾后退出。W17.2：与启动共用启动锁。
     """
+    with daemon_start_lock(workspace):
+        return _stop_daemon_internal_locked(workspace)
+
+
+def _stop_daemon_internal_locked(workspace: Workspace) -> bool:
     state = read_state(workspace)
     if state is None:
         return True
     stopped = True
     if state.pid:
-        if is_pid_alive(state.pid) and not pid_cmdline_contains(
+        cmdline = read_pid_cmdline(state.pid)
+        if cmdline is None:
+            # 身份不可读不等于已退出：保留状态，禁止把未知进程交给替换启动。
+            log.warning("daemon PID %s 命令行不可读，保留状态供重试", state.pid)
+            stopped = False
+        elif not pid_cmdline_contains(
             state.pid,
             "local_webpage_access.daemon",
             str(workspace.root),

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -51,22 +52,35 @@ class HealthResult:
         }
 
 
+def _close_response(resp: object) -> None:
+    """W17.2：探测响应必须关闭，避免短连接/长轮询响应泄漏套接字。"""
+    close = getattr(resp, "close", None)
+    if callable(close):
+        with contextlib.suppress(Exception):
+            close()
+
+
 def http_ok(host_port: int, *, timeout: float = _DEFAULT_TIMEOUT) -> tuple[bool, int | None]:
     """单次 HTTP GET 健康探测。
 
     返回 ``(是否成功, HTTP 状态码)``。2xx/3xx 视为成功；连接失败/超时/4xx/5xx 失败。
     """
     url = mark_probe_url(f"http://127.0.0.1:{host_port}/")
+    resp = None
     try:
         resp = urlopen_direct(url, timeout=timeout)
         code = getattr(resp, "status", None) or resp.getcode()
         return (200 <= int(code) < 400, int(code))
     except urllib.error.HTTPError as exc:
         # HTTPError 也是"得到了响应"，4xx 视为不健康，5xx 同样
+        _close_response(exc)
         return (False, exc.code)
     except Exception as exc:  # noqa: BLE001 — 连接拒绝/超时统一为失败
         log.debug("健康探测失败（port=%s）：%s", host_port, exc)
         return (False, None)
+    finally:
+        if resp is not None:
+            _close_response(resp)
 
 
 # Gate-C C.04：API 路径探测候选（按常见程度排序）
@@ -89,12 +103,14 @@ def api_probe(
     """
     for path in _API_PROBE_PATHS:
         url = mark_probe_url(f"http://127.0.0.1:{host_port}{path}")
+        resp = None
         try:
             resp = urlopen_direct(url, timeout=timeout)
             code = getattr(resp, "status", None) or resp.getcode()
             if 200 <= int(code) < 400:
                 return (True, path)
         except urllib.error.HTTPError as exc:
+            _close_response(exc)
             # 404 = 该路径不存在，继续尝试下一个
             if exc.code == 404:
                 continue
@@ -102,6 +118,9 @@ def api_probe(
             continue
         except Exception:  # noqa: BLE001
             continue
+        finally:
+            if resp is not None:
+                _close_response(resp)
     # 全部 404 或不可达 → None（无法判定）
     return (None, None)
 
@@ -146,16 +165,23 @@ def run_probe_spec(
         lenient_status = spec.source in ("discovered", "guessed")
     path = spec.path or "/"
     url = mark_probe_url(f"http://127.0.0.1:{host_port}{path}")
+    method = (getattr(spec, "method", None) or "GET").upper()
+    target = url if method == "GET" else urllib.request.Request(url, method=method)
+    resp = None
     try:
-        resp = urlopen_direct(url, timeout=timeout)
+        resp = urlopen_direct(target, timeout=timeout)
         code = getattr(resp, "status", None) or resp.getcode()
         code_int = int(code)
         return (_probe_status_passed(code_int, spec.expectedStatus, lenient_family=lenient_status), code_int)
     except urllib.error.HTTPError as exc:
         code_int = int(exc.code)
+        _close_response(exc)
         return (_probe_status_passed(code_int, spec.expectedStatus, lenient_family=lenient_status), code_int)
     except Exception:  # noqa: BLE001
         return (False, None)
+    finally:
+        if resp is not None:
+            _close_response(resp)
 
 
 def evaluate_success_predicate(

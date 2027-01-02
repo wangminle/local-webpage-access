@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import configparser
 import re
+import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -319,16 +320,88 @@ def _check_entrypoint_scripts(result: DetectionResult, source_dir: Path) -> Chec
     )
 
 
+_SHELL_INTERPRETERS = frozenset({"sh", "bash", "dash", "ash"})
+_SHELL_OPERATOR_TOKENS = frozenset({"&&", "||", ";", "|", "&", "(", ")", "<", ">", "<<", ">>"})
+_SHELL_WRAPPER_LOOKS_RE = re.compile(
+    r"(?:^|\s)(?:/bin/|/usr/bin/)?(?:sh|bash|dash|ash)\s+-c(?:\s|['\"])"
+)
+
+
+def _tokenize_shell_command(cmd: str) -> list[str] | None:
+    """按 POSIX shell 词法分词并保留顶层操作符；无法解析返回 None。"""
+    try:
+        lexer = shlex.shlex(cmd, posix=True, punctuation_chars=";&|<>()")
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        return list(lexer)
+    except ValueError:
+        return None
+
+
+def _parse_shell_wrapper(cmd: str) -> tuple[list[str], str, list[str]] | None:
+    """可靠解析纯 ``[prefix] sh -c <script> [args]`` 包装层。
+
+    返回 ``(prefix_tokens, script, suffix_args)``。若命令含顶层操作符粘在
+    包装外（如 ``sh -c 'a' && b``）、引号未闭合或存在多个解释器层导致
+    无法确认层级，返回 None（调用方应停止自动改写）。
+    """
+    parts = _tokenize_shell_command(cmd)
+    if not parts:
+        return None
+    for index, token in enumerate(parts):
+        if token in _SHELL_OPERATOR_TOKENS:
+            continue
+        base = token.rsplit("/", 1)[-1]
+        if base not in _SHELL_INTERPRETERS:
+            continue
+        if index + 2 >= len(parts) or parts[index + 1] != "-c":
+            return None
+        if any(op in _SHELL_OPERATOR_TOKENS for op in parts):
+            # 顶层操作符不在脚本 token 内（脚本作为一个完整 token 保存）
+            return None
+        prefix = parts[:index]
+        # 前缀仅允许包装器/环境赋值/选项 token；出现第二个 -c 解释器也拒绝
+        for item in prefix:
+            if item.rsplit("/", 1)[-1] in _SHELL_INTERPRETERS:
+                return None
+        return prefix, parts[index + 2], parts[index + 3 :]
+    return None
+
+
+def _looks_like_shell_wrapper(cmd: str) -> bool:
+    return bool(_SHELL_WRAPPER_LOOKS_RE.search(cmd))
+
+
+def _encode_shell_wrapper(
+    script: str,
+    *,
+    prefix_tokens: list[str] | None = None,
+    suffix_tokens: list[str] | None = None,
+    shell: str = "sh",
+) -> str:
+    """把脚本按目标 shell 语法重新编码为单个 ``<shell> -c <quoted>`` 包装。"""
+    if shell not in _SHELL_INTERPRETERS:
+        raise ValueError(f"不支持的 shell 解释器：{shell!r}")
+    tokens: list[str] = []
+    if prefix_tokens:
+        tokens.extend(shlex.quote(token) for token in prefix_tokens)
+    tokens.extend([shell, "-c", shlex.quote(script)])
+    if suffix_tokens:
+        tokens.extend(shlex.quote(token) for token in suffix_tokens)
+    return " ".join(tokens)
+
+
 def _is_sh_c_wrapped(cmd: str) -> bool:
-    """命令是否已经是 ``sh -c "..."`` 形式。"""
-    stripped = cmd.strip()
-    return stripped.startswith("sh -c ") or stripped.startswith("sh -c'")
+    """命令是否是可可靠解析的纯 ``sh -c`` 包装（旧实现仅前缀字符串匹配）。"""
+    return _parse_shell_wrapper(cmd) is not None
 
 
 def _check_cmd_safety(result: DetectionResult) -> CheckResult:
-    """CHK-V02：CMD shell 操作符安全。
+    """CHK-V02：CMD shell 操作符安全（W14.4 / M36）。
 
-    若 ``entry.start`` 含 shell 操作符且未以 ``sh -c`` 开头，自动包裹。
+    含 shell 操作符且未可靠包裹时，用 ``shlex.quote`` 整体编码为
+    ``sh -c <quoted>``，保留原始引号/空格与参数边界；已有包装但无法可靠
+    解析时停止自动改写并给出诊断，重复预检不会重复包装。
     """
     start = result.entry.start
     if not start:
@@ -349,7 +422,7 @@ def _check_cmd_safety(result: DetectionResult) -> CheckResult:
             detail="启动命令不含 shell 操作符",
         )
 
-    if _is_sh_c_wrapped(start):
+    if _parse_shell_wrapper(start) is not None:
         return CheckResult(
             check_id="CHK-V02",
             passed=True,
@@ -358,8 +431,20 @@ def _check_cmd_safety(result: DetectionResult) -> CheckResult:
             detail="启动命令已用 sh -c 包裹",
         )
 
-    # 自动修正：包裹 sh -c
-    new_start = f"sh -c '{start}'"
+    if _looks_like_shell_wrapper(start):
+        return CheckResult(
+            check_id="CHK-V02",
+            passed=True,
+            autofixed=False,
+            action=None,
+            detail=(
+                "⚠️ 已有 shell 包装无法可靠解析（引号未闭合或包装外仍有操作符），"
+                "停止自动改写，请人工检查 entry.start"
+            ),
+        )
+
+    # 自动修正：用 shell 单引号安全编码，保留原命令的引号与参数边界
+    new_start = _encode_shell_wrapper(start)
     result.entry.start = new_start
     return CheckResult(
         check_id="CHK-V02",
@@ -575,25 +660,45 @@ def _check_alembic_cwd(result: DetectionResult, source_dir: Path) -> CheckResult
             detail=detail,
         )
 
-    # 检查 start 是否已被 sh -c 包裹
-    if _is_sh_c_wrapped(start):
-        # 修改 sh -c 内的命令
-        # 提取 sh -c '...' 或 sh -c "..." 中的内容
-        inner = _extract_sh_c_inner(start)
-        if inner is None:
+    # 检查 start 的 shell 包装层级：可靠解析则改写内层脚本，否则停止自动改写
+    parsed = _parse_shell_wrapper(start)
+    if parsed is not None:
+        prefix_tokens, inner, suffix_tokens = parsed
+        new_inner = _inject_cwd_sequence(inner, subdir)
+        if new_inner == inner:
             return CheckResult(
                 check_id="CHK-V04",
                 passed=True,
                 autofixed=False,
                 action=None,
-                detail="无法解析 sh -c 内部命令，跳过 alembic cwd 编排",
+                detail="启动命令已包含 alembic cwd 编排，跳过重复改写",
             )
-        new_inner = _inject_cwd_sequence(inner, subdir)
-        result.entry.start = f"sh -c '{new_inner}'"
+        result.entry.start = _encode_shell_wrapper(
+            new_inner, prefix_tokens=prefix_tokens, suffix_tokens=suffix_tokens
+        )
     else:
-        # 直接编排
+        if _looks_like_shell_wrapper(start) or _looks_like_shell_wrapper(start.strip()):
+            return CheckResult(
+                check_id="CHK-V04",
+                passed=True,
+                autofixed=False,
+                action=None,
+                detail=(
+                    "⚠️ 已有 shell 包装无法可靠解析（引号/层级不明），"
+                    "停止自动改写 alembic cwd 序列，请人工检查 entry.start"
+                ),
+            )
+        # 直接编排（若原命令无操作符，注入后统一编码为可解析 sh -c 包装）
         new_start = _inject_cwd_sequence(start, subdir)
-        result.entry.start = f"sh -c '{new_start}'"
+        if new_start == start:
+            return CheckResult(
+                check_id="CHK-V04",
+                passed=True,
+                autofixed=False,
+                action=None,
+                detail="未找到可安全编排的 alembic 命令段，跳过自动改写",
+            )
+        result.entry.start = _encode_shell_wrapper(new_start)
 
     detail = f"alembic.ini 在子目录 {subdir}/，已在启动命令中编排 cwd 序列"
     if script_location_missing:
@@ -609,36 +714,167 @@ def _check_alembic_cwd(result: DetectionResult, source_dir: Path) -> CheckResult
 
 
 def _extract_sh_c_inner(cmd: str) -> str | None:
-    """从 ``sh -c '...'`` 或 ``sh -c "..."`` 中提取内部命令。"""
-    stripped = cmd.strip()
-    # sh -c '...'
-    if stripped.startswith("sh -c '") and stripped.endswith("'"):
-        return stripped[7:-1]
-    # sh -c "..."
-    if stripped.startswith('sh -c "') and stripped.endswith('"'):
-        return stripped[7:-1]
-    return None
+    """从可可靠解析的 ``sh -c <script>`` 包装中提取内部命令。"""
+    parsed = _parse_shell_wrapper(cmd)
+    if parsed is None:
+        return None
+    _prefix, script, _suffix = parsed
+    return script
+
+
+def _split_top_level_shell_segments(cmd: str) -> list[tuple[str, str, int, int]] | None:
+    """把命令拆成顶层段（保留原字符与紧随操作符）。
+
+    返回 ``[(segment_text, sep_after, seg_start, seg_end)]``；引号/转义内
+    与括号/命令替换内的操作符不拆。引号或括号不平衡返回 None。
+    """
+    segments: list[tuple[str, str, int, int]] = []
+    start = 0
+    i = 0
+    length = len(cmd)
+    quote: str | None = None
+    backtick = False
+    paren_depth = 0
+    while i < length:
+        ch = cmd[i]
+        if backtick:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == "`":
+                backtick = False
+            i += 1
+            continue
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if quote == '"':
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "`":
+            backtick = True
+            i += 1
+            continue
+        if ch == "(":
+            paren_depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            if paren_depth == 0:
+                return None
+            paren_depth -= 1
+            i += 1
+            continue
+        if paren_depth == 0:
+            if cmd.startswith("&&", i):
+                segments.append((cmd[start:i], "&&", start, i))
+                i += 2
+                start = i
+                continue
+            if cmd.startswith("||", i):
+                segments.append((cmd[start:i], "||", start, i))
+                i += 2
+                start = i
+                continue
+            if ch in (";", "|", "&"):
+                segments.append((cmd[start:i], ch, start, i))
+                i += 1
+                start = i
+                continue
+        i += 1
+    if quote is not None or backtick or paren_depth != 0:
+        return None
+    segments.append((cmd[start:], "", start, length))
+    return segments
+
+
+def _segment_is_alembic(segment: str) -> bool:
+    """段首命令（允许环境赋值/exec 前缀与绝对路径）是否为 alembic。"""
+    try:
+        tokens = shlex.split(segment, posix=True)
+    except ValueError:
+        return False
+    index = 0
+    while index < len(tokens) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tokens[index]):
+        index += 1
+    if index < len(tokens) and tokens[index] == "exec":
+        index += 1
+    if index >= len(tokens):
+        return False
+    base = tokens[index].rsplit("/", 1)[-1]
+    return base == "alembic"
+
+
+def _already_injected(segment: str, subdir_quoted: str) -> bool:
+    return bool(re.match(rf"^\s*cd\s+{re.escape(subdir_quoted)}(?:\s|$)", segment))
 
 
 def _inject_cwd_sequence(cmd: str, subdir: str) -> str:
-    """在 alembic 命令前加 ``cd <subdir> &&``，alembic 后加 ``cd /app &&``。
+    """在 alembic 命令段前加 ``cd <quoted subdir> &&``、段后加 ``cd /app &&``（W14.4）。
 
-    若命令含 ``&&``（如 ``alembic upgrade head && exec uvicorn ...``），
-    在第一个 ``&&`` 前加 ``cd <subdir> &&``，在第一个 ``&&`` 后加 ``cd /app &&``。
+    尊重引号/空格与多段命令边界；子目录独立 shell 引用；只改写可确认的顶层
+    ``&&`` 序列；结构不明或已编排时原样返回（幂等，不重复包装）。
     """
-    # 找到 alembic ... && 的位置
-    match = re.search(r"(alembic\s+\S+(?:\s+\S+)*)\s*&&", cmd)
-    if match:
-        before = cmd[: match.start()]
-        alembic_part = match.group(1)
-        after = cmd[match.end() :]
-        return f"{before}cd {subdir} && {alembic_part} && cd /app &&{after}"
-
-    # 整个命令就是 alembic（无 && 后续）
-    if _ALEMBIC_CMD_RE.search(cmd):
-        return f"cd {subdir} && {cmd}"
-
-    return cmd
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in subdir):
+        return cmd
+    subdir_quoted = shlex.quote(subdir)
+    segments = _split_top_level_shell_segments(cmd)
+    if segments is None:
+        return cmd
+    # 末段可能为空（尾随操作符）——保守放弃
+    if any(not text.strip() for text, _sep, _s, _e in segments):
+        return cmd
+    target_index = next(
+        (idx for idx, (text, _sep, _s, _e) in enumerate(segments) if _segment_is_alembic(text)),
+        None,
+    )
+    if target_index is None:
+        return cmd
+    seg_text, sep_after, seg_start, seg_end = segments[target_index]
+    if _already_injected(seg_text, subdir_quoted):
+        return cmd
+    # 幂等：前一段按 shell 语义已是同目录 cd（兼容双引号、转义与多余空格）即不再重复包装。
+    if target_index > 0:
+        prev_raw = segments[target_index - 1][0].strip()
+        if prev_raw == f"cd {subdir_quoted}":
+            return cmd
+        try:
+            prev_tokens = shlex.split(prev_raw)
+        except ValueError:
+            prev_tokens = []
+        if prev_tokens == ["cd", subdir]:
+            return cmd
+    # 只允许用 && 连接后续命令；其他分隔符（; || | &）语义不同，停止改写
+    if sep_after and sep_after != "&&":
+        return cmd
+    for _text, sep, _s, _e in segments[:target_index]:
+        if sep != "&&":
+            return cmd
+    prefix_part = cmd[:seg_start]
+    leading_ws_len = len(seg_text) - len(seg_text.lstrip())
+    leading_ws = seg_text[:leading_ws_len]
+    body = seg_text[leading_ws_len:]
+    new_segment = f"{leading_ws}cd {subdir_quoted} && {body}"
+    if target_index < len(segments) - 1:
+        # 保留原 && 分隔符并插入 cd /app 后再接后续命令
+        rest_start = seg_end + len(sep_after)
+        rest = cmd[rest_start:]
+        return f"{prefix_part}{new_segment} && cd /app && {rest.lstrip()}"
+    return f"{prefix_part}{new_segment}"
 
 
 def _check_project_dockerfile(result: DetectionResult, source_dir: Path) -> CheckResult:
@@ -765,11 +1001,10 @@ def check_and_fix(result: DetectionResult, source_dir: Path) -> PreflightResult:
         if preflight.status == PASSED:
             preflight.status = WARNED
 
-    # CHK-V04 的 script_location 风险也收集为 warning（含 ⚠️ 前缀的 detail）
+    # 带 ⚠️ 前缀的风险（script_location 缺失、无法可靠解析已有包装等）收集为 warning
     for check in preflight.checks:
-        if check.check_id == "CHK-V04" and check.detail.startswith("⚠️"):
+        if check.check_id in ("CHK-V02", "CHK-V04") and check.detail.startswith("⚠️"):
             preflight.warnings.append(check.detail)
-            # 若无其他 warning/autofix，把状态提升为 WARNED
             if preflight.status == PASSED:
                 preflight.status = WARNED
 

@@ -405,6 +405,12 @@ def run_update_flow(
                     extra={"errorKind": exc.kind},
                 )
             )
+            # M25 / D3：只有明确的网络拉取失败允许降级本地刷新；工作树脏、
+            # 分叉、历史/状态未知等源码拒绝必须在 pip/重启之前返回失败。
+            if exc.kind == "skip_pip_conflict":
+                report.steps.append(StepResult("pip", "skipped", "已通过 --skip-pip 跳过"))
+            report.version_after = resolve_version()
+            return report
 
         # ---- pip（父进程执行；skip_pip 语义见 §15.1.6）----
         # behind + skip_pip 已在快进前被 apply_fast_forward 拒绝；

@@ -1,6 +1,6 @@
 # Agent 接入指南（Agent Guide）
 
-> **状态：本文描述 V0.11.13 当前实际可用的接入方式。**
+> **状态：本文描述 V0.11.14 当前实际可用的接入方式。**
 > V0.8.18 起提供 **M1 本机协作通道**：Agent 专用 HTTP API `GET/POST /api/agent/v1/*`（仅本机回环）、stdio MCP 适配器 `lwa mcp`、接入引导 `lwa agent connection-info`（见[第 9 节](#9-agent-专用通道m1-本机已落地)）。远程/LAN Agent 通道（M2）仍处规划阶段。管理页另有公开发现入口 `GET /llms.txt`、`GET /agent-info.json` 与 `GET /agent-guide`（即本指南精简版），可用来自动确认目标运行的是 LWA。
 
 **读者：** 代表用户操作 LWA 的 LLM Agent（本机或局域网），以及配置、监督这些 Agent 的人。
@@ -26,7 +26,7 @@
 
 ### 3.1 token 从哪里来
 
-管理 token 存放于服务器工作区 `run/manager-token.json`（权限 0600），管理员可用 `lwa manager token` 查看；它用于管理 API/管理页，不应提供给 Agent。Agent/MCP 专用凭据由 manager 维护在 `run/agent-token.json`（与 `run/manager-token.json` 同目录、权限 0600），由 `lwa mcp --workspace <路径>` 自动使用；直接调用 Agent HTTP API 时向管理员申请该 Agent 凭据。两者都会随 manager token 周期轮换（见 §3.4）。
+管理 token 存放于服务器工作区 `run/manager-token.json`（权限 0600），管理员可用 `lwa manager token` 查看；它用于管理 API/管理页，不应提供给 Agent。Agent/MCP 专用凭据由 manager 维护在 `run/agent-token.json`（与 `run/manager-token.json` 同目录、权限 0600），由 `lwa mcp --workspace <路径>` 自动使用；直接调用 Agent HTTP API 时向管理员申请该 Agent 凭据。管理 token 按周期轮换，Agent 凭据独立保存、不会随管理 token 自动轮换（见 §3.4）。
 
 **作为 Agent：向用户（管理员）申请 token，不要尝试读取文件自行获取；没有 token 的回环只读探测之外的任何写操作都会被拒绝。**
 
@@ -50,13 +50,13 @@
 
 ### 3.4 token 会自动轮换
 
-默认每 7 天（168 小时，配置 `managerTokenRotateHours`）manager 自动轮换 token，旧 token 立即失效、无需重启。Agent 遇到原本正常的请求突然返回 401 时，应考虑 token 已被轮换，向管理员重新获取，而不是重试或降级为无 token 请求。
+默认每 7 天（168 小时，配置 `managerTokenRotateHours`）manager 自动轮换管理 token，旧管理 token 立即失效、无需重启。Agent 遇到管理 API 请求突然返回 401 时，应考虑管理 token 已被轮换，向管理员重新获取，而不是重试或降级为无 token 请求。Agent 专用凭据独立保存，不随该周期自动变化；只有文件缺失或与当前管理 token 相同时才会重新生成。
 
 ### 3.5 错误语义
 
 - `401 unauthorized`：token 无效或缺失 → 获取/更新凭据后重试。
 - `403 csrf_forbidden`：回环写请求缺少有效管理 token → 补 token。
-- 其余错误统一为 `{"error": {"code": ..., "message": ..., "detail": ...}}` 结构。
+- 其余错误统一为 `{"error": {"code": ..., "message": ..., "detail": ..., "traceId": ...}}` 结构；响应头同时携带 `X-LWA-Trace-ID`。`detail` 仅在存在时返回，内部异常统一使用不含凭据和内部路径的公开说明，排障时以 `traceId` 关联脱敏后的服务端日志。
 
 ## 4. 现有 HTTP API 能做什么
 

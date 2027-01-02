@@ -366,6 +366,15 @@ def evaluate_manager_request(
                     fallback_scheme=ctx.scheme,
                 ):
                     write_allowed = False
+            # W17.3：Sec-Fetch-Site 明确标记为跨站/同站（非同源）的写请求，即使
+            # 缺失 Origin 也不能当本机直连放行；显式携带有效 token 时仍允许。
+            fetch_site = str(ctx.fetch_site or "").strip().lower()
+            if (
+                fetch_site
+                and fetch_site not in {"same-origin", "none"}
+                and not ctx.token_valid
+            ):
+                write_allowed = False
         allowed = write_allowed
         return ManagementAccessDecision(
             allowed=allowed,
@@ -1097,6 +1106,19 @@ def _run_openssl(args: list[str]) -> str | None:
     return result.stdout if result.returncode == 0 else None
 
 
+def normalize_certificate_name(value: Any) -> str:
+    """W17.3：证书 SAN/Host 名称归一化——IPv6 压成规范形式并去方括号。"""
+    import ipaddress
+
+    raw = str(value or "").strip().strip("[]").lower()
+    if not raw:
+        return ""
+    try:
+        return str(ipaddress.ip_address(raw))
+    except ValueError:
+        return raw
+
+
 def inspect_certificate(cert_path: Path) -> dict[str, Any]:
     """读取证书 SAN、有效期、指纹与颁发者；工具缺失返回 unknown。"""
     result: dict[str, Any] = {
@@ -1197,8 +1219,10 @@ def validate_management_certificate(
     if info["status"] != "ok":
         reasons.append(info.get("reason") or "证书不可用")
     else:
-        sans = {str(item).lower() for item in info["sans"]}
-        missing = [host for host in hosts if str(host).lower() not in sans]
+        sans = {normalize_certificate_name(item) for item in info["sans"]}
+        missing = [
+            host for host in hosts if normalize_certificate_name(host) not in sans
+        ]
         if missing:
             reasons.append(f"证书名称未覆盖：{', '.join(missing)}")
         validity = info.get("validity") if isinstance(info.get("validity"), dict) else {}

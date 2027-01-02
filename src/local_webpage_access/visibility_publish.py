@@ -605,6 +605,27 @@ def preview_outlet_change(
     }
 
 
+def _timestamp_le_cutoff(value: Any, cutoff: str) -> bool:
+    """W17.2：时间比较先解析为 aware datetime，兼容旧的 UTC naive
+    ``YYYY-MM-DD HH:MM:SS``（SQLite ``datetime('now')``）与带偏移 ``now_iso()``。
+    两者任一不可解析时回退到原字符串比较。"""
+    from datetime import datetime, timezone
+
+    text = str(value or "").strip()
+    if not text:
+        return True
+    try:
+        left = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        right = datetime.fromisoformat(str(cutoff or "").strip().replace("Z", "+00:00"))
+    except ValueError:
+        return text <= cutoff
+    if left.tzinfo is None:
+        left = left.replace(tzinfo=timezone.utc)
+    if right.tzinfo is None:
+        right = right.replace(tzinfo=timezone.utc)
+    return left <= right
+
+
 def _entry_generation_tokens(
     registry: Any,
     workspace: Any,
@@ -632,11 +653,7 @@ def _entry_generation_tokens(
     def _in_cutoff(*values: Any) -> bool:
         if cutoff is None:
             return True
-        for value in values:
-            text = str(value or "")
-            if text and text > cutoff:
-                return False
-        return True
+        return all(_timestamp_le_cutoff(value, cutoff) for value in values)
 
     host = str(binding.get("listen_host") or "").strip("[]").lower()
     port_int = 0
@@ -798,7 +815,7 @@ def _legacy_outlet_cleanup_state(
             g
             for g in all_grants
             if g.get("status") == "revoked"
-            and str(g.get("created_at") or "") <= cutoff
+            and _timestamp_le_cutoff(g.get("created_at"), cutoff)
         ]
         if grants and revoked_before:
             # 目标实例的旧授权已被其他操作撤回，现存活动授权属于之后的新代次。
@@ -807,8 +824,8 @@ def _legacy_outlet_cleanup_state(
         old_grants = [
             g
             for g in grants
-            if str(g.get("created_at") or "") <= cutoff
-            and str(g.get("updated_at") or "") <= cutoff
+            if _timestamp_le_cutoff(g.get("created_at"), cutoff)
+            and _timestamp_le_cutoff(g.get("updated_at"), cutoff)
         ]
         if not old_grants:
             if grants:

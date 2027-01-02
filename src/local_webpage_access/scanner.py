@@ -674,9 +674,9 @@ def _synthesize_production_start(
             if (pkg_dir / candidate).is_file():
                 alt = _to_out_module(candidate)
                 if alt != module_js:
-                    return f"node {pkg_path}/{out_dir}/{alt}"
+                    return f"node {shlex.quote(f'{pkg_path}/{out_dir}/{alt}')}"
         # 无更优入口：沿用原推断（不返回 None，避免无谓回退 dev 模式）。
-    return f"node {pkg_path}/{out_dir}/{module_js}"
+    return f"node {shlex.quote(f'{pkg_path}/{out_dir}/{module_js}')}"
 
 
 # ---- 识别结果 ---------------------------------------------------------------
@@ -1009,7 +1009,7 @@ class Scanner:
                 node_stdlib = _node_stdlib_http_entry(summary)
                 if node_stdlib is not None:
                     entry_file, _ = node_stdlib
-                    result.entry.start = f"node {primary.path}/{entry_file}"
+                    result.entry.start = f"node {shlex.quote(f'{primary.path}/{entry_file}')}"
                 # 否则保持 _detect_node 已设置的 start
 
         # BUG-788：install 在仓库根执行，根（或主包）声明 install 生命周期脚本

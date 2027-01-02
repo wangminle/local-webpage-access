@@ -554,6 +554,7 @@ def run_full_bootstrap(
     confirm: Callable[[str], bool] | None = None,
     runner: Callable[..., subprocess.CompletedProcess] | None = None,
     detect_runner: SubprocessRunner = _default_runner,
+    non_interactive: bool = False,
 ) -> FullBootstrapResult:
     """执行 full 装配：确认 → 跑脚本 → 复检 → 能力验收（IMP-033）。
 
@@ -665,10 +666,10 @@ def run_full_bootstrap(
         if not confirmed:
             if confirm is not None:
                 confirmed = confirm(prompt)
-            elif _stdin_is_interactive():
+            elif not non_interactive and _stdin_is_interactive():
                 confirmed = input(prompt).strip().lower() in {"y", "yes"}
             else:
-                messages.append("非交互终端且未传 --yes：跳过自动安装。可手动执行：\n" + listing)
+                messages.append("非交互模式且未传 --yes：跳过自动安装。可手动执行：\n" + listing)
                 return FullBootstrapResult(
                     ok=False,
                     planned=planned,

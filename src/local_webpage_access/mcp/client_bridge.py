@@ -293,9 +293,14 @@ class AgentBridge:
         except urllib.error.HTTPError as exc:
             return None, self._map_http_error(exc)
         except (OSError, urllib.error.URLError, ValueError) as exc:
+            from local_webpage_access.redaction import redact_text
+
+            detail = redact_text(f"{type(exc).__name__}: {exc}", self.workspace.root)
+            if not isinstance(detail, str):
+                detail = type(exc).__name__
             return None, _error(
                 AgentErrorCode.manager_unavailable,
-                f"manager 请求失败（{type(exc).__name__}: {exc}）；请确认 `lwa manager status`",
+                f"manager 请求失败（{detail}）；请确认 `lwa manager status`",
             )
         if not isinstance(result, dict):
             return None, _error(

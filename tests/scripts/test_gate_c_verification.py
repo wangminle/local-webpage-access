@@ -56,6 +56,12 @@ def _direct_build_queue(monkeypatch):
     monkeypatch.setattr(
         build_queue, "get_build_queue", lambda config, registry: _DirectQueue()
     )
+    # W17.1 后 build_sources 登记用真实原子写，MagicMock 工作区无法承载；
+    # 队列编排语义由专项测试覆盖，这里保持测试聚焦 Gate-C 降级/回滚。
+    from local_webpage_access import build_sources
+
+    monkeypatch.setattr(build_sources, "mark_build_owner", lambda *a, **k: None)
+    monkeypatch.setattr(build_sources, "clear_build_owner", lambda *a, **k: None)
 
 
 # ---- C.01：能力契约模型 -----------------------------------------------------

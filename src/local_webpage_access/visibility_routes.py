@@ -69,21 +69,13 @@ class ShareCandidateChanged(RouteConflictError):
 
 
 def route_response_marker(route: "RouteEntry") -> str:
-    """路由级响应标识（供连通性探针确认命中真实路由而非无关服务）。"""
-    return digest_payload(
-        {
-            "entry_id": route.entry_id,
-            "scope": route.scope,
-            "access_mode": route.access_mode,
-            "address_family": route.address_family,
-            "listen_host": route.listen_host,
-            "listen_port": int(route.listen_port),
-            "protocol": route.protocol,
-            "instance_id": route.instance_id or "",
-            "instance_identity": route.instance_identity or "",
-            "aliases": list(route.aliases),
-        }
-    )[:16]
+    """路由级响应标识（供连通性探针确认命中真实路由而非无关服务）。
+
+    W17.3：标识覆盖整条规范化路由（上游、hosts、TLS、来源许可、静态根、
+    path_prefix、serve、local_alias_prefixes、版本等），不再漏计只改上游/
+    路径/来源的字段；仍只输出 16 位摘要，不泄露配置内容。
+    """
+    return digest_payload(route.canonical())[:16]
 
 
 def route_probe_identity(route: "RouteEntry") -> str:
@@ -524,7 +516,7 @@ def compile_route_plan(
                 raise RouteConflictError(
                     f"路由 {data.get('entry_id')} 的 workspace_id={data['workspace_id']!r} 不属于 {workspace_id!r}"
                 )
-            for key in ("aliases", "hosts", "tls_names", "allowed_sources"):
+            for key in ("aliases", "hosts", "tls_names", "allowed_sources", "local_alias_prefixes"):
                 if key in data and data[key] is not None:
                     data[key] = tuple(sorted(set(data[key])))
             allowed_fields = set(RouteEntry.__dataclass_fields__)
@@ -556,6 +548,9 @@ def compile_route_plan(
                 root=entry.root,
                 spa_fallback=bool(entry.spa_fallback),
                 precompressed=bool(entry.precompressed),
+                # W17.3：重建条目时保留本机静态端口别名前缀，避免辅助编译
+                # 把 SPA 的 VITE_BASE 剥离规则静默丢弃。
+                local_alias_prefixes=tuple(sorted(set(entry.local_alias_prefixes))),
             )
         )
     plan = RoutePlan(
@@ -2399,6 +2394,22 @@ def manifest_target_fingerprint(workspace: Any, instance_id: str) -> dict[str, A
             "source_zip_hash": getattr(manifest, "sourceZipHash", None),
             "kind": str(getattr(manifest, "kind", "") or ""),
             "runtime": str(getattr(manifest, "runtime", "") or ""),
+            # W17.3：补齐会影响路由目标/预览摘要的字段，避免只改这些值时
+            # 预览摘要不变而被误当成同一计划。
+            "route_mode": (
+                str(getattr(manifest.network, "routeMode", "") or "")
+                if getattr(manifest, "container", None) is not None
+                else str(getattr(manifest.static, "routeMode", "") or "")
+                if getattr(manifest, "static", None) is not None
+                else ""
+            ),
+            "route_host": target.get("alias"),
+            "container_internal_port": (
+                int(getattr(manifest.container, "internalPort", 0) or 0)
+                if getattr(manifest, "container", None) is not None
+                else None
+            ),
+            "local_static": dict(target.get("local_static") or {}) or None,
         }
     except Exception:  # noqa: BLE001
         return {"unreadable": True, "mtime_ns": manifest_path.stat().st_mtime_ns if manifest_path.exists() else None}

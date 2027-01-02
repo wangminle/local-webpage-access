@@ -157,8 +157,18 @@ def test_sudo_preflight_interactive_prompts_sudo_v(monkeypatch: pytest.MonkeyPat
 def test_install_script_authenticates_sudo_before_privileged_work(name: str) -> None:
     text = (_SCRIPTS / name).read_text(encoding="utf-8")
     assert "ensure_sudo() {" in text
-    head = text[text.index("main() {") :].splitlines()[:6]
-    assert any("ensure_sudo" in line for line in head), "ensure_sudo 应在 main 开头调用"
+    main_body = text[text.index("main() {") :]
+    if name == "install-docker-linux.sh":
+        # W16.1：检测与变更分离，已达标且配置无差异时不触发 sudo；任何安装/变更
+        # 路径仍须在首个特权操作前完成认证。
+        already_good_pos = main_body.index("if already_good;")
+        ensure_pos = main_body.index("ensure_sudo", already_good_pos)
+        first_install_pos = main_body.index("uninstall_conflicts", ensure_pos)
+        assert ensure_pos < first_install_pos
+        assert "restart_docker_required" in main_body
+    else:
+        head = main_body.splitlines()[:6]
+        assert any("ensure_sudo" in line for line in head), "ensure_sudo 应在 main 开头调用"
 
 
 @pytest.mark.parametrize("name", ["install-caddy-linux.sh", "install-docker-linux.sh"])

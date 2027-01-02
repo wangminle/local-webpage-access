@@ -996,7 +996,10 @@ class StaticVisibilityGateway:
         root_cert_path: Path | None = None,
         workspace: Any | None = None,
     ) -> dict[str, Any]:
-        from local_webpage_access.visibility_manager import inspect_certificate
+        from local_webpage_access.visibility_manager import (
+            inspect_certificate,
+            normalize_certificate_name,
+        )
 
         base: dict[str, Any] = {
             "ok": False,
@@ -1100,8 +1103,8 @@ class StaticVisibilityGateway:
         base["certificate"] = info
         sans = [str(item) for item in info.get("sans") or []]
         base["sans"] = sans
-        normalized = {item.strip().strip("[]").lower() for item in sans}
-        host_text = host.strip().strip("[]").lower()
+        normalized = {normalize_certificate_name(item) for item in sans}
+        host_text = normalize_certificate_name(host)
         san_match = host_text in normalized
         base["sanMatch"] = san_match
         base["hostnameMatch"] = san_match

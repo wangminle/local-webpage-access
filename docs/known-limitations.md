@@ -221,11 +221,11 @@ swap=4GB
 
 ## 一键更新通道（IMP-063 / V0.8.0）
 
-* **仅 fast-forward**：`lwa update` 的源码阶段只做 `git merge --ff-only <固定候选 OID>`。tracked 文件有本地修改、与远端分叉、detached HEAD、浅克隆历史不足时**拒绝快进**（工作树零改动，结构化 `errorKind` + 下一步指引）；不做 merge/rebase/reset/stash 代操作，无 `--force` 类破坏性旗标。
+* **仅 fast-forward**：`lwa update` 的源码阶段只做 `git merge --ff-only <固定候选 OID>`。tracked 文件有本地修改、与远端分叉、仓库状态无法读取（`git_status_unknown`，含 git status 超时/非零或 HEAD 读取失败）、detached HEAD、浅克隆历史不足时**拒绝快进**（工作树零改动，结构化 `errorKind` + 下一步指引）；上述源码拒绝会在 `pip install` 与 Runtime 重启**之前**整体失败返回（不会出现「被拒后仍安装/重启」），只有明确的网络拉取失败才降级 warning 并继续本地刷新，显式 `--no-pull` 仍保留纯本地刷新能力；不做 merge/rebase/reset/stash 代操作，无 `--force` 类破坏性旗标。
 * **`--ref` 仅接受远端分支**（MVP）：不接受 tag / 任意 commit；tag 化发布体系成熟后再议。
 * **无 upstream 时须显式给全目标**：必须同时提供 `--remote <name>` 与 `--ref <branch>`，只给其一报 `target_incomplete`。
-* **`--skip-pip` 门禁**：检测到落后（behind）又传 `--skip-pip` 会在快进前拒绝（`skip_pip_conflict`）；`--no-pull --skip-pip`、已是最新 + `--skip-pip`、fetch warning + `--skip-pip` 保留旧语义。
-* **fetch 失败是降级不是故障**：断网/代理/凭据问题 → `sourceUpdate warning`，以本地代码完成 Runtime 刷新（离线可用）；代理与凭据沿用 git 自身机制（`https_proxy` / credential helper / SSH remote），lwa 不内置代理配置、不存 token。
+* **`--skip-pip` 门禁**：检测到落后（behind）又传 `--skip-pip` 会在快进前拒绝（`skip_pip_conflict`，报告保留 pip skipped 步骤且不进入 Runtime）；`--no-pull --skip-pip`、已是最新 + `--skip-pip`、fetch warning + `--skip-pip` 保留旧语义。
+* **fetch 失败是降级不是故障**：断网/代理/凭据问题 → `sourceUpdate warning`，以本地代码完成 Runtime 刷新（离线可用）；本地检查失败（dirty/diverged/`git_status_unknown`）不是网络降级，会立即失败且不执行 pip/Runtime；代理与凭据沿用 git 自身机制（`https_proxy` / credential helper / SSH remote），lwa 不内置代理配置、不存 token。
 * **非 git 克隆安装**（如 release zip 解包）：`sourceUpdate skipped` 并提示迁移到 clone + `pip install -e .`，不会自动 clone。
 * **并发互斥**：可变更的 update 全程持 repo（git common-dir）+ workspace 双锁（固定顺序）；两个 update 并发时后者 fail-fast 报「更新锁被占用」。会 fetch 的 `--check` 也取 repo 锁；`--dry-run` 严格零写入（不联网、不 fetch、不取锁，数据标 `fresh=false`）。
 * **不自动回滚**：快进后 pip/接力失败只在报告中给人工恢复链（`git status` 复查 → 干净时 `git reset --keep <oldHead>` → 重跑 `lwa update`）。缺 pip 模块时须先用同一解释器 `-m ensurepip --upgrade`，再 `-m pip install -e <仓库路径>`，最后才重跑 `lwa update`（避免新源码启动期依赖缺失导致 CLI 无法启动）。

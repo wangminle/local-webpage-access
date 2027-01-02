@@ -796,6 +796,53 @@ def _unquote_caddy_path(token: str) -> str:
     return token
 
 
+def _caddy_bind_tokens(content: str) -> list[str]:
+    """提取实际 ``bind`` 指令参数，支持行内块并忽略注释/heredoc 文本。"""
+    # heredoc 内容不是 Caddy 指令，先剔除，避免伪造 bind 行绕过回环校验。
+    sanitized = re.sub(r"(?ms)^\s*<<[-~]?([A-Za-z_][A-Za-z0-9_]*)\n.*?^\s*\1\s*$", "", content)
+    tokens: list[str] = []
+    for raw_line in sanitized.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        for match in re.finditer(r"(?:^|[;{]\s*|\s)bind\s+([^;{}\r\n]+)", line):
+            for token in match.group(1).split():
+                if token.startswith("#"):
+                    break
+                tokens.append(_unquote_caddy_path(token))
+    return tokens
+
+
+def _bind_token_is_loopback(token: str) -> bool:
+    """判断 bind 参数是否只指向回环地址（拒绝通配/任意接口）。"""
+    value = (token or "").strip()
+    if value in ("127.0.0.1", "[::1]", "::1"):
+        return True
+    if value.startswith("127.0.0.1:"):
+        return True
+    if value.startswith("[::1]:"):
+        return True
+    return False
+
+
+def _validate_new_model_bind(content: str, *, instance_id: str) -> None:
+    """按 Caddyfile 指令解析最终 bind，而不是对整段文本做子串匹配。"""
+    tokens = _caddy_bind_tokens(content)
+    if not tokens:
+        raise GatewayError(
+            "渲染后的站点配置缺少回环 bind 指令，无法保证仅本机访问",
+            instance_id=instance_id,
+        )
+    invalid = [token for token in tokens if not _bind_token_is_loopback(token)]
+    if invalid:
+        raise GatewayError(
+            "渲染后的站点配置含非回环/通配 bind（"
+            + "、".join(sorted(set(invalid))[:4])
+            + "），新模型拒绝全网直连",
+            instance_id=instance_id,
+        )
+
+
 def _parse_site_binding(site_conf: str) -> tuple[int | None, Path | None]:
     """从站点片段解析 ``:port`` 与 ``root *``（BUG-216 恢复 builtin 用）。"""
     port: int | None = None
@@ -964,7 +1011,7 @@ class StaticGateway:
                     continue
         return _FALLBACK_TEMPLATE
 
-    def generate_site_config(
+    def _render_site_config_content(
         self,
         instance_id: str,
         host_port: int,
@@ -972,15 +1019,8 @@ class StaticGateway:
         *,
         spa_fallback: bool = False,
         precompressed: bool = False,
-    ) -> Path:
-        """渲染并写入 ``static-gateway/sites/<id>.conf``（WBS-09.03）。
-
-        ``spa_fallback=True``（BUG-861，前端 SPA 站点）时注入 ``try_files``
-        history 路由回退；模板无 ``{spa_fallback_block}`` 占位符（旧工作区 /
-        用户自定义模板）时兜底在 ``file_server`` 前注入。
-        ``precompressed=True`` 时启用 ``file_server { precompressed br zstd gzip }``，
-        保留 ``encode gzip`` 作为无侧车文件的动态兜底。
-        """
+    ) -> tuple[str, bool]:
+        """渲染站点配置但不落盘（W13.2 预检与正式写入共用）。"""
         template = self._load_template()
         from local_webpage_access.visibility_runtime import uses_visibility_model
 
@@ -1011,22 +1051,38 @@ class StaticGateway:
                 instance_id=instance_id,
             ) from exc
         if new_model:
-            wildcard_markers = ("bind 0.0.0.0", "bind ::", "bind [::]")
-            if any(marker in content for marker in wildcard_markers):
-                raise GatewayError(
-                    "渲染后的站点配置含通配 bind，新模型拒绝全网直连",
-                    instance_id=instance_id,
-                )
-            if "bind 127.0.0.1" not in content:
-                raise GatewayError(
-                    "渲染后的站点配置缺少回环 bind，无法保证仅本机访问",
-                    instance_id=instance_id,
-                )
+            _validate_new_model_bind(content, instance_id=instance_id)
         if spa_fallback and "try_files" not in content:
             content = _inject_spa_fallback(content)
         if precompressed:
             content = inject_precompressed_directive(content)
         content = redact_legacy_format_json(content)
+        return content, new_model
+
+    def generate_site_config(
+        self,
+        instance_id: str,
+        host_port: int,
+        root: Path,
+        *,
+        spa_fallback: bool = False,
+        precompressed: bool = False,
+    ) -> Path:
+        """渲染并写入 ``static-gateway/sites/<id>.conf``（WBS-09.03）。
+
+        ``spa_fallback=True``（BUG-861，前端 SPA 站点）时注入 ``try_files``
+        history 路由回退；模板无 ``{spa_fallback_block}`` 占位符（旧工作区 /
+        用户自定义模板）时兜底在 ``file_server`` 前注入。
+        ``precompressed=True`` 时启用 ``file_server { precompressed br zstd gzip }``，
+        保留 ``encode gzip`` 作为无侧车文件的动态兜底。
+        """
+        content, new_model = self._render_site_config_content(
+            instance_id,
+            host_port,
+            root,
+            spa_fallback=spa_fallback,
+            precompressed=precompressed,
+        )
         path = self.site_config_path(instance_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
@@ -1233,20 +1289,11 @@ class StaticGateway:
         spa_fallback: bool = False,
         precompressed: bool = False,
     ) -> None:
-        """启用静态站点（WBS-09.04/05/06/07）。
+        """启用静态站点（WBS-09.04/05/06/07 / W13.2）。
 
-        builtin 模式：启动 http.server 子进程，随后做健康检查；
-        健康检查失败时回滚（恢复旧配置 / 旧进程，而非留下悬空状态）。
-        Caddy 模式：生成站点配置并 reload，reload 失败同样恢复旧片段。
-
-        ``alias`` 非 ``None`` 时（IMP-006）在 Caddy 模式下额外生成路径别名
-        路由片段。builtin 模式不支持别名入口，仅记 WARN 提示用户仍只走端口。
-
-        ``spa_fallback=True``（BUG-861）为前端 SPA 站点注入 ``try_files``
-        history 路由回退（深链接刷新不再 404）。
-
-        BUG-216：变更前备份已有站点/别名配置；若本轮停掉了存活 builtin，
-        失败时按备份端口与 root 重新拉起，避免「既无旧也无新」。
+        先预检最终绑定/配置/别名渲染，再进入「停旧服务 → 写新配置 → 启动 →
+        验证」同一事务范围；事务内任一步失败都恢复旧配置并尽量拉回旧 builtin。
+        builtin 模式下日志句柄由上下文管理器托管，配置拒绝不会先停旧服务。
         """
         root = Path(root)
         if not root.is_dir():
@@ -1256,18 +1303,13 @@ class StaticGateway:
                 root=str(root),
             )
 
-        site_path = self.site_config_path(instance_id)
-        alias_path = self.ws.app_alias_config(instance_id)
-        prev_site = _read_text_optional(site_path)
-        prev_alias = _read_text_optional(alias_path)
-        prev_port, prev_root = _parse_site_binding(prev_site) if prev_site else (None, None)
-
-        # BUG-070：清理切换 builtin↔caddy 或上次崩溃遗留的死 pid，避免状态误判。
-        self._clear_stale_static_pid(instance_id)
-        # G3：启用新服务前先停掉残留存活的 builtin，避免同端口双开。
-        stopped_builtin = self._stop_live_builtin_if_any(instance_id)
-
+        # ---- 预检：不写文件、不停止旧服务 ----
         backend = self.detect_backend()
+        from local_webpage_access.visibility_runtime import (
+            resolve_static_bind,
+            uses_visibility_model,
+        )
+
         if backend == "builtin":
             from local_webpage_access.visibility_runtime import assert_builtin_preview_allowed
 
@@ -1275,12 +1317,74 @@ class StaticGateway:
                 assert_builtin_preview_allowed(self.config, alias=alias)
             except ValueError as exc:
                 raise GatewayError(str(exc), instance_id=instance_id) from exc
-        from local_webpage_access.visibility_runtime import uses_visibility_model
+            if uses_visibility_model(self.config):
+                try:
+                    resolve_static_bind(self.config, backend="builtin")
+                except ValueError as exc:
+                    raise GatewayError(str(exc), instance_id=instance_id) from exc
 
-        if backend == "caddy" and uses_visibility_model(self.config):
-            # 首次启动时 manifest 尚未提交新端口。只向本次核实提交候选值，
-            # 不生成旧模型片段，也不在失败后用未核实的配置覆盖适配器回滚。
+        new_model = uses_visibility_model(self.config)
+        preflight_content: str | None = None
+        preflight_alias: str | None = None
+        if backend == "caddy" and new_model:
+            # 可见范围模型：在停止旧服务前先按候选覆盖编译路由清单，配置/
+            # 授权/绑定冲突在此拒绝，不影响仍存活的旧服务。
             try:
+                from local_webpage_access.visibility_gateway_adapter import (
+                    StaticVisibilityGateway,
+                )
+
+                adapter = StaticVisibilityGateway(self.ws, self.config)
+                adapter._compile_latest_workspace(  # noqa: SLF001
+                    local_static_overrides={
+                        instance_id: {
+                            "listenHost": "127.0.0.1",
+                            "listenPort": int(host_port),
+                            "root": str(root),
+                            "spa_fallback": spa_fallback,
+                            "precompressed": precompressed,
+                        }
+                    }
+                )
+            except GatewayError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                raise GatewayError(
+                    f"可见范围路由预检失败：{exc}",
+                    instance_id=instance_id,
+                ) from exc
+        else:
+            # 旧模型（含 builtin）：先纯渲染站点/别名配置，任何非法模板或
+            # 绑定在停服/落盘前返回具体错误。
+            preflight_content, _ = self._render_site_config_content(
+                instance_id,
+                host_port,
+                root,
+                spa_fallback=spa_fallback,
+                precompressed=precompressed,
+            )
+            if alias is not None and backend == "caddy":
+                preflight_alias = self.render_alias_fragment(
+                    instance_id, alias, host_port
+                )
+
+        site_path = self.site_config_path(instance_id)
+        alias_path = self.ws.app_alias_config(instance_id)
+        prev_site = _read_text_optional(site_path)
+        prev_alias = _read_text_optional(alias_path)
+        prev_port, prev_root = _parse_site_binding(prev_site) if prev_site else (None, None)
+
+        # ---- 事务范围：停服、配置写入、启动、验证、失败恢复 ----
+        stopped_builtin = False
+        try:
+            # BUG-070：清理切换 builtin↔caddy 或上次崩溃遗留的死 pid，避免状态误判。
+            self._clear_stale_static_pid(instance_id)
+            # G3：启用新服务前先停掉残留存活的 builtin，避免同端口双开。
+            stopped_builtin = self._stop_live_builtin_if_any(instance_id)
+
+            if backend == "caddy" and new_model:
+                # 首次启动时 manifest 尚未提交新端口。只向本次核实提交候选值，
+                # 不生成旧模型片段，也不在失败后用未核实的配置覆盖适配器回滚。
                 self._sync_visibility_routes({
                     instance_id: {
                         "listenHost": "127.0.0.1",
@@ -1290,45 +1394,48 @@ class StaticGateway:
                         "precompressed": precompressed,
                     }
                 })
-            except Exception:
-                if stopped_builtin and prev_port and prev_root:
-                    self._start_builtin(instance_id, prev_port, prev_root)
-                raise
-            return
-        try:
-            self.generate_site_config(
-                instance_id,
-                host_port,
-                root,
-                spa_fallback=spa_fallback,
-                precompressed=precompressed,
-            )
-            # IMP-006：别名片段仅在 Caddy 模式下生成；builtin 多端口模式无统一入口。
-            if alias is not None and backend == "caddy":
-                self.generate_alias_config(instance_id, alias, host_port)
-            elif alias is not None:
-                log.warning(
-                    "实例 %s 配置了路径别名 %s，但当前静态后端为 %s，别名入口未启用"
-                    "（builtin 模式暂不支持，仅通过端口 %d 访问）",
-                    instance_id,
-                    alias,
-                    backend,
-                    host_port,
-                )
-
-            if backend == "builtin":
-                if spa_fallback:
-                    self._start_builtin(instance_id, host_port, root, spa_fallback=True)
-                else:
-                    self._start_builtin(instance_id, host_port, root)
-                if wait_health and not self._wait_until_healthy(host_port, instance_id=instance_id):
-                    raise GatewayError(
-                        f"静态站点启动后健康检查失败（端口 {host_port}）",
-                        instance_id=instance_id,
-                        host_port=host_port,
-                    )
             else:
-                self.reload_all()
+                site_path.parent.mkdir(parents=True, exist_ok=True)
+                # 预检已渲染同一内容（确定性），此处写盘不重复做模板失败路径。
+                assert preflight_content is not None
+                site_path.write_text(preflight_content, encoding="utf-8")
+                if new_model:
+                    self._visibility_site_overrides[instance_id] = {
+                        "listenHost": "127.0.0.1",
+                        "listenPort": int(host_port),
+                        "root": str(root),
+                        "spa_fallback": bool(spa_fallback),
+                        "precompressed": bool(precompressed),
+                    }
+                # IMP-006：别名片段仅在 Caddy 模式下生成；builtin 多端口模式无统一入口。
+                if alias is not None and backend == "caddy":
+                    alias_path.parent.mkdir(parents=True, exist_ok=True)
+                    assert preflight_alias is not None
+                    alias_path.write_text(preflight_alias, encoding="utf-8")
+                    log.info("已生成路径别名路由：/%s/ → 127.0.0.1:%d", alias, host_port)
+                elif alias is not None:
+                    log.warning(
+                        "实例 %s 配置了路径别名 %s，但当前静态后端为 %s，别名入口未启用"
+                        "（builtin 模式暂不支持，仅通过端口 %d 访问）",
+                        instance_id,
+                        alias,
+                        backend,
+                        host_port,
+                    )
+
+                if backend == "builtin":
+                    if spa_fallback:
+                        self._start_builtin(instance_id, host_port, root, spa_fallback=True)
+                    else:
+                        self._start_builtin(instance_id, host_port, root)
+                    if wait_health and not self._wait_until_healthy(host_port, instance_id=instance_id):
+                        raise GatewayError(
+                            f"静态站点启动后健康检查失败（端口 {host_port}）",
+                            instance_id=instance_id,
+                            host_port=host_port,
+                        )
+                else:
+                    self.reload_all()
         except Exception:
             self._restore_after_enable_failure(
                 instance_id,
@@ -1356,6 +1463,7 @@ class StaticGateway:
         """enable 失败后恢复旧站点/别名配置，并尽量拉回旧 builtin（BUG-216）。"""
         site_path = self.site_config_path(instance_id)
         alias_path = self.ws.app_alias_config(instance_id)
+        self._visibility_site_overrides.pop(instance_id, None)
         try:
             if backend == "builtin":
                 # 停掉本轮可能已拉起的半成品进程
@@ -1374,8 +1482,14 @@ class StaticGateway:
                 self.remove_alias_config(instance_id)
 
             if backend == "caddy":
-                # BUG-069：按磁盘实际文件重组，杜绝悬空 import；再 best-effort reload
-                self._sync_main_config()
+                # 新模型由外层 _enable_static 恢复权威 manifest 后再统一撤回
+                # 候选路由；此处若按尚未恢复的磁盘 manifest 再同步一次，会把
+                # 即将撤回的候选路由短暂重新应用。
+                from local_webpage_access.visibility_runtime import uses_visibility_model
+
+                if not uses_visibility_model(self.config):
+                    # BUG-069：按磁盘实际文件重组，杜绝悬空 import；再 best-effort reload
+                    self._sync_main_config()
                 try:
                     if prev_site is not None:
                         self.reload_all()
@@ -1385,7 +1499,7 @@ class StaticGateway:
                         instance_id,
                         exc,
                     )
-            elif restore_builtin and prev_port is not None and prev_root is not None:
+            if restore_builtin and prev_port is not None and prev_root is not None:
                 if prev_root.is_dir():
                     try:
                         prev_spa = bool(prev_site and "try_files" in prev_site)
@@ -1402,8 +1516,8 @@ class StaticGateway:
                             prev_root,
                         )
                     except Exception as exc:  # noqa: BLE001
-                        log.warning(
-                            "恢复实例 %s 旧 builtin 失败（忽略）：%s",
+                        log.error(
+                            "恢复实例 %s 旧 builtin 失败，状态待人工恢复（忽略以保留原始错误）：%s",
                             instance_id,
                             exc,
                         )
@@ -2891,7 +3005,12 @@ class StaticGateway:
         if pid is None or not self._pid_alive(pid):
             return False
         log.info("启用前停掉残留存活的 builtin 静态服务 %s（pid=%d）", instance_id, pid)
-        self._stop_builtin(instance_id)
+        stopped = self._stop_builtin(instance_id)
+        if stopped is False:
+            raise GatewayError(
+                f"无法停止旧内置静态服务（pid={pid}），保留旧服务与现有配置",
+                instance_id=instance_id,
+            )
         return True
 
     def stop_all_builtin(self) -> list[str]:
@@ -3030,16 +3149,12 @@ class StaticGateway:
         """启动内置静态服务子进程（``spa_fallback=True`` 时启用 SPA history 回退）。"""
         from local_webpage_access.logs import open_append
 
-        log_path = self.ws.app_logs(instance_id) / "gateway.log"
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        # BUG-186：打开前按大小滚动，避免 gateway.log 无限增长
-        log_fh = open_append(log_path)
-
         from local_webpage_access.visibility_runtime import (
             resolve_static_bind,
             uses_visibility_model,
         )
 
+        # 先完成绑定解析/校验，再打开日志，避免配置拒绝时泄漏日志句柄。
         if uses_visibility_model(self.config):
             try:
                 bind_host = resolve_static_bind(self.config, backend="builtin")
@@ -3047,6 +3162,8 @@ class StaticGateway:
                 raise GatewayError(str(exc), instance_id=instance_id) from exc
         else:
             bind_host = getattr(self.config, "instanceBindHost", "0.0.0.0") or "0.0.0.0"
+        log_path = self.ws.app_logs(instance_id) / "gateway.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
         # H3：所有内置静态服务统一走受限读取模块（不再回退标准库 http.server，
         # 标准处理器会跟随站点内符号链接越出站点根）。
         module = "local_webpage_access.builtin_static_server"
@@ -3064,7 +3181,6 @@ class StaticGateway:
         if spa_fallback:
             cmd.append("--spa-fallback")
         popen_kwargs: dict = {
-            "stdout": log_fh,
             "stderr": subprocess.STDOUT,
             "stdin": subprocess.DEVNULL,
         }
@@ -3073,7 +3189,9 @@ class StaticGateway:
         else:
             popen_kwargs["start_new_session"] = True
 
-        try:
+        # BUG-186：打开前按大小滚动；with 托管关闭（含校验/Popen 异常路径）。
+        with open_append(log_path) as log_fh:
+            popen_kwargs["stdout"] = log_fh
             try:
                 proc = subprocess.Popen(cmd, **popen_kwargs)
             except OSError as exc:
@@ -3081,10 +3199,8 @@ class StaticGateway:
                     f"启动内置静态服务失败：{exc}",
                     instance_id=instance_id,
                 ) from exc
-        finally:
-            # 子进程已通过继承拿到 stdout 句柄，父进程侧必须关闭自己的副本，
-            # 否则会锁住 gateway.log（Windows 下导致实例目录/gateway.log 无法删除，BUG-006）。
-            log_fh.close()
+        # 子进程已通过继承拿到 stdout 句柄，父进程侧 with 已关闭副本，避免
+        # 锁住 gateway.log（Windows 下无法删除，BUG-006）。
         self._procs[instance_id] = proc
         try:
             self._write_pid(instance_id, proc.pid)
@@ -3152,19 +3268,22 @@ class StaticGateway:
         而 ``os.kill(pid, 0)`` 对僵尸恒返回 True，会把已退出的子进程误判为
         存活，进而误报 kill 失败并保留 PID 文件（BUG-045）。
         """
+        def _identity_matches() -> bool:
+            identity_path = expected_path or self.ws.apps
+            return bool(
+                pid_cmdline_contains(pid, "http.server", str(identity_path))
+                or pid_cmdline_contains(pid, "builtin_static_server", str(identity_path))
+            )
+
         # BUG-125：没有 Popen 句柄时 PID 可能已复用。只有命令行同时包含
         # http.server 与该实例 public（或工作区 apps 前缀）才允许 killpg。
         if proc is None and self._pid_alive(pid):
-            identity_path = expected_path or self.ws.apps
-            if not (
-                pid_cmdline_contains(pid, "http.server", str(identity_path))
-                or pid_cmdline_contains(pid, "builtin_static_server", str(identity_path))
-            ):
+            if not _identity_matches():
                 log.warning(
                     "静态服务 PID %d 身份不匹配，拒绝终止并清理陈旧 pidfile",
                     pid,
                 )
-                return True
+                return False
         try:
             if os.name == "nt":
                 from local_webpage_access.platform_detect import subprocess_hidden_kwargs
@@ -3202,6 +3321,32 @@ class StaticGateway:
         if self._wait_for_exit(pid, proc=proc):
             log.info("已终止静态服务进程 pid=%d", pid)
             return True
+        # 停止超时后先复核状态/身份：无 Popen 句柄时若 PID 已被无关进程复用，
+        # 原 builtin 已不在，视为已停止且绝不向身份不明的进程补发信号。
+        if proc is None:
+            if not self._pid_alive(pid):
+                log.info("静态服务进程 pid=%d 已退出", pid)
+                return True
+            if not _identity_matches():
+                log.warning(
+                    "停止超时后复核 PID %d 身份不一致/不可读（疑似复用），"
+                    "拒绝继续清理 pidfile 或启动替换进程",
+                    pid,
+                )
+                return False
+            # 身份仍核实匹配：升级 SIGKILL 后再等待
+            if os.name != "nt":
+                try:
+                    pgid = os.getpgid(pid)
+                    if pgid != os.getpgrp():
+                        os.killpg(pgid, signal.SIGKILL)
+                except (ProcessLookupError, OverflowError):
+                    return True
+                except OSError as exc:
+                    log.warning("升级终止进程 pid=%d 异常：%s", pid, exc)
+                if self._wait_for_exit(pid, proc=None):
+                    log.info("已强制终止静态服务进程 pid=%d", pid)
+                    return True
         log.warning("进程 pid=%d 未在 %ds 内退出，可能仍在运行", pid, _KILL_TIMEOUT)
         return False
 

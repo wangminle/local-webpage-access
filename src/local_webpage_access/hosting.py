@@ -3981,17 +3981,19 @@ def run_command(
     timeout: int = _BUILD_TIMEOUT,
     env: dict | None = None,
 ) -> subprocess.CompletedProcess:
-    """运行 shell 命令，stdout/stderr 追加写入 log_path。
+    """运行 shell 命令，stdout/stderr 流式追加写入 log_path（W13.1 / M30）。
 
     命令来自项目识别器的确定性推断，``shell=True`` 可接受。以独立进程组运行；
-    超时或 IMP-039 取消时杀整棵进程树（BUG-183），不残留 npm/node 孙进程孤儿。
+    输出按块落盘，内存仅保留有界诊断尾部；日志失败与进程回收隔离。超时或
+    IMP-039 取消时先核实进程状态再杀整棵进程树（BUG-183），不残留孙进程孤儿。
     """
     from local_webpage_access.build_process import (
+        _terminate_verified_process,
         current_build_instance_id,
         current_build_token,
         get_build_process_hub,
-        kill_process_tree,
         popen_new_session_kwargs,
+        stream_process_output,
         worker_identity_token,
     )
     from local_webpage_access.errors import BuildCancelled
@@ -4004,7 +4006,7 @@ def run_command(
         "stdout": subprocess.PIPE,
         "stderr": subprocess.STDOUT,
         "env": env,
-        "text": True,
+        "bufsize": -1,
         **popen_new_session_kwargs(),
     }
 
@@ -4030,7 +4032,8 @@ def run_command(
             pass
         return False
 
-    with open_append(log_path) as fh:
+    fh = open_append(log_path)
+    try:
         from local_webpage_access.build_sources import write_build_segment
 
         write_build_segment(
@@ -4041,61 +4044,49 @@ def run_command(
             owner="manual" if instance_id else "system",
         )
         proc = subprocess.Popen(cmd, **popen_kwargs)
-        identity = worker_identity_token(cmd)
-        if instance_id is not None:
-            hub.register(instance_id, proc, identity=identity)
-            _persist_worker(instance_id, proc, identity)
-        stdout_data = ""
-        timed_out = False
-        cancelled = False
-        completed_normally = False
         try:
-            deadline = time.monotonic() + timeout
-            while True:
-                if _should_cancel():
-                    cancelled = True
-                    kill_process_tree(proc)
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    timed_out = True
-                    kill_process_tree(proc)
-                    break
-                try:
-                    chunk, _ = proc.communicate(timeout=min(0.25, remaining))
-                    if chunk:
-                        stdout_data = chunk
-                    completed_normally = True
-                    break
-                except subprocess.TimeoutExpired:
-                    # 部分输出由 Popen 内部缓冲保留，下次 communicate 自动累加，
-                    # 此处无需手动收集（手动收集会与最终全量返回重复）。
-                    continue
-            if not completed_normally:
-                # 仅在取消/超时（进程被杀、首次 communicate 未完成）时 drain
-                # 剩余输出。正常完成时 communicate() 已返回全量，二次调用会
-                # 重复返回同样的全量数据，导致构建日志翻倍（BUG-273）。
-                try:
-                    more, _ = proc.communicate(timeout=5)
-                    if more:
-                        stdout_data = (stdout_data or "") + more
-                except Exception:  # noqa: BLE001
-                    pass
-            if stdout_data:
-                fh.write(stdout_data)
-            fh.flush()
+            identity = worker_identity_token(cmd)
+            if instance_id is not None:
+                hub.register(instance_id, proc, identity=identity)
+                _persist_worker(instance_id, proc, identity)
+            result = stream_process_output(
+                proc,
+                fh=fh,
+                timeout=timeout,
+                should_cancel=_should_cancel,
+            )
+        except BaseException:
+            with contextlib.suppress(Exception):
+                _terminate_verified_process(proc)
+            raise
         finally:
             if instance_id is not None:
-                hub.unregister(instance_id, proc)
-                _clear_worker(instance_id)
+                with contextlib.suppress(Exception):
+                    hub.unregister(instance_id, proc)
+                with contextlib.suppress(Exception):
+                    _clear_worker(instance_id)
 
-        if cancelled or (instance_id and _should_cancel()):
+        if result.reader_error is not None or result.log_error is not None:
+            if result.first_error is result.reader_error or (
+                result.reader_error is not None and result.log_error is None
+            ):
+                raise BuildError(
+                    f"读取命令输出失败：{result.reader_error}；命令：{cmd}；"
+                    f"详细日志见 {log_path}",
+                    command=cmd,
+                ) from result.reader_error
+            raise BuildError(
+                f"写入构建日志失败：{result.log_error}；命令：{cmd}；"
+                f"详细日志见 {log_path}",
+                command=cmd,
+            ) from result.log_error
+        if result.cancelled or (instance_id and _should_cancel()):
             raise BuildCancelled(
                 f"构建已取消：{cmd}",
                 command=cmd,
                 instance_id=instance_id,
             )
-        if timed_out:
+        if result.timed_out:
             from local_webpage_access.build_sources import timeout_hint
 
             raise BuildError(
@@ -4103,23 +4094,26 @@ def run_command(
                 command=cmd,
                 timeout=timeout,
             )
-    if proc.returncode != 0:
-        # 取消杀树后 returncode 常非零：若已请求取消，优先报 BuildCancelled
-        if instance_id and _should_cancel():
-            raise BuildCancelled(
-                f"构建已取消：{cmd}",
+        returncode = result.returncode if result.returncode is not None else -1
+        if returncode != 0:
+            # 取消杀树后 returncode 常非零：若已请求取消，优先报 BuildCancelled
+            if instance_id and _should_cancel():
+                raise BuildCancelled(
+                    f"构建已取消：{cmd}",
+                    command=cmd,
+                    instance_id=instance_id,
+                )
+            # BUG-875：错误消息附上 build.log 完整路径，用户可直接定位细节日志
+            raise BuildError(
+                f"命令失败（exit {returncode}）：{cmd}；详细日志见 {log_path}",
                 command=cmd,
-                instance_id=instance_id,
+                exit_code=returncode,
+                log_path=str(log_path),
             )
-        # BUG-875：错误消息附上 build.log 完整路径，用户可直接定位细节日志
-        raise BuildError(
-            f"命令失败（exit {proc.returncode}）：{cmd}；详细日志见 {log_path}",
-            command=cmd,
-            exit_code=proc.returncode,
-            log_path=str(log_path),
-        )
-    return subprocess.CompletedProcess(args=cmd, returncode=proc.returncode, stdout="")
-
+        return subprocess.CompletedProcess(args=cmd, returncode=returncode, stdout="")
+    finally:
+        with contextlib.suppress(Exception):
+            fh.close()
 
 def _persist_worker(instance_id: str, proc: subprocess.Popen, identity: str) -> None:
     try:
@@ -4131,12 +4125,16 @@ def _persist_worker(instance_id: str, proc: subprocess.Popen, identity: str) -> 
                 pgid = os.getpgid(proc.pid)
             except ProcessLookupError:
                 pgid = None
-        from local_webpage_access.build_process import current_build_token
+        from local_webpage_access.build_process import (
+            current_build_token,
+            process_start_identity,
+        )
         from local_webpage_access.build_queue import _gates
 
         build_token = current_build_token()
         if build_token is None:
             return
+        start_identity = process_start_identity(proc.pid)
         for gate in list(_gates.values()):
             gate.update_build_task(
                 instance_id,
@@ -4144,6 +4142,7 @@ def _persist_worker(instance_id: str, proc: subprocess.Popen, identity: str) -> 
                 worker_pid=proc.pid,
                 worker_pgid=pgid,
                 worker_identity=identity,
+                worker_start_identity=start_identity,
             )
     except Exception:  # noqa: BLE001
         log.debug("持久化 worker pid 失败", exc_info=True)

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from local_webpage_access.atomic_io import atomic_write_text
 from local_webpage_access.logging import get_logger
 from local_webpage_access.paths import Workspace
 
@@ -331,10 +332,10 @@ def _source_key(source: str) -> str:
 
 
 def _write_json(path: Path, data: dict[str, Any]) -> None:
+    # W17.1：构建来源/owner 登记使用唯一私有临时文件原子替换（0600、fsync），
+    # 避免固定 .tmp 名在多进程并发时互踩或留下宽权限文件。
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2), mode=0o600)
 
 
 __all__ = [

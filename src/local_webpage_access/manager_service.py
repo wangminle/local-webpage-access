@@ -959,7 +959,15 @@ def start_manager(workspace: Workspace, config: Config, *, source: str = "manual
 
 
 def stop_manager(workspace: Workspace) -> bool:
-    """``lwa manager off``：停止后台管理页（用户级——写 ``enabled=False``）。"""
+    """``lwa manager off``：停止后台管理页（用户级——写 ``enabled=False``）。
+
+    W17.2：与 ``start_manager`` 共用启动锁，避免启停并发交错。
+    """
+    with manager_start_lock(workspace):
+        return _stop_manager_locked(workspace)
+
+
+def _stop_manager_locked(workspace: Workspace) -> bool:
     state = read_state(workspace)
     if state is None:
         return True
@@ -1022,8 +1030,13 @@ def stop_manager_internal(workspace: Workspace) -> bool:
     供 ``updater.restart_manager`` 主序列与版本不一致二次停止使用：写盘只清
     ``pid``（保留 ``enabled`` 与失败观测），随后由 ``start_manager`` 的成败
     决定意图与失败记录。与用户级 :func:`stop_manager`（写 ``enabled=False``
-    并重置失败记录）严格区分。
+    并重置失败记录）严格区分。W17.2：与启动共用启动锁。
     """
+    with manager_start_lock(workspace):
+        return _stop_manager_internal_locked(workspace)
+
+
+def _stop_manager_internal_locked(workspace: Workspace) -> bool:
     state = read_state(workspace)
     if state is None:
         return True

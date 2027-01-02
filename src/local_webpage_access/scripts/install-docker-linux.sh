@@ -15,8 +15,8 @@
 #
 # 环境变量：
 #   LWA_DOCKER_APT_MIRROR        apt/dnf 仓库根 URL（默认阿里云；--official 时忽略）
-#   LWA_DOCKER_REGISTRY_MIRRORS  逗号分隔的 registry-mirrors（默认 https://docker.m.daocloud.io；
-#                                可换阿里云个人加速器；设 none 跳过写入）
+#   LWA_DOCKER_REGISTRY_MIRRORS  逗号分隔的 registry-mirrors（默认不注入；
+#                                仅在显式设置时合并，设 none 跳过写入）
 #   LWA_MIN_DOCKER_VERSION       最低 Engine 版本（默认 29.0.0）
 #   LWA_MIN_COMPOSE_VERSION      最低 Compose 插件版本（默认 2.40.2）
 #   LWA_SKIP_HELLO_WORLD=1       跳过 hello-world 拉取验证
@@ -29,14 +29,19 @@ MIN_DOCKER_VERSION="${LWA_MIN_DOCKER_VERSION:-29.0.0}"
 MIN_COMPOSE_VERSION="${LWA_MIN_COMPOSE_VERSION:-2.40.2}"
 DEFAULT_APT_MIRROR="https://mirrors.aliyun.com/docker-ce"
 OFFICIAL_APT_ROOT="https://download.docker.com"
-# 默认国内镜像拉取加速（公共加速；可换阿里云个人加速器 https://xxxx.mirror.aliyuncs.com）。
-# 设 LWA_DOCKER_REGISTRY_MIRRORS=none 可跳过写入。
-_REGISTRY_RAW="${LWA_DOCKER_REGISTRY_MIRRORS:-https://docker.m.daocloud.io}"
+# 测试/隔离环境可覆盖系统文件位置；生产默认保持真实路径。
+OS_RELEASE_FILE="${LWA_OS_RELEASE_PATH:-/etc/os-release}"
+DAEMON_JSON_PATH="${LWA_DOCKER_DAEMON_JSON_PATH:-/etc/docker/daemon.json}"
+DAEMON_MIRRORS_CHANGED=0
+# 已达标环境默认不注入第三方 mirror；只有显式设置 LWA_DOCKER_REGISTRY_MIRRORS
+# 才合并配置。设 none 可跳过写入。
+_REGISTRY_RAW="${LWA_DOCKER_REGISTRY_MIRRORS:-}"
 if [[ "$_REGISTRY_RAW" == "none" || "$_REGISTRY_RAW" == "-" ]]; then
   DEFAULT_REGISTRY_MIRRORS=""
 else
   DEFAULT_REGISTRY_MIRRORS="$_REGISTRY_RAW"
 fi
+DOCKER_GPG_FINGERPRINT="9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
 
 log()  { printf '==> [%s] %s\n' "$SCRIPT_NAME" "$*"; }
 warn() { printf '⚠️  [%s] %s\n' "$SCRIPT_NAME" "$*" >&2; }
@@ -136,9 +141,9 @@ ensure_sudo() {
 # 输出两行：distro_family（ubuntu|debian|fedora）与发行版代号/版本。
 # 严禁把 Debian 伪装成 Ubuntu 代号去拉 /linux/ubuntu 源。
 detect_distro_family() {
-  [[ -f /etc/os-release ]] || die "未找到 /etc/os-release，本脚本仅支持 Ubuntu 22.04 LTS+ / Debian 12+ Stable / Fedora 43+（含 WSL）"
+  [[ -f "$OS_RELEASE_FILE" ]] || die "未找到 /etc/os-release，本脚本仅支持 Ubuntu 22.04 LTS+ / Debian 12+ Stable / Fedora 43+（含 WSL）"
   # shellcheck disable=SC1091
-  . /etc/os-release
+  . "$OS_RELEASE_FILE"
   local id="${ID:-}"
   local ver="${VERSION_ID:-}"
   local codename="${VERSION_CODENAME:-}"
@@ -242,7 +247,7 @@ already_good() {
   local server_raw client_raw engine_ver compose_raw compose_ver
   server_raw="$(docker version --format '{{.Server.Version}}' 2>/dev/null || true)"
   client_raw="$(docker version --format '{{.Client.Version}}' 2>/dev/null || true)"
-  engine_ver="$(extract_semver "${server_raw:-$client_raw}")"
+  engine_ver="$(extract_semver "$server_raw")"
   [[ -n "$engine_ver" ]] || return 1
   if ! version_ge "$engine_ver" "$MIN_DOCKER_VERSION"; then
     warn "已安装 Docker $engine_ver，低于最低要求 $MIN_DOCKER_VERSION，将继续安装/升级"
@@ -267,15 +272,19 @@ uninstall_conflicts_apt() {
   # https://docs.docker.com/engine/install/debian/#uninstall-old-versions
   log "卸载可能冲突的旧包（docker.io / podman-docker 等）…"
   local family="$1" pkgs
-  local -a conflicts=(docker.io docker-compose docker-compose-v2 docker-doc podman-docker containerd runc)
+  local -a conflicts=(docker.io docker-compose docker-compose-v2 docker-doc podman-docker)
   if [[ "$family" == "debian" ]]; then
     # Debian 拆分的 CLI / buildx 包分别与 CE CLI / buildx 插件文件冲突。
     conflicts+=(docker-cli docker-buildx)
   fi
-  pkgs="$(dpkg --get-selections "${conflicts[@]}" 2>/dev/null | cut -f1 || true)"
+  pkgs="$(dpkg --get-selections "${conflicts[@]}" 2>/dev/null | awk '$2 == "install" {print $1}' || true)"
   if [[ -n "${pkgs}" ]]; then
     # shellcheck disable=SC2086
-    apt_get remove -y $pkgs || true
+    pkgs="$(printf '%s ' $pkgs)"
+    log "将卸载冲突包：${pkgs}（影响：现有 docker.io / podman-docker / 旧 compose 命令会被移除，由 docker-ce 替代）"
+    log "恢复方式：如需还原，执行 sudo apt-get install -y ${pkgs}；daemon.json 变更前的备份位于 ${DAEMON_JSON_PATH}.bak-lwa"
+    # shellcheck disable=SC2086
+    apt_get remove -y $pkgs || warn "卸载冲突包失败，可手动检查 dpkg 状态后重试"
   else
     log "未发现冲突包，跳过"
   fi
@@ -317,11 +326,37 @@ uninstall_conflicts_fedora() {
     fi
   done
   if ((${#installed[@]})); then
-    log "将卸载：${installed[*]}"
+    log "将卸载冲突包：${installed[*]}（影响：现有 docker / moby-engine / podman-docker 运行时与命令会被移除，由 docker-ce 替代）"
+    log "恢复方式：如需还原，执行 sudo dnf install -y ${installed[*]}；daemon.json 变更前的备份位于 ${DAEMON_JSON_PATH}.bak-lwa"
     run_sudo dnf remove -y "${installed[@]}"
   else
     log "未发现冲突包，跳过"
   fi
+}
+
+require_https_url() {
+  local url="$1" label="$2" rest
+  if [[ "$url" != https://* || "$url" =~ [[:space:]] ]]; then
+    die "${label} 仅允许 https:// 可信地址，拒绝：${url}"
+  fi
+  rest="${url#https://}"
+  if [[ -z "$rest" || "${rest:0:1}" == "/" || "${rest:0:1}" == ":" ]]; then
+    die "${label} 必须包含有效主机名，拒绝：${url}"
+  fi
+}
+
+verify_docker_gpg_key() {
+  local key_path="$1" actual
+  need_cmd gpg
+  actual="$(gpg --show-keys --with-colons "$key_path" | awk -F: '/^fpr/{print $10; exit}')"
+  if [[ "$actual" != "$DOCKER_GPG_FINGERPRINT" ]]; then
+    die "Docker GPG key 指纹不匹配：期望 ${DOCKER_GPG_FINGERPRINT}，实际 ${actual:-未知}"
+  fi
+}
+
+trusted_curl() {
+  # 仅允许 https 初始协议与重定向目标，防止降级到明文/本地文件协议。
+  curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 "$@"
 }
 
 setup_apt_repo() {
@@ -346,6 +381,8 @@ setup_apt_repo() {
     gpg_url="${LWA_DOCKER_APT_MIRROR:-$DEFAULT_APT_MIRROR}/linux/${family}/gpg"
     log "配置阿里云 Docker CE apt 仓库：$apt_uri"
   fi
+  require_https_url "$apt_uri" "Docker apt 仓库地址"
+  require_https_url "$gpg_url" "Docker GPG key 地址"
 
   log "安装 ca-certificates / curl…"
   apt_get update -y
@@ -353,7 +390,15 @@ setup_apt_repo() {
 
   run_sudo install -m 0755 -d /etc/apt/keyrings
   key_path=/etc/apt/keyrings/docker.asc
-  run_sudo curl -fsSL "$gpg_url" -o "$key_path"
+  local key_tmp
+  key_tmp="$(mktemp)"
+  if ! trusted_curl "$gpg_url" -o "$key_tmp"; then
+    rm -f "$key_tmp"
+    die "无法获取 Docker CE GPG key：$gpg_url"
+  fi
+  verify_docker_gpg_key "$key_tmp"
+  run_sudo install -m 0644 "$key_tmp" "$key_path"
+  rm -f "$key_tmp"
   run_sudo chmod a+r "$key_path"
 
   # 清理旧式 list，避免与 deb822 双源冲突
@@ -396,13 +441,16 @@ setup_dnf_repo() {
     log "配置阿里云 Docker CE dnf 仓库：$base"
   fi
   gpg_url="${base}/gpg"
+  require_https_url "$base" "Docker dnf 仓库地址"
+  require_https_url "$gpg_url" "Docker GPG key 地址"
 
   log "导入 Docker CE GPG key…"
   key_tmp="$(mktemp)"
-  if ! curl -fsSL "$gpg_url" -o "$key_tmp"; then
+  if ! trusted_curl "$gpg_url" -o "$key_tmp"; then
     rm -f "$key_tmp"
     die "无法获取 Docker CE GPG key：$gpg_url（可试 --official 或检查网络）"
   fi
+  verify_docker_gpg_key "$key_tmp"
   run_sudo rpm --import "$key_tmp"
   rm -f "$key_tmp"
 
@@ -433,32 +481,88 @@ install_packages_fedora() {
 
 write_daemon_mirrors() {
   local mirrors_csv="${1:-}"
+  DAEMON_MIRRORS_CHANGED=0
   if [[ -z "$mirrors_csv" ]]; then
-    warn "LWA_DOCKER_REGISTRY_MIRRORS=none：跳过 registry-mirrors 写入"
+    warn "跳过 registry-mirrors：未配置镜像加速（empty/none），不检测写入"
     return 0
   fi
   need_cmd python3
-  log "合并写入 /etc/docker/daemon.json registry-mirrors…"
-  run_sudo mkdir -p /etc/docker
-  run_sudo env MIRRORS_CSV="$mirrors_csv" python3 - <<'PY'
-import json, os, pathlib, shutil, tempfile
+  local mirror_url
+  IFS=',' read -ra mirror_urls <<< "$mirrors_csv"
+  for mirror_url in "${mirror_urls[@]}"; do
+    require_https_url "$mirror_url" "registry-mirrors 地址"
+  done
+  log "检测 Docker 镜像加速配置：${mirrors_csv}（仅合并 registry-mirrors，保留其他 daemon 配置）"
+  log "恢复方式：变更前配置会备份为 ${DAEMON_JSON_PATH}.bak-lwa；可用 sudo cp 备份覆盖回 ${DAEMON_JSON_PATH} 并重启 docker"
+
+  # 先只读检测：已达标且配置无差异时零写入、零重启、不要求 sudo。
+  local status_rc=0
+  env LWA_DAEMON_JSON_PATH="$DAEMON_JSON_PATH" MIRRORS_CSV="$mirrors_csv" python3 - <<'PYCHECK' || status_rc=$?
+import json, os, pathlib, sys
+
+path = pathlib.Path(os.environ["LWA_DAEMON_JSON_PATH"])
+mirrors = [x.strip() for x in os.environ.get("MIRRORS_CSV", "").split(",") if x.strip()]
+
+def fail(message: str, code: int) -> None:
+    print(message, file=sys.stderr, flush=True)
+    raise SystemExit(code)
+
+if not path.exists():
+    fail("changed: daemon.json 不存在，需要写入", 3)
+try:
+    data = json.loads(path.read_text(encoding="utf-8") or "{}")
+    if not isinstance(data, dict):
+        raise ValueError("root is not an object")
+except PermissionError as exc:
+    fail(f"changed: 无法读取 daemon.json（{exc}），需要提权检查", 3)
+except Exception as exc:
+    fail(
+        f"错误：无法解析 {path} ({exc})；为避免丢失现有 Docker 配置，拒绝覆盖。"
+        "请修复 JSON 后重试（原文件未被修改）。",
+        2,
+    )
+existing = data.get("registry-mirrors") or []
+if not isinstance(existing, list):
+    existing = []
+merged = []
+for item in [*existing, *mirrors]:
+    if item and item not in merged:
+        merged.append(item)
+if merged == existing:
+    print(f"unchanged: registry-mirrors 已包含目标配置：{merged}", flush=True)
+    raise SystemExit(0)
+fail("changed: registry-mirrors 需要合并更新", 3)
+PYCHECK
+  if [[ "$status_rc" -eq 0 ]]; then
+    log "镜像配置无差异：跳过写入 daemon.json 与重启 docker"
+    return 0
+  fi
+  if [[ "$status_rc" -ne 3 ]]; then
+    die "daemon.json 配置检查失败（退出码 ${status_rc}）；本次未修改任何文件"
+  fi
+
+  # 需要变更：先认证 sudo，再原子写入（备份旧配置）。
+  ensure_sudo
+  local write_rc=0
+  run_sudo env LWA_DAEMON_JSON_PATH="$DAEMON_JSON_PATH" MIRRORS_CSV="$mirrors_csv" python3 - <<'PYWRITE' || write_rc=$?
+import json, os, pathlib, shutil, stat, tempfile
 
 path = pathlib.Path("/etc/docker/daemon.json")
+_override = os.environ.get("LWA_DAEMON_JSON_PATH")
+if _override:
+    path = pathlib.Path(_override)
 mirrors = [x.strip() for x in os.environ.get("MIRRORS_CSV", "").split(",") if x.strip()]
+backup = path.with_name(path.name + ".bak-lwa")
 
 data = {}
 if path.exists():
     try:
-        text = path.read_text(encoding="utf-8") or "{}"
-        data = json.loads(text)
+        data = json.loads(path.read_text(encoding="utf-8") or "{}")
         if not isinstance(data, dict):
             raise ValueError("root is not an object")
     except Exception as exc:
-        bak = path.with_suffix(".json.bak-lwa")
-        shutil.copy2(path, bak)
         raise SystemExit(
-            f"错误：无法解析 {path} ({exc})，已备份为 {bak}；"
-            "为避免丢失现有 Docker 配置，本次拒绝覆盖，请修复 JSON 后重试"
+            f"错误：无法解析 {path} ({exc})；为避免丢失现有 Docker 配置，拒绝覆盖（原文件未被修改）。"
         )
 
 existing = data.get("registry-mirrors") or []
@@ -468,16 +572,54 @@ merged = []
 for item in [*existing, *mirrors]:
     if item and item not in merged:
         merged.append(item)
+if merged == existing and path.exists():
+    print(f"unchanged: registry-mirrors 已包含目标配置：{merged}", flush=True)
+    raise SystemExit(3)
 data["registry-mirrors"] = merged
 
+if path.exists():
+    shutil.copy2(path, backup)
+path.parent.mkdir(parents=True, exist_ok=True)
 fd, tmp = tempfile.mkstemp(prefix="daemon.", suffix=".json", dir=str(path.parent))
 os.close(fd)
 tmp_path = pathlib.Path(tmp)
 tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-tmp_path.chmod(0o644)
+mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
+tmp_path.chmod(mode)
 tmp_path.replace(path)
-print(f"已更新 {path} → registry-mirrors={merged}", flush=True)
-PY
+print(f"changed: 已更新 {path} → registry-mirrors={merged}", flush=True)
+PYWRITE
+  if [[ "$write_rc" -eq 3 ]]; then
+    log "镜像配置无差异：跳过写入 daemon.json 与重启 docker"
+    return 0
+  fi
+  if [[ "$write_rc" -ne 0 ]]; then
+    die "写入 daemon.json 失败（退出码 ${write_rc}），原配置未被破坏"
+  fi
+  DAEMON_MIRRORS_CHANGED=1
+  log "已写入 daemon.json：registry-mirrors=${mirrors_csv}（备份：${DAEMON_JSON_PATH}.bak-lwa）"
+}
+
+restore_daemon_mirrors() {
+  local path="$DAEMON_JSON_PATH" backup="${DAEMON_JSON_PATH}.bak-lwa"
+  if [[ -f "$backup" ]]; then
+    run_sudo cp -p "$backup" "$path" || warn "恢复 daemon.json 备份失败，请手动执行 sudo cp -p ${backup} ${path}"
+    log "已恢复 daemon.json 变更前配置：${backup} → ${path}"
+  elif [[ -f "$path" ]]; then
+    run_sudo rm -f "$path" || warn "删除新增 daemon.json 失败，请手动检查 ${path}"
+    log "已移除本次新增的 daemon.json（此前不存在备份配置）"
+  fi
+}
+
+restart_docker_required() {
+  ensure_sudo
+  if command -v systemctl >/dev/null 2>&1; then
+    if run_sudo systemctl restart docker; then
+      return 0
+    fi
+    return 1
+  fi
+  run_sudo service docker restart
 }
 
 start_docker() {
@@ -533,33 +675,41 @@ verify_install() {
 }
 
 main() {
-  need_cmd curl
-  ensure_sudo
-
-  local family codename
+  local family codename distro_info
+  distro_info="$(detect_distro_family)"
   {
-    read -r family
-    read -r codename
-  } < <(detect_distro_family)
+    IFS= read -r family
+    IFS= read -r codename
+  } <<< "$distro_info"
   log "检测到 ${family}（$codename）"
+  log "镜像选择：Docker 仓库源=$([[ "$USE_OFFICIAL" -eq 1 ]] && echo official || echo "${LWA_DOCKER_APT_MIRROR:-$DEFAULT_APT_MIRROR}")；registry-mirrors=${DEFAULT_REGISTRY_MIRRORS:-（未配置）}"
 
+  if already_good; then
+    write_daemon_mirrors "$DEFAULT_REGISTRY_MIRRORS"
+    if [[ "$DAEMON_MIRRORS_CHANGED" -eq 1 ]]; then
+      if ! restart_docker_required; then
+        restore_daemon_mirrors
+        restart_docker_required || true
+        die "重启 docker 失败，已恢复变更前 daemon.json；请检查 journalctl -u docker 后重试"
+      fi
+      log "已重启 docker 使镜像配置生效"
+    fi
+    log "无需重装，退出"
+    exit 0
+  fi
+
+  # 需要安装/升级才检查下载工具并认证 sudo；已达标无变更时不读输入。
+  need_cmd curl
   if [[ "$family" == "fedora" ]]; then
     need_cmd dnf
     need_cmd rpm
   else
     need_cmd apt-get
     need_cmd dpkg
-    check_apt_pkg
   fi
-
-  if already_good; then
-    write_daemon_mirrors "$DEFAULT_REGISTRY_MIRRORS"
-    if [[ -n "$DEFAULT_REGISTRY_MIRRORS" ]]; then
-      start_docker
-      run_sudo systemctl restart docker 2>/dev/null || true
-    fi
-    log "无需重装，退出"
-    exit 0
+  ensure_sudo
+  if [[ "$family" != "fedora" ]]; then
+    check_apt_pkg
   fi
 
   if [[ "$family" == "fedora" ]]; then
@@ -573,8 +723,11 @@ main() {
   fi
   write_daemon_mirrors "$DEFAULT_REGISTRY_MIRRORS"
   start_docker
-  if [[ -n "$DEFAULT_REGISTRY_MIRRORS" ]]; then
-    run_sudo systemctl restart docker 2>/dev/null || true
+  if [[ "$DAEMON_MIRRORS_CHANGED" -eq 1 ]]; then
+    if ! restart_docker_required; then
+      restore_daemon_mirrors
+      die "新装 Docker 后重启失败，已恢复 daemon.json；请检查服务状态（systemctl status docker / journalctl -u docker）后重试"
+    fi
   fi
   add_user_to_docker_group
   verify_install

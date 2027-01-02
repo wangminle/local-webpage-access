@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from local_webpage_access.atomic_io import atomic_write_text
 from local_webpage_access.errors import ConfigError, PathError
 
 try:  # 仅类型引用，避免运行期循环导入
@@ -343,7 +344,8 @@ def generate_compose(
 
     out_path = workspace.app_compose_path(manifest.id)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(content, encoding="utf-8")
+    # W17.1：唯一临时文件 + fsync + 0600 原子替换，避免半写或泄露生成的配置。
+    atomic_write_text(out_path, content, mode=0o600)
     log.info("已生成 compose.yaml：%s", out_path)
     return out_path
 
@@ -1076,11 +1078,8 @@ def _parse_existing_env(
 
 
 def _atomic_write_env(path: Path, content: str, *, mode: int = 0o600) -> None:
-    """issue #11：临时文件 + ``os.replace`` 原子写入；默认 0600（含端口/密钥类值）。"""
-    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    tmp.write_text(content, encoding="utf-8")
-    tmp.chmod(mode)
-    os.replace(tmp, path)
+    """issue #11/W17.1：同目录唯一私有临时文件 + fsync + 原子替换；默认 0600。"""
+    atomic_write_text(path, content, mode=mode)
 
 
 def _backup_unparseable_env(env_path: Path, unparseable_lines: list[tuple[int, str]]) -> None:
@@ -1093,8 +1092,7 @@ def _backup_unparseable_env(env_path: Path, unparseable_lines: list[tuple[int, s
     stamp = time.strftime("%Y%m%d-%H%M%S")
     backup = env_path.with_name(f".env.lwa-backup-{stamp}")
     try:
-        backup.write_text(env_path.read_text(encoding="utf-8"), encoding="utf-8")
-        backup.chmod(0o600)
+        atomic_write_text(backup, env_path.read_text(encoding="utf-8"), mode=0o600)
         log.warning(
             "旧 .env 第 %s 行无法按 KEY=VALUE 解析，不会进入新 .env/.env.local，"
             "已整体备份到 %s，请人工检查（issue #11）",

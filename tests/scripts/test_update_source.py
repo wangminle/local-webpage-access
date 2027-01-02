@@ -591,21 +591,36 @@ def test_flow_fetch_warning_has_single_prefix_and_primary_cause(
     assert "and the repository exists" not in src.message
 
 
-def test_flow_dirty_rejected_inline_continues(git_env: GitEnv, tmp_path, monkeypatch) -> None:
-    """tracked 脏：拒绝快进、工作树不变；后续以本地代码继续但整体 failed。"""
+def test_flow_dirty_rejected_blocks_install_and_runtime(
+    git_env: GitEnv, tmp_path, monkeypatch
+) -> None:
+    """M25/D3：tracked 脏拒绝快进后必须在安装/重启前失败返回。"""
     from local_webpage_access import update_flow
 
     ws_root = _make_workspace(tmp_path)
     git_env.push_commit("a.txt", "1", "V0.7.11")
     _git(git_env.repo, "reset", "-q", "--hard", "origin/main~1")  # 构造 behind
+    head_before = _git(git_env.repo, "rev-parse", "HEAD").strip()
     # tracked 修改（勿弄脏 pyproject.toml——locate_repo 依赖其 TOML 可解析）
     (git_env.repo / "README.md").write_text("dirty", encoding="utf-8")
-    monkeypatch.setattr(update_flow, "run_pip_install", lambda repo: "pip ok")
+    calls: list[str] = []
+    monkeypatch.setattr(
+        update_flow, "run_pip_install", lambda repo: calls.append("pip") or "pip ok"
+    )
+    monkeypatch.setattr(
+        update_flow,
+        "_run_runtime_phase",
+        lambda *a, **k: calls.append("runtime") or pytest.fail("不应执行 Runtime 阶段"),
+    )
     report = run_update_flow(ws_root, _flow_options(git_env.repo))
     src = report.step("sourceUpdate")
     assert src.status == "failed"
     assert src.extra.get("errorKind") == "dirty"
     assert report.has_failures
+    assert calls == []
+    assert report.step("pip") is None
+    assert _git(git_env.repo, "rev-parse", "HEAD").strip() == head_before
+    assert (git_env.repo / "README.md").read_text(encoding="utf-8") == "dirty"
 
 
 def test_flow_skip_pip_conflict_before_ff(git_env: GitEnv, tmp_path, monkeypatch) -> None:
@@ -1932,3 +1947,163 @@ def test_run_update_invalidates_version_cache_but_dry_run_preserves(ws, monkeypa
     finally:
         reg.close()
     assert not cache_path.exists()
+
+# ---- W15.1 / W15.2：源码更新失败策略与仓库状态三态 --------------------------
+
+
+def test_flow_diverged_and_unknown_block_before_install(
+    git_env: GitEnv, tmp_path, monkeypatch
+) -> None:
+    """M25：分叉/未知状态在 pip 前返回失败；只有网络拉取失败允许降级。"""
+    from local_webpage_access import update_flow
+
+    ws_root = _make_workspace(tmp_path)
+    git_env.push_commit("a.txt", "1", "V0.7.11")
+    # 本地分叉：先本地提交，再把远端推进到另一个提交
+    _git(git_env.repo, "reset", "-q", "--hard", "origin/main~1")
+    (git_env.repo / "local.txt").write_text("local", encoding="utf-8")
+    _git(git_env.repo, "add", "-A")
+    _git(git_env.repo, "commit", "-m", "local diverge")
+    calls: list[str] = []
+    monkeypatch.setattr(
+        update_flow, "run_pip_install", lambda repo: calls.append("pip") or "pip ok"
+    )
+    monkeypatch.setattr(
+        update_flow,
+        "_run_runtime_phase",
+        lambda *a, **k: calls.append("runtime") or pytest.fail("不应执行 Runtime 阶段"),
+    )
+    report = run_update_flow(ws_root, _flow_options(git_env.repo))
+    src = report.step("sourceUpdate")
+    assert src is not None and src.status == "failed"
+    assert src.extra.get("errorKind") == "diverged"
+    assert calls == []
+    assert report.step("pip") is None
+
+    # 模拟 git status 超时：状态未知必须阻断，不能当成干净仓库
+    from local_webpage_access import update_source as us_mod
+
+    real_git = us_mod._git
+
+    def _broken_git(repo, *args, **kwargs):
+        if args and args[0] == "status":
+            raise subprocess.TimeoutExpired(cmd=["git", "status"], timeout=1)
+        return real_git(repo, *args, **kwargs)
+
+    monkeypatch.setattr(us_mod, "_git", _broken_git)
+    status = us_mod.inspect_repo(git_env.repo)
+    assert status.status_known is False
+    assert status.worktree_state == "unknown"
+    assert "git status 执行失败" in (status.status_error or "")
+
+
+def test_flow_unknown_repo_status_fails_before_pip(
+    git_env: GitEnv, tmp_path, monkeypatch
+) -> None:
+    from local_webpage_access import update_flow
+
+    ws_root = _make_workspace(tmp_path)
+    candidate = _git(git_env.repo, "rev-parse", "HEAD").strip()
+    monkeypatch.setattr(update_flow.us, "fetch_candidate", lambda *a, **k: candidate)
+
+    def _broken_git(repo, *args, **kwargs):
+        if args and args[0] == "status":
+            return subprocess.CompletedProcess(
+                args=["git", "status"], returncode=128, stdout="", stderr="fatal: index unreadable"
+            )
+        return _real_git(repo, *args, **kwargs)
+
+    _real_git = update_flow.us._git
+    monkeypatch.setattr(update_flow.us, "_git", _broken_git)
+    calls: list[str] = []
+    monkeypatch.setattr(
+        update_flow, "run_pip_install", lambda repo: calls.append("pip") or "pip ok"
+    )
+    report = run_update_flow(ws_root, _flow_options(git_env.repo))
+    src = report.step("sourceUpdate")
+    assert src is not None and src.status == "failed"
+    assert src.extra.get("errorKind") == "git_status_unknown"
+    assert calls == []
+    assert report.step("pip") is None
+
+
+def test_source_check_reports_unknown_status_and_head_error(
+    git_env: GitEnv, monkeypatch
+) -> None:
+    from local_webpage_access import update_source as us_mod
+
+    real_git = us_mod._git
+
+    def _broken_git(repo, *args, **kwargs):
+        if args and args[0] == "status":
+            return subprocess.CompletedProcess(
+                args=["git", "status"], returncode=128, stdout="", stderr="permission denied"
+            )
+        return real_git(repo, *args, **kwargs)
+
+    monkeypatch.setattr(us_mod, "_git", _broken_git)
+    candidate = _git(git_env.repo, "rev-parse", "HEAD").strip()
+    monkeypatch.setattr(us_mod, "fetch_candidate", lambda *a, **k: candidate)
+    report = us_mod.run_source_check(git_env.repo)
+    data = report.to_dict()
+    assert data["status"] == "blocked"
+    assert data["relation"] == "unknown"
+    assert any(b["kind"] == "git_status_unknown" for b in data["blockers"])
+    status = us_mod.inspect_repo(git_env.repo, candidate)
+    with pytest.raises(us_mod.SourceUpdateError) as excinfo:
+        us_mod.apply_fast_forward(git_env.repo, us_mod.resolve_source_target(git_env.repo), candidate, status)
+    assert excinfo.value.kind == "git_status_unknown"
+
+    # HEAD 读取异常同样返回结构化 unknown，而不是把空输出当干净
+    monkeypatch.setattr(
+        us_mod,
+        "_rev_parse_head",
+        lambda _repo: (_ for _ in ()).throw(us_mod.SourceUpdateError("git_error", "HEAD unreadable")),
+    )
+    bad_head = us_mod.inspect_repo(git_env.repo)
+    assert bad_head.status_known is False
+    assert bad_head.head == ""
+    assert "HEAD unreadable" in (bad_head.status_error or "")
+
+
+def test_git_metadata_probe_failures_are_unknown_not_clean_or_diverged(
+    git_env: GitEnv, monkeypatch
+) -> None:
+    from local_webpage_access import update_source as us_mod
+
+    monkeypatch.setattr(us_mod, "_is_detached", lambda repo: None)
+    status = us_mod.inspect_repo(git_env.repo)
+    assert status.status_known is False
+    assert status.relation == "unknown"
+
+    monkeypatch.setattr(us_mod, "_is_detached", lambda repo: False)
+    monkeypatch.setattr(us_mod, "_is_shallow", lambda repo: None)
+    status = us_mod.inspect_repo(git_env.repo)
+    assert status.status_known is False
+
+    monkeypatch.setattr(us_mod, "_is_shallow", lambda repo: False)
+    monkeypatch.setattr(us_mod, "_is_ancestor", lambda *args: None)
+    candidate = "1" * 40
+    assert candidate != _git(git_env.repo, "rev-parse", "HEAD").strip()
+    status = us_mod.inspect_repo(git_env.repo, candidate)
+    assert status.relation == "unknown"
+
+    monkeypatch.setattr(us_mod, "_is_ancestor", lambda *args: True)
+    monkeypatch.setattr(us_mod, "_count_left_right", lambda *args: None)
+    status = us_mod.inspect_repo(git_env.repo, candidate)
+    assert status.relation == "unknown"
+
+
+def test_run_source_check_converts_source_update_error_to_blocked(git_env: GitEnv, monkeypatch) -> None:
+    from local_webpage_access import update_source as us_mod
+
+    monkeypatch.setattr(
+        us_mod,
+        "fetch_candidate",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            us_mod.SourceUpdateError("invalid_ref", "bad ref")
+        ),
+    )
+    report = us_mod.run_source_check(git_env.repo)
+    assert report.status == "blocked"
+    assert report.error is not None and report.error["kind"] == "invalid_ref"

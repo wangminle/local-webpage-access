@@ -261,7 +261,7 @@ def test_w05_2_m24_waiting_lock_preserves_new_value(workspace: Workspace) -> Non
     assert parsed["portPool"]["end"] == 23456
 
 
-# ---- M25：源码更新被拒后仍执行安装与运行阶段（锁定既有行为，W15 再改） ---------
+# ---- M25：源码更新被拒后停止安装与运行阶段（W15.1 策略已生效） ---------
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -296,7 +296,7 @@ def _options(repo: Path, **kwargs):
     return _flow_options(repo, **kwargs)
 
 
-def test_baseline_m25_dirty_repo_still_installs_and_runs_phase(
+def test_baseline_m25_dirty_repo_blocks_install_and_runs_phase(
     tmp_path: Path, monkeypatch
 ) -> None:
     from local_webpage_access import update_flow
@@ -328,13 +328,14 @@ def test_baseline_m25_dirty_repo_still_installs_and_runs_phase(
     assert src is not None and src.status == "failed"
     assert src.extra.get("errorKind") in ("dirty", "dirty_worktree", "blocked_dirty")
     assert _git(repo, "rev-parse", "HEAD").strip() == head_before
-    # 锁定修复前行为：源码更新失败后仍各执行一次安装与运行阶段，运行阶段收到重启选项
-    assert calls["pip"] == 1
-    assert calls["runtime"] == 1
-    assert calls["runtime_options"][0].restart_manager is True
+    # W15.1/D3：工作树修改导致源码更新被拒后，在安装和运行阶段前返回失败
+    assert calls["pip"] == 0
+    assert calls["runtime"] == 0
+    assert report.step("pip") is None
+    assert (repo / "README.md").read_text(encoding="utf-8") == "dirty local change\n"
 
 
-def test_baseline_m25_diverged_repo_still_installs_and_runs_phase(
+def test_baseline_m25_diverged_repo_blocks_install_and_runs_phase(
     tmp_path: Path, monkeypatch
 ) -> None:
     from local_webpage_access import update_flow
@@ -380,6 +381,7 @@ def test_baseline_m25_diverged_repo_still_installs_and_runs_phase(
     assert src is not None and src.status == "failed"
     assert src.extra.get("errorKind") not in (None, "fetch_failed")
     assert _git(repo, "rev-parse", "HEAD").strip() == head_before
-    assert calls["pip"] == 1
-    assert calls["runtime"] == 1
-    assert calls["runtime_options"][0].restart_daemon is True
+    # W15.1/D3：分叉导致源码更新被拒后在安装和运行阶段前返回失败
+    assert calls["pip"] == 0
+    assert calls["runtime"] == 0
+    assert report.step("pip") is None

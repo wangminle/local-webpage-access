@@ -157,6 +157,17 @@ def check_manifest_registry(
         elif manifest.static is not None:
             port_row = registry.get_static_site(iid)
             expected_port = manifest.static.hostPort
+            if port_row is None:
+                # W17.2：静态实例同样要有 static_sites 登记，缺失时别名/可见性
+                # 查询会看不到它，不能静默跳过。
+                drifts.append(
+                    Drift(
+                        FAMILY_MANIFEST,
+                        iid,
+                        "manifest 为静态实例，但 registry 缺少 static_sites 记录",
+                        "执行 lwa status <id> 或 lwa restart <id> 重新登记",
+                    )
+                )
         if port_row is not None:
             actual_port = port_row.get("host_port")
             if (
@@ -170,6 +181,19 @@ def check_manifest_registry(
                         iid,
                         f"hostPort 不一致：manifest={expected_port} registry={actual_port}",
                         "执行 lwa restart <id> 以 manifest 端口重新登记",
+                    )
+                )
+            # W17.2：routeHost 漂移（manifest 与 registry 副本不一致）。
+            cfg = manifest.container if manifest.container is not None else manifest.static
+            expected_route = getattr(cfg, "routeHost", None) if cfg is not None else None
+            actual_route = port_row.get("route_host")
+            if (expected_route or None) != (actual_route or None):
+                drifts.append(
+                    Drift(
+                        FAMILY_MANIFEST,
+                        iid,
+                        f"routeHost 不一致：manifest={expected_route} registry={actual_route}",
+                        "执行 lwa restart <id> 按 manifest 重新登记路由主机名",
                     )
                 )
     return drifts

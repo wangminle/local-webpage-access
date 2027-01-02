@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import importlib.resources
 import json
+from pathlib import Path
 from typing import Any
 
 from mcp import types
@@ -68,12 +69,22 @@ def _error_result(error: dict[str, Any]) -> types.CallToolResult:
     )
 
 
-def uncaught_tool_error(exc: Exception) -> dict[str, Any]:
-    """适配器内部未捕获异常：契约码 ``interrupted``（不可重试），不伪装 busy。"""
+def uncaught_tool_error(
+    exc: Exception, *, workspace_root: str | Path | None = None
+) -> dict[str, Any]:
+    """适配器内部未捕获异常：契约码 ``interrupted``（不可重试），不伪装 busy。
+
+    W17.2：异常文本先经统一脱敏，避免把凭据/本机路径泄露给 MCP 客户端。
+    """
+    from local_webpage_access.redaction import redact_text
+
     spec = ERROR_SPECS[AgentErrorCode.interrupted]
+    detail = redact_text(f"{type(exc).__name__}: {exc}", workspace_root)
+    if not isinstance(detail, str):
+        detail = type(exc).__name__
     return {
         "code": AgentErrorCode.interrupted.value,
-        "message": f"MCP 适配器内部错误（{type(exc).__name__}: {exc}）",
+        "message": f"MCP 适配器内部错误（{detail}）",
         "retryable": spec.retryable,
     }
 
@@ -101,10 +112,14 @@ def build_server(workspace: Workspace) -> Server:
     async def on_call_tool(ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult:  # noqa: ARG001
         arguments = dict(params.arguments) if isinstance(params.arguments, dict) else {}
         try:
-            result, error = bridge.call_tool(params.name, arguments)
+            # W17.2：bridge 走同步 urllib（最长 route.timeout 秒），放到工作线程，
+            # 避免阻塞 MCP 事件循环导致其它请求/取消无法推进。
+            result, error = await asyncio.to_thread(
+                bridge.call_tool, params.name, arguments
+            )
         except Exception as exc:  # noqa: BLE001 — 适配器内部错误不得裸抛给 SDK
             log.exception("工具 %s 调用内部错误", params.name)
-            return _error_result(uncaught_tool_error(exc))
+            return _error_result(uncaught_tool_error(exc, workspace_root=workspace.root))
         if error is not None:
             return _error_result(error)
         assert result is not None

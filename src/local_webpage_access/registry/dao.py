@@ -1012,16 +1012,35 @@ class Registry:
             )
 
     def list_builds(
-        self, instance_id: str | None = None, *, limit: int = 50
+        self, instance_id: str | None = None, *, limit: int = 50, offset: int = 0
     ) -> list[dict[str, Any]]:
+        # W17.2：支持分页（offset），避免调用方只好把硬上限越抬越大。
+        limit = max(0, int(limit))
+        offset = max(0, int(offset))
         if instance_id is None:
-            rows = self._fetchall("SELECT * FROM builds ORDER BY id DESC LIMIT ?", (limit,))
+            rows = self._fetchall(
+                "SELECT * FROM builds ORDER BY id DESC LIMIT ? OFFSET ?", (limit, offset)
+            )
         else:
             rows = self._fetchall(
-                "SELECT * FROM builds WHERE instance_id = ? ORDER BY id DESC LIMIT ?",
-                (instance_id, limit),
+                "SELECT * FROM builds WHERE instance_id = ? ORDER BY id DESC LIMIT ? OFFSET ?",
+                (instance_id, limit, offset),
             )
         return [dict(r) for r in rows]
+
+    def iter_builds(
+        self, instance_id: str | None = None, *, page_size: int = 500
+    ) -> list[dict[str, Any]]:
+        """W17.2：按页取全部构建记录（id 降序）；GC/镜像引用不再被 500 行截断。"""
+        page_size = max(1, int(page_size))
+        out: list[dict[str, Any]] = []
+        offset = 0
+        while True:
+            page = self.list_builds(instance_id, limit=page_size, offset=offset)
+            out.extend(page)
+            if len(page) < page_size:
+                return out
+            offset += page_size
 
     # ---- 资源快照（WBS-05.15）--------------------------------------------
 

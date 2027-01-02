@@ -46,7 +46,13 @@ def _switch_lock(workspace: Workspace, *, timeout: float = SWITCH_LOCK_TIMEOUT) 
     path = workspace.run / SWITCH_LOCK_FILENAME
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
-    ensure_lockable(fd)
+    try:
+        ensure_lockable(fd)
+    except BaseException:
+        # W17.1：锁初始化失败（平台不支持/探测异常）时释放已打开的描述符。
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
     deadline = time.monotonic() + timeout
     try:
         while True:

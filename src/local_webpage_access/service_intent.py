@@ -181,12 +181,22 @@ def _gateway_supervised_down_since(name: str) -> float | None:
         return None  # 单元在管运行中，admin 瞬断不构成中断
     if not ts:
         return None
+    # systemd 输出形如 "Tue 2026-08-18 14:03:11 CST"（本地时区）。W17.2：
+    # 不能直接丢弃时区缩写按进程本地时区解释（LWA 进程 TZ 与系统时区不同或
+    # 缩写有歧义时会算错中断时长）；仅在缩写与本机时区名一致时换算，否则
+    # 宁缺毋假返回 None（调用方降级为「不估算时长」）。
+    fields = ts.split()
     try:
-        # systemd 输出形如 "Tue 2026-08-18 14:03:11 CST"（本地时区）；去掉时区
-        # 缩写后按本地时区解释。
-        dt = datetime.strptime(" ".join(ts.split()[:3]), "%a %Y-%m-%d %H:%M:%S")
+        dt = datetime.strptime(" ".join(fields[:3]), "%a %Y-%m-%d %H:%M:%S")
     except ValueError:
         return None
+    tz_abbr = fields[3] if len(fields) >= 4 else ""
+    if tz_abbr:
+        import time
+
+        local_names = {name for name in time.tzname if name}
+        if tz_abbr not in local_names:
+            return None
     return dt.astimezone().timestamp()
 
 

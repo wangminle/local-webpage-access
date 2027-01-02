@@ -465,9 +465,13 @@ def test_estimate_gateway_systemd_inactive_timestamp(workspace, monkeypatch) -> 
     # 无 pidfile：监督器路径
     from datetime import datetime
 
+    import time as _time
+
+    local_abbr = _time.tzname[0] or "UTC"
+
     class _FakeRes:
         returncode = 0
-        stdout = "inactive\nTue 2026-08-18 06:00:00 UTC\n"
+        stdout = f"inactive\nTue 2026-08-18 06:00:00 {local_abbr}\n"
 
     def fake_run(cmd, **kwargs):
         assert "systemctl" in cmd and "InactiveEnterTimestamp" in " ".join(cmd)

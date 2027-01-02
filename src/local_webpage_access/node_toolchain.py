@@ -154,8 +154,24 @@ def _find_workspace_root(start: Path, stop: Path) -> Path:
     return nearest_locked or stop
 
 
-def workspace_contains(root: Path, project: Path) -> bool:
-    """包必须匹配 workspace 包含模式，且不匹配任何排除模式。"""
+# W14.3 / M35：工作区大括号模式组合预算，防止嵌套组合指数膨胀。
+WORKSPACE_PATTERN_MAX_LEN = 512
+WORKSPACE_PATTERN_MAX_DEPTH = 8
+WORKSPACE_PATTERN_MAX_COMBINATIONS = 2048
+
+
+def workspace_contains(
+    root: Path,
+    project: Path,
+    *,
+    diagnostics: list[str] | None = None,
+) -> bool:
+    """包必须匹配 workspace 包含模式，且不匹配任何排除模式。
+
+    大括号 ``{a,b}`` 展开受输入长度、递归深度与总组合数预算约束（W14.3）；
+    超预算时停止展开、返回不匹配并写入可定位诊断（同时记录 WARNING）。
+    预算按调用独立，不影响其他工作区/实例继续扫描。
+    """
     if root == project:
         return True
     try:
@@ -178,26 +194,68 @@ def workspace_contains(root: Path, project: Path) -> bool:
         return False
     path = PurePosixPath(relative)
 
-    def matches(pattern: str) -> bool:
+    reported: set[str] = set()
+    over_budget = [False]
+
+    def _diag(message: str) -> None:
+        text = f"工作区模式预算终止：{message}（包={relative}）"
+        if text in reported:
+            return
+        reported.add(text)
+        log.warning(text)
+        if diagnostics is not None:
+            diagnostics.append(text)
+
+    def matches(pattern: str, *, depth: int = 0, budget: list[int]) -> bool:
         # workspace 常用 {web,api}；PurePath 的 glob 自身不展开大括号。
+        if len(pattern) > WORKSPACE_PATTERN_MAX_LEN:
+            over_budget[0] = True
+            _diag(
+                f"模式长度 {len(pattern)} 超过上限 {WORKSPACE_PATTERN_MAX_LEN}："
+                f"{pattern[:64]!r}…"
+            )
+            return False
+        if depth > WORKSPACE_PATTERN_MAX_DEPTH:
+            over_budget[0] = True
+            _diag(
+                f"大括号递归深度超过上限 {WORKSPACE_PATTERN_MAX_DEPTH}："
+                f"{pattern[:64]!r}…"
+            )
+            return False
+        budget[0] += 1
+        if budget[0] > WORKSPACE_PATTERN_MAX_COMBINATIONS:
+            over_budget[0] = True
+            _diag(
+                f"模式展开组合数超过上限 {WORKSPACE_PATTERN_MAX_COMBINATIONS}："
+                f"{pattern[:64]!r}…"
+            )
+            return False
         alternatives = re.search(r"\{([^{}]*,[^{}]*)\}", pattern)
         if alternatives:
-            return any(matches(pattern[:alternatives.start()] + choice
-                               + pattern[alternatives.end():])
-                       for choice in alternatives.group(1).split(","))
+            for choice in alternatives.group(1).split(","):
+                expanded = (
+                    pattern[: alternatives.start()] + choice + pattern[alternatives.end() :]
+                )
+                next_depth = depth + 1 if "{" in expanded else depth
+                if matches(expanded, depth=next_depth, budget=budget):
+                    return True
+            return False
         return path.full_match(pattern)
 
     included = excluded = False
+    budget = [0]
     for pattern in patterns:
         negative = pattern.startswith("!")
         glob = pattern[1:] if negative else pattern
         # 按目录组件匹配：* 不跨目录，** 可以跨目录；排除规则始终优先。
         if glob and not glob.startswith("/") and ".." not in glob.split("/"):
-            if matches(glob.removeprefix("./").rstrip("/")):
+            if matches(glob.removeprefix("./").rstrip("/"), budget=budget):
                 if negative:
                     excluded = True
                 else:
                     included = True
+    if over_budget[0]:
+        return False
     return included and not excluded
 
 
@@ -764,5 +822,8 @@ __all__ = [
     "read_declared_package_manager",
     "read_node_engines",
     "select_project_node",
+    "WORKSPACE_PATTERN_MAX_COMBINATIONS",
+    "WORKSPACE_PATTERN_MAX_DEPTH",
+    "WORKSPACE_PATTERN_MAX_LEN",
     "workspace_contains",
 ]

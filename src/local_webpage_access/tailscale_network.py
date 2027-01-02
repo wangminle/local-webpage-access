@@ -351,6 +351,8 @@ class NetworkContextCache:
         self._lock = threading.Lock()
         self._refresh_lock = threading.Lock()
         self._stop = threading.Event()
+        self._lifecycle_lock = threading.Lock()
+        self._started = False
         self._data = _unavailable("unknown")
         self._updated: float | None = None
         self._checked_at: str | None = None
@@ -391,8 +393,19 @@ class NetworkContextCache:
                 break
 
     def start(self) -> None:
-        self.thread.start()
+        with self._lifecycle_lock:
+            if self._started:
+                return
+            self._stop.clear()
+            self._started = True
+            self.thread.start()
 
     def stop(self) -> None:
-        self._stop.set()
-        self.thread.join(timeout=PROBE_TIMEOUT_SECONDS + 0.5)
+        with self._lifecycle_lock:
+            if not self._started:
+                return
+            self._stop.set()
+            thread = self.thread
+        thread.join(timeout=PROBE_TIMEOUT_SECONDS + 0.5)
+        with self._lifecycle_lock:
+            self._started = False

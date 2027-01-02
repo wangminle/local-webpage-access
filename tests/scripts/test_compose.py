@@ -991,14 +991,17 @@ def test_env_regen_aborts_when_backup_fails(
     )
     original = env_path.read_text(encoding="utf-8")
 
-    real_write_text = Path.write_text
+    # W17.1 后备份改走 atomic_write_text（os.open/fsync/replace），注入写失败。
+    from local_webpage_access import compose as _compose_mod
 
-    def boom(self: Path, *args: object, **kwargs: object) -> int:
-        if self.name.startswith(".env.lwa-backup-"):
+    real_atomic_write_text = _compose_mod.atomic_write_text
+
+    def boom(path: Path, content: str, **kwargs: object) -> None:
+        if path.name.startswith(".env.lwa-backup-"):
             raise OSError("模拟磁盘写失败")
-        return real_write_text(self, *args, **kwargs)  # type: ignore[arg-type]
+        real_atomic_write_text(path, content, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(Path, "write_text", boom)
+    monkeypatch.setattr(_compose_mod, "atomic_write_text", boom)
     with pytest.raises(ConfigError):
         generate_env(m, workspace, host_port=18001)
     assert env_path.read_text(encoding="utf-8") == original

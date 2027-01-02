@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -58,7 +59,7 @@ class SourceUpdateError(Exception):
     ``kind`` 稳定供机器消费：``not_a_git_repo`` / ``git_unavailable`` /
     ``target_incomplete`` / ``invalid_ref`` / ``dirty`` / ``detached`` /
     ``ahead`` / ``diverged`` / ``history_insufficient`` / ``skip_pip_conflict`` /
-    ``ff_failed`` / ``git_error``。
+    ``ff_failed`` / ``git_error`` / ``git_status_unknown``。
     """
 
     def __init__(self, kind: str, message: str, *, action: str | None = None):
@@ -262,12 +263,12 @@ def _rev_parse_head(repo: Path) -> str:
     return (res.stdout or "").strip().splitlines()[0]
 
 
-def _is_detached(repo: Path) -> bool:
+def _is_detached(repo: Path) -> bool | None:
     try:
         res = _git(repo, "symbolic-ref", "-q", "HEAD")
         return res.returncode != 0
     except (OSError, subprocess.SubprocessError):
-        return False
+        return None
 
 
 def _resolve_upstream(repo: Path) -> tuple[str | None, str | None]:
@@ -375,18 +376,30 @@ def acquire_repo_lock(repo: Path, workspace: Path | None = None) -> int:
     path = _git_common_dir(repo) / REPO_LOCK_FILENAME
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    acquired = False
     try:
-        try_acquire_exclusive(fd)
-    except BlockingIOError:
-        holder = _read_holder(path)
-        os.close(fd)
-        raise UpdateLockBusy("repo", holder) from None
-    ensure_lockable(fd)
-    os.lseek(fd, 0, os.SEEK_SET)
-    payload = _holder_payload(workspace)
-    os.write(fd, payload)
-    os.ftruncate(fd, len(payload))
-    return fd
+        try:
+            try_acquire_exclusive(fd)
+        except BlockingIOError:
+            holder = _read_holder(path)
+            raise UpdateLockBusy("repo", holder) from None
+        acquired = True
+        ensure_lockable(fd)
+        os.lseek(fd, 0, os.SEEK_SET)
+        payload = _holder_payload(workspace)
+        os.write(fd, payload)
+        os.ftruncate(fd, len(payload))
+        return fd
+    except BaseException:
+        from local_webpage_access.file_lock import release_exclusive
+
+        # W17.1：初始化/写持有者信息失败时不泄漏已打开的锁描述符。
+        if acquired:
+            with contextlib.suppress(OSError):
+                release_exclusive(fd)
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
 
 
 def acquire_workspace_lock(workspace: Path) -> int:
@@ -396,18 +409,29 @@ def acquire_workspace_lock(workspace: Path) -> int:
     path = workspace / "run" / WORKSPACE_LOCK_FILENAME
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    acquired = False
     try:
-        try_acquire_exclusive(fd)
-    except BlockingIOError:
-        holder = _read_holder(path)
-        os.close(fd)
-        raise UpdateLockBusy("workspace", holder) from None
-    ensure_lockable(fd)
-    os.lseek(fd, 0, os.SEEK_SET)
-    payload = _holder_payload(workspace)
-    os.write(fd, payload)
-    os.ftruncate(fd, len(payload))
-    return fd
+        try:
+            try_acquire_exclusive(fd)
+        except BlockingIOError:
+            holder = _read_holder(path)
+            raise UpdateLockBusy("workspace", holder) from None
+        acquired = True
+        ensure_lockable(fd)
+        os.lseek(fd, 0, os.SEEK_SET)
+        payload = _holder_payload(workspace)
+        os.write(fd, payload)
+        os.ftruncate(fd, len(payload))
+        return fd
+    except BaseException:
+        from local_webpage_access.file_lock import release_exclusive
+
+        if acquired:
+            with contextlib.suppress(OSError):
+                release_exclusive(fd)
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
 
 
 def acquire_update_locks(repo: Path, workspace: Path) -> UpdateLocks:
@@ -415,7 +439,7 @@ def acquire_update_locks(repo: Path, workspace: Path) -> UpdateLocks:
     repo_fd = acquire_repo_lock(repo, workspace)
     try:
         ws_fd, vis_fd = _acquire_workspace_and_visibility(workspace)
-    except Exception:
+    except BaseException:
         from local_webpage_access.file_lock import release_exclusive
 
         release_exclusive(repo_fd)
@@ -456,25 +480,36 @@ def acquire_visibility_operation_lock(workspace: Path) -> int:
     path = workspace / "run" / "visibility-operation.lock"
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    acquired = False
     try:
-        try_acquire_exclusive(fd)
-    except BlockingIOError:
-        holder = _read_lock_holder(path)
-        os.close(fd)
-        raise UpdateLockBusy("visibility", holder) from None
-    ensure_lockable(fd)
-    os.lseek(fd, 0, os.SEEK_SET)
-    payload = _holder_payload(workspace)
-    os.write(fd, payload)
-    os.ftruncate(fd, len(payload))
-    return fd
+        try:
+            try_acquire_exclusive(fd)
+        except BlockingIOError:
+            holder = _read_lock_holder(path)
+            raise UpdateLockBusy("visibility", holder) from None
+        acquired = True
+        ensure_lockable(fd)
+        os.lseek(fd, 0, os.SEEK_SET)
+        payload = _holder_payload(workspace)
+        os.write(fd, payload)
+        os.ftruncate(fd, len(payload))
+        return fd
+    except BaseException:
+        from local_webpage_access.file_lock import release_exclusive
+
+        if acquired:
+            with contextlib.suppress(OSError):
+                release_exclusive(fd)
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
 
 
 def _acquire_workspace_and_visibility(workspace: Path) -> tuple[int, int]:
     ws_fd = acquire_workspace_lock(workspace)
     try:
         vis_fd = acquire_visibility_operation_lock(workspace)
-    except Exception:
+    except BaseException:
         from local_webpage_access.file_lock import release_exclusive
 
         release_exclusive(ws_fd)
@@ -506,7 +541,11 @@ def acquire_workspace_only_lock(workspace: Path) -> UpdateLocks:
 
 @dataclass
 class RepoStatus:
-    """本地仓库状态 + 与固定候选的关系（九态）。"""
+    """本地仓库状态 + 与固定候选的关系（九态）。
+
+    M26：工作树检查明确区分干净/存在修改/未知；``status_known=False`` 时
+    ``dirty_files`` 为空**不代表干净**，调用方必须 fail-closed 阻止快进。
+    """
 
     head: str
     detached: bool = False
@@ -516,10 +555,19 @@ class RepoStatus:
     relation: str = "unknown"  # equal | behind | ahead | diverged | unknown
     ahead_by: int = 0
     behind_by: int = 0
+    status_known: bool = True
+    status_error: str | None = None
 
     @property
     def dirty(self) -> bool:
         return bool(self.dirty_files)
+
+    @property
+    def worktree_state(self) -> str:
+        """干净 / 存在修改 / 未知 三态（M26）。"""
+        if not self.status_known:
+            return "unknown"
+        return "dirty" if self.dirty_files else "clean"
 
 
 def inspect_repo(repo: Path, candidate: str | None = None) -> RepoStatus:
@@ -530,7 +578,16 @@ def inspect_repo(repo: Path, candidate: str | None = None) -> RepoStatus:
       不冒充 diverged；
     * ``candidate=None`` 时 relation 恒 ``unknown``。
     """
-    status = RepoStatus(head=_rev_parse_head(repo))
+    try:
+        head = _rev_parse_head(repo)
+    except SourceUpdateError as exc:
+        return RepoStatus(
+            head="",
+            relation="unknown",
+            status_known=False,
+            status_error=exc.message,
+        )
+    status = RepoStatus(head=head)
     try:
         res = _git(repo, "status", "--porcelain")
         if res.returncode == 0:
@@ -541,10 +598,28 @@ def inspect_repo(repo: Path, candidate: str | None = None) -> RepoStatus:
                     status.untracked_files.append(line[3:].strip())
                 else:
                     status.dirty_files.append(line[3:].strip())
-    except (OSError, subprocess.SubprocessError):
-        pass
-    status.detached = _is_detached(repo)
-    status.shallow = _is_shallow(repo)
+        else:
+            status.status_known = False
+            status.status_error = (
+                (res.stderr or "").strip().splitlines()[-1]
+                if (res.stderr or "").strip()
+                else f"git status 退出码 {res.returncode}"
+            )
+    except (OSError, subprocess.SubprocessError) as exc:
+        status.status_known = False
+        status.status_error = f"git status 执行失败：{exc}"
+    detached = _is_detached(repo)
+    shallow = _is_shallow(repo)
+    if detached is None or shallow is None:
+        status.status_known = False
+        status.status_error = "Git 分支或浅克隆状态无法核实"
+        return status
+    status.detached = detached
+    status.shallow = shallow
+
+    if not status.status_known:
+        status.relation = "unknown"
+        return status
 
     if candidate is None or candidate == status.head:
         status.relation = "equal" if candidate == status.head else "unknown"
@@ -555,7 +630,9 @@ def inspect_repo(repo: Path, candidate: str | None = None) -> RepoStatus:
         return status
     head_anc = _is_ancestor(repo, status.head, candidate)  # head ⊆ candidate → behind
     cand_anc = _is_ancestor(repo, candidate, status.head)  # candidate ⊆ head → ahead
-    if head_anc:
+    if head_anc is None or cand_anc is None:
+        status.relation = "unknown"
+    elif head_anc:
         status.relation = "behind"
     elif cand_anc:
         status.relation = "ahead"
@@ -564,35 +641,44 @@ def inspect_repo(repo: Path, candidate: str | None = None) -> RepoStatus:
         status.relation = "unknown"
     else:
         status.relation = "diverged"
-    status.ahead_by, status.behind_by = _count_left_right(repo, status.head, candidate)
+    if status.relation != "unknown":
+        counts = _count_left_right(repo, status.head, candidate)
+        if counts is None:
+            status.relation = "unknown"
+        else:
+            status.ahead_by, status.behind_by = counts
     return status
 
 
-def _is_shallow(repo: Path) -> bool:
+def _is_shallow(repo: Path) -> bool | None:
     try:
         res = _git(repo, "rev-parse", "--is-shallow-repository")
+        if res.returncode != 0:
+            return None
         return (res.stdout or "").strip() == "true"
     except (OSError, subprocess.SubprocessError):
-        return False
+        return None
 
 
-def _is_ancestor(repo: Path, maybe: str, ancestor_of: str) -> bool:
+def _is_ancestor(repo: Path, maybe: str, ancestor_of: str) -> bool | None:
     try:
         res = _git(repo, "merge-base", "--is-ancestor", maybe, ancestor_of)
         return res.returncode == 0
     except (OSError, subprocess.SubprocessError):
-        return False
+        return None
 
 
-def _count_left_right(repo: Path, head: str, candidate: str) -> tuple[int, int]:
+def _count_left_right(repo: Path, head: str, candidate: str) -> tuple[int, int] | None:
     try:
         res = _git(repo, "rev-list", "--left-right", "--count", f"{head}...{candidate}")
+        if res.returncode != 0:
+            return None
         parts = (res.stdout or "").split()
         if len(parts) == 2:
             return int(parts[0]), int(parts[1])
     except (OSError, subprocess.SubprocessError, ValueError):
-        pass
-    return 0, 0
+        return None
+    return None
 
 
 # ---- 063.04 commit 描述与 SourceCheckReport v1 ---------------------------------
@@ -675,6 +761,16 @@ class SourceCheckReport:
 
 
 def _append_blockers_from_status(blockers: list[dict[str, Any]], status: RepoStatus) -> None:
+    if not status.status_known:
+        blockers.append(
+            {
+                "kind": "git_status_unknown",
+                "message": "无法读取仓库工作树状态，拒绝快进："
+                + (status.status_error or "未知错误"),
+                "action": "检查 git 可用性、权限与超时后重试；或显式 --no-pull 仅刷新本地 Runtime",
+            }
+        )
+        return
     if status.detached:
         blockers.append({"kind": "detached", "message": "HEAD 处于 detached 状态"})
     if status.dirty:
@@ -838,6 +934,8 @@ def run_source_check(
 
     try:
         candidate = fetch_candidate(repo, target)
+    except SourceUpdateError as exc:
+        return _report("blocked", error=exc.to_dict())
     except FetchError as exc:
         return _report(
             "unavailable",
@@ -928,9 +1026,16 @@ def apply_fast_forward(
       （仅当确需快进时才检查——equal 时无快进，前置条件不适用）；
     * behind + ``--skip-pip`` → ``skip_pip_conflict``（快进**前**拒绝）。
     """
-    if status.relation == "equal":
+    if status.relation == "equal" and status.status_known:
         # 已是最新：无操作（调用方按 up-to-date 报告）；无快进则不检查脏
         return FastForwardResult(status.head, status.head, describe_commit(repo, status.head))
+    if not status.status_known:
+        raise SourceUpdateError(
+            "git_status_unknown",
+            "无法读取仓库工作树状态，拒绝快进："
+            + (status.status_error or "未知错误"),
+            action="检查 git 可用性、权限与超时后重试；或显式 --no-pull 仅刷新本地 Runtime",
+        )
     if status.detached:
         raise SourceUpdateError(
             "detached", "HEAD 处于 detached 状态，拒绝快进", action="git switch <branch> 后重试"

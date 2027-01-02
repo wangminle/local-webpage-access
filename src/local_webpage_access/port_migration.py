@@ -2035,6 +2035,12 @@ def _preserve_live_revocations(
     live_identities = live.get("identities") if isinstance(live, dict) else {}
     if not isinstance(live_identities, dict):
         return applied
+    from local_webpage_access.logging import now_iso
+
+    # W17.2：visibility_* 的 updated_at 统一用与 visibility_store 相同的
+    # now_iso()（带本地偏移），避免混入 UTC naive 的 datetime('now') 导致
+    # visibility_publish 的字符串 cutoff 比较错序。
+    now = now_iso()
     reg = Registry(db_path)
     reg.open()
     try:
@@ -2057,8 +2063,14 @@ def _preserve_live_revocations(
                     tx.execute(
                         "UPDATE visibility_identities SET private_scope_json = '[]', "
                         "public_mode = NULL, policy_revision = MAX(policy_revision + 1, ?), "
-                        "updated_at = datetime('now') WHERE instance_id = ?",
-                        (int(live_row.get("policy_revision") or 0) if isinstance(live_row, dict) else 0, iid),
+                        "updated_at = ? WHERE instance_id = ?",
+                        (
+                            int(live_row.get("policy_revision") or 0)
+                            if isinstance(live_row, dict)
+                            else 0,
+                            now,
+                            iid,
+                        ),
                     )
                     share_key = _http_share_scopes_meta_key(identity)
                     tx.execute(
@@ -2067,9 +2079,9 @@ def _preserve_live_revocations(
                     )
                     tx.execute(
                         "UPDATE visibility_grants SET status = 'revoked', "
-                        "updated_at = datetime('now') WHERE instance_identity = ? "
+                        "updated_at = ? WHERE instance_identity = ? "
                         "AND status IN ('pending','active','revoking')",
-                        (identity,),
+                        (now, identity),
                     )
                     applied.append(f"{iid}: identity missing/changed during migration; restored grants revoked")
                     continue
@@ -2162,18 +2174,18 @@ def _preserve_live_revocations(
                 if changed_private:
                     tx.execute(
                         "UPDATE visibility_identities SET private_scope_json = ?, "
-                        "policy_revision = policy_revision + 1, updated_at = datetime('now') "
+                        "policy_revision = policy_revision + 1, updated_at = ? "
                         "WHERE instance_id = ?",
-                        (json.dumps(kept_private, ensure_ascii=False), iid),
+                        (json.dumps(kept_private, ensure_ascii=False), now, iid),
                     )
                     if revoked_private:
                         tx.execute(
                             "UPDATE visibility_grants SET status = 'revoked', "
-                            "updated_at = datetime('now') "
+                            "updated_at = ? "
                             "WHERE instance_identity = ? AND scope IN (%s) "
                             "AND status IN ('pending','active','revoking')"
                             % ",".join("?" for _ in revoked_private),
-                            (identity, *revoked_private),
+                            (now, identity, *revoked_private),
                         )
                         applied.append(
                             f"{iid}: revoked private scopes kept revoked: {', '.join(revoked_private)}"
@@ -2211,16 +2223,16 @@ def _preserve_live_revocations(
                     if current is None:
                         tx.execute(
                             "UPDATE visibility_grants SET status = 'revoked', "
-                            "updated_at = datetime('now') WHERE grant_id = ?",
-                            (pdict["grant_id"],),
+                            "updated_at = ? WHERE grant_id = ?",
+                            (now, pdict["grant_id"]),
                         )
                         revoked_any_public = True
                         continue
                     # 撤回尚未核实关闭时，旧绑定只可用于重试，不能重新编译为活动路由。
                     if current.get("status") == "revoking":
                         tx.execute(
-                            "UPDATE visibility_grants SET status='revoking', updated_at=datetime('now') "
-                            "WHERE grant_id=?", (pdict["grant_id"],),
+                            "UPDATE visibility_grants SET status='revoking', updated_at=? "
+                            "WHERE grant_id=?", (now, pdict["grant_id"]),
                         )
                         applied.append(f"{iid}: public retraction in progress preserved")
                     kept_public_modes.append(str(pdict.get("public_mode") or ""))
@@ -2264,9 +2276,9 @@ def _preserve_live_revocations(
                         applied.append(f"{iid}: revoked public grant kept revoked")
                     tx.execute(
                         "UPDATE visibility_identities SET public_mode = ?, "
-                        "policy_revision = policy_revision + 1, updated_at = datetime('now') "
+                        "policy_revision = policy_revision + 1, updated_at = ? "
                         "WHERE instance_id = ?",
-                        (new_public_mode, iid),
+                        (new_public_mode, now, iid),
                     )
                 tx.execute(
                     "UPDATE visibility_identities SET "
@@ -2968,10 +2980,12 @@ def _apply_backend_changes(workspace: Any, journal: dict[str, Any], config: Conf
                     (new, iid),
                 )
                 if reg.port_owner(new) != iid:
+                    from local_webpage_access.logging import now_iso as _now_iso
+
                     tx.execute(
                         "INSERT OR IGNORE INTO ports(port, instance_id, status, created_at) "
-                        "VALUES (?, ?, 'allocated', datetime('now'))",
-                        (new, iid),
+                        "VALUES (?, ?, 'allocated', ?)",
+                        (new, iid, _now_iso()),
                     )
             recreated = list(journal.get("recreatedInstances") or [])
             if iid not in recreated:

@@ -273,6 +273,14 @@ def _derive_snapshot_delete_path(
     return expected, True, ""
 
 
+def _all_builds(registry: Any, instance_id: str) -> list[dict[str, Any]]:
+    """W17.2：取全部构建行（分页），无分页能力的替身回退单次大页。"""
+    iter_builds = getattr(registry, "iter_builds", None)
+    if callable(iter_builds):
+        return list(iter_builds(instance_id))
+    return list(registry.list_builds(instance_id, limit=10_000))
+
+
 def gc_build_artifacts(
     workspace: Workspace,
     config: Any,
@@ -298,7 +306,7 @@ def gc_build_artifacts(
     if in_use_image_id is None:
         container_row = registry.get_container(instance_id) or {}
         in_use_image_id = normalize_image_id(container_row.get("image_id"))
-    rows = [r for r in registry.list_builds(instance_id, limit=500) if r.get("image_ref")]
+    rows = [r for r in _all_builds(registry, instance_id) if r.get("image_ref")]
     # 上一可用版本只从「验证通过后留档」的行里挑，与回滚选版使用同一资格。
     success_rows = [r for r in rows if is_rollback_candidate(r)]
     # BUG-800：上一可用版本 = 最新的、镜像**不同于在用镜像**的成功构建——
@@ -402,10 +410,22 @@ def gc_build_artifacts(
 # ---- 列表 / 占用 ----------------------------------------------------------------
 
 
-def list_versions(registry: Any, instance_id: str) -> list[dict[str, Any]]:
-    """版本列表（新→旧）：构建号、时间、源码哈希、镜像是否仍在、构建结果。"""
+def list_versions(
+    registry: Any, instance_id: str, *, limit: int = 100, offset: int = 0
+) -> list[dict[str, Any]]:
+    """版本列表（新→旧）：构建号、时间、源码哈希、镜像是否仍在、构建结果。
+
+    W17.2：支持 ``limit``/``offset`` 分页；默认仍返回最新 100 条以保持既有
+    管理页负载大小。
+    """
+    limit = max(0, int(limit))
+    offset = max(0, int(offset))
+    try:
+        rows = registry.list_builds(instance_id, limit=limit, offset=offset)
+    except TypeError:  # 旧替身只接受 limit
+        rows = registry.list_builds(instance_id, limit=limit + offset)[offset : offset + limit]
     versions_out: list[dict[str, Any]] = []
-    for row in registry.list_builds(instance_id, limit=100):
+    for row in rows:
         if not row.get("image_ref"):
             continue
         versions_out.append(
@@ -455,7 +475,7 @@ def iter_instance_image_refs(
         seen.add(ref)
         refs.append(ref)
 
-    for row in registry.list_builds(instance_id, limit=500):
+    for row in _all_builds(registry, instance_id):
         ref = row.get("image_ref")
         if not ref:
             continue
@@ -487,7 +507,7 @@ def retained_disk_usage_bytes(registry: Any, instance_id: str) -> tuple[int, int
     """返回 (有产物信息的构建行数, 这些镜像引用合计占用字节数)。"""
     refs = [
         str(row["image_ref"])
-        for row in registry.list_builds(instance_id, limit=100)
+        for row in _all_builds(registry, instance_id)
         if row.get("image_ref")
     ]
     return len(refs), image_disk_usage_bytes(refs)

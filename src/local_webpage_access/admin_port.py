@@ -19,9 +19,13 @@ POST /stop，配置加载路径无归属保护——已删除工作区的孤儿 
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import json
 import os
+import time
 from pathlib import Path
+from typing import Iterator
 
 from local_webpage_access.paths import Workspace
 from local_webpage_access.ports import is_port_listening
@@ -59,33 +63,105 @@ def _candidate_ports(workspace: Workspace) -> list[int]:
     return [((start - _ADMIN_PORT_FIRST + i) % _ADMIN_PORT_SPAN) + _ADMIN_PORT_FIRST for i in range(_ADMIN_PORT_SPAN)]
 
 
+def _host_state_path(filename: str) -> Path:
+    from local_webpage_access.visibility_store import host_ledger_path
+
+    return host_ledger_path().with_name(filename)
+
+
+@contextlib.contextmanager
+def _allocation_lock() -> Iterator[None]:
+    from local_webpage_access.file_lock import (
+        ensure_lockable,
+        release_exclusive,
+        try_acquire_exclusive,
+    )
+
+    path = _host_state_path("admin-port-allocation.lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        ensure_lockable(fd)
+        deadline = time.monotonic() + 10.0
+        while True:
+            try:
+                try_acquire_exclusive(fd)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("等待 Caddy admin 端口分配锁超时") from None
+                time.sleep(0.02)
+        yield
+    finally:
+        release_exclusive(fd)
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def _read_allocations(path: Path) -> dict[str, int]:
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("root is not an object")
+        return {str(root): int(port) for root, port in raw.items()}
+    except (OSError, ValueError, TypeError) as exc:
+        raise RuntimeError(f"Caddy admin 端口分配登记不可读：{path}：{exc}") from exc
+
+
+def _write_allocations(path: Path, allocations: dict[str, int]) -> None:
+    from local_webpage_access.atomic_io import atomic_write_text
+
+    atomic_write_text(
+        path,
+        json.dumps(allocations, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+    )
+
+
 def ensure_admin_port(workspace: Workspace) -> int:
     """分配（或读取）本工作区的 admin 端口并落盘登记。
 
-    已登记则直读返回（跨重启稳定）。首次分配用 O_EXCL 原子创建防并发双分配；
-    候选端口已有监听者（含其他工作区已分配的端口）时顺延。
+    主机级锁与分配登记共同保护“空闲探测 + 登记”事务；即使其他工作区的
+    Caddy 尚未开始监听，也不会重复分到同一 admin 端口。
     """
-    existing = read_admin_port(workspace)
-    if existing is not None:
-        return existing
-    path = admin_port_path(workspace)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    for port in _candidate_ports(workspace):
-        if is_port_listening(port):
-            continue
-        try:
-            fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            # 并发分配已完成：尊重先写者。
-            registered = read_admin_port(workspace)
-            if registered is not None:
-                return registered
-            continue
-        try:
-            os.write(fd, f"{port}\n".encode("ascii"))
-        finally:
-            os.close(fd)
-        return port
+    root = str(workspace.root.resolve())
+    registry_path = _host_state_path("admin-port-allocations.json")
+    with _allocation_lock():
+        allocations = _read_allocations(registry_path)
+        owners = {port: owner for owner, port in allocations.items()}
+        existing = read_admin_port(workspace)
+        if existing is not None:
+            owner = owners.get(existing)
+            if owner is not None and owner != root:
+                raise RuntimeError(
+                    f"Caddy admin 端口 {existing} 同时登记给 {owner} 与 {root}"
+                )
+            if allocations.get(root) != existing:
+                allocations[root] = existing
+                _write_allocations(registry_path, allocations)
+            return existing
+
+        path = admin_port_path(workspace)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for port in _candidate_ports(workspace):
+            if port in owners or is_port_listening(port):
+                continue
+            updated = {**allocations, root: port}
+            _write_allocations(registry_path, updated)
+            try:
+                fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                registered = read_admin_port(workspace)
+                if registered == port:
+                    return port
+                _write_allocations(registry_path, allocations)
+                raise RuntimeError(f"Caddy admin 端口登记状态冲突：{path}")
+            try:
+                os.write(fd, f"{port}\n".encode("ascii"))
+            finally:
+                os.close(fd)
+            return port
     raise RuntimeError(
         f"无法为工作区分配 Caddy admin 端口（{_ADMIN_PORT_FIRST}–"
         f"{_ADMIN_PORT_FIRST + _ADMIN_PORT_SPAN - 1} 均被占用）：{workspace.root}"

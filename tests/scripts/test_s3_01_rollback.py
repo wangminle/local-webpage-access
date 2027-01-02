@@ -3836,6 +3836,104 @@ def test_rollback_mechanism_restores_old_content(stack: dict) -> None:
     assert b"version-two" not in body
 
 
+@requires_docker_opt_in
+def test_real_docker_rollback_compensation_up_failure_marks_failed(
+    stack: dict, monkeypatch
+) -> None:
+    """真实目标 up/retag/down 后补偿 up 失败，不得登记原版本已恢复运行。"""
+    from local_webpage_access import versions
+    from local_webpage_access.models import ContainerConfig, DesiredState, InstanceManifest
+    from local_webpage_access.models import Kind, ResourceProfile, Runtime, ServingMode, Status
+    from local_webpage_access.registry import Registry
+
+    ws = stack["ws"]
+    repo = f"{stack['project']}-app"
+    reg = Registry(ws.db_path)
+    reg.open()
+    try:
+        manifest = InstanceManifest(
+            id="demo",
+            name="Demo",
+            version="1",
+            kind=Kind.PYTHON,
+            runtime=Runtime.DOCKER_COMPOSE,
+            servingMode=ServingMode.CONTAINER,
+            resourceProfile=ResourceProfile.SMALL,
+            container=ContainerConfig(
+                projectName=stack["project"],
+                serviceName="app",
+                internalPort=8000,
+                hostPort=stack["port"],
+                composePath="docker/compose.yaml",
+                dockerfilePath="docker/Dockerfile",
+            ),
+            desiredState=DesiredState.RUNNING,
+            status=Status.RUNNING,
+        )
+        manifest.save(ws.app_manifest_path("demo"))
+        reg.upsert_from_manifest(manifest)
+
+        assert _compose(stack, "build").returncode == 0
+        assert _compose(stack, "up", "-d").returncode == 0
+        _wait_serving(stack["port"])
+        assert b"version-one" in _http_body(stack["port"])
+        image_v1 = versions.resolve_repo_image_id(repo)
+        build_v1 = reg.add_build("demo", status="running")
+        reg.finish_build(build_v1, status="success")
+        snapshot = versions.snapshot_config(ws, "demo", build_v1)
+        versions.tag_build_image(image_v1, f"{repo}:b{build_v1}")
+        reg.record_build_artifacts(
+            build_v1,
+            image_ref=f"{repo}:b{build_v1}",
+            image_id=image_v1,
+            source_hash="v1",
+            config_snapshot=str(snapshot) if snapshot else None,
+        )
+
+        _write_project(stack["ctx"], "<html>version-two</html>")
+        assert _compose(stack, "build").returncode == 0
+        assert _compose(stack, "up", "-d").returncode == 0
+        _wait_serving(stack["port"])
+        assert b"version-two" in _http_body(stack["port"])
+        image_v2 = versions.resolve_repo_image_id(repo)
+        assert image_v2 and image_v2 != image_v1
+        manifest.container.imageId = image_v2
+        manifest.container.containerId = rollback.DockerRuntime(ws, reg).container_id("demo")
+        manifest.save(ws.app_manifest_path("demo"))
+        reg.upsert_from_manifest(manifest)
+        build_v2 = reg.add_build("demo", status="running")
+        reg.finish_build(build_v2, status="failed", error_summary="v2 verification failed")
+
+        real_up = rollback.DockerRuntime.up
+        up_calls = {"count": 0}
+
+        def fail_compensation_up(self, *args, **kwargs):
+            up_calls["count"] += 1
+            if up_calls["count"] == 2:
+                raise DockerError("injected compensation up failure", instance_id="demo")
+            return real_up(self, *args, **kwargs)
+
+        monkeypatch.setattr(rollback.DockerRuntime, "up", fail_compensation_up)
+        monkeypatch.setattr(
+            hosting,
+            "_evaluate_container_verification",
+            lambda *args, **kwargs: _verify("failed"),
+        )
+        with pytest.raises(HostingError, match="未能恢复原版本"):
+            rollback.rollback_instance(ws, _config(), reg, "demo", to_build_id=build_v1, yes=True)
+
+        assert up_calls["count"] == 2
+        saved = InstanceManifest.load(ws.app_manifest_path("demo"))
+        assert saved.status == Status.FAILED
+        assert saved.container is not None and saved.container.containerId is None
+        assert reg.get_instance("demo")["status"] == Status.FAILED.value
+        assert not (reg.get_container("demo") or {}).get("container_id")
+        assert rollback.DockerRuntime(ws, reg).is_running("demo") is False
+    finally:
+        reg.close()
+        _run(["docker", "image", "rm", "-f", f"{repo}:b1"], timeout=120)
+
+
 # ---- W02/H7 补偿启动前核实镜像身份、生成物与路由时序 -------------------------
 
 

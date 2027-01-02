@@ -62,6 +62,7 @@ STATUS_OK = "ok"
 STATUS_WARN = "warn"
 STATUS_FAIL = "fail"
 STATUS_SKIP = "skip"
+STATUS_UNKNOWN = "unknown"
 
 # S2-05 / #52：doctor 别名活验证的总时间预算（秒）。去掉「只查前 5 个别名」的
 # 数量上限后，用总预算控制探测成本；预算耗尽时报告剩余未查别名（WARN）。
@@ -72,7 +73,13 @@ _ALIAS_CHECK_TIME_BUDGET = 10.0
 LEGACY_ADMIN_DOCTOR_PORT = 2019
 
 # W08：未知（unknown）必须按不通过/需关注处理，不能落到默认 0 被当成 ok。
-_ORDER = {STATUS_OK: 0, STATUS_SKIP: 1, STATUS_WARN: 2, "unknown": 3, STATUS_FAIL: 4}
+_ORDER = {
+    STATUS_OK: 0,
+    STATUS_SKIP: 1,
+    STATUS_WARN: 2,
+    STATUS_UNKNOWN: 3,
+    STATUS_FAIL: 4,
+}
 
 
 @dataclass
@@ -85,10 +92,12 @@ class CheckResult:
     detail: str | None = None
     suggestion: str | None = None
     advisory: bool = False
+    unknown_reason: str | None = None
 
     @property
     def passed(self) -> bool:
-        return self.status in (STATUS_OK, STATUS_SKIP)
+        # 只有确实核实通过的项目才算 passed；skip/unknown/fail/warn 均不算通过。
+        return self.status == STATUS_OK
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -102,6 +111,10 @@ class CheckResult:
             d["suggestion"] = self.suggestion
         if self.advisory:
             d["advisory"] = True
+        if self.unknown_reason:
+            d["unknownReason"] = self.unknown_reason
+        elif self.status == STATUS_UNKNOWN:
+            d["unknownReason"] = self.message
         return d
 
 
@@ -141,8 +154,49 @@ class DoctorReport:
     def has_failures(self) -> bool:
         return any(c.status == STATUS_FAIL for c in self._graded_checks())
 
+    @property
+    def has_unknown(self) -> bool:
+        return any(c.status == STATUS_UNKNOWN for c in self._graded_checks())
+
     def failures(self) -> list[CheckResult]:
         return [c for c in self.checks + self.instance_checks if c.status == STATUS_FAIL]
+
+    def _all_checks(self) -> list[CheckResult]:
+        return [*self.checks, *self.instance_checks]
+
+    def unknown_reasons(self) -> list[dict[str, str]]:
+        """保留所有未知/异常未核实项的原因，供 CLI 汇总与 JSON 共用。"""
+        reasons: list[dict[str, str]] = []
+        for c in self._all_checks():
+            reason = c.unknown_reason or (c.message if c.status == STATUS_UNKNOWN else "")
+            if reason:
+                reasons.append(
+                    {
+                        "name": c.name,
+                        "status": c.status,
+                        "reason": reason,
+                    }
+                )
+        return reasons
+
+    def summary_dict(self) -> dict[str, Any]:
+        """结构化汇总：已核实/警告/失败/未知/不适用计数与未知原因。"""
+        all_checks = self._all_checks()
+        counts = {
+            "ok": sum(1 for c in all_checks if c.status == STATUS_OK),
+            "warn": sum(1 for c in all_checks if c.status == STATUS_WARN),
+            "fail": sum(1 for c in all_checks if c.status == STATUS_FAIL),
+            "unknown": sum(1 for c in all_checks if c.status == STATUS_UNKNOWN),
+            "skip": sum(1 for c in all_checks if c.status == STATUS_SKIP),
+        }
+        return {
+            "overall": self.overall,
+            "counts": counts,
+            "unknownReasons": self.unknown_reasons(),
+            "notApplicable": [
+                c.name for c in all_checks if c.status == STATUS_SKIP
+            ],
+        }
 
 
 # ---- 可注入的探测 callable 类型 --------------------------------------------
@@ -205,6 +259,74 @@ def _default_port_in_use(port: int) -> bool:
     return is_port_listening(port)
 
 
+def _probe_failure_reason(
+    label: str,
+    *,
+    exc: BaseException | None = None,
+    result: Any | None = None,
+) -> str:
+    """把子进程异常或非零返回归为可读的异常/未知原因（权限、超时、缺工具）。"""
+    if exc is not None:
+        if isinstance(exc, (subprocess.TimeoutExpired, TimeoutError)):
+            return f"{label} 探测超时：{str(exc)[:200]}"
+        if isinstance(exc, PermissionError):
+            return f"{label} 探测权限不足：{str(exc)[:200]}"
+        if isinstance(exc, FileNotFoundError):
+            return f"{label} 探测失败（缺少工具）：{str(exc)[:200]}"
+        if isinstance(exc, OSError) and getattr(exc, "errno", None) in (1, 13):
+            return f"{label} 探测权限不足：{str(exc)[:200]}"
+        return f"{label} 探测异常（{type(exc).__name__}）：{str(exc)[:200]}"
+    if result is not None:
+        rc = int(getattr(result, "returncode", 1) or 0)
+        stderr = str(getattr(result, "stderr", "") or "").strip()
+        stdout = str(getattr(result, "stdout", "") or "").strip()
+        blob = f"{stderr}\n{stdout}"
+        low = blob.lower()
+        first = (stderr or stdout).splitlines()[0][:200] if (stderr or stdout) else ""
+        suffix = f"：{first}" if first else ""
+        if rc == 124 or "timeout" in low or "timed out" in low:
+            return f"{label} 探测超时（退出码 {rc}）{suffix}"
+        if (
+            rc == 127
+            or "no such file" in low
+            or "not found" in low
+            or "找不到" in blob
+        ):
+            return f"{label} 探测失败（缺少工具，退出码 {rc}）{suffix}"
+        if (
+            "permission denied" in low
+            or "operation not permitted" in low
+            or "access denied" in low
+            or "权限不足" in blob
+        ):
+            return f"{label} 探测权限不足（退出码 {rc}）{suffix}"
+        return f"{label} 探测失败（退出码 {rc}）{suffix}"
+    return f"{label} 探测失败（未知原因）"
+
+
+def _probe_result_is_failure(result: Any) -> bool:
+    """非零返回是否属于探测异常（权限/超时/缺工具），而非被探测对象的正常否定结论。"""
+    try:
+        rc = int(getattr(result, "returncode", 0) or 0)
+    except (TypeError, ValueError):
+        return True
+    if rc in (124, 125, 126, 127):
+        return True
+    blob = (
+        f"{getattr(result, 'stderr', '') or ''}\n{getattr(result, 'stdout', '') or ''}"
+    ).lower()
+    return any(
+        needle in blob
+        for needle in (
+            "timeout",
+            "timed out",
+            "permission denied",
+            "operation not permitted",
+            "access denied",
+        )
+    )
+
+
 # ---- 环境检查（WBS-26.02~09）-----------------------------------------------
 
 
@@ -254,7 +376,19 @@ def check_python_version(
 
 def check_docker(runner: SubprocessRunner = _default_runner) -> CheckResult:
     """WBS-26.03：Docker 守护进程可用，且 server 版本 ≥ 29.0.0。"""
-    result = runner(["docker", "version", "--format", "{{.Server.Version}}"])
+    try:
+        result = runner(["docker", "version", "--format", "{{.Server.Version}}"])
+    except Exception as exc:  # noqa: BLE001 — 探测异常不得炸穿 doctor 或显示通过
+        reason = _probe_failure_reason("Docker", exc=exc)
+        return CheckResult(
+            "docker",
+            STATUS_FAIL,
+            f"Docker 不可用：{reason}",
+            suggestion=(
+                "确认当前用户有权限访问 docker.sock，安装并启动 Docker 后重试；"
+                "权限不足时执行 newgrp docker 或重新登录后再重启 manager/daemon"
+            ),
+        )
     if result.returncode != 0:
         stderr = (result.stderr or "").strip()
         stdout = (result.stdout or "").strip()
@@ -273,11 +407,14 @@ def check_docker(runner: SubprocessRunner = _default_runner) -> CheckResult:
                 detail=(stderr or stdout)[:200] or None,
                 suggestion=DOCKER_PERMISSION_HINT,
             )
+        probe_reason = _probe_failure_reason("Docker", result=result)
+        opaque_failure = "探测超时" in probe_reason or "探测权限不足" in probe_reason
         return CheckResult(
             "docker",
             STATUS_FAIL,
-            "Docker 不可用",
-            detail=stderr[:200] or None,
+            probe_reason if opaque_failure else "Docker 不可用",
+            detail=(probe_reason if opaque_failure else (stderr[:200] or probe_reason[:200]))
+            or None,
             suggestion=(
                 "安装 Docker 并启动 dockerd，或确认当前用户在 docker 组中；"
                 "刚 usermod -aG docker 后须 newgrp/重登，并重启 lwa manager/daemon"
@@ -298,10 +435,30 @@ def check_docker(runner: SubprocessRunner = _default_runner) -> CheckResult:
 
 def check_docker_compose(runner: SubprocessRunner = _default_runner) -> CheckResult:
     """WBS-26.04：Docker Compose 插件可用，并区分最低线与推荐线。"""
-    result = runner(["docker", "compose", "version", "--short"])
+    try:
+        result = runner(["docker", "compose", "version", "--short"])
+    except Exception as exc:  # noqa: BLE001
+        reason = _probe_failure_reason("Docker Compose", exc=exc)
+        return CheckResult(
+            "docker_compose",
+            STATUS_FAIL,
+            f"Docker Compose 探测异常：{reason}",
+            detail=reason,
+            suggestion="安装 Docker Compose 插件（`docker compose`）并确认 daemon 权限后重试",
+        )
     if result.returncode != 0:
         # 回退尝试独立 compose 二进制（v1）
-        result_v1 = runner(["docker-compose", "version", "--short"])
+        try:
+            result_v1 = runner(["docker-compose", "version", "--short"])
+        except Exception as exc:  # noqa: BLE001
+            reason = _probe_failure_reason("Docker Compose", exc=exc)
+            return CheckResult(
+                "docker_compose",
+                STATUS_FAIL,
+                f"Docker Compose 探测异常：{reason}",
+                detail=reason,
+                suggestion="安装 Docker Compose 插件（`docker compose`）并确认 daemon 权限后重试",
+            )
         if result_v1.returncode == 0:
             return CheckResult(
                 "docker_compose",
@@ -440,12 +597,27 @@ def check_base_image_readiness(
     刻意不做 pull / manifest inspect 在线探测——doctor 会因此变慢、受瞬时
     网络与限流影响，还可能在加速器抖动时产出假红。
     """
-    probe = runner(["docker", "version", "--format", "{{.Server.Version}}"])
-    if probe.returncode != 0:
+    try:
+        probe = runner(["docker", "version", "--format", "{{.Server.Version}}"])
+    except Exception as exc:  # noqa: BLE001
+        reason = _probe_failure_reason("Docker", exc=exc)
         return CheckResult(
             "base_image_readiness",
-            STATUS_SKIP,
-            "Docker 不可用，跳过基础镜像就绪度检查（docker 检查项已报告原因）",
+            STATUS_UNKNOWN,
+            f"无法核实基础镜像就绪度：{reason}",
+            detail=reason,
+            unknown_reason=reason,
+            suggestion="确认 Docker 可用后重跑 lwa doctor",
+        )
+    if probe.returncode != 0:
+        reason = _probe_failure_reason("Docker", result=probe)
+        return CheckResult(
+            "base_image_readiness",
+            STATUS_UNKNOWN,
+            f"无法核实基础镜像就绪度：{reason}",
+            detail=reason,
+            unknown_reason=reason,
+            suggestion="确认 Docker 可用后重跑 lwa doctor",
         )
 
     images: dict[str, list[str]] = {}  # image -> instance ids
@@ -469,10 +641,29 @@ def check_base_image_readiness(
         return CheckResult("base_image_readiness", STATUS_SKIP, message)
 
     uncached: list[str] = []
+    probe_errors: list[str] = []
     for image in images:
-        res = runner(["docker", "image", "inspect", image, "--format", "{{.Id}}"])
+        try:
+            res = runner(["docker", "image", "inspect", image, "--format", "{{.Id}}"])
+        except Exception as exc:  # noqa: BLE001
+            probe_errors.append(_probe_failure_reason("docker image inspect", exc=exc))
+            continue
         if res.returncode != 0:
-            uncached.append(image)
+            if _probe_result_is_failure(res):
+                probe_errors.append(
+                    f"{image}: {_probe_failure_reason('docker image inspect', result=res)}"
+                )
+            else:
+                uncached.append(image)
+    if probe_errors:
+        return CheckResult(
+            "base_image_readiness",
+            STATUS_UNKNOWN,
+            "无法核实全部基础镜像缓存状态：" + "；".join(probe_errors),
+            detail="；".join(probe_errors),
+            unknown_reason="；".join(probe_errors),
+            suggestion="确认 Docker 权限/守护进程正常后重跑 lwa doctor",
+        )
 
     cached = sorted(set(images) - set(uncached))
     if not uncached:
@@ -483,24 +674,34 @@ def check_base_image_readiness(
         )
 
     # 有未缓存镜像：读 daemon 的 mirrors / proxy 配置（一条命令合并取）。
-    info = runner(
-        [
-            "docker",
-            "info",
-            "--format",
-            "{{json .RegistryConfig.Mirrors}}|{{json .HTTPProxy}}|{{json .HTTPSProxy}}",
-        ]
-    )
-    if info.returncode != 0:
+    try:
+        info = runner(
+            [
+                "docker",
+                "info",
+                "--format",
+                "{{json .RegistryConfig.Mirrors}}|{{json .HTTPProxy}}|{{json .HTTPSProxy}}",
+            ]
+        )
+    except Exception as exc:  # noqa: BLE001
+        reason = _probe_failure_reason("docker info", exc=exc)
         return CheckResult(
             "base_image_readiness",
-            STATUS_WARN,
-            f"{len(uncached)} 个基础镜像未缓存，且未能读取 daemon 加速配置",
+            STATUS_UNKNOWN,
+            f"{len(uncached)} 个基础镜像未缓存，且无法读取 daemon 加速配置：{reason}",
             detail="未缓存：" + ", ".join(uncached),
-            suggestion=(
-                "确认 `docker info` 可用后重跑；并配置 registry-mirrors 或代理"
-                "（Linux/WSL：/etc/docker/daemon.json；Docker Desktop：Settings→Docker Engine）"
-            ),
+            unknown_reason=reason,
+            suggestion="确认 Docker 权限/守护进程正常后重跑 lwa doctor",
+        )
+    if info.returncode != 0:
+        reason = _probe_failure_reason("docker info", result=info)
+        return CheckResult(
+            "base_image_readiness",
+            STATUS_UNKNOWN,
+            f"{len(uncached)} 个基础镜像未缓存，且无法读取 daemon 加速配置：{reason}",
+            detail="未缓存：" + ", ".join(uncached),
+            unknown_reason=reason,
+            suggestion="确认 Docker 权限/守护进程正常后重跑 lwa doctor",
         )
     try:
         mirrors_raw, http_proxy_raw, https_proxy_raw = (
@@ -510,8 +711,16 @@ def check_base_image_readiness(
         proxies = [
             p for p in (json.loads(http_proxy_raw or '""'), json.loads(https_proxy_raw or '""')) if p
         ]
-    except (ValueError, json.JSONDecodeError):
-        mirrors, proxies = [], []
+    except (ValueError, json.JSONDecodeError) as exc:
+        reason = f"daemon 配置响应不是有效 JSON：{exc}"
+        return CheckResult(
+            "base_image_readiness",
+            STATUS_UNKNOWN,
+            f"{len(uncached)} 个基础镜像未缓存，且 daemon 配置解析失败：{reason}",
+            detail="未缓存：" + ", ".join(uncached),
+            unknown_reason=reason,
+            suggestion="确认 Docker 权限/守护进程正常后重跑 lwa doctor",
+        )
 
     uncached_detail = "未缓存：" + ", ".join(f"{img}（{'/'.join(iids)}）" for img, iids in
                                              sorted(images.items()) if img in uncached)
@@ -580,13 +789,26 @@ def check_git(runner: SubprocessRunner = _default_runner) -> CheckResult:
                 "macOS：xcode-select --install）后即可使用 GitHub 源导入"
             ),
         )
-    result = runner(["git", "--version"])
-    if result.returncode != 0:
+    try:
+        result = runner(["git", "--version"])
+    except Exception as exc:  # noqa: BLE001
+        reason = _probe_failure_reason("git", exc=exc)
         return CheckResult(
             "git",
-            STATUS_WARN,
-            "git 可执行但无法获取版本",
-            detail=(result.stderr or "").strip()[:200] or None,
+            STATUS_UNKNOWN,
+            f"git 版本探测异常：{reason}",
+            detail=reason,
+            unknown_reason=reason,
+            suggestion="确认 git 可执行并重跑 lwa doctor",
+        )
+    if result.returncode != 0:
+        reason = _probe_failure_reason("git", result=result)
+        return CheckResult(
+            "git",
+            STATUS_UNKNOWN if _probe_result_is_failure(result) else STATUS_WARN,
+            "git 可执行但无法获取版本" if not _probe_result_is_failure(result) else reason,
+            detail=reason,
+            unknown_reason=reason if _probe_result_is_failure(result) else None,
         )
     version = (result.stdout or "").strip().splitlines()
     version_line = version[0] if version else "git"
@@ -615,8 +837,19 @@ def check_node_toolchain(runner: SubprocessRunner = _default_runner) -> CheckRes
                 "Ubuntu apt 版 node 无 corepack，需 npm i -g corepack）"
             ),
         )
-    node_result = runner(["node", "--version"])
-    node_version = (node_result.stdout or "").strip() if node_result.returncode == 0 else "未知"
+    probe_errors: list[str] = []
+    try:
+        node_result = runner(["node", "--version"])
+    except Exception as exc:  # noqa: BLE001
+        probe_errors.append(_probe_failure_reason("node", exc=exc))
+        node_version = "未知"
+    else:
+        if node_result.returncode == 0:
+            node_version = (node_result.stdout or "").strip()
+        else:
+            node_version = "未知"
+            if _probe_result_is_failure(node_result):
+                probe_errors.append(_probe_failure_reason("node", result=node_result))
     details: list[str] = [f"node {node_version}"]
     missing: list[str] = []
     if shutil.which("corepack"):
@@ -628,11 +861,29 @@ def check_node_toolchain(runner: SubprocessRunner = _default_runner) -> CheckRes
         if shutil.which(pm) is None:
             details.append(f"{pm} 不在 PATH（corepack 可用时仍可经 corepack {pm} 运行）")
             continue
-        pm_result = runner([pm, "--version"])
-        pm_version = (
-            (pm_result.stdout or "").strip() if pm_result.returncode == 0 else "版本获取失败"
-        )
+        try:
+            pm_result = runner([pm, "--version"])
+        except Exception as exc:  # noqa: BLE001
+            probe_errors.append(_probe_failure_reason(pm, exc=exc))
+            details.append(f"{pm} 探测异常")
+            continue
+        if pm_result.returncode == 0:
+            pm_version = (pm_result.stdout or "").strip()
+        else:
+            pm_version = "版本获取失败"
+            if _probe_result_is_failure(pm_result):
+                probe_errors.append(_probe_failure_reason(pm, result=pm_result))
         details.append(f"{pm} {pm_version}")
+    if probe_errors:
+        reason = "；".join(probe_errors)
+        return CheckResult(
+            "node_toolchain",
+            STATUS_UNKNOWN,
+            f"Node 前端工具链探测未完成：{reason}",
+            detail="；".join(details),
+            unknown_reason=reason,
+            suggestion="确认 node/pnpm/yarn 可执行并重跑 lwa doctor",
+        )
     if missing:
         extra = ""
         if shutil.which("pnpm") is None and shutil.which("yarn") is None:
@@ -815,9 +1066,30 @@ def check_caddy(
                 + ("；".join(decision.steps) if decision.steps else "")
             ),
         )
-    result = runner(["caddy", "version"])
+    try:
+        result = runner(["caddy", "version"])
+    except Exception as exc:  # noqa: BLE001
+        reason = _probe_failure_reason("Caddy", exc=exc)
+        return CheckResult(
+            "caddy",
+            STATUS_UNKNOWN,
+            f"无法核实 Caddy 版本：{reason}",
+            detail=reason,
+            unknown_reason=reason,
+            suggestion=f"确认 caddy 可执行且版本 ≥ {MIN_CADDY_VERSION}",
+        )
     if result.returncode != 0:
         stderr = (result.stderr or "").strip()
+        if _probe_result_is_failure(result):
+            reason = _probe_failure_reason("Caddy", result=result)
+            return CheckResult(
+                "caddy",
+                STATUS_UNKNOWN,
+                f"无法核实 Caddy 版本：{reason}",
+                detail=reason,
+                unknown_reason=reason,
+                suggestion=f"确认 caddy 可执行且版本 ≥ {MIN_CADDY_VERSION}",
+            )
         return CheckResult(
             "caddy",
             STATUS_FAIL,
@@ -842,6 +1114,7 @@ def check_caddy(
             suggestion=f"升级 Caddy 至 ≥ {RECOMMENDED_CADDY_VERSION}（最低兼容 {MIN_CADDY_VERSION}）",
         )
     warnings: list[str] = []
+    unknown_warnings: list[str] = []
     if not version_ge(version, RECOMMENDED_CADDY_VERSION):
         warnings.append(
             f"低于建议安全版本 ≥ {RECOMMENDED_CADDY_VERSION}（最低兼容 ≥ {MIN_CADDY_VERSION}）"
@@ -860,10 +1133,12 @@ def check_caddy(
                 else f"可执行文件非 Caddy（{running_binary}）"
             )
         if not verified_caddy:
-            warnings.append(
+            warning = (
                 f"caddy.pid（pid {pid}）无法确认为本工作区 Caddy 进程"
                 f"（{unverified_reason or '身份未核实'}），已跳过版本探测"
             )
+            warnings.append(warning)
+            unknown_warnings.append(warning)
         else:
             deleted_marker = " (deleted)"
             deleted = running_binary.endswith(deleted_marker)
@@ -880,37 +1155,47 @@ def check_caddy(
                 )
             running_version: str | None = None
             if deleted:
-                warnings.append(
-                    f"实际运行 Caddy 二进制已被删除或替换（pid {pid}: {running_binary}）；需受控重启后复检"
-                )
+                warning = f"实际运行 Caddy 二进制已被删除或替换（pid {pid}: {running_binary}）；需受控重启后复检"
+                warnings.append(warning)
+                unknown_warnings.append(warning)
             elif same_path:
                 metadata = read_caddy_runtime(workspace_root) if workspace_root is not None else None
                 if metadata is None:
-                    warnings.append(
-                        f"缺少运行中 Caddy（pid {pid}）二进制指纹记录，无法确认实际运行版本；请受控重启后复检"
-                    )
+                    warning = f"缺少运行中 Caddy（pid {pid}）二进制指纹记录，无法确认实际运行版本；请受控重启后复检"
+                    warnings.append(warning)
+                    unknown_warnings.append(warning)
                 elif metadata_matches_binary(metadata, probe_path):
                     running_version = version
                 else:
-                    warnings.append(
-                        f"磁盘 Caddy 二进制已在进程启动后变化（pid {pid}），运行中可能仍为旧版本；需受控重启"
-                    )
+                    warning = f"磁盘 Caddy 二进制已在进程启动后变化（pid {pid}），运行中可能仍为旧版本；需受控重启"
+                    warnings.append(warning)
+                    unknown_warnings.append(warning)
             else:
                 metadata = read_caddy_runtime(workspace_root) if workspace_root is not None else None
                 if metadata is not None and not metadata_matches_binary(metadata, probe_path):
-                    warnings.append(
-                        f"实际运行 Caddy 二进制与启动记录不一致（pid {pid}），运行版本无法确认；请受控重启"
-                    )
+                    warning = f"实际运行 Caddy 二进制与启动记录不一致（pid {pid}），运行版本无法确认；请受控重启"
+                    warnings.append(warning)
+                    unknown_warnings.append(warning)
                 else:
                     try:
                         probe = runner([probe_path, "version"])
-                    except OSError as exc:
-                        warnings.append(f"无法读取实际运行 Caddy（pid {pid}）版本：{exc}")
+                    except Exception as exc:  # noqa: BLE001
+                        warning = (
+                            f"无法读取实际运行 Caddy（pid {pid}）版本："
+                            f"{_probe_failure_reason('Caddy', exc=exc)}"
+                        )
+                        warnings.append(warning)
+                        unknown_warnings.append(warning)
                     else:
                         if probe.returncode == 0:
                             running_version = _caddy_version_line(probe)
                         else:
-                            warnings.append(f"无法读取实际运行 Caddy（pid {pid}）版本")
+                            warning = (
+                                f"无法读取实际运行 Caddy（pid {pid}）版本："
+                                f"{_probe_failure_reason('Caddy', result=probe)}"
+                            )
+                            warnings.append(warning)
+                            unknown_warnings.append(warning)
             if running_version:
                 if not version_ge(running_version, MIN_CADDY_VERSION):
                     warnings.append(
@@ -929,6 +1214,7 @@ def check_caddy(
                 f"升级 Caddy 至 ≥ {RECOMMENDED_CADDY_VERSION}，在维护窗口受控重启后"
                 "核对 PATH 与实际运行二进制；普通 reload 不会替换运行中的二进制"
             ),
+            unknown_reason="；".join(unknown_warnings) if unknown_warnings else None,
         )
     return CheckResult(
         "caddy",
@@ -1150,13 +1436,16 @@ def check_caddy_log_redaction(ws: Workspace, config: Config | None = None) -> Ch
     from local_webpage_access.visibility_runtime import uses_visibility_model
 
     issues: list[str] = []
+    unverifiable: list[str] = []
     main = ws.static_gateway / "Caddyfile"
     main_text = ""
     if main.is_file():
         try:
             main_text = main.read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
-            issues.append(f"{main}: 无法读取主配置，无法核实日志脱敏")
+        except (OSError, UnicodeError) as exc:
+            issue = f"{main}: 无法读取主配置，无法核实日志脱敏：{exc}"
+            issues.append(issue)
+            unverifiable.append(issue)
         if main_text.strip():
             if not has_redacted_global_log(main_text):
                 issues.append(
@@ -1176,8 +1465,10 @@ def check_caddy_log_redaction(ws: Workspace, config: Config | None = None) -> Ch
         seen.add(path)
         try:
             text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
-            issues.append(f"{path}: 无法读取片段，无法核实日志脱敏")
+        except (OSError, UnicodeError) as exc:
+            issue = f"{path}: 无法读取片段，无法核实日志脱敏：{exc}"
+            issues.append(issue)
+            unverifiable.append(issue)
             continue
         if has_unredacted_log_config(text):
             issues.append(f"{path}: 存在未脱敏的 log 块或 format json")
@@ -1191,6 +1482,7 @@ def check_caddy_log_redaction(ws: Workspace, config: Config | None = None) -> Ch
             detail="\n".join(sorted(issues)),
             suggestion="执行 `lwa gateway on` 触发旧模型站点日志配置迁移/重新生成，"
             "随后重载网关；自定义模板会自动补齐脱敏 format，也可按提示重新启用实例",
+            unknown_reason="；".join(unverifiable) if unverifiable else None,
         )
     return CheckResult(
         "caddy_log_redaction",
@@ -1313,7 +1605,18 @@ def check_caddy_health(
     from local_webpage_access.admin_port import LEGACY_ADMIN_PORT, read_admin_port
 
     admin_port = read_admin_port(ws) or LEGACY_ADMIN_PORT
-    admin_ok = gateway._admin_alive()
+    try:
+        admin_ok = gateway._admin_alive()
+    except Exception as exc:  # noqa: BLE001
+        reason = _probe_failure_reason("Caddy admin 探针", exc=exc)
+        return CheckResult(
+            "caddy_health",
+            STATUS_UNKNOWN,
+            f"无法核实 Caddy admin 状态：{reason}",
+            detail=reason,
+            unknown_reason=reason,
+            suggestion="检查 Caddy 进程与 admin 端口权限后重跑 lwa doctor",
+        )
     admin_occupier: str | None = None
     admin_attr_unknown = False
     if not admin_ok:
@@ -1331,16 +1634,27 @@ def check_caddy_health(
             findings.append(f"admin :{admin_port} 不可达（master 未运行）")
 
     validate_ok = True
+    probe_errors: list[str] = []
     main = gateway.main_config_path()
     if main.is_file():
-        result = runner(["caddy", "validate", "--config", str(main), "--adapter", "caddyfile"])
-        validate_ok = result.returncode == 0
-        if not validate_ok:
-            stderr = (result.stderr or "").strip().splitlines()
-            findings.append(
-                "主 Caddyfile validate 失败（可能悬空 import）"
-                + (f"：{stderr[0][:160]}" if stderr else "")
+        try:
+            result = runner(
+                ["caddy", "validate", "--config", str(main), "--adapter", "caddyfile"]
             )
+        except Exception as exc:  # noqa: BLE001
+            probe_errors.append(_probe_failure_reason("caddy validate", exc=exc))
+        else:
+            if result.returncode == 0:
+                validate_ok = True
+            elif _probe_result_is_failure(result):
+                probe_errors.append(_probe_failure_reason("caddy validate", result=result))
+            else:
+                validate_ok = False
+                stderr = (result.stderr or "").strip().splitlines()
+                findings.append(
+                    "主 Caddyfile validate 失败（可能悬空 import）"
+                    + (f"：{stderr[0][:160]}" if stderr else "")
+                )
 
     stale_pid = False
     pid_path = gateway.caddy_pid_path()
@@ -1357,11 +1671,15 @@ def check_caddy_health(
     site_unreachable: list[str] = []
     if admin_ok and registry is not None:
         # 别名入口 :staticGatewayPort——仅当存在路径别名时才应监听（无别名时该端口空闲）
+        aliases: dict[str, str] = {}
         try:
             raw_aliases = registry.list_route_hosts()
-            aliases: dict[str, str] = {}
-            for alias, owner_id in raw_aliases.items():
-                owner = str(owner_id)
+        except Exception as exc:  # noqa: BLE001
+            probe_errors.append(_probe_failure_reason("别名清单读取", exc=exc))
+            raw_aliases = {}
+        for alias, owner_id in raw_aliases.items():
+            owner = str(owner_id)
+            try:
                 site = registry.get_static_site(owner)
                 if site is not None:
                     # 停服静态站点会保留别名用于唯一性校验，但网关配置已禁用，不应探活。
@@ -1372,8 +1690,10 @@ def check_caddy_health(
                 if instance is not None and str(instance.get("status") or "").lower() == "stopped":
                     continue
                 aliases[alias] = owner_id
-        except Exception:  # noqa: BLE001 — registry 不可用则跳过入口/站点探测
-            aliases = {}
+            except Exception as exc:  # noqa: BLE001
+                probe_errors.append(
+                    _probe_failure_reason(f"别名 /{alias}/ 映射读取", exc=exc)
+                )
         # BUG-720：TLS 模式下明文 :8080 站点块不再生成——入口端口必须跟随
         # lan_entry_port（verify_alias_live 内部自行处理 scheme / TLS 上下文）。
         from local_webpage_access.ports import lan_entry_port
@@ -1427,18 +1747,25 @@ def check_caddy_health(
         # 各 enabled 静态站点 hostPort
         try:
             rows = registry.list_instances()
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            probe_errors.append(_probe_failure_reason("静态站点清单读取", exc=exc))
             rows = []
         for row in rows:
             if row.get("runtime") != "shared-static":
                 continue
-            iid = row["id"]
-            site = registry.get_static_site(iid)
-            if not site or not site.get("enabled"):
+            try:
+                iid = row["id"]
+                site = registry.get_static_site(iid)
+                if not site or not site.get("enabled"):
+                    continue
+                hp = site.get("host_port")
+                if hp and not gateway.health_check(int(hp)):
+                    site_unreachable.append(f"{iid}:{hp}")
+            except Exception as exc:  # noqa: BLE001
+                probe_errors.append(
+                    _probe_failure_reason(f"静态站点 {row.get('id', '?')} 健康探测", exc=exc)
+                )
                 continue
-            hp = site.get("host_port")
-            if hp and not gateway.health_check(int(hp)):
-                site_unreachable.append(f"{iid}:{hp}")
         if site_unreachable:
             preview = ", ".join(site_unreachable[:5])
             more = f" 等 {len(site_unreachable)} 个" if len(site_unreachable) > 5 else ""
@@ -1466,6 +1793,7 @@ def check_caddy_health(
             STATUS_FAIL,
             "；".join(findings),
             suggestion=suggestion,
+            unknown_reason="；".join(probe_errors) if probe_errors else None,
         )
     if not validate_ok:
         return CheckResult(
@@ -1474,14 +1802,33 @@ def check_caddy_health(
             "；".join(findings),
             suggestion="主 Caddyfile 非法：执行 `lwa gateway off` 再 `lwa gateway on`，"
             "或核对 sites/ 与主配置 import 一致性",
+            unknown_reason="；".join(probe_errors) if probe_errors else None,
         )
     if entry_unreachable or site_unreachable:
         return CheckResult(
             "caddy_health",
             STATUS_WARN,
-            "；".join(findings),
+            "；".join([*findings, *probe_errors]),
             suggestion="master 在线但部分入口/站点不可达：执行 `lwa gateway off` 再 "
             "`lwa gateway on`，或对不可达实例 `lwa restart <id>` 触发 reload",
+            unknown_reason="；".join(probe_errors) if probe_errors else None,
+        )
+    if probe_errors:
+        reason = "；".join(probe_errors)
+        message = (
+            "Caddy master 在线，但部分探测未完成，无法确认网关配置/入口全部正常："
+            + reason
+        )
+        if findings:
+            message = "；".join(findings) + "；" + message
+        return CheckResult(
+            "caddy_health",
+            STATUS_UNKNOWN,
+            message,
+            detail="\n".join(probe_errors),
+            unknown_reason=reason,
+            suggestion="确认 Caddy validate 可执行且 registry 可读后重跑 lwa doctor；"
+            "必要时执行 `lwa gateway off` 再 `lwa gateway on`",
         )
     if stale_pid:
         return CheckResult(
@@ -2905,8 +3252,14 @@ _SERVICE_START_CMD = {
 }
 
 
-def _service_observed_running(name: str, ws: Workspace, config: Config) -> bool | None:
-    """观测指定服务是否运行；探测异常返回 ``None``（不升 FAIL，只降 detail）。"""
+def _service_observed_running(
+    name: str,
+    ws: Workspace,
+    config: Config,
+    *,
+    errors: list[str] | None = None,
+) -> bool | None:
+    """观测指定服务是否运行；探测异常返回 ``None`` 并记录未知原因。"""
     try:
         if name == "daemon":
             from local_webpage_access import daemon as daemon_mod
@@ -2919,7 +3272,9 @@ def _service_observed_running(name: str, ws: Workspace, config: Config) -> bool 
         from local_webpage_access import gateway_service
 
         return bool(gateway_service.is_gateway_running(ws, config))
-    except Exception:  # noqa: BLE001 — 探测异常按未知处理，不误报 FAIL
+    except Exception as exc:  # noqa: BLE001 — 探测异常按未知处理，不误报 FAIL
+        if errors is not None:
+            errors.append(f"{name}: {_probe_failure_reason('运行态探测', exc=exc)}")
         return None
 
 
@@ -2966,6 +3321,7 @@ def check_service_runtime_state(ws: Workspace, config: Config) -> CheckResult:
     intent = service_intent(ws, config)
     not_running: list[str] = []
     unknown: list[str] = []
+    unknown_reasons: list[str] = []
     residual: list[str] = []
     lines: list[str] = []
     circuit_notes: list[str] = []
@@ -2975,7 +3331,7 @@ def check_service_runtime_state(ws: Workspace, config: Config) -> CheckResult:
             # n.a.（builtin 下的 gateway）无对应 caddy 服务可观测，不参与判定
             lines.append(f"{name}: 不适用（staticGateway={config.staticGateway}）")
             continue
-        running = _service_observed_running(name, ws, config)
+        running = _service_observed_running(name, ws, config, errors=unknown_reasons)
         state = _read_service_state_for_intent(name, ws)
         failure = failure_note(state) if state is not None else None
         if it != INTENT_ENABLED:
@@ -2985,7 +3341,10 @@ def check_service_runtime_state(ws: Workspace, config: Config) -> CheckResult:
                 residual.append(name)
                 lines.append(f"{name}: 已停用但进程仍在运行（残留）")
             elif running is None:
-                lines.append(f"{name}: 已按意图停用（运行态探测失败按未知）")
+                unknown.append(name)
+                lines.append(f"{name}: 已按意图停用，但运行态探测失败（未知）")
+                if failure:
+                    lines.append(f"{name}: {failure}")
             else:
                 lines.append(f"{name}: 已按意图停用")
             continue
@@ -3056,6 +3415,7 @@ def check_service_runtime_state(ws: Workspace, config: Config) -> CheckResult:
             message,
             detail="\n".join(lines),
             suggestion=fixes + "；服务若常随重启/崩溃丢失，请 `lwa autostart check` 检查监管",
+            unknown_reason="；".join(unknown_reasons) if unknown_reasons else None,
         )
     if residual:
         return CheckResult(
@@ -3064,14 +3424,25 @@ def check_service_runtime_state(ws: Workspace, config: Config) -> CheckResult:
             f"已停用的服务仍有残留进程：{', '.join(residual)}",
             detail="\n".join(lines),
             suggestion="；".join(f"lwa {n} off（清理 {n} 残留进程）" for n in residual),
+            unknown_reason="；".join(unknown_reasons) if unknown_reasons else None,
         )
-    message = "自有服务运行态与期望态一致"
     if unknown:
-        message += f"（{', '.join(unknown)} 探测失败按未知跳过）"
+        reason = "；".join(dict.fromkeys(unknown_reasons))
+        message = f"自有服务运行态无法完全核实：{', '.join(unknown)} 探测失败（未知）"
+        if reason:
+            message += f"：{reason}"
+        return CheckResult(
+            "service_runtime_state",
+            STATUS_UNKNOWN,
+            message,
+            detail="\n".join(lines),
+            unknown_reason=reason or f"{', '.join(unknown)} 运行态探测失败",
+            suggestion="确认服务进程/状态文件可读且权限正常后重跑 lwa doctor",
+        )
     return CheckResult(
         "service_runtime_state",
         STATUS_OK,
-        message,
+        "自有服务运行态与期望态一致",
         detail="\n".join(lines),
     )
 
@@ -3231,20 +3602,21 @@ def check_service_version_drift(ws: Workspace, config: Config) -> CheckResult:
 def _container_restart_policy_mismatch() -> tuple[list[str], str | None]:
     """运行中的 ``lwa-<id>`` 容器 restart 策略与模板期望 ``unless-stopped`` 对照。
 
-    返回 ``(不匹配的容器名列表, 错误信息)``；docker 不可用时返回 ``([], None)``——
-    韧性子项不因 docker 缺席而告警（check_docker 已负责报 docker 本身）。
+    返回 ``(不匹配的容器名列表, 探测错误信息)``。权限不足、超时、缺工具或
+    inspect 失败不再折算为空问题列表；调用方必须把错误作为未知/未核实上报。
     """
     try:
         res = _default_runner(
             ["docker", "ps", "--no-trunc", "--format", "{{.Names}}"],
             capture_output=True,
         )
-    except Exception:  # noqa: BLE001
-        return [], None
+    except Exception as exc:  # noqa: BLE001
+        return [], _probe_failure_reason("docker ps", exc=exc)
     if res.returncode != 0:
-        return [], None
+        return [], _probe_failure_reason("docker ps", result=res)
     names = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip().startswith("lwa-")]
     mismatched: list[str] = []
+    errors: list[str] = []
     for name in names:
         try:
             probe = _default_runner(
@@ -3257,14 +3629,21 @@ def _container_restart_policy_mismatch() -> tuple[list[str], str | None]:
                 ],
                 capture_output=True,
             )
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{name}: {_probe_failure_reason('docker inspect', exc=exc)}")
             continue
         if probe.returncode != 0:
+            errors.append(
+                f"{name}: {_probe_failure_reason('docker inspect', result=probe)}"
+            )
             continue
         policy = (probe.stdout or "").strip()
-        if policy and policy != "unless-stopped":
+        if not policy:
+            errors.append(f"{name}: docker inspect 未返回 restart 策略（未知）")
+            continue
+        if policy != "unless-stopped":
             mismatched.append(f"{name}（{policy}）")
-    return mismatched, None
+    return mismatched, ("；".join(errors) if errors else None)
 
 
 def check_restart_resilience(ws: Workspace, config: Config) -> CheckResult:
@@ -3296,22 +3675,31 @@ def check_restart_resilience(ws: Workspace, config: Config) -> CheckResult:
     try:
         plat = asm.detect_platform()
         backend = asm.select_backend()
-    except Exception:  # noqa: BLE001 — 平台不支持自启动时韧性判定不适用
+    except Exception as exc:  # noqa: BLE001 — 平台不支持自启动时韧性判定不适用
         return CheckResult(
             "restart_resilience",
             STATUS_SKIP,
             "当前平台不支持自启动，跳过重启韧性检查",
+            detail=f"{_probe_failure_reason('自启动后端检测', exc=exc)}",
         )
 
     intent = service_intent(ws, config)
     enabled_services = [n for n in SERVICE_NAMES if intent.get(n) == INTENT_ENABLED]
-    installed = asm.installed_services(ws, backend)
+    probe_errors: list[str] = []
+    installed_known = True
+    try:
+        installed = asm.installed_services(ws, backend)
+    except Exception as exc:  # noqa: BLE001
+        installed = []
+        installed_known = False
+        probe_errors.append(_probe_failure_reason("自启单元清单读取", exc=exc))
 
     warns: list[str] = []
     fixes: list[str] = []
     details: list[str] = [
         f"平台：{plat}；enabled 服务：{', '.join(enabled_services) or '（无）'}；"
-        f"已装单元：{', '.join(installed) or '（无）'}",
+        f"已装单元：{', '.join(installed) or '（无）'}"
+        + ("" if installed_known else "（清单读取失败，未知）"),
     ]
 
     install_cmd = (
@@ -3326,10 +3714,16 @@ def check_restart_resilience(ws: Workspace, config: Config) -> CheckResult:
     disabled_units: list[str] = []
     for name in installed:
         try:
-            if not backend.is_enabled(name, asm._default_runner):
+            state_fn = getattr(backend, "enabled_state", backend.is_enabled)
+            enabled_state = state_fn(name, asm._default_runner)
+            if enabled_state is False:
                 disabled_units.append(name)
-        except Exception:  # noqa: BLE001 — 查询失败不误判，仅记录
-            log.debug("restart_resilience：查询单元 %s enabled 状态失败", name)
+            elif enabled_state is None:
+                probe_errors.append(f"自启单元 {name} enabled 状态无法读取")
+        except Exception as exc:  # noqa: BLE001 — 查询失败保留未知原因，不得伪造通过
+            reason = _probe_failure_reason(f"自启单元 {name} enabled 状态查询", exc=exc)
+            log.debug("restart_resilience：查询单元 %s enabled 状态失败：%s", name, exc)
+            probe_errors.append(reason)
     if disabled_units:
         warns.append(
             f"自启单元已安装但未被服务管理器启用：{'、'.join(disabled_units)}，重启后不会自动拉起"
@@ -3340,29 +3734,39 @@ def check_restart_resilience(ws: Workspace, config: Config) -> CheckResult:
     # 只看"一个都没装"或"只缺 gateway"会漏掉部分安装（如 daemon+manager
     # enabled 但只装了 daemon 单元），误报韧性完备。
     missing_units = [n for n in enabled_services if n not in installed]
-    if enabled_services and not installed:
-        # 场景 1（本次事故形态）：enabled 服务全是裸进程，重启后无人拉起
-        warns.append(
-            f"{'、'.join(enabled_services)} 处于 enabled 但未安装任何自启动单元，"
-            "机器重启后不会自动恢复"
-        )
-        fixes.append(install_cmd)
-    elif missing_units:
-        # 场景 2（泛化）：任一 enabled 服务缺自启单元（部分安装）
-        gateway_note = "，重启后别名入口会失效" if "gateway" in missing_units else ""
-        warns.append(
-            f"enabled 服务缺自启单元：{'、'.join(missing_units)}"
-            f"（已装：{', '.join(installed) or '无'}）"
-            f"{gateway_note}，对应服务重启后不会自动恢复"
-        )
-        fixes.append(install_cmd)
+    if installed_known:
+        if enabled_services and not installed:
+            # 场景 1（本次事故形态）：enabled 服务全是裸进程，重启后无人拉起
+            warns.append(
+                f"{'、'.join(enabled_services)} 处于 enabled 但未安装任何自启动单元，"
+                "机器重启后不会自动恢复"
+            )
+            fixes.append(install_cmd)
+        elif missing_units:
+            # 场景 2（泛化）：任一 enabled 服务缺自启单元（部分安装）
+            gateway_note = "，重启后别名入口会失效" if "gateway" in missing_units else ""
+            warns.append(
+                f"enabled 服务缺自启单元：{'、'.join(missing_units)}"
+                f"（已装：{', '.join(installed) or '无'}）"
+                f"{gateway_note}，对应服务重启后不会自动恢复"
+            )
+            fixes.append(install_cmd)
 
-    if installed and plat in (asm.PLATFORM_LINUX, asm.PLATFORM_WSL) and not asm.linger_enabled():
+    if installed and plat in (asm.PLATFORM_LINUX, asm.PLATFORM_WSL):
         # 场景 3：user 单元未 linger，登出后即停止（复用 autostart.run_check 判定）
-        warns.append("未 enable-linger，登出后 systemd user 单元会全部停止")
-        fixes.append("sudo loginctl enable-linger $USER")
+        try:
+            linger_ok = asm.linger_enabled()
+            if linger_ok is None:
+                probe_errors.append("linger 状态无法读取")
+            elif not linger_ok:
+                warns.append("未 enable-linger，登出后 systemd user 单元会全部停止")
+                fixes.append("sudo loginctl enable-linger $USER")
+        except Exception as exc:  # noqa: BLE001
+            probe_errors.append(_probe_failure_reason("linger 状态探测", exc=exc))
 
-    mismatched, _err = _container_restart_policy_mismatch()
+    mismatched, err = _container_restart_policy_mismatch()
+    if err:
+        probe_errors.append(f"容器 restart 策略探测未完成：{err}")
     if mismatched:
         # 场景 4：模板期望 unless-stopped（compose.py），不符的实例重启后不自愈
         warns.append(
@@ -3370,12 +3774,33 @@ def check_restart_resilience(ws: Workspace, config: Config) -> CheckResult:
         )
         fixes.append("lwa rebuild <id> 重新生成 compose（或人工核对 restart 策略）")
 
+    detail_lines = [*details, *[f"⚠️ {w}" for w in warns]]
+    if probe_errors:
+        unknown_reason = "；".join(dict.fromkeys(probe_errors))
+        detail_lines.extend(f"❓ {reason}" for reason in dict.fromkeys(probe_errors))
+        if warns:
+            return CheckResult(
+                "restart_resilience",
+                STATUS_WARN,
+                "重启韧性有缺口，且部分探测未完成",
+                detail="\n".join(detail_lines),
+                suggestion="；".join(dict.fromkeys(fixes)),
+                unknown_reason=unknown_reason,
+            )
+        return CheckResult(
+            "restart_resilience",
+            STATUS_UNKNOWN,
+            "无法完全核实重启韧性：" + unknown_reason,
+            detail="\n".join(detail_lines),
+            unknown_reason=unknown_reason,
+            suggestion="确认 Docker 与服务管理器可用/有权限后重跑 lwa doctor",
+        )
     if warns:
         return CheckResult(
             "restart_resilience",
             STATUS_WARN,
             "重启韧性有缺口（重启/登出后部分服务不会自动恢复）",
-            detail="\n".join([*details, *[f"⚠️ {w}" for w in warns]]),
+            detail="\n".join(detail_lines),
             suggestion="；".join(dict.fromkeys(fixes)),
         )
     return CheckResult(
@@ -4349,11 +4774,19 @@ def format_report(report: DoctorReport) -> str:
             if c.suggestion:
                 lines.append(f"           建议：{redact_text(c.suggestion)}")
     lines.append("")
-    n_fail = len([c for c in report.checks + report.instance_checks if c.status == STATUS_FAIL])
-    n_warn = len([c for c in report.checks + report.instance_checks if c.status == STATUS_WARN])
-    n_unknown = len([c for c in report.checks + report.instance_checks if c.status == "unknown"])
-    summary = f"总体：{report.overall.upper()}（{n_fail} 失败，{n_warn} 警告，{n_unknown} 未知）"
+    summary_data = report.summary_dict()
+    counts = summary_data["counts"]
+    summary = (
+        f"总体：{report.overall.upper()}（{counts['ok']} 已核实通过，"
+        f"{counts['warn']} 警告，{counts['fail']} 失败，"
+        f"{counts['unknown']} 未知，{counts['skip']} 不适用/跳过）"
+    )
     lines.append(summary)
+    unknown_reasons = summary_data["unknownReasons"]
+    if unknown_reasons:
+        lines.append("未知/未核实原因：")
+        for item in unknown_reasons:
+            lines.append(f"  - {item['name']}: {redact_text(item['reason'])}")
     return "\n".join(lines)
 
 
@@ -4362,6 +4795,7 @@ __all__ = [
     "STATUS_WARN",
     "STATUS_FAIL",
     "STATUS_SKIP",
+    "STATUS_UNKNOWN",
     "CheckResult",
     "DoctorReport",
     "SubprocessRunner",

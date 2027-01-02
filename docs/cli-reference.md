@@ -17,7 +17,7 @@
 | `lwa --workspace <目录> <命令>` | 从任意目录操作指定的已有工作区 |
 | `lwa workspace use <目录>` / `lwa workspace use --clear` | 记住或清除默认工作区 |
 | `lwa workspace relocate <新目录> --dry-run` | 预检同卷工作区迁移；正式迁移与恢复见[迁移手册](workspace-rename.md) |
-| `lwa update` | 更新 LWA 自身：默认先把源码仓库安全快进（要求 tracked 文件干净、未领先或未分叉、未 detached；浅克隆须能证明快进关系），再刷新运行环境并重启自有服务；`--no-pull` 跳过源码快进，仅用本地代码刷新 |
+| `lwa update` | 更新 LWA 自身：默认先把源码仓库安全快进（要求 tracked 文件干净、未领先或未分叉、仓库状态可读、未 detached；浅克隆须能证明快进关系；源码拒绝在 pip/重启前失败），再刷新运行环境并重启自有服务；仅网络拉取失败降级本地刷新；`--no-pull` 显式跳过源码快进，仅用本地代码刷新 |
 | `lwa update --check [--repo <源码根>] [--json]` | 只探测远端版本，不改工作树与运行环境，不需要已初始化工作区；退出码 0 探测完成 / 1 本地仓库或参数不合法 / 2 远端不可达；与 `--dry-run` 互斥 |
 | `lwa update --dry-run` | 零写入预览更新计划（不联网、不取锁） |
 | `lwa version` | 显示版本 |

@@ -31,13 +31,10 @@ import contextlib
 import filecmp
 import ipaddress
 import json
-import queue
 import re
 import shutil
 import subprocess
 import sys
-import threading
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -462,23 +459,25 @@ def _execute_streaming(
     timeout: int,
     env: dict[str, str] | None = None,
 ) -> ComposeResult:
-    """有日志路径时先写命令头，再边跑边追加输出（BUG-229 / IMP-039）。
+    """有日志路径时先写命令头，再边跑边流式追加输出（BUG-229 / IMP-039 / W13.1）。
 
-    stderr 合并进 stdout 写入日志；以独立进程组运行，超时/取消时 TERM→KILL 整树。
+    输出按块解码后立即落盘，内存仅保留有界诊断尾部；日志写入失败与进程回收
+    相互隔离。stderr 合并进 stdout；以独立进程组运行，超时/取消时先核实
+    子进程状态，仍在运行才 TERM→KILL 整树并等待、注销登记。
     """
     from local_webpage_access.build_process import (
+        _terminate_verified_process,
         current_build_instance_id,
         current_build_token,
         get_build_process_hub,
-        kill_process_tree,
         popen_new_session_kwargs,
+        stream_process_output,
         worker_identity_token,
     )
     from local_webpage_access.errors import BuildCancelled
     from local_webpage_access.logs import open_append
 
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    chunks: list[str] = []
     hub = get_build_process_hub()
     instance_id = current_build_instance_id()
     build_token = current_build_token()
@@ -500,143 +499,108 @@ def _execute_streaming(
             pass
         return False
 
+    fh = open_append(log_path)
     try:
-        with open_append(log_path) as fh:
-            from local_webpage_access.build_sources import write_build_segment
+        from local_webpage_access.build_sources import write_build_segment
 
-            write_build_segment(
-                fh,
-                instance_id=instance_id or "-",
-                attempt=str(build_token or "docker"),
-                command=" ".join(args),
-                owner="system",
+        write_build_segment(
+            fh,
+            instance_id=instance_id or "-",
+            attempt=str(build_token or "docker"),
+            command=" ".join(args),
+            owner="system",
+        )
+        try:
+            proc = subprocess.Popen(
+                args,
+                cwd=str(cwd),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                bufsize=-1,
+                env=env,
+                **popen_new_session_kwargs(),
             )
-            try:
-                proc = subprocess.Popen(
-                    args,
-                    cwd=str(cwd),
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
-                    env=env,
-                    **popen_new_session_kwargs(),
-                )
-            except FileNotFoundError as exc:
-                raise DockerError(
-                    "docker 命令未找到：请确认 Docker 已安装且 docker 在 PATH 中",
-                    command=list(args),
-                ) from exc
-            except OSError as exc:
-                # 评审-组3：PermissionError 等 OSError 也按 Docker 执行失败统一包装
-                raise DockerError(
-                    f"docker 命令执行失败：{exc}",
-                    command=list(args),
-                ) from exc
+        except FileNotFoundError as exc:
+            raise DockerError(
+                "docker 命令未找到：请确认 Docker 已安装且 docker 在 PATH 中",
+                command=list(args),
+            ) from exc
+        except OSError as exc:
+            # 评审-组3：PermissionError 等 OSError 也按 Docker 执行失败统一包装
+            raise DockerError(
+                f"docker 命令执行失败：{exc}",
+                command=list(args),
+            ) from exc
 
+        try:
             identity = worker_identity_token(" ".join(args))
             if instance_id is not None:
                 hub.register(instance_id, proc, identity=identity)
                 _persist_docker_worker(instance_id, proc, identity)
 
-            assert proc.stdout is not None
-            stdout = proc.stdout
-            line_q: queue.Queue[str | None] = queue.Queue()
-
-            def _reader() -> None:
-                try:
-                    for line in iter(stdout.readline, ""):
-                        line_q.put(line)
-                finally:
-                    line_q.put(None)
-                    # 审查 L4：kill 失败时 readline 可能卡住；显式关闭可让
-                    # reader 尽快退出，避免多次取消后 fd 累积。
-                    with contextlib.suppress(Exception):
-                        stdout.close()
-
-            reader = threading.Thread(target=_reader, name="lwa-docker-exec-reader", daemon=True)
-            reader.start()
-
-            deadline = time.monotonic() + timeout
-            timed_out = False
-            cancelled = False
-            try:
-                while True:
-                    if _should_cancel():
-                        cancelled = True
-                        break
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        timed_out = True
-                        break
-                    try:
-                        line = line_q.get(timeout=min(0.2, remaining))
-                    except queue.Empty:
-                        continue
-                    if line is None:
-                        break
-                    chunks.append(line)
-                    fh.write(line)
-                    fh.flush()
-            finally:
-                if timed_out or cancelled:
-                    kill_process_tree(proc)
-                while True:
-                    try:
-                        item = line_q.get_nowait()
-                    except queue.Empty:
-                        break
-                    if item is None:
-                        break
-                    chunks.append(item)
-                    fh.write(item)
-                    fh.flush()
-                try:
-                    proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    kill_process_tree(proc)
-                    with contextlib.suppress(Exception):
-                        proc.wait(timeout=5)
-                reader.join(timeout=5.0)
+            result = stream_process_output(
+                proc,
+                fh=fh,
+                timeout=timeout,
+                should_cancel=_should_cancel,
+            )
+        except BaseException:
+            # 流式辅助本身意外失败时也要核实状态并尽力回收，再保留原异常。
+            with contextlib.suppress(Exception):
+                _terminate_verified_process(proc)
+            raise
+        finally:
+            if instance_id is not None:
                 with contextlib.suppress(Exception):
-                    if proc.stdout is not None and not proc.stdout.closed:
-                        proc.stdout.close()
-                if instance_id is not None:
                     hub.unregister(instance_id, proc)
+                with contextlib.suppress(Exception):
                     _clear_docker_worker(instance_id)
 
-            if cancelled:
-                raise BuildCancelled(
-                    f"构建已取消：{' '.join(args)}",
-                    command=list(args),
-                    instance_id=instance_id,
-                )
-            if timed_out:
-                # issue #14：总超时此前只抛"命令超时"，已捕获的部分输出（可能
-                # 含 buildkit 的 registry 超时原文）被丢弃——带进消息尾部并
-                # 过集中分类器，Hub 不可达时给出平台化指引。
-                partial = "".join(chunks)
-                tail = partial.strip().splitlines()[-10:]
-                summary = f"命令超时（{timeout}s）：{' '.join(args)}"
-                if tail:
-                    summary += "\n" + "\n".join(tail)
-                hint = registry_timeout_hint(partial)
-                if hint:
-                    summary += "\n——\n" + hint
+        # 保留首个错误：读取异常先于日志异常时报告读取错误；任何日志/读取
+        # 失败都必须在进程已回收、登记已注销之后再上抛。
+        if result.reader_error is not None or result.log_error is not None:
+            if result.first_error is result.reader_error or (
+                result.reader_error is not None and result.log_error is None
+            ):
                 raise DockerError(
-                    summary,
+                    f"读取命令输出失败：{result.reader_error}",
                     command=list(args),
-                    timeout=timeout,
-                )
-            returncode = proc.returncode if proc.returncode is not None else -1
-    except (DockerError, BuildCancelled):
-        raise
-
-    out = "".join(chunks)
-    return ComposeResult(args=list(args), returncode=returncode, stdout=out, stderr="")
-
+                ) from result.reader_error
+            raise DockerError(
+                f"写入构建日志失败：{result.log_error}",
+                command=list(args),
+            ) from result.log_error
+        if result.cancelled:
+            raise BuildCancelled(
+                f"构建已取消：{' '.join(args)}",
+                command=list(args),
+                instance_id=instance_id,
+            )
+        if result.timed_out:
+            # issue #14：总超时此前只抛"命令超时"，已捕获的部分输出（可能
+            # 含 buildkit 的 registry 超时原文）被丢弃——带进消息尾部并
+            # 过集中分类器，Hub 不可达时给出平台化指引。
+            partial = result.tail
+            tail = partial.strip().splitlines()[-10:]
+            summary = f"命令超时（{timeout}s）：{' '.join(args)}"
+            if tail:
+                summary += "\n" + "\n".join(tail)
+            hint = registry_timeout_hint(partial)
+            if hint:
+                summary += "\n——\n" + hint
+            raise DockerError(
+                summary,
+                command=list(args),
+                timeout=timeout,
+            )
+        returncode = result.returncode if result.returncode is not None else -1
+        return ComposeResult(
+            args=list(args), returncode=returncode, stdout=result.tail, stderr=""
+        )
+    finally:
+        # 清理阶段关闭失败不得覆盖首个业务/日志错误。
+        with contextlib.suppress(Exception):
+            fh.close()
 
 def _persist_docker_worker(instance_id: str, proc: subprocess.Popen, identity: str) -> None:
     try:
@@ -647,12 +611,16 @@ def _persist_docker_worker(instance_id: str, proc: subprocess.Popen, identity: s
         if sys.platform != "win32":
             with contextlib.suppress(ProcessLookupError):
                 pgid = os.getpgid(proc.pid)
-        from local_webpage_access.build_process import current_build_token
+        from local_webpage_access.build_process import (
+            current_build_token,
+            process_start_identity,
+        )
         from local_webpage_access.build_queue import _gates
 
         build_token = current_build_token()
         if build_token is None:
             return
+        start_identity = process_start_identity(proc.pid)
         for gate in list(_gates.values()):
             gate.update_build_task(
                 instance_id,
@@ -660,6 +628,7 @@ def _persist_docker_worker(instance_id: str, proc: subprocess.Popen, identity: s
                 worker_pid=proc.pid,
                 worker_pgid=pgid,
                 worker_identity=identity,
+                worker_start_identity=start_identity,
             )
     except Exception:  # noqa: BLE001
         log.debug("持久化 docker worker 失败", exc_info=True)

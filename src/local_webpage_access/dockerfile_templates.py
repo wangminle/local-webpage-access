@@ -46,11 +46,155 @@ _NODE_DEFAULT_START = "node server.js"
 _PYTHON_DEFAULT_START = "python app.py"
 
 
+class DockerfileFieldError(ValueError):
+    """生成前字段级校验失败（W14.1 / M33），错误消息带具体字段名。"""
+
+    def __init__(self, field: str, message: str) -> None:
+        self.field = field
+        super().__init__(f"字段 {field} 非法：{message}")
+
+
+def _raise_field(field: str, message: str) -> None:
+    raise DockerfileFieldError(field, message)
+
+
+def _validate_command_text(value: object, field: str, *, allow_none: bool = True) -> None:
+    """校验命令字段类型与不可见控制字符（防止 Dockerfile 指令注入/截断）。"""
+    if value is None:
+        if allow_none:
+            return
+        _raise_field(field, "不能为空")
+    if not isinstance(value, str):
+        _raise_field(field, f"必须是字符串，收到 {type(value).__name__}")
+    bad = [ch for ch in value if (ord(ch) < 32 and ch != "\t") or ord(ch) == 127]
+    if bad:
+        _raise_field(field, "不允许包含换行、NUL 或其他控制字符")
+
+
+def _validate_path_token(value: object, field: str) -> str:
+    """校验相对路径字段（不越出声明源码范围、不含控制字符/逃逸模式）。"""
+    if not isinstance(value, str) or not value.strip():
+        _raise_field(field, f"必须是非空路径字符串，收到 {value!r}")
+    _validate_command_text(value, field, allow_none=False)
+    normalized = value.replace("\\", "/")
+    if "\\" in value or "\x00" in value:
+        _raise_field(field, f"非法路径字符：{value!r}")
+    if normalized.startswith("/") or (len(normalized) >= 2 and normalized[1] == ":"):
+        _raise_field(field, f"必须是相对路径，收到 {value!r}")
+    parts = normalized.split("/")
+    if any(part == ".." for part in parts):
+        _raise_field(field, f"不得包含 '..' 越出源码范围，收到 {value!r}")
+    return normalized
+
+
+def _validate_manifest_fields(manifest: InstanceManifest, workspace: Workspace) -> None:
+    """按字段类型校验渲染输入（命令/路径/环境键/依赖/工作区），失败不落盘。"""
+    entry = manifest.entry
+    _validate_command_text(getattr(entry, "install", None), "entry.install")
+    _validate_command_text(getattr(entry, "build", None), "entry.build")
+    _validate_command_text(getattr(entry, "start", None), "entry.start")
+    _validate_command_text(getattr(manifest, "preStart", None), "preStart")
+    hooks = getattr(manifest, "buildHooks", None) or []
+    if not isinstance(hooks, list):
+        _raise_field("buildHooks", "必须是字符串列表")
+    for idx, hook in enumerate(hooks):
+        _validate_command_text(hook, f"buildHooks[{idx}]", allow_none=False)
+    _validate_command_text(getattr(manifest, "hostBuild", None), "hostBuild")
+    _validate_command_text(getattr(manifest, "preSync", None), "preSync")
+
+    # sourceSubdir 必须留在 current/ 源码根内（含符号链接逃逸检查）
+    subdir = getattr(manifest, "sourceSubdir", None)
+    if subdir:
+        from local_webpage_access.errors import PathError
+        from local_webpage_access.paths import validate_source_subdir
+
+        try:
+            sanitized = validate_source_subdir(subdir)
+        except PathError as exc:
+            _raise_field("sourceSubdir", str(exc))
+        source_root = workspace.app_current(manifest.id)
+        try:
+            root_resolved = source_root.resolve()
+            candidate = (source_root / (sanitized or "")).resolve()
+            if not candidate.is_relative_to(root_resolved):
+                _raise_field("sourceSubdir", f"越出源码目录 {source_root}：{subdir!r}")
+        except OSError as exc:
+            _raise_field("sourceSubdir", f"无法解析源码目录：{exc}")
+
+    # buildEnv 键与值（手动构造的 manifest 也可能绕过模型校验）
+    build_env = getattr(manifest, "buildEnv", None)
+    if build_env is not None:
+        if not isinstance(build_env, dict):
+            _raise_field("buildEnv", "必须是键值对象")
+        for key, item in build_env.items():
+            if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+                _raise_field("buildEnv", f"非法环境变量名：{key!r}")
+            if not isinstance(item, str):
+                _raise_field(f"buildEnv.{key}", "值必须是字符串")
+            _validate_command_text(item, f"buildEnv.{key}")
+
+    # systemDeps（render 时重新校验，防 model_construct/原地修改绕过）
+    system_deps = getattr(manifest, "systemDeps", None) or []
+    if not isinstance(system_deps, list):
+        _raise_field("systemDeps", "必须是字符串列表")
+    for idx, dep in enumerate(system_deps):
+        if not isinstance(dep, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+-]*", dep.strip()):
+            _raise_field(f"systemDeps[{idx}]", f"非法系统依赖包名：{dep!r}")
+
+    # requirements 路径限制在声明源码范围内；逐个校验全部 -r/--requirement 形式。
+    install = getattr(entry, "install", None) or ""
+    try:
+        install_tokens = shlex.split(install)
+    except ValueError as exc:
+        _raise_field("entry.install", f"命令引号未闭合：{exc}")
+    req_files: list[str] = []
+    index = 0
+    while index < len(install_tokens):
+        token = install_tokens[index]
+        if token in ("-r", "--requirement"):
+            index += 1
+            if index >= len(install_tokens):
+                _raise_field("entry.install", f"{token} 缺少 requirements 路径")
+            req_files.append(install_tokens[index])
+        elif token.startswith("--requirement="):
+            req_files.append(token.split("=", 1)[1])
+        elif token.startswith("-r") and len(token) > 2:
+            req_files.append(token[2:])
+        index += 1
+    for req_file in req_files:
+        if any(ch in req_file for ch in (";", "&", "|", "$", "`")):
+            _raise_field("entry.install", f"requirements 路径含非法字符：{req_file!r}")
+        normalized = _validate_path_token(req_file, "entry.install")
+        cpfx = _copy_prefix(manifest)
+        source_dir = workspace.app_current(manifest.id)
+        project_root = _node_lifecycle_root(source_dir, cpfx)
+        try:
+            root_resolved = project_root.resolve()
+            candidate = (project_root / normalized).resolve()
+            if not candidate.is_relative_to(root_resolved):
+                _raise_field("entry.install", f"requirements 路径越出源码范围：{req_file!r}")
+        except OSError as exc:
+            _raise_field("entry.install", f"无法解析 requirements 路径：{exc}")
+
+
+def _copy_needs_json(token: str) -> bool:
+    """路径是否需要 Dockerfile JSON 数组语法（空格/引号/特殊字符）。"""
+    return bool(re.search(r"[\s\"'\\$`#\[\]{}]|[\x00-\x1f\x7f]", token))
+
+
+def _copy_instruction(*tokens: str) -> str:
+    """生成 COPY 指令：安全普通路径保持原文本形式，含空格/特殊字符用 JSON 数组。"""
+    if any(_copy_needs_json(token) for token in tokens):
+        return "COPY [" + ", ".join(json.dumps(token) for token in tokens) + "]"
+    return "COPY " + " ".join(tokens)
+
+
 def _copy_prefix(manifest: InstanceManifest) -> str:
     """Dockerfile COPY 源路径前缀（Gate-B：子目录布局支持）。
 
     根目录 -> ``current/``；子目录 -> ``current/<subdir>/``。
-    非法 ``sourceSubdir``（绝对路径 / ``..``）回退根目录，避免 COPY 越界（BUG-507）。
+    非法 ``sourceSubdir``（绝对路径 / ``..`` / 控制字符）返回字段错误（W14.1/M33），
+    不再静默回退根目录。
     """
     from local_webpage_access.errors import PathError
     from local_webpage_access.paths import validate_source_subdir
@@ -60,8 +204,8 @@ def _copy_prefix(manifest: InstanceManifest) -> str:
         return "current/"
     try:
         sanitized = validate_source_subdir(subdir)
-    except PathError:
-        return "current/"
+    except PathError as exc:
+        _raise_field("sourceSubdir", str(exc))
     if sanitized:
         return f"current/{sanitized}/"
     return "current/"
@@ -116,8 +260,11 @@ def generate_dockerfile(
     if container is None:
         raise ValueError(f"实例 {manifest.id} 缺少 container 配置，无法生成 Dockerfile")
     internal_port = container.internalPort
+    if isinstance(internal_port, bool) or not isinstance(internal_port, int) or not 1 <= internal_port <= 65535:
+        raise ValueError(f"container.internalPort 非法：{internal_port!r}（应为 1..65535 整数）")
     out_path = workspace.app_dockerfile_path(manifest.id)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    # 字段级校验先行：非法命令/路径/环境键/依赖在渲染与落盘前返回具体字段名。
+    _validate_manifest_fields(manifest, workspace)
     # 构建上下文是 apps/<id>/，业务源码在 current/（IMP-016/017 据此探测
     # package.json / requirements-prod.txt，决定是否追加 Node 工具链与剥离 pytest）。
     source_dir = workspace.app_current(manifest.id)
@@ -184,6 +331,7 @@ def generate_dockerfile(
 
     # helper 与 Dockerfile 共用审计边界；切换为 Node/通用形态也须在审计
     # 成功后才清理旧 helper，critical 拒绝时保留现有生成物。
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     _sync_django_static_helper(workspace, manifest.id, django_static)
     out_path.write_text(content, encoding="utf-8")
     # BUG-117：构建上下文是 apps/<id>/，.dockerignore 与 Dockerfile 一并生成。
@@ -474,7 +622,15 @@ def _render_node(
     # 在 npm install 阶段就需要 python3/make/g++，必须先于依赖安装层；alpine
     # 用 apk。BUG-988：apk 层支持 buildMirrors.apkMirror 仓库主机替换（慢网络
     # 宿主官方 CDN 确定性超时）。为空时渲染保持逐字不变。
-    system_pkgs = [str(p).strip() for p in (manifest.systemDeps or []) if str(p).strip()]
+    system_pkgs = []
+    for idx, raw_pkg in enumerate(manifest.systemDeps or []):
+        if not isinstance(raw_pkg, str) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9.+-]*", raw_pkg.strip()
+        ):
+            _raise_field(f"systemDeps[{idx}]", f"非法系统依赖包名：{raw_pkg!r}")
+        item = raw_pkg.strip()
+        if item:
+            system_pkgs.append(item)
     # BUG-948：yarn/npm 的 git 依赖（如 github.com/...git）需要镜像内的 git。
     # 评审 P3：与 native 探测同口径走 _node_lifecycle_root——sourceSubdir
     # monorepo 的 git 依赖声明在子目录 package.json 时不能漏检。
@@ -503,7 +659,7 @@ def _render_node(
         bun_toolchain,
         dependency_copy,
         f"RUN {install_run}",
-        f"COPY {cpfx} ./",
+        _copy_instruction(cpfx, "./"),
         build_step,
         hooks_block,
         sqlite_mkdir,
@@ -840,8 +996,12 @@ def _collect_apt_packages(
     """自动探测 + ``systemDeps`` 去重合并。"""
     pkgs = _detect_apt_deps(source_dir, install)
     seen = set(pkgs)
-    for name in getattr(manifest, "systemDeps", None) or []:
-        item = str(name).strip()
+    for idx, name in enumerate(getattr(manifest, "systemDeps", None) or []):
+        if not isinstance(name, str) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9.+-]*", name.strip()
+        ):
+            _raise_field(f"systemDeps[{idx}]", f"非法系统依赖包名：{name!r}")
+        item = name.strip()
         if item and item not in seen:
             seen.add(item)
             pkgs.append(item)
@@ -906,9 +1066,9 @@ def _pip_dot_layers(
 ) -> tuple[str, bool]:
     """``pip install .``：清单完整且可拆时先装依赖，否则整包 COPY。"""
     if not _pyproject_split_safe(source_dir):
-        return f"COPY {cpfx} ./\n" + _pip_run(install, mirrors=mirrors) + "\n", True
+        return _copy_instruction(cpfx, "./") + "\n" + _pip_run(install, mirrors=mirrors) + "\n", True
     deps_block = (
-        f"COPY {cpfx}pyproject.toml ./\n"
+        _copy_instruction(f"{cpfx}pyproject.toml", "./") + "\n"
         + _pip_run(
             f"{_PYPROJECT_DEPS_EXTRACT} && pip install -r /tmp/lwa-pyproject-deps.txt",
             mirrors=mirrors,
@@ -1023,22 +1183,47 @@ def _python_packages_from_project_files(source_dir: Path) -> set[str]:
     return names
 
 
+def _extract_requirements_files(install: str) -> list[str]:
+    """按 shell 词法提取全部 ``-r`` / ``--requirement`` 路径并保留声明顺序。"""
+    try:
+        tokens = shlex.split(install)
+    except ValueError:
+        return ["requirements.txt"]
+    files: list[str] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        value: str | None = None
+        if token in ("-r", "--requirement"):
+            index += 1
+            if index < len(tokens):
+                value = tokens[index]
+        elif token.startswith("--requirement="):
+            value = token.split("=", 1)[1]
+        elif token.startswith("-r") and len(token) > 2:
+            value = token[2:]
+        if value:
+            files.append(value)
+        index += 1
+    return files or ["requirements.txt"]
+
+
 def _detect_apt_deps(source_dir: Path | None, install: str) -> list[str]:
     """扫描依赖声明，返回需要 apt-get install 的系统包列表（IMP-054）。
 
-    读取 install 命令中指定的 requirements 文件（默认 requirements.txt），
+    读取 install 命令中指定的全部 requirements 文件（默认 requirements.txt），
     并合并 pyproject / uv.lock 中的包名。对照 ``_PYTHON_APT_DEPS`` 去重后返回。
     """
     if source_dir is None:
         return []
     packages: set[str] = set()
-    req_file = _extract_requirements_file(install)
-    req_path = source_dir / req_file
-    if req_path.is_file():
-        try:
-            packages |= _parse_requirements_packages(req_path.read_text(encoding="utf-8"))
-        except OSError:
-            pass
+    for req_file in _extract_requirements_files(install):
+        req_path = source_dir / req_file
+        if req_path.is_file():
+            try:
+                packages |= _parse_requirements_packages(req_path.read_text(encoding="utf-8"))
+            except OSError:
+                pass
     packages |= _python_packages_from_project_files(source_dir)
     apt_deps: list[str] = []
     seen: set[str] = set()
@@ -1080,7 +1265,7 @@ def _render_python(
         # 同一 venv（BUG-900），运行期 uv run --no-sync 才有完整环境可用——否则
         # src/ 包布局项目启动即 ModuleNotFoundError。
         deps_block = (
-            f"COPY {cpfx}uv.lock {cpfx}pyproject.toml ./\n"
+            _copy_instruction(f"{cpfx}uv.lock", f"{cpfx}pyproject.toml", "./") + "\n"
             + _pip_run(
                 "pip install uv && uv sync --frozen --no-dev --no-install-project",
                 mirrors=mirrors,
@@ -1095,45 +1280,42 @@ def _render_python(
             cpfx, install, source_dir, mirrors
         )
     elif install.startswith("pip install ."):
-        deps_block = f"COPY {cpfx} ./\n" + _pip_run(install, mirrors=mirrors) + "\n"
+        deps_block = _copy_instruction(cpfx, "./") + "\n" + _pip_run(install, mirrors=mirrors) + "\n"
         needs_early_full_copy = True
     elif "pipenv" in install:
         install_cmd = install
         if install_cmd.startswith("pipenv "):
             install_cmd = f"pip install pipenv && {install_cmd}"
         install_cmd = install_cmd.replace("pip install --no-cache-dir", "pip install")
-        deps_block = f"COPY {cpfx}Pipfile* ./\n" + _pip_run(install_cmd, mirrors=mirrors) + "\n"
-    elif install.startswith("pip install -r"):
-        # requirements 路径（默认 / requirements-prod.txt，IMP-017）。
-        # 从 install 命令解析目标文件名，使 COPY 与 RUN 始终一致。
-        req_file = _extract_requirements_file(install)
-        # BUG-083：COPY 目标必须保留 requirements 文件的相对路径，否则嵌套路径
-        # （如 requirements/prod.txt）会被平铺到工作目录根，pip 按原路径安装时找不到。
-        # 显式 mkdir 父目录，保证 COPY 落点与 ``-r <req_file>`` 一致（不依赖 Docker
-        # 对 dest 父目录的隐式创建行为，跨版本可预期）。
-        req_dir = posixpath.dirname(req_file)
-        copy_lines = [f"RUN mkdir -p {req_dir}"] if req_dir else []
-        copy_lines.append(f"COPY {cpfx}{req_file} {req_file}")
+        deps_block = _copy_instruction(f"{cpfx}Pipfile*", "./") + "\n" + _pip_run(install_cmd, mirrors=mirrors) + "\n"
+    elif install.startswith(("pip install -r", "pip install --requirement")):
+        # 所有 -r/--requirement 文件都必须在安装前复制；保留原命令中的其余参数。
+        req_files = _extract_requirements_files(install)
+        copy_lines: list[str] = []
+        strip_lines: list[str] = []
+        for req_file in req_files:
+            req_dir = posixpath.dirname(req_file)
+            mkdir = f"RUN mkdir -p {shlex.quote(req_dir)}" if req_dir else ""
+            if mkdir and mkdir not in copy_lines:
+                copy_lines.append(mkdir)
+            copy_lines.append(_copy_instruction(f"{cpfx}{req_file}", req_file))
+            if req_file == "requirements.txt":
+                # 无独立生产清单时，构建期就地剔除 pytest*，让镜像不含测试包。
+                strip_lines.append(
+                    f"RUN sed -i -E '/^\\s*pytest([-_]|[<>=!~\\[]|$)/d' {shlex.quote(req_file)}"
+                )
         req_copy = "\n".join(copy_lines)
-        if req_file == "requirements.txt":
-            # IMP-017：无独立生产清单时，构建期就地剔除 pytest*（pytest/pytest-cov/
-            # pytest-xdist 等含版本号或 extras 的行），让镜像不含测试包。
-            # python:3.13-slim（Debian）自带 GNU sed，-E 用扩展正则。
-            # BUG-360：须匹配 pytest[extras]、前导空白；旧正则漏掉 extras 写法。
-            strip_step = f"RUN sed -i -E '/^\\s*pytest([-_]|[<>=!~\\[]|$)/d' {req_file}\n"
-        else:
-            # requirements-prod.txt 已是生产子集，无需剥离。
-            strip_step = ""
-        deps_block = (
-            f"{req_copy}\n{strip_step}{_pip_run(f'pip install -r {req_file}', mirrors=mirrors)}\n"
-        )
+        strip_step = "\n".join(strip_lines)
+        if strip_step:
+            strip_step += "\n"
+        deps_block = f"{req_copy}\n{strip_step}{_pip_run(install, mirrors=mirrors)}\n"
     else:
         # 兜底（无法解析的 install）：按 requirements.txt 处理
         fallback = install.replace("pip install --no-cache-dir", "pip install")
         if "pip install" in fallback and "--no-cache-dir" not in fallback:
             pass
         deps_block = (
-            f"COPY {cpfx}requirements.txt ./\n" + _pip_run(fallback, mirrors=mirrors) + "\n"
+            _copy_instruction(f"{cpfx}requirements.txt", "./") + "\n" + _pip_run(fallback, mirrors=mirrors) + "\n"
         )
 
     # BUG-997：Django 静态包装接管 Gunicorn 目标（保留迁移等前置链原样）。
@@ -1196,7 +1378,7 @@ def _render_python(
             if needs_early_full_copy:
                 npm_block = f"RUN {npm_install}\n"
             else:
-                npm_block = f"COPY {cpfx}package*.json ./\nRUN {npm_install}\n"
+                npm_block = _copy_instruction(f"{cpfx}package*.json", "./") + f"\nRUN {npm_install}\n"
 
     sqlite_mkdir = ""
     if _is_sqlite(manifest):
@@ -1218,7 +1400,7 @@ def _render_python(
     )
 
     # 分层顺序：系统库 -> Node 工具链（最稳）-> Python 依赖 -> npm 依赖 -> 完整源码。
-    final_copy = "" if needs_early_full_copy else f"COPY {cpfx} ./\n"
+    final_copy = "" if needs_early_full_copy else _copy_instruction(cpfx, "./") + "\n"
     project_install = ""
     if _is_plain_pip_install_dot(install) and not needs_early_full_copy:
         project_install = _pip_run("pip install . --no-deps", mirrors=mirrors) + "\n"
@@ -1437,7 +1619,7 @@ def _frontend_build_block(
         workdir = f"/app/{fe}"
         if prefix_dir != "current":
             # 前端在拷贝前缀之外：显式带进镜像（构建上下文仍含整个 current/）
-            copy_fe = f"COPY current/{fe}/ /app/{fe}/\n"
+            copy_fe = _copy_instruction(f"current/{fe}/", f"/app/{fe}/") + "\n"
         else:
             copy_fe = ""
     npm_build = _with_npm_registry("npm ci && npm run build", mirrors)
@@ -1662,7 +1844,7 @@ def _django_static_block(
         f"{recipe.settings_module} {python_prefix}python manage.py collectstatic --noinput",
     ]
     if recipe.serve_static:
-        lines.append("COPY docker/lwa_static_wsgi.py /app/lwa_static_wsgi.py")
+        lines.append(_copy_instruction("docker/lwa_static_wsgi.py", "/app/lwa_static_wsgi.py"))
     lines.append("RUN npm prune --omit=dev --no-audit --no-fund")
     return "\n".join(lines) + "\n"
 
@@ -1822,17 +2004,8 @@ def _uses_runtime_root_layout(manifest: InstanceManifest, source_dir: Path | Non
 
 
 def _extract_requirements_file(install: str) -> str:
-    """从 ``pip install -r <file>`` 命令解析 requirements 文件名（IMP-017）。
-
-    返回 ``requirements.txt`` / ``requirements-prod.txt`` 等；解析失败回退
-    ``requirements.txt``。文件名仅含字母数字与连字符/点，直接内插 Dockerfile 安全。
-    支持 ``-r file`` 与无空格的 ``-rfile``（BUG-526）；不以 ``--registry`` 中的
-    ``-r`` 子串误匹配。
-    """
-    import re
-
-    m = re.search(r"(?:^|\s)-r\s*([A-Za-z0-9_./-]+)", install)
-    return m.group(1) if m else "requirements.txt"
+    """返回首个 requirements 路径，供只兼容单文件的旧调用方使用。"""
+    return _extract_requirements_files(install)[0]
 
 
 # ---- 通用兜底 ----------------------------------------------------------------
@@ -1852,7 +2025,7 @@ def _render_generic(manifest: InstanceManifest, internal_port: int) -> str:
         f"FROM {_PYTHON_IMAGE}",
         _build_env_arg_block(manifest),
         "WORKDIR /app",
-        f"COPY {_copy_prefix(manifest)} ./",
+        _copy_instruction(_copy_prefix(manifest), "./"),
         # issue#7：与 node/python 渲染器对齐，支持构建钩子与启动前命令。
         _build_hooks_block(manifest, mirrors=None),
         f"EXPOSE {internal_port}",
@@ -1870,6 +2043,8 @@ def _build_env_arg_block(manifest: InstanceManifest) -> str:
         return ""
     lines: list[str] = []
     for key in env:
+        if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            _raise_field("buildEnv", f"非法环境变量名：{key!r}")
         lines.append(f"ARG {key}=")
         lines.append(f"ENV {key}=${{{key}}}")
     return "\n".join(lines) + "\n"
@@ -2043,7 +2218,8 @@ def _build_hooks_block(
     """
     del mirrors  # 保留签名兼容 generate_dockerfile 调用
     chunks: list[str] = []
-    for hook in manifest.buildHooks:
+    for idx, hook in enumerate(manifest.buildHooks):
+        _validate_command_text(hook, f"buildHooks[{idx}]", allow_none=False)
         text = hook.strip()
         if not text:
             continue
@@ -2194,13 +2370,20 @@ def _cmd_line(manifest: InstanceManifest, start: str) -> str:
     保证主进程仍是 PID 1、信号传递正常）；未声明时保持 ``_to_exec_form``
     原逻辑（含 BUG-471 的 shell 操作符处理）不变。
     """
+    _validate_command_text(start, "entry.start", allow_none=False)
     pre_start = (manifest.preStart or "").strip()
     if pre_start:
+        _validate_command_text(pre_start, "preStart", allow_none=False)
         # BUG-904：preStart 走自己的 sh -c，不会进入 _to_exec_form。
         # 存量裸工厂目标和已包一层 sh -c 的内层脚本都要先补引号。
         body = _quote_start_for_shell(start)
         return json.dumps(["sh", "-c", f"{pre_start} && exec {body}"])
-    return _to_exec_form(start)
+    form = _to_exec_form(start)
+    if not form.startswith("["):
+        # BUG-359 旧回退返回裸字符串 shell 形式；Dockerfile 目标语法要求可解析，
+        # 统一落成 JSON exec 数组（sh -c 保留原命令边界）。
+        return json.dumps(["sh", "-c", start])
+    return form
 
 
 # 已落盘的旧 entry.start 可能仍是裸 ``flaskr:create_app()``。渲染 CMD 时补上
@@ -2309,9 +2492,16 @@ def _node_workspace_patterns(root: Path) -> list[str]:
     workspaces = pkg.get("workspaces") if isinstance(pkg, dict) else None
     if not workspaces:
         return []
-    return list(
+    raw_patterns = list(
         workspaces if isinstance(workspaces, list) else workspaces.get("packages", [])
     )
+    patterns: list[str] = []
+    for pattern in raw_patterns:
+        if not isinstance(pattern, str) or not pattern.strip():
+            _raise_field("workspaces", f"工作区模式必须是非空字符串：{pattern!r}")
+        _validate_path_token(pattern.strip(), "workspaces")
+        patterns.append(pattern.strip())
+    return patterns
 
 
 def _pnpm_workspace_patterns(root: Path) -> list[str]:
@@ -2337,14 +2527,20 @@ def _pnpm_workspace_patterns(root: Path) -> list[str]:
             continue
         m = re.match(r"^-\s*['\"]?([^'\"]+?)['\"]?\s*$", stripped)
         if m:
-            patterns.append(m.group(1))
+            pattern = m.group(1).strip()
+            _validate_path_token(pattern, "pnpm-workspace.yaml packages")
+            patterns.append(pattern)
         elif stripped and not stripped.startswith("#"):
             break
     return patterns
 
 
 def _node_workspace_package_copies(
-    root: Path, copy_prefix: str, patterns: list[str]
+    root: Path,
+    copy_prefix: str,
+    patterns: list[str],
+    *,
+    field: str = "workspaces",
 ) -> list[str]:
     """workspaces monorepo 子包 package.json 的 COPY 行（npm/pnpm/yarn/bun 共用）。
 
@@ -2354,13 +2550,37 @@ def _node_workspace_package_copies(
     或子包依赖缺失。glob 逐条展开写出，保证仅复制声明文件而非源码。
     """
     lines: list[str] = []
+    root_resolved = root.resolve()
+    from itertools import islice
+
+    from local_webpage_access.node_toolchain import WORKSPACE_PATTERN_MAX_COMBINATIONS
+
+    expanded_count = 0
     for pattern in patterns:
-        for pkg_dir in sorted(root.glob(pattern)):
-            if (pkg_dir / "package.json").is_file():
-                rel = pkg_dir.relative_to(root)
-                lines.append(
-                    f"COPY {copy_prefix}{posixpath.join(str(rel), 'package.json')} {posixpath.join(str(rel), 'package.json')}"
-                )
+        _validate_path_token(pattern, field)
+        try:
+            remaining = WORKSPACE_PATTERN_MAX_COMBINATIONS - expanded_count
+            matches = sorted(islice(root.glob(pattern), remaining + 1))
+        except (ValueError, NotImplementedError, OSError) as exc:
+            _raise_field(field, f"工作区模式无法展开：{pattern!r}（{exc}）")
+        expanded_count += len(matches)
+        if expanded_count > WORKSPACE_PATTERN_MAX_COMBINATIONS:
+            _raise_field(
+                field,
+                f"工作区模式展开组合数超过上限 {WORKSPACE_PATTERN_MAX_COMBINATIONS}：{pattern!r}",
+            )
+        for pkg_dir in matches:
+            if not (pkg_dir / "package.json").is_file():
+                continue
+            try:
+                resolved = pkg_dir.resolve()
+                if not resolved.is_relative_to(root_resolved):
+                    _raise_field(field, f"工作区路径越出源码范围：{pattern!r} → {pkg_dir}")
+                rel = pkg_dir.relative_to(root).as_posix()
+            except ValueError:
+                _raise_field(field, f"工作区路径越出源码范围：{pattern!r}")
+            rel_pkg = posixpath.join(rel, "package.json")
+            lines.append(_copy_instruction(f"{copy_prefix}{rel_pkg}", rel_pkg))
     return lines
 
 
@@ -2457,7 +2677,7 @@ def _node_dependency_copy_block(
     if "bun install" in install:
         # bun.lock（现行文本锁）/ bun.lockb（旧二进制锁）：scanner 仅在锁文件
         # 存在时才推断 bun install，故 bun.lock* glob 必有所指。
-        lines = [f"COPY {copy_prefix}package.json {copy_prefix}bun.lock* ./"]
+        lines = [_copy_instruction(f"{copy_prefix}package.json", f"{copy_prefix}bun.lock*", "./")]
         if source_dir is not None:
             root = _node_lifecycle_root(source_dir, copy_prefix)
             lines.extend(
@@ -2465,9 +2685,9 @@ def _node_dependency_copy_block(
             )
             # bunfig.toml 是 bun 的构建配置（registry/install 行为）
             if (root / "bunfig.toml").is_file():
-                lines.append(f"COPY {copy_prefix}bunfig.toml ./")
+                lines.append(_copy_instruction(f"{copy_prefix}bunfig.toml", "./"))
             if (root / ".npmrc").is_file():
-                lines.append(f"COPY {copy_prefix}.npmrc ./")
+                lines.append(_copy_instruction(f"{copy_prefix}.npmrc", "./"))
         for copy_line in _node_install_script_prereq_copies(
             source_dir, copy_prefix, install=install
         ):
@@ -2475,17 +2695,28 @@ def _node_dependency_copy_block(
                 lines.append(copy_line)
         return "\n".join(lines)
     if _is_pm_install(install, "pnpm"):
-        lines = [f"COPY {copy_prefix}package.json {copy_prefix}pnpm-lock.yaml ./"]
+        lines = [_copy_instruction(f"{copy_prefix}package.json", f"{copy_prefix}pnpm-lock.yaml", "./")]
         if source_dir is not None:
             root = _node_lifecycle_root(source_dir, copy_prefix)
             # pnpm workspaces 需要 workspace 声明文件在场
             if (root / "pnpm-workspace.yaml").is_file():
-                lines.append(f"COPY {copy_prefix}pnpm-workspace.yaml ./")
+                lines.append(_copy_instruction(f"{copy_prefix}pnpm-workspace.yaml", "./"))
             # pnpm 只认 pnpm-workspace.yaml 的 packages；缺失时兜底 package.json
-            patterns = _pnpm_workspace_patterns(root) or _node_workspace_patterns(root)
-            lines.extend(_node_workspace_package_copies(root, copy_prefix, patterns))
+            patterns = _pnpm_workspace_patterns(root)
+            if patterns:
+                lines.extend(
+                    _node_workspace_package_copies(
+                        root, copy_prefix, patterns, field="pnpm-workspace.yaml packages"
+                    )
+                )
+            else:
+                lines.extend(
+                    _node_workspace_package_copies(
+                        root, copy_prefix, _node_workspace_patterns(root)
+                    )
+                )
             if (root / ".npmrc").is_file():
-                lines.append(f"COPY {copy_prefix}.npmrc ./")
+                lines.append(_copy_instruction(f"{copy_prefix}.npmrc", "./"))
         for copy_line in _node_install_script_prereq_copies(
             source_dir, copy_prefix, install=install
         ):
@@ -2493,24 +2724,24 @@ def _node_dependency_copy_block(
                 lines.append(copy_line)
         return "\n".join(lines)
     if _is_pm_install(install, "yarn"):
-        lines = [f"COPY {copy_prefix}package.json {copy_prefix}yarn.lock ./"]
+        lines = [_copy_instruction(f"{copy_prefix}package.json", f"{copy_prefix}yarn.lock", "./")]
         if source_dir is not None:
             root = _node_lifecycle_root(source_dir, copy_prefix)
             # BUG-874：Yarn Berry（2+）的 .yarnrc.yml 声明 yarnPath/patches/nodeLinker，
             # .yarn/ 含 releases/plugins/patches（patch: 协议依赖必需）——缺了 install 必败
             # （如 hedgedoc 的 passport patch 报 YN0001 ENOENT）。
             if (root / ".yarnrc.yml").is_file():
-                lines.append(f"COPY {copy_prefix}.yarnrc.yml ./")
+                lines.append(_copy_instruction(f"{copy_prefix}.yarnrc.yml", "./"))
             if (root / ".yarn").is_dir():
-                lines.append(f"COPY {copy_prefix}.yarn/ .yarn/")
+                lines.append(_copy_instruction(f"{copy_prefix}.yarn/", ".yarn/"))
             # Yarn 1 的 .yarnrc（registry/mirror 等配置）
             if (root / ".yarnrc").is_file():
-                lines.append(f"COPY {copy_prefix}.yarnrc ./")
+                lines.append(_copy_instruction(f"{copy_prefix}.yarnrc", "./"))
             lines.extend(
                 _node_workspace_package_copies(root, copy_prefix, _node_workspace_patterns(root))
             )
             if (root / ".npmrc").is_file():
-                lines.append(f"COPY {copy_prefix}.npmrc ./")
+                lines.append(_copy_instruction(f"{copy_prefix}.npmrc", "./"))
         for copy_line in _node_install_script_prereq_copies(
             source_dir, copy_prefix, install=install
         ):
@@ -2518,7 +2749,7 @@ def _node_dependency_copy_block(
                 lines.append(copy_line)
         return "\n".join(lines)
 
-    lines = [f"COPY {copy_prefix}package*.json ./"]
+    lines = [_copy_instruction(f"{copy_prefix}package*.json", "./")]
 
     if source_dir is not None:
         root = _node_lifecycle_root(source_dir, copy_prefix)
@@ -2529,7 +2760,7 @@ def _node_dependency_copy_block(
 
         # .npmrc 是构建配置（registry/peer 策略），与声明文件同属依赖层
         if (root / ".npmrc").is_file():
-            lines.append(f"COPY {copy_prefix}.npmrc ./")
+            lines.append(_copy_instruction(f"{copy_prefix}.npmrc", "./"))
 
     # BUG-850：安装生命周期脚本引用的项目内文件（如根级 `preinstall: sh probe.sh`
     # 或 `node scripts/ensure-mirror.mjs`）必须随依赖层先于 `npm ci` 复制，
@@ -2636,9 +2867,9 @@ def _node_install_script_prereq_copies(
                     continue
                 seen_top.add(top)
                 if (project_root / top).is_dir():
-                    copies.append(f"COPY {copy_prefix}{top}/ {top}/")
+                    copies.append(_copy_instruction(f"{copy_prefix}{top}/", f"{top}/"))
                 else:
-                    copies.append(f"COPY {copy_prefix}{top} {top}")
+                    copies.append(_copy_instruction(f"{copy_prefix}{top}", top))
                 index += 1
     return copies
 

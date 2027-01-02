@@ -23,6 +23,7 @@ Linux/WSL（systemd user unit）上**直接监管前台进程**（修复 BUG-138
 from __future__ import annotations
 
 import getpass
+import json
 import os
 import shlex
 import shutil
@@ -180,8 +181,51 @@ def is_legacy_exec_start(exec_start: str) -> bool:
 # ---- 单元内容生成 -----------------------------------------------------------
 
 
+def _reject_control_chars(value: str, label: str) -> None:
+    """拒绝 C0/DEL/C1 控制字符（含换行、回车、制表、NUL），避免破坏单元/脚本结构。"""
+    for ch in value:
+        code = ord(ch)
+        if code < 0x20 or 0x7F <= code <= 0x9F:
+            raise AutostartError(f"{label} 包含非法控制字符（U+{code:04X}）")
+
+
+def _encode_systemd_arg(value: str) -> str:
+    """按 systemd ExecStart 规则编码单个参数（双引号 + 反斜杠/引号/说明符/美元转义）。"""
+    _reject_control_chars(value, "ExecStart 参数")
+    encoded = value.replace("%", "%%").replace("$", "$$")
+    encoded = encoded.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{encoded}"'
+
+
+def _encode_systemd_path(value: str) -> str:
+    """按 systemd WorkingDirectory 规则编码路径：不使用引号或 C 转义。"""
+    _reject_control_chars(value, "工作区路径")
+    return value.replace("%", "%%")
+
+
+def _decode_systemd_path(raw: str) -> str:
+    """读取 WorkingDirectory 值：兼容引号/反斜杠转义并还原 %% → %。"""
+    value = raw.strip()
+    if value.startswith('"'):
+        try:
+            tokens = shlex.split(value)
+        except ValueError:
+            tokens = []
+        if len(tokens) == 1:
+            value = tokens[0]
+    return value.replace("%%", "%")
+
+
+def _encode_powershell_literal(value: str, label: str = "值") -> str:
+    """PowerShell 单引号字面量：仅单引号需翻倍，$、反引号、双引号均无展开。"""
+    _reject_control_chars(value, label)
+    return "'" + value.replace("'", "''") + "'"
+
+
 def _foreground_program_arguments(name: str, python_exe: str, workspace_root: Path) -> list[str]:
     """前台监管命令：``python -m <module> --workspace <root>``。"""
+    _reject_control_chars(python_exe, "解释器路径")
+    _reject_control_chars(str(workspace_root), "工作区路径")
     return [
         python_exe,
         "-m",
@@ -200,12 +244,16 @@ def build_launchd_plist(
     keep_alive: bool = True,
 ) -> dict[str, Any]:
     """构造单个 LaunchAgent plist 字典（前台监管 + PATH + KeepAlive）。"""
+    if caddy_dir is not None:
+        _reject_control_chars(caddy_dir, "caddy 目录")
+    path_env = _build_path_env(caddy_dir)
+    _reject_control_chars(path_env, "PATH")
     logs = workspace_root / "logs"
     plist: dict[str, Any] = {
         "Label": launchd_label(name),
         "ProgramArguments": _foreground_program_arguments(name, python_exe, workspace_root),
         "WorkingDirectory": str(workspace_root),
-        "EnvironmentVariables": {"PATH": _build_path_env(caddy_dir)},
+        "EnvironmentVariables": {"PATH": path_env},
         "RunAtLoad": True,
         "StandardOutPath": str(logs / f"launchd-{name}.out"),
         "StandardErrorPath": str(logs / f"launchd-{name}.err"),
@@ -227,10 +275,17 @@ def build_systemd_unit(
 ) -> str:
     """构造单个 systemd user unit 内容（Type=simple 前台 + Restart + PATH）。"""
     args = _foreground_program_arguments(name, python_exe, workspace_root)
-    exec_start = " ".join(shlex.quote(a) for a in args).replace("%", "%%")
-    workdir = str(workspace_root).replace("%", "%%")
+    if caddy_dir is not None:
+        _reject_control_chars(caddy_dir, "caddy 目录")
+    # systemd ExecStart 不接受 shell 单引号：逐参数双引号编码，并转义说明符/美元展开。
+    exec_start = " ".join(_encode_systemd_arg(a) for a in args)
+    workdir = _encode_systemd_path(str(workspace_root))
+    raw_path_env = _build_path_env(caddy_dir)
+    _reject_control_chars(raw_path_env, "PATH")
     path_env = (
-        _build_path_env(caddy_dir).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+        raw_path_env.replace("%", "%%")
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
     )
     after = "network-online.target"
     if name == "manager":
@@ -264,8 +319,8 @@ def build_systemd_unit(
 # ---- 后端抽象 --------------------------------------------------------------
 
 
-class AutostartError(Exception):
-    """自启动配置不可恢复错误（平台不支持 / 前置缺失）。"""
+class AutostartError(ValueError):
+    """自启动配置不可恢复错误（平台不支持 / 前置缺失 / 非法字符）。"""
 
 
 @dataclass
@@ -501,30 +556,32 @@ class MacLaunchdBackend(AutostartBackend):
         res = runner(["launchctl", "print", self._target(name)], capture_output=True)
         return res.returncode == 0
 
-    def is_enabled(self, name: str, runner: SubprocessRunner) -> bool:
+    def enabled_state(self, name: str, runner: SubprocessRunner) -> bool | None:
         """已加载时看 print 的 disabled 字段；未加载时查 print-disabled（BUG-153）。"""
         import re
 
         target = self._target(name)
-        res = runner(["launchctl", "print", target], capture_output=True)
-        if res.returncode == 0:
-            return "disabled = true" not in (res.stdout or "")
-        # 未加载：读 gui/$UID 的持久 disable 覆盖表。
-        domain = self._domain()
-        dis = runner(["launchctl", "print-disabled", domain], capture_output=True)
-        if dis.returncode != 0:
-            # 无法探测时保守：有单元文件则视为仍可能启用。
-            return self.unit_path(name).is_file()
-        label = launchd_label(name)
-        out = dis.stdout or ""
-        # `launchctl print-disabled` 实际输出 `"label" => enabled` / `=> disabled`
-        # （BUG-172：旧正则只认 true/false 永不匹配，兜底恒返回 True，
-        # 导致 macOS 下 disable/uninstall 与 off 协调全部失效）。
-        m = re.search(rf'"{re.escape(label)}"\s*=>\s*(enabled|disabled)', out)
-        if m:
-            return m.group(1) == "enabled"
-        # 未出现在 disabled 列表 → 未被持久 disable，视为仍启用（BUG-153）。
-        return True
+        try:
+            res = runner(["launchctl", "print", target], capture_output=True)
+            if res.returncode == 0:
+                return "disabled = true" not in (res.stdout or "")
+            # 未加载：读 gui/$UID 的持久 disable 覆盖表。
+            domain = self._domain()
+            dis = runner(["launchctl", "print-disabled", domain], capture_output=True)
+            if dis.returncode != 0:
+                return None
+            label = launchd_label(name)
+            out = dis.stdout or ""
+            m = re.search(rf'"{re.escape(label)}"\s*=>\s*(enabled|disabled)', out)
+            if m:
+                return m.group(1) == "enabled"
+            # 未出现在 disabled 列表 → 未被持久 disable，视为仍启用（BUG-153）。
+            return True
+        except Exception:  # noqa: BLE001
+            return None
+
+    def is_enabled(self, name: str, runner: SubprocessRunner) -> bool:
+        return self.enabled_state(name, runner) is True
 
     def main_pid(self, name: str, runner: SubprocessRunner) -> int | None:
         import re
@@ -678,12 +735,24 @@ class SystemdUserBackend(AutostartBackend):
         res = runner(["systemctl", "--user", "is-active", unit], capture_output=True)
         return res.returncode == 0
 
-    def is_enabled(self, name: str, runner: SubprocessRunner) -> bool:
+    def enabled_state(self, name: str, runner: SubprocessRunner) -> bool | None:
+        """enabled 三态：True/False 已核实，None 查询失败。"""
         unit = systemd_unit_name(name)
-        res = runner(["systemctl", "--user", "is-enabled", unit], capture_output=True)
+        try:
+            res = runner(["systemctl", "--user", "is-enabled", unit], capture_output=True)
+        except Exception:  # noqa: BLE001
+            return None
+        if res.returncode != 0:
+            return None
         out = (res.stdout or "").strip()
-        # static 无 enable 链接，不能保证随 default.target 自启（BUG-165）。
-        return res.returncode == 0 and out in ("enabled", "enabled-runtime")
+        if out in ("enabled", "enabled-runtime"):
+            return True
+        if out in ("disabled", "static", "indirect", "masked"):
+            return False
+        return None
+
+    def is_enabled(self, name: str, runner: SubprocessRunner) -> bool:
+        return self.enabled_state(name, runner) is True
 
     def main_pid(self, name: str, runner: SubprocessRunner) -> int | None:
         unit = systemd_unit_name(name)
@@ -839,7 +908,7 @@ def unit_workspace_ownership(
         return Ownership.UNKNOWN
     for line in text.splitlines():
         if line.startswith("WorkingDirectory="):
-            value = line.split("=", 1)[1].strip().replace("%%", "%")
+            value = _decode_systemd_path(line.split("=", 1)[1])
             return (
                 Ownership.OURS
                 if Path(value).resolve() == ws_resolved
@@ -1803,8 +1872,8 @@ def enable_linger(*, runner: SubprocessRunner = _default_runner) -> bool:
         return False
 
 
-def linger_enabled(*, runner: SubprocessRunner = _default_runner) -> bool:
-    """当前用户是否已 enable-linger。"""
+def linger_enabled_state(*, runner: SubprocessRunner = _default_runner) -> bool | None:
+    """linger 三态：True/False 已核实，None 查询失败。"""
     if detect_platform() not in (PLATFORM_LINUX, PLATFORM_WSL):
         return True  # 非 Linux 无此概念，视为满足
     user = _linger_username()
@@ -1813,9 +1882,21 @@ def linger_enabled(*, runner: SubprocessRunner = _default_runner) -> bool:
             ["loginctl", "show-user", user, "--value", "-p", "Linger"],
             capture_output=True,
         )
-        return res.returncode == 0 and (res.stdout or "").strip() == "yes"
     except Exception:  # noqa: BLE001
+        return None
+    if res.returncode != 0:
+        return None
+    value = (res.stdout or "").strip()
+    if value == "yes":
+        return True
+    if value == "no":
         return False
+    return None
+
+
+def linger_enabled(*, runner: SubprocessRunner = _default_runner) -> bool | None:
+    """当前用户是否已 enable-linger；查询失败返回 None。"""
+    return linger_enabled_state(runner=runner)
 
 
 def disable_linger(*, runner: SubprocessRunner = _default_runner) -> bool:
@@ -1842,12 +1923,13 @@ def render_wsl_windows_script(ws: Workspace, config: Config) -> str:
     关机；任务计划程序停止/登出时该命令随任务进程结束，发行版才允许空闲关机。
     """
     distro = wsl_distro() or "Ubuntu"
+    encoded_distro = _encode_powershell_literal(distro, "WSL 发行版名称")
     return (
         "# lwa WSL 保活脚本（Windows 任务计划程序 → 触发器「登录时」→ 操作「启动程序」\n"
         "#   程序: powershell.exe  参数: -NoProfile -ExecutionPolicy Bypass -File <本文件>）\n"
         "# WSL 发行版不随 Windows 开机自启，且空闲会自动关机；本脚本长驻以保活 systemd。\n"
         "# 停止保活：在任务计划程序里结束本任务（发行版随后可空闲关机）。\n"
-        f'$distro = "{distro}"\n'
+        f"$distro = {encoded_distro}\n"
         "wsl.exe -d $distro -- bash -lc 'systemctl --user start lwa-daemon.service "
         "lwa-manager.service lwa-gateway.service 2>/dev/null; exec sleep infinity'\n"
     )
@@ -1911,7 +1993,11 @@ def _python_version_ok(python_exe: str) -> tuple[bool, str]:
         return False, f"解释器路径不存在：{python_exe}"
     try:
         res = subprocess.run(
-            [python_exe, "-c", "import sys;print(sys.version_info[:2])"],
+            [
+                python_exe,
+                "-c",
+                "import json,sys;print(json.dumps(list(sys.version_info[:2])))",
+            ],
             capture_output=True,
             text=True,
             timeout=10,
@@ -1921,9 +2007,16 @@ def _python_version_ok(python_exe: str) -> tuple[bool, str]:
     if res.returncode != 0:
         return False, "解释器无法执行"
     try:
-        major, minor = eval(res.stdout.strip())  # noqa: S307 — 受控输入
+        parsed = json.loads(res.stdout.strip())
     except Exception:  # noqa: BLE001
         return False, f"无法解析版本：{res.stdout!r}"
+    if (
+        not isinstance(parsed, list)
+        or len(parsed) != 2
+        or any(type(part) is not int for part in parsed)
+    ):
+        return False, f"无法解析版本：{res.stdout!r}"
+    major, minor = parsed
     if (major, minor) < (3, 13):
         return False, f"Python {major}.{minor} < 3.13"
     try:
@@ -1944,9 +2037,9 @@ def _python_version_ok(python_exe: str) -> tuple[bool, str]:
 def _unescape_systemd_args(args: list[str]) -> list[str]:
     """评审-组5：systemd 单元写侧把 ``%`` 转成 ``%%``（BUG-338），读侧原先不
     反转义——工作区路径含 ``%`` 时 check 误报"单元工作区≠当前工作区"。
-    ExecStart 各参数按 systemd 规范还原 ``%%``→``%``。
+    ExecStart 各参数按 systemd 规范还原 ``%%``→``%``、``$$``→``$``。
     """
-    return [a.replace("%%", "%") for a in args]
+    return [a.replace("%%", "%").replace("$$", "$") for a in args]
 
 def _extract_workspace_from_unit(name: str, plat: str) -> str | None:
     """从已写单元文件解析 --workspace 的值。"""
@@ -2191,10 +2284,16 @@ def _unit_path_env(name: str, plat: str) -> str | None:
             val = env.get("PATH")
             return str(val) if val else None
         for line in path.read_text(encoding="utf-8").splitlines():
-            if line.startswith("Environment=PATH="):
-                return line[len("Environment=PATH=") :]
-            if line.startswith('Environment="PATH='):
-                return line.split("PATH=", 1)[-1].rstrip('"')
+            if not line.startswith("Environment="):
+                continue
+            raw = line.split("=", 1)[1]
+            try:
+                assignments = shlex.split(raw)
+            except ValueError:
+                assignments = [raw.strip('"')]
+            for assignment in assignments:
+                if assignment.startswith("PATH="):
+                    return assignment[len("PATH=") :].replace("%%", "%")
     except Exception:  # noqa: BLE001
         return None
     return None

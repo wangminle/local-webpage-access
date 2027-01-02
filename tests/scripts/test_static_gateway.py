@@ -907,7 +907,7 @@ def test_stop_builtin_clears_pid_when_kill_succeeds(
 
 @pytest.mark.skipif(sys.platform == "win32", reason="评审-组3：Windows os 无 killpg，打桩即 AttributeError")
 def test_stop_builtin_refuses_foreign_reused_pid(gateway: StaticGateway, monkeypatch) -> None:
-    """BUG-125：孤儿 PID 身份不匹配时清 pidfile，但绝不 killpg。"""
+    """BUG-125：孤儿 PID 身份不匹配时保留 pidfile 待核实，且绝不 killpg。"""
     gateway._write_pid("demo", 4242)
     monkeypatch.setattr(gateway, "_pid_alive", lambda pid: True)
     monkeypatch.setattr(
@@ -923,7 +923,7 @@ def test_stop_builtin_refuses_foreign_reused_pid(gateway: StaticGateway, monkeyp
     gateway._stop_builtin("demo")
 
     assert killed == []
-    assert gateway._read_pid("demo") is None
+    assert gateway._read_pid("demo") == 4242
 
 
 # ---- IMP-005：Caddy 静态频率限制 ------------------------------------------
@@ -1417,6 +1417,43 @@ def test_enable_builtin_health_failure_restores_previous_process(
     # 至少停过一次旧进程，并按旧 port/root 再 start
     assert "demo" in stops
     assert any(p == 18011 and Path(r) == root for _, p, r in starts)
+
+
+def test_caddy_failure_also_restores_previous_builtin(
+    gateway: StaticGateway, workspace: Workspace, monkeypatch
+) -> None:
+    """C01/M31：新模型切 Caddy 失败也要拉回已停止的旧 builtin。"""
+    root = workspace.app_public("demo")
+    root.mkdir(parents=True)
+    starts: list[tuple[str, int, Path] ] = []
+    monkeypatch.setattr(
+        gateway,
+        "_start_builtin",
+        lambda iid, port, r, **kwargs: starts.append((iid, port, r)),
+    )
+    gateway._restore_after_enable_failure(
+        "demo",
+        backend="caddy",
+        prev_site="old-site",
+        prev_alias="old-alias",
+        restore_builtin=True,
+        prev_port=18011,
+        prev_root=root,
+    )
+    assert starts == [("demo", 18011, root)]
+
+
+def test_kill_process_unknown_identity_is_not_success(gateway: StaticGateway, monkeypatch) -> None:
+    """C02/M31：身份不可读不能视为旧进程已退出或允许清理替换。"""
+    monkeypatch.setattr(gateway, "_pid_alive", lambda pid: True)
+    monkeypatch.setattr(gateway, "_wait_for_exit", lambda *a, **k: False)
+    monkeypatch.setattr(
+        "local_webpage_access.static_gateway.pid_cmdline_contains",
+        lambda *a, **k: False,
+    )
+    monkeypatch.setattr("local_webpage_access.static_gateway.os.getpgid", lambda pid: 999)
+    monkeypatch.setattr("local_webpage_access.static_gateway.os.getpgrp", lambda: 999)
+    assert gateway._kill_process(4242, proc=None) is False
 
 
 def test_disable_leaves_no_dangling_import(

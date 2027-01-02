@@ -79,7 +79,9 @@ def setup_cmd(
     ``--autostart``：委托 ``lwa autostart install``（IMP-030；macOS launchd /
     Linux·WSL systemd 前台监管），推荐直接使用 ``lwa autostart`` 命令组。
     """
+    import contextlib
     import json as json_mod
+    import sys
 
     from local_webpage_access.host_bootstrap import (
         format_script_catalog,
@@ -117,9 +119,19 @@ def setup_cmd(
 
     if script:
         catalog = format_script_catalog(full=profile == "full")
-        typer.echo(catalog)
-        typer.echo("# —— 以下为历史参考脚本（注释为主）——")
-        typer.echo(render_setup_script())
+        reference = render_setup_script()
+        if json_output:
+            typer.echo(
+                json_mod.dumps(
+                    {"ok": True, "catalog": catalog, "referenceScript": reference},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            typer.echo(catalog)
+            typer.echo("# —— 以下为历史参考脚本（注释为主）——")
+            typer.echo(reference)
         return
 
     if autostart:
@@ -139,6 +151,7 @@ def setup_cmd(
             "提示：`lwa setup --autostart` 已委托给 `lwa autostart install`（IMP-030，"
             "推荐直接使用 `lwa autostart install/check/...`）。",
             fg=typer.colors.CYAN,
+            err=json_output,
         )
         from local_webpage_access import autostart as asm
         from local_webpage_access.autostart import (
@@ -151,8 +164,23 @@ def setup_cmd(
         except AutostartError as exc:
             typer.secho(str(exc), fg=typer.colors.RED, err=True)
             raise typer.Exit(code=EXIT_UNSUPPORTED)
-        for unit in result.written:
-            typer.echo(f"  · {unit.name}: {unit.path}")
+        if json_output:
+            typer.echo(
+                json_mod.dumps(
+                    {
+                        "ok": bool(result.enable_ok),
+                        "written": [
+                            {"name": unit.name, "path": str(unit.path)}
+                            for unit in result.written
+                        ],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            for unit in result.written:
+                typer.echo(f"  · {unit.name}: {unit.path}")
         if not result.enable_ok:
             typer.secho(
                 "⚠️ 自启动单元已生成但启用失败（单元可能未真正加载）；"
@@ -161,10 +189,11 @@ def setup_cmd(
                 err=True,
             )
             raise typer.Exit(code=1)
-        typer.secho(
-            "已生成并启用自启动单元。运行 `lwa autostart check` 复核完备性。",
-            fg=typer.colors.GREEN,
-        )
+        if not json_output:
+            typer.secho(
+                "已生成并启用自启动单元。运行 `lwa autostart check` 复核完备性。",
+                fg=typer.colors.GREEN,
+            )
         return
 
     boot = None
@@ -176,7 +205,17 @@ def setup_cmd(
             ws_root = locate_workspace_root()
         except Exception:  # noqa: BLE001
             ws_root = None
-        boot = run_full_bootstrap(yes=yes, resume=resume, workspace_root=ws_root)
+        with (
+            contextlib.redirect_stdout(sys.stderr)
+            if json_output
+            else contextlib.nullcontext()
+        ):
+            boot = run_full_bootstrap(
+                yes=yes,
+                resume=resume,
+                workspace_root=ws_root,
+                non_interactive=json_output,
+            )
         if not json_output:
             typer.secho("── 完整装配（--full）──", fg=typer.colors.CYAN)
             for msg in boot.messages:
@@ -220,7 +259,12 @@ def setup_cmd(
                 caddy_flag = False
             else:
                 caddy_flag = None
-            caddy_offer = maybe_offer_caddy_install(install_caddy=caddy_flag)
+            with (
+                contextlib.redirect_stdout(sys.stderr)
+                if json_output
+                else contextlib.nullcontext()
+            ):
+                caddy_offer = maybe_offer_caddy_install(install_caddy=caddy_flag)
             for msg in caddy_offer.messages:
                 (typer.echo(msg, err=True) if json_output else typer.echo(msg))
             if caddy_offer.attempted and caddy_offer.recheck_ok:
@@ -231,11 +275,18 @@ def setup_cmd(
         flag: bool | None
         if install_docker:
             flag = True
-        elif no_install_docker:
+        elif no_install_docker or json_output:
+            # W16.4/M41：JSON 模式默认禁用安装询问（不读取 stdin）；显式
+            # --install-docker 仍然执行。交互询问只保留给普通人类终端输出。
             flag = False
         else:
             flag = None
-        docker_offer = maybe_offer_docker_install(install_docker=flag)
+        with (
+            contextlib.redirect_stdout(sys.stderr)
+            if json_output
+            else contextlib.nullcontext()
+        ):
+            docker_offer = maybe_offer_docker_install(install_docker=flag)
         if not json_output:
             for msg in docker_offer.messages:
                 typer.echo(msg)
@@ -457,6 +508,8 @@ def doctor_cmd(
                 "driftedInstanceIds": report.drifted_instance_ids,
                 "platformSupport": _platform_report().to_dict(),
                 "wslNetwork": report.wsl_network,
+                "summary": report.summary_dict(),
+                "unknownReasons": report.unknown_reasons(),
             }
             if report.access_review is not None:
                 payload["accessReview"] = report.access_review.to_dict()
@@ -593,7 +646,7 @@ def update_cmd(
     no_pull: bool = typer.Option(
         False,
         "--no-pull",
-        help="不联网做源码快进，仅用本地代码刷新 Runtime（旧行为兼容）",
+        help="显式跳过源码阶段，仅用本地代码刷新 Runtime（不做 git 检查/快进）",
     ),
     remote: str = typer.Option(None, "--remote", help="覆盖 upstream 解析的远端名（如 origin）"),
     ref: str = typer.Option(
@@ -639,9 +692,11 @@ def update_cmd(
     一键更新通道（IMP-063）：默认先做源码探测与**安全快进**（upstream 或
     ``--remote/--ref`` → 单次 fetch 固定候选 OID → ``--ff-only``），再
     ``pip install -e .``，HEAD 变化后由**新解释器接力**执行 Runtime 后半段，
-    禁止新旧代码混跑。tracked 脏/分叉/detached/shallow 历史不足会拒绝快进并
-    结构化报错；断网/代理失败降级 warning，仍以本地代码完成 Runtime 刷新。
-    实例默认**不动**（apps/）。服务重启按 IMP-059 三态 reconcile。
+    禁止新旧代码混跑。tracked 脏/分叉/仓库状态未知/detached/shallow 历史不足
+    会拒绝快进并结构化报错，且在 pip/重启之前直接失败返回（工作树不变）；
+    只有明确的网络拉取失败降级 warning，才以本地代码完成 Runtime 刷新；
+    显式 --no-pull 保留纯本地刷新能力。实例默认**不动**（apps/）。
+    服务重启按 IMP-059 三态 reconcile。
     """
     import json as json_mod
     from pathlib import Path

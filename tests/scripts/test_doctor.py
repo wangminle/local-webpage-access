@@ -2217,11 +2217,12 @@ def _docker_ok_runner() -> dict:
     return {("docker", "version"): _proc(0, stdout="29.6.1\n")}
 
 
-def test_base_image_readiness_skip_when_docker_unavailable(env) -> None:
+def test_base_image_readiness_unknown_when_docker_unavailable(env) -> None:
     ws, _config, _reg = env
     _seed_container_dockerfile(ws)
     r = check_base_image_readiness(ws, runner=_failing_runner)
-    assert r.status == STATUS_SKIP
+    assert r.status == "unknown"
+    assert r.unknown_reason is not None
 
 
 def test_base_image_readiness_skip_without_dockerfiles(env) -> None:
@@ -2318,16 +2319,17 @@ def test_base_image_readiness_ok_for_multistage_when_real_image_cached(env) -> N
     assert r.status == STATUS_OK
 
 
-def test_base_image_readiness_warn_when_docker_info_unreadable(env) -> None:
-    """docker info 读取失败不假绿：WARN 并说明未能读取加速配置。"""
+def test_base_image_readiness_unknown_when_docker_info_unreadable(env) -> None:
+    """docker info 读取失败不假绿：UNKNOWN 并保留未核实原因。"""
     ws, _config, _reg = env
     _seed_container_dockerfile(ws)
     mapping = _docker_ok_runner()
     mapping[("docker", "image", "inspect")] = _proc(1, stderr="No such image\n")
     mapping[("docker", "info")] = _proc(1, stderr="boom")
     r = check_base_image_readiness(ws, runner=_runner_from_map(mapping))
-    assert r.status == STATUS_WARN
-    assert "未能读取" in r.message
+    assert r.status == "unknown"
+    assert "无法读取" in r.message
+    assert r.unknown_reason is not None
 
 
 def test_base_image_readiness_null_mirrors_does_not_crash(env) -> None:
@@ -2820,6 +2822,71 @@ def test_resilience_container_policy_mismatch_warns(
     result = check_restart_resilience(workspace__doctor_service_checks, config__doctor_service_checks)
     assert result.status == STATUS_WARN
     assert "lwa-v1" in (result.detail or "")
+
+
+def test_resilience_enabled_probe_failure_is_unknown(
+    workspace__doctor_service_checks, config__doctor_service_checks, monkeypatch, tmp_path
+) -> None:
+    backend = _FakeBackend({"daemon"}, tmp_path / "units")
+    backend.enabled_state = lambda name, runner: None
+    monkeypatch.setattr(asm, "detect_platform", lambda: asm.PLATFORM_LINUX)
+    monkeypatch.setattr(asm, "select_backend", lambda *a, **k: backend)
+    monkeypatch.setattr(asm, "linger_enabled", lambda **k: None)
+    monkeypatch.setattr("local_webpage_access.doctor._default_runner", _docker_runner())
+    from local_webpage_access.doctor import STATUS_UNKNOWN
+
+    result = check_restart_resilience(workspace__doctor_service_checks, config__doctor_service_checks)
+    assert result.status == STATUS_UNKNOWN
+    assert "enabled 状态无法读取" in (result.detail or "")
+    assert "linger 状态无法读取" in (result.detail or "")
+
+
+def test_base_image_probe_and_json_failures_are_unknown(workspace__doctor_service_checks) -> None:
+    from local_webpage_access.doctor import STATUS_UNKNOWN, check_base_image_readiness
+
+    dockerfile = workspace__doctor_service_checks.apps / "demo" / "docker" / "Dockerfile"
+    dockerfile.parent.mkdir(parents=True, exist_ok=True)
+    dockerfile.write_text("FROM python:3.13-slim\n", encoding="utf-8")
+    responses = iter([
+        SimpleNamespace(returncode=0, stdout="29.1.0"),
+        SimpleNamespace(returncode=1, stdout="missing", stderr="No such image"),
+        SimpleNamespace(returncode=0, stdout="not-json"),
+    ])
+    result = check_base_image_readiness(
+        workspace__doctor_service_checks,
+        runner=lambda *args, **kwargs: next(responses),
+    )
+    assert result.status == STATUS_UNKNOWN
+    assert "daemon 配置解析失败" in (result.message or "")
+
+
+def test_log_redaction_unreadable_file_preserves_unknown_reason(
+    workspace__doctor_service_checks, monkeypatch
+) -> None:
+    from local_webpage_access.doctor import DoctorReport
+
+    main = workspace__doctor_service_checks.static_gateway / "Caddyfile"
+    main.parent.mkdir(parents=True, exist_ok=True)
+    main.write_text("{ admin 127.0.0.1:2019 }\n", encoding="utf-8")
+    original_read_text = Path.read_text
+
+    def unreadable_main(self: Path, *args, **kwargs):
+        if self == main:
+            raise OSError("permission denied")
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", unreadable_main)
+    result = check_caddy_log_redaction(workspace__doctor_service_checks)
+    assert result.status == STATUS_WARN
+    assert "permission denied" in (result.unknown_reason or "")
+    reasons = DoctorReport(checks=[result]).summary_dict()["unknownReasons"]
+    assert reasons == [
+        {
+            "name": "caddy_log_redaction",
+            "status": STATUS_WARN,
+            "reason": result.unknown_reason,
+        }
+    ]
 
 
 def test_resilience_all_green_no_warn(workspace__doctor_service_checks, config__doctor_service_checks, monkeypatch, tmp_path) -> None:
@@ -3798,8 +3865,6 @@ _APT_CONFLICTS = (
     "docker-compose-v2",
     "docker-doc",
     "podman-docker",
-    "containerd",
-    "runc",
 )
 _CE_PACKAGES = (
     "docker-ce",
@@ -3808,7 +3873,7 @@ _CE_PACKAGES = (
     "docker-buildx-plugin",
     "docker-compose-plugin",
 )
-_UNRELATED = ("docker-unrelated", "docker-buildx-plugin", "docker-ce-cli")
+_UNRELATED = ("docker-unrelated", "docker-buildx-plugin", "docker-ce-cli", "containerd", "runc")
 
 
 def _install_commands(family: str, installed: tuple[str, ...]) -> list[list[str]]:
@@ -4176,7 +4241,7 @@ def test_linux_daemon_json_invalid_aborts_instead_of_empty_rebuild(
 
     # 抽取脚本内嵌 Python，替换目标路径后执行
     text = _LINUX.read_text(encoding="utf-8")
-    start = text.index("import json, os, pathlib, shutil, tempfile")
+    start = text.index("import json, os, pathlib, shutil, stat, tempfile")
     end = text.index("tmp_path.replace(path)", start) + len("tmp_path.replace(path)")
     snippet = text[start:end]
     snippet = snippet.replace(
@@ -4190,7 +4255,7 @@ def test_linux_daemon_json_invalid_aborts_instead_of_empty_rebuild(
     assert ei.value.code  # 非空消息 / 非零
     assert "无法解析" in str(ei.value)
     assert daemon.read_text(encoding="utf-8") == original
-    assert daemon.with_suffix(".json.bak-lwa").is_file()
+    assert not daemon.with_suffix(".json.bak-lwa").exists()
 
 
 # ---- merged from test_imp068_ubuntu2204_bootstrap.py ----
@@ -5233,3 +5298,279 @@ def test_visibility_log_redaction_follows_imported_fragments_only(tmp_path: Path
     result = check_caddy_log_redaction(ws, config)
     assert result.status == STATUS_WARN
     assert "Caddyfile" in result.detail and "stale.conf" not in result.detail
+
+
+# ---- W16.3 / M40：探测异常、未知、不适用与汇总一致性 ------------------------
+
+
+def test_only_verified_check_result_counts_as_passed() -> None:
+    unknown = CheckResult("x", "unknown", "无法核实", unknown_reason="超时")
+    skip = CheckResult("y", STATUS_SKIP, "不适用")
+    assert unknown.passed is False
+    assert skip.passed is False
+    assert CheckResult("z", STATUS_OK, "ok").passed is True
+    d = unknown.to_dict()
+    assert d["unknownReason"] == "超时"
+
+
+def test_caddy_health_registry_listing_failure_is_unknown(env, monkeypatch) -> None:
+    ws, config, reg = env
+    config.staticGateway = "caddy"
+    _patch_static_gateway(monkeypatch, ws, backend="caddy", admin_alive=True)
+    main = ws.static_gateway / "Caddyfile"
+    main.parent.mkdir(parents=True, exist_ok=True)
+    main.write_text(":8080 {}\n")
+    runner = _runner_from_map({("caddy", "validate"): _proc(0, stdout="valid")})
+    monkeypatch.setattr(
+        reg,
+        "list_route_hosts",
+        lambda: (_ for _ in ()).throw(PermissionError("permission denied")),
+    )
+    monkeypatch.setattr(reg, "list_instances", lambda: [])
+    r = check_caddy_health(ws, config, runner=runner, registry=reg)
+    assert r.status == "unknown"
+    assert r.status != STATUS_OK
+    assert "权限不足" in r.message
+    assert r.unknown_reason and "权限不足" in r.unknown_reason
+    assert r.passed is False
+
+
+def test_caddy_health_registry_instance_timeout_is_unknown(env, monkeypatch) -> None:
+    ws, config, reg = env
+    config.staticGateway = "caddy"
+    _patch_static_gateway(monkeypatch, ws, backend="caddy", admin_alive=True)
+    main = ws.static_gateway / "Caddyfile"
+    main.parent.mkdir(parents=True, exist_ok=True)
+    main.write_text(":8080 {}\n")
+    runner = _runner_from_map({("caddy", "validate"): _proc(0, stdout="valid")})
+    monkeypatch.setattr(reg, "list_route_hosts", lambda: {})
+    monkeypatch.setattr(
+        reg,
+        "list_instances",
+        lambda: (_ for _ in ()).throw(
+            subprocess.TimeoutExpired(["registry"], 1)
+        ),
+    )
+    r = check_caddy_health(ws, config, runner=runner, registry=reg)
+    assert r.status == "unknown"
+    assert "超时" in r.message
+    assert r.unknown_reason and "超时" in r.unknown_reason
+
+
+@pytest.mark.parametrize(
+    ("mode", "needle"),
+    [("timeout", "超时"), ("missing", "缺少工具"), ("permission", "权限不足")],
+)
+def test_caddy_health_validate_probe_failure_is_unknown(env, monkeypatch, mode, needle) -> None:
+    ws, config, _reg = env
+    config.staticGateway = "caddy"
+    _patch_static_gateway(monkeypatch, ws, backend="caddy", admin_alive=True)
+    main = ws.static_gateway / "Caddyfile"
+    main.parent.mkdir(parents=True, exist_ok=True)
+    main.write_text(":8080 {}\n")
+    if mode == "timeout":
+        def runner(cmd, **kw):
+            raise subprocess.TimeoutExpired(cmd, 1)
+    elif mode == "missing":
+        runner = _runner_from_map(
+            {("caddy", "validate"): _proc(127, stderr="caddy: command not found")}
+        )
+    else:
+        runner = _runner_from_map(
+            {("caddy", "validate"): _proc(1, stderr="permission denied")}
+        )
+    r = check_caddy_health(ws, config, runner=runner)
+    assert r.status == "unknown"
+    assert needle in r.message
+    assert r.unknown_reason and needle in r.unknown_reason
+    assert "validate 通过" not in r.message
+
+
+@pytest.mark.parametrize(
+    ("mode", "needle"),
+    [("timeout", "超时"), ("missing", "缺少工具"), ("permission", "权限不足")],
+)
+def test_restart_resilience_docker_probe_failure_is_unknown(
+    workspace__doctor_service_checks,
+    config__doctor_service_checks,
+    monkeypatch,
+    tmp_path,
+    mode,
+    needle,
+) -> None:
+    _write_state(workspace__doctor_service_checks, "daemon.json", {"enabled": True})
+    backend = _FakeBackend({"daemon"}, tmp_path / "units")
+    monkeypatch.setattr(asm, "detect_platform", lambda: asm.PLATFORM_LINUX)
+    monkeypatch.setattr(asm, "select_backend", lambda *a, **k: backend)
+    monkeypatch.setattr(asm, "linger_enabled", lambda **k: True)
+
+    if mode == "timeout":
+        def runner(args, **kwargs):
+            raise subprocess.TimeoutExpired(args, 1)
+    elif mode == "missing":
+        def runner(args, **kwargs):
+            return _proc__doctor_service_checks(127)
+    else:
+        def runner(args, **kwargs):
+            raise PermissionError("permission denied")
+    monkeypatch.setattr("local_webpage_access.doctor._default_runner", runner)
+
+    result = check_restart_resilience(
+        workspace__doctor_service_checks, config__doctor_service_checks
+    )
+    assert result.status == "unknown"
+    assert result.status != STATUS_OK
+    assert needle in result.message
+    assert result.unknown_reason and needle in result.unknown_reason
+    assert result.passed is False
+
+
+def test_restart_resilience_inspect_probe_failure_is_unknown(
+    workspace__doctor_service_checks, config__doctor_service_checks, monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setattr(asm, "detect_platform", lambda: asm.PLATFORM_LINUX)
+    monkeypatch.setattr(asm, "select_backend", lambda *a, **k: _FakeBackend(set(), tmp_path))
+    monkeypatch.setattr(asm, "linger_enabled", lambda **k: True)
+
+    def runner(args, **kwargs):
+        if args[:2] == ["docker", "ps"]:
+            return _proc__doctor_service_checks(0, "lwa-v1\n")
+        raise subprocess.TimeoutExpired(args, 1)
+
+    monkeypatch.setattr("local_webpage_access.doctor._default_runner", runner)
+    result = check_restart_resilience(
+        workspace__doctor_service_checks, config__doctor_service_checks
+    )
+    assert result.status == "unknown"
+    assert "lwa-v1" in result.message and "超时" in result.message
+
+
+def test_restart_resilience_service_manager_probe_failure_is_unknown(
+    workspace__doctor_service_checks, config__doctor_service_checks, monkeypatch, tmp_path
+) -> None:
+    backend = _FakeBackend({"daemon"}, tmp_path / "units")
+    monkeypatch.setattr(asm, "detect_platform", lambda: asm.PLATFORM_LINUX)
+    monkeypatch.setattr(asm, "select_backend", lambda *a, **k: backend)
+    monkeypatch.setattr(asm, "linger_enabled", lambda **k: True)
+    monkeypatch.setattr(
+        backend,
+        "is_enabled",
+        lambda *a, **k: (_ for _ in ()).throw(TimeoutError("systemctl timed out")),
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.doctor._default_runner", _docker_runner({"lwa-v1": "unless-stopped"})
+    )
+    result = check_restart_resilience(
+        workspace__doctor_service_checks, config__doctor_service_checks
+    )
+    assert result.status == "unknown"
+    assert "超时" in result.message
+    assert result.unknown_reason and "超时" in result.unknown_reason
+
+
+def test_restart_resilience_unsupported_platform_is_skip_not_pass(
+    workspace__doctor_service_checks, config__doctor_service_checks, monkeypatch
+) -> None:
+    monkeypatch.setattr(
+        asm,
+        "detect_platform",
+        lambda: (_ for _ in ()).throw(asm.AutostartError("当前平台不支持自启动")),
+    )
+    result = check_restart_resilience(
+        workspace__doctor_service_checks, config__doctor_service_checks
+    )
+    assert result.status == STATUS_SKIP
+    assert result.passed is False
+    assert "不支持" in (result.detail or "")
+
+
+def test_service_runtime_state_probe_exception_is_unknown(
+    workspace__doctor_service_checks, config__doctor_service_checks, monkeypatch
+) -> None:
+    from local_webpage_access import daemon as daemon_mod
+    from local_webpage_access import gateway_service, manager_service
+
+    _write_state(workspace__doctor_service_checks, "daemon.json", {"enabled": True})
+    monkeypatch.setattr(
+        daemon_mod,
+        "is_running",
+        lambda ws: (_ for _ in ()).throw(PermissionError("permission denied")),
+    )
+    monkeypatch.setattr(manager_service, "is_running", lambda ws, cfg: False)
+    monkeypatch.setattr(gateway_service, "is_gateway_running", lambda ws, cfg: False)
+    result = check_service_runtime_state(
+        workspace__doctor_service_checks, config__doctor_service_checks
+    )
+    assert result.status == "unknown"
+    assert "权限不足" in result.message
+    assert result.unknown_reason and "权限不足" in result.unknown_reason
+    assert result.passed is False
+
+
+def test_summary_and_cli_json_keep_unknown_reasons(env, monkeypatch) -> None:
+    from typer.testing import CliRunner
+
+    from local_webpage_access.cli import app
+    from local_webpage_access.doctor import DoctorReport
+
+    ws, _config, _reg = env
+    report = DoctorReport(
+        checks=[
+            CheckResult("ok_item", STATUS_OK, "正常"),
+            CheckResult(
+                "docker",
+                "unknown",
+                "docker 探测超时（退出码 124）",
+                unknown_reason="docker 探测超时（退出码 124）",
+            ),
+            CheckResult("wsl", STATUS_SKIP, "不适用平台"),
+        ]
+    )
+    text = format_report(report)
+    assert "0 已核实通过" not in text or "1 已核实通过" in text
+    assert "1 未知" in text
+    assert "未核实原因" in text
+    assert "docker 探测超时（退出码 124）" in text
+    assert report.summary_dict()["counts"] == {
+        "ok": 1,
+        "warn": 0,
+        "fail": 0,
+        "unknown": 1,
+        "skip": 1,
+    }
+    assert report.summary_dict()["notApplicable"] == ["wsl"]
+
+    monkeypatch.setattr("local_webpage_access.doctor.run_doctor", lambda *a, **k: report)
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        "local_webpage_access.platform_support.collect_platform_support_report",
+        lambda **k: SimpleNamespace(
+            supported=True,
+            reasons=[],
+            platform="linux",
+            wsl_version=None,
+            distro_id="ubuntu",
+            distro_version="24.04",
+            action="",
+            to_dict=lambda: {"supported": True, "reasons": []},
+        ),
+    )
+    monkeypatch.setattr(
+        "local_webpage_access.capability.collect_capability_report",
+        lambda **k: SimpleNamespace(to_dict=lambda: {"overall": "ready"}),
+    )
+    monkeypatch.chdir(ws.root)
+    runner = CliRunner()
+    res_json = runner.invoke(app, ["doctor", "--json"])
+    import json as _json
+
+    payload = _json.loads(res_json.stdout)
+    assert payload["overall"] == "unknown"
+    assert payload["summary"]["counts"]["unknown"] == 1
+    assert payload["unknownReasons"][0]["reason"] == "docker 探测超时（退出码 124）"
+    assert payload["checks"][1]["unknownReason"] == "docker 探测超时（退出码 124）"
+
+    res_human = runner.invoke(app, ["doctor"])
+    assert "未知/未核实原因" in res_human.stdout
+    assert "docker 探测超时（退出码 124）" in res_human.stdout
